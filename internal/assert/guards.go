@@ -1,0 +1,169 @@
+// Package assert：Mac 侧构建守卫（spec §5.5 buildGuards 闭集）。
+// 未知 guard 类型返回错误（上层映射 exit 30）；stringsContains 的每个 pattern 是独立断言。
+package assert
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"debug/pe"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+type TextRef struct {
+	File  string `json:"file"`
+	Regex string `json:"regex"`
+}
+
+type GuardSpec struct {
+	Type     string   `json:"type"`
+	Paths    []string `json:"paths,omitempty"`
+	Manifest string   `json:"manifest,omitempty"`
+	File     string   `json:"file,omitempty"`
+	Patterns []string `json:"patterns,omitempty"`
+	A        TextRef  `json:"a,omitempty"`
+	B        TextRef  `json:"b,omitempty"`
+	Expect   int      `json:"expect,omitempty"`
+}
+
+func safeJoin(repoDir, rel string) (string, error) {
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("guard path %q must be relative", rel)
+	}
+	p := filepath.Join(repoDir, rel)
+	back, err := filepath.Rel(repoDir, p)
+	if err != nil || strings.HasPrefix(back, "..") {
+		return "", fmt.Errorf("guard path %q escapes repo", rel)
+	}
+	return p, nil
+}
+
+func Check(spec GuardSpec, repoDir string) error {
+	switch spec.Type {
+	case "filesExist":
+		var missing []string
+		for _, rel := range spec.Paths {
+			p, err := safeJoin(repoDir, rel)
+			if err != nil {
+				return err
+			}
+			if _, err := os.Stat(p); err != nil {
+				missing = append(missing, rel)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("filesExist: missing %v", missing)
+		}
+		return nil
+	case "shasumCheck":
+		p, err := safeJoin(repoDir, spec.Manifest)
+		if err != nil {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("shasumCheck: %w", err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			f := strings.Fields(line)
+			if len(f) != 2 {
+				return fmt.Errorf("shasumCheck: bad manifest line %q", line)
+			}
+			want := strings.ToLower(f[0])
+			rel := strings.TrimPrefix(f[1], "*")
+			fp, err := safeJoin(repoDir, rel)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(fp)
+			if err != nil {
+				return fmt.Errorf("shasumCheck: read %s: %w", rel, err)
+			}
+			got := sha256.Sum256(data)
+			if hex.EncodeToString(got[:]) != want {
+				return fmt.Errorf("shasumCheck: %s does not match manifest", rel)
+			}
+		}
+		return nil
+	case "stringsContains":
+		p, err := safeJoin(repoDir, spec.File)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("stringsContains: %w", err)
+		}
+		for _, pat := range spec.Patterns {
+			if !bytes.Contains(data, []byte(pat)) {
+				return fmt.Errorf("stringsContains: %s missing pattern %q", spec.File, pat)
+			}
+		}
+		return nil
+	case "textEqualAcross":
+		va, err := extract(repoDir, spec.A)
+		if err != nil {
+			return err
+		}
+		vb, err := extract(repoDir, spec.B)
+		if err != nil {
+			return err
+		}
+		if va != vb {
+			return fmt.Errorf("textEqualAcross: %s=%q != %s=%q", spec.A.File, va, spec.B.File, vb)
+		}
+		return nil
+	case "peSubsystem":
+		p, err := safeJoin(repoDir, spec.File)
+		if err != nil {
+			return err
+		}
+		f, err := pe.Open(p)
+		if err != nil {
+			return fmt.Errorf("peSubsystem: %w", err)
+		}
+		defer f.Close()
+		var subsystem uint16
+		switch oh := f.OptionalHeader.(type) {
+		case *pe.OptionalHeader64:
+			subsystem = oh.Subsystem
+		case *pe.OptionalHeader32:
+			subsystem = oh.Subsystem
+		default:
+			return fmt.Errorf("peSubsystem: no optional header in %s", spec.File)
+		}
+		if int(subsystem) != spec.Expect {
+			return fmt.Errorf("peSubsystem: %s subsystem=%d want %d", spec.File, subsystem, spec.Expect)
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown guard type %q", spec.Type)
+}
+
+func extract(repoDir string, ref TextRef) (string, error) {
+	p, err := safeJoin(repoDir, ref.File)
+	if err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", fmt.Errorf("textEqualAcross: %w", err)
+	}
+	re, err := regexp.Compile(ref.Regex)
+	if err != nil {
+		return "", fmt.Errorf("textEqualAcross: bad regex: %w", err)
+	}
+	m := re.FindSubmatch(b)
+	if m == nil || len(m) < 2 {
+		return "", fmt.Errorf("textEqualAcross: regex %q not matched in %s", ref.Regex, ref.File)
+	}
+	return string(m[1]), nil
+}
