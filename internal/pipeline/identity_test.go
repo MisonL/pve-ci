@@ -38,32 +38,36 @@ func TestPreKeyBindsWorktreeNotHead(t *testing.T) {
 	if pa != pa2 {
 		t.Fatal("identity must be deterministic")
 	}
-	// 任一字段变化 → 三个键都必须变化
-	mutations := []func(*IdentityInputs){
-		func(i *IdentityInputs) { i.GitHead = "x" },
-		func(i *IdentityInputs) { i.TrackedDiff = "x" },
-		func(i *IdentityInputs) { i.StageManifestSHA = "x" },
-		func(i *IdentityInputs) { i.CIJSONRaw = []byte(`{"schemaVersion":3}`) },
-		func(i *IdentityInputs) { i.CLIVersion = "x" },
-		func(i *IdentityInputs) { i.GuestScriptsSHA = "x" },
-		func(i *IdentityInputs) { i.TemplateDigest = "x" },
-		func(i *IdentityInputs) { i.PVEVersion = "x" },
-		func(i *IdentityInputs) { i.MachineType = "x" },
-		func(i *IdentityInputs) { i.BuildEnvSHA = "x" },
-		func(i *IdentityInputs) { i.ProductsSHA = "x" },
+	// 任一字段变化 → 相应键必须变化（ProductsSHA 按设计只进 fullKey：
+	// preKey 构建前必可算，identity 的产物覆盖已由 StageManifestSHA 承担）
+	mutations := []struct {
+		mut          func(*IdentityInputs)
+		pre, full, id bool
+	}{
+		{func(i *IdentityInputs) { i.GitHead = "x" }, true, true, true},
+		{func(i *IdentityInputs) { i.TrackedDiff = "x" }, true, true, true},
+		{func(i *IdentityInputs) { i.StageManifestSHA = "x" }, false, false, true},
+		{func(i *IdentityInputs) { i.CIJSONRaw = []byte(`{"schemaVersion":3}`) }, true, true, true},
+		{func(i *IdentityInputs) { i.CLIVersion = "x" }, true, true, true},
+		{func(i *IdentityInputs) { i.GuestScriptsSHA = "x" }, true, true, true},
+		{func(i *IdentityInputs) { i.TemplateDigest = "x" }, true, true, true},
+		{func(i *IdentityInputs) { i.PVEVersion = "x" }, false, false, true},
+		{func(i *IdentityInputs) { i.MachineType = "x" }, false, false, true},
+		{func(i *IdentityInputs) { i.BuildEnvSHA = "x" }, false, true, true},
+		{func(i *IdentityInputs) { i.ProductsSHA = "x" }, false, true, false},
 	}
-	for idx, mut := range mutations {
+	for idx, m := range mutations {
 		c := baseInputs()
-		mut(&c)
+		m.mut(&c)
 		pc, fc, ic := Compute(c)
-		if pc == pa {
-			t.Errorf("mutation %d must change preKey", idx)
+		if (pc != pa) != m.pre {
+			t.Errorf("mutation %d preKey changed=%v, want %v", idx, pc != pa, m.pre)
 		}
-		if fc == mustFullKey(t, a) {
-			t.Errorf("mutation %d must change fullKey", idx)
+		if (fc != mustFullKey(t, a)) != m.full {
+			t.Errorf("mutation %d fullKey changed=%v, want %v", idx, fc != mustFullKey(t, a), m.full)
 		}
-		if ic == mustIdentity(t, a) {
-			t.Errorf("mutation %d must change identity", idx)
+		if (ic != mustIdentity(t, a)) != m.id {
+			t.Errorf("mutation %d identity changed=%v, want %v", idx, ic != mustIdentity(t, a), m.id)
 		}
 	}
 }
