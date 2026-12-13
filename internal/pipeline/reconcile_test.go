@@ -1,0 +1,200 @@
+package pipeline
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+type fakeEpoch struct{ e uint64 }
+
+func (f *fakeEpoch) Epoch() uint64 { return f.e }
+
+type fakeClock struct {
+	wall time.Time
+	mono int64
+}
+
+func (c *fakeClock) Now() time.Time { return c.wall }
+func (c *fakeClock) MonoNS() int64  { return c.mono }
+
+func testConfig() *config.Config {
+	cfg := &config.Config{SSHHost: "h", SSHUser: "root", SSHPort: 8164, Node: "pve-node-1"}
+	cfg.Storage.Thin = "local-lvm"
+	cfg.Storage.ISO = "hdd"
+	return cfg
+}
+
+const testRunID = "20261213T023000-demoapp-e5f6"
+
+func newLedger(t *testing.T) (*ledger.Ledger, *fakeEpoch, *fakeClock) {
+	t.Helper()
+	ep := &fakeEpoch{e: 1}
+	clk := &fakeClock{wall: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
+	l, err := ledger.Open(filepath.Join(t.TempDir(), "ledger.jsonl"), ep, clk)
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	return l, ep, clk
+}
+
+func seedRun(t *testing.T, l *ledger.Ledger, typ string, data map[string]any) {
+	t.Helper()
+	if err := l.Append(ledger.Event{Type: typ, RunID: testRunID, OwnerEpoch: 1, Data: data}); err != nil {
+		t.Fatalf("seed %s: %v", typ, err)
+	}
+}
+
+func storageJSON(volids ...string) []byte {
+	b := []byte("[")
+	for i, v := range volids {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, []byte(`{"volid":"`+v+`"}`)...)
+	}
+	return append(b, ']')
+}
+
+// Review Focus：候选 verdict 之后进程被杀——恢复后必须 unknown→lost，绝不继承绿。
+func TestCandidateVerdictLostNeverInheritsGreen(t *testing.T) {
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, l, ledger.TypeVerdictCandidate, map[string]any{"status": "passed"})
+	clk.wall = clk.wall.Add(10 * time.Minute) // lease 失效
+
+	f := pvetransport.NewFake().On("QmList", []pvetransport.VMRow{}, nil)
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(rep.Lost) != 1 || rep.Lost[0] != testRunID {
+		t.Fatalf("lost = %v, want [%s]", rep.Lost, testRunID)
+	}
+	v, _ := l.View()
+	rs := v.Runs[testRunID]
+	if !rs.Terminal || rs.Status != "lost" {
+		t.Fatalf("run status = %s terminal=%v, want lost/terminal", rs.Status, rs.Terminal)
+	}
+	for _, ev := range rs.Events {
+		if ev.Type == ledger.TypeVerdictFinal {
+			t.Fatal("lost run must never carry a final verdict")
+		}
+	}
+}
+
+func TestResidueVolumesBlockLedgerRelease(t *testing.T) {
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, l, ledger.TypeDestroyIssued, map[string]any{
+		"vmid": 912, "volids": []any{"local-lvm:vm-912-disk-0"}, "upid": "UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:",
+	})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+
+	f := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{}, nil).
+		On("HostSh", []byte(`{"status":"stopped"}`), nil).
+		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(rep.Residues[testRunID]) != 1 {
+		t.Fatalf("residues = %+v, want leftover volid", rep.Residues)
+	}
+	v, _ := l.View()
+	if _, still := v.VMIDsAllocated[912]; !still {
+		t.Fatal("vmid must stay allocated while residue exists")
+	}
+}
+
+func TestAdoptVsAbandon(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfgLine string
+		adopt   bool
+	}{
+		{"adopt", "description: pve-ci run=" + testRunID + " tok=abc\n", true},
+		{"abandon", "description: pve-ci run=other tok=abc\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _, clk := newLedger(t)
+			seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+			seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+			clk.wall = clk.wall.Add(10 * time.Minute)
+
+			f := pvetransport.NewFake().
+				On("QmList", []pvetransport.VMRow{{VMID: 912, Name: "ci-" + testRunID, Status: "running"}}, nil).
+				On("QmConfig", []byte(tc.cfgLine), nil)
+			rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if tc.adopt && (len(rep.Adopted) != 1) {
+				t.Fatalf("adopted = %v", rep.Adopted)
+			}
+			if !tc.adopt && (len(rep.Abandoned) != 1) {
+				t.Fatalf("abandoned = %v", rep.Abandoned)
+			}
+		})
+	}
+}
+
+func TestTaskNotSettledKeepsLockPending(t *testing.T) {
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, l, ledger.TypeDestroyIssued, map[string]any{
+		"vmid": 912, "volids": []any{}, "upid": "UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:",
+	})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+
+	f := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{}, nil).
+		On("HostSh", []byte(`{"status":"running"}`), nil)
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(rep.WaitingForTask) != 1 {
+		t.Fatalf("waiting = %v, want [%s] (must not destroy/unlock while task runs)", rep.WaitingForTask, testRunID)
+	}
+	v, _ := l.View()
+	if _, still := v.VMIDsAllocated[912]; !still {
+		t.Fatal("vmid must not be freed while destroy task still running")
+	}
+}
+
+func TestFreedVMIDAfterDestroyVerified(t *testing.T) {
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, l, ledger.TypeDestroyIssued, map[string]any{
+		"vmid": 912, "volids": []any{"local-lvm:vm-912-disk-0"}, "upid": "UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:",
+	})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+
+	f := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{}, nil).
+		On("HostSh", []byte(`{"status":"stopped"}`), nil).
+		On("PveshGet", storageJSON("local-lvm:vm-100-disk-0"), nil) // 本轮卷已消失
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(rep.Freed) != 1 {
+		t.Fatalf("freed = %v, want [%s]", rep.Freed, testRunID)
+	}
+	v, _ := l.View()
+	if _, still := v.VMIDsAllocated[912]; still {
+		t.Fatal("vmid 912 must be freed after verified destroy")
+	}
+}

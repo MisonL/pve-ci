@@ -1,0 +1,194 @@
+// Package pipeline 是 run 编排与恢复逻辑。本文件的 Reconcile 以 PVE 实况为事实源，
+// 与账本双向修正：lost/adopt/abandon、销毁证明（卷清单核对）与任务收敛检查（spec §5.4）。
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"example.local/pve-ci/internal/clock"
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+type Report struct {
+	Adopted        []string
+	Lost           []string
+	Abandoned      []string
+	Freed          []string
+	Residues       map[string][]string
+	WaitingForTask []string
+}
+
+func defaultLeaseTTL() time.Duration { return 90 * time.Second }
+
+func leaseTTL(rs *ledger.RunState) time.Duration {
+	for _, ev := range rs.Events {
+		if ev.Type == ledger.TypeRunCreated {
+			if s, ok := ev.Data["ttl"].(string); ok {
+				if d, err := time.ParseDuration(s); err == nil {
+					return d
+				}
+			}
+		}
+	}
+	return defaultLeaseTTL()
+}
+
+func lastEventTS(rs *ledger.RunState) time.Time {
+	if len(rs.Events) == 0 {
+		return time.Time{}
+	}
+	return rs.Events[len(rs.Events)-1].TS
+}
+
+func leaseStale(rs *ledger.RunState, clk clock.Clock) bool {
+	return clk.Now().UTC().Sub(lastEventTS(rs)) > 3*leaseTTL(rs)
+}
+
+func vmidOf(view *ledger.View, runID string) int {
+	for vmid, rid := range view.VMIDsAllocated {
+		if rid == runID {
+			return vmid
+		}
+	}
+	return 0
+}
+
+func destroyIssued(rs *ledger.RunState) (volids []string, upid string, ok bool) {
+	for _, ev := range rs.Events {
+		if ev.Type == ledger.TypeDestroyIssued {
+			ok = true
+			if s, k := ev.Data["upid"].(string); k {
+				upid = s
+			}
+			if raw, k := ev.Data["volids"].([]any); k {
+				for _, v := range raw {
+					if s, k := v.(string); k {
+						volids = append(volids, s)
+					}
+				}
+			}
+		}
+	}
+	return volids, upid, ok
+}
+
+// taskSettled 用 pvesh tasks/<upid>/status 证明销毁任务已收敛（非运行终态）。
+func taskSettled(ctx context.Context, t pvetransport.Transport, node, upid string) (bool, error) {
+	if upid == "" {
+		return true, nil
+	}
+	out, err := t.HostSh(ctx, pvetransport.STaskStatus, map[string]string{"node": node, "upid": upid})
+	if err != nil {
+		return false, err
+	}
+	var st struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(out, &st); err != nil {
+		return false, fmt.Errorf("reconcile: parse task status: %w", err)
+	}
+	return st.Status != "running", nil
+}
+
+func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, clk clock.Clock, cfg *config.Config) (Report, error) {
+	rep := Report{Residues: map[string][]string{}}
+	view, err := l.View()
+	if err != nil {
+		return rep, err
+	}
+	rows, err := t.QmList(ctx)
+	if err != nil {
+		return rep, fmt.Errorf("reconcile: qm list: %w", err)
+	}
+	live := map[int]pvetransport.VMRow{}
+	for _, r := range rows {
+		live[r.VMID] = r
+	}
+
+	for runID, rs := range view.Runs {
+		if rs.Terminal || !leaseStale(rs, clk) {
+			continue
+		}
+		epoch := l.CurrentEpoch()
+		appendEvent := func(typ string, data map[string]any) error {
+			return l.Append(ledger.Event{Type: typ, RunID: runID, OwnerEpoch: epoch, Data: data})
+		}
+		vmid := vmidOf(view, runID)
+
+		if row, alive := live[vmid]; alive && vmid != 0 {
+			_ = row
+			cfgOut, err := t.QmConfig(ctx, vmid)
+			if err != nil {
+				return rep, fmt.Errorf("reconcile: read config %d: %w", vmid, err)
+			}
+			if strings.Contains(string(cfgOut), "run="+runID) {
+				if _, upid, issued := destroyIssued(rs); issued {
+					settled, err := taskSettled(ctx, t, cfg.Node, upid)
+					if err != nil {
+						return rep, err
+					}
+					if !settled {
+						rep.WaitingForTask = append(rep.WaitingForTask, runID)
+						continue
+					}
+				}
+				if err := appendEvent(ledger.TypeAdopt, map[string]any{"vmid": vmid, "action": "adopt_teardown"}); err != nil {
+					return rep, err
+				}
+				rep.Adopted = append(rep.Adopted, runID)
+			} else {
+				if err := appendEvent(ledger.TypeAbandon, map[string]any{"vmid": vmid}); err != nil {
+					return rep, err
+				}
+				rep.Abandoned = append(rep.Abandoned, runID)
+			}
+			continue
+		}
+
+		// VM 不在实况中
+		volids, upid, issued := destroyIssued(rs)
+		if issued {
+			settled, err := taskSettled(ctx, t, cfg.Node, upid)
+			if err != nil {
+				return rep, err
+			}
+			if !settled {
+				rep.WaitingForTask = append(rep.WaitingForTask, runID)
+				continue
+			}
+			// 销毁证明：本轮卷必须从存储列表消失
+			contentOut, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: cfg.Storage.Thin})
+			if err != nil {
+				return rep, fmt.Errorf("reconcile: storage content: %w", err)
+			}
+			remaining := string(contentOut)
+			var residue []string
+			for _, v := range volids {
+				if strings.Contains(remaining, v) {
+					residue = append(residue, v)
+				}
+			}
+			if len(residue) > 0 {
+				rep.Residues[runID] = residue
+				continue
+			}
+			if err := appendEvent(ledger.TypeDestroyed, map[string]any{"vmid": vmid}); err != nil {
+				return rep, err
+			}
+			rep.Freed = append(rep.Freed, runID)
+			continue
+		}
+
+		if err := appendEvent(ledger.TypeLost, map[string]any{"vmid": vmid}); err != nil {
+			return rep, err
+		}
+		rep.Lost = append(rep.Lost, runID)
+	}
+	return rep, nil
+}

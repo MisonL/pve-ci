@@ -54,6 +54,7 @@ const (
 	TypeAbandon          = "abandon"
 	TypeUnknownOp        = "unknown_op"
 	TypeReapEvent        = "reap_event"
+	TypeLost             = "lost"
 	TypeSpareProvisioned = "spare_provisioned"
 	TypeSpareConsumed    = "spare_consumed"
 	TypeSpareDiscarded   = "spare_discarded"
@@ -204,6 +205,14 @@ type View struct {
 
 var terminalStatuses = map[string]bool{"finished": true, "lost": true, "abandoned": true, "cancelled": true}
 
+// CurrentEpoch 供 reconciliation 等系统事件取当前租约 epoch。
+func (l *Ledger) CurrentEpoch() uint64 {
+	if l.epoch == nil {
+		return 0
+	}
+	return l.epoch.Epoch()
+}
+
 var statusByType = map[string]string{
 	TypeRunCreated:        "created",
 	TypeBuildStarted:      "building",
@@ -228,6 +237,9 @@ var statusByType = map[string]string{
 	TypeDestroyed:         "destroyed",
 	TypeISODeleted:        "iso_deleted",
 	TypeVerdictFinal:      "finished",
+	TypeLost:              "lost",
+	TypeAdopt:             "adopted",
+	TypeAbandon:           "abandoned",
 }
 
 func dataInt(ev *Event, key string) (int, bool) {
