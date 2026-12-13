@@ -1,0 +1,8 @@
+# pve-ci 调度示例（Unix cron）。安装：crontab -e 后按需粘贴。
+# 夜间回归：周日-周四 02:30（precheck 失败只落 alert，不启动 run）
+30 2 * * 0-4  cd /path/to/project && PVE_CI_BIN=/path/to/pve-ci /path/to/pve-ci/deploy/scheduler/nightly.sh
+# hourly reap（scheduler 角色，显式 --execute --yes）
+17 * * * *    /path/to/pve-ci reap --execute --yes --json >> "$HOME/.local/state/pve-ci/reap.log" 2>&1
+# watchdog 告警投递：每 15 分钟扫一次 alert 文件
+*/15 * * * *  /path/to/pve-ci/deploy/scheduler/watch-alerts.sh
+# 注意：cron 无 missed-run 补跑语义；需要补跑请用 launchd（StartCalendarInterval 自动补跑一次）或适配器。
