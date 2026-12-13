@@ -20,8 +20,8 @@ import (
 	"example.local/pve-ci/internal/secrets"
 )
 
-// markerStillOurs：config 文本中 description 的 pve-ci 标记仍属于该类且 HMAC 有效。
-func markerStillOurs(cfgText string, key *secrets.Key, kind string) bool {
+// markerStillOurs：config 的 description 标记 HMAC 有效且 accept(kind,id) 认可。
+func markerStillOurs(cfgText string, key *secrets.Key, accept func(kind, id string) bool) bool {
 	for _, line := range strings.Split(cfgText, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "description:") {
@@ -29,7 +29,7 @@ func markerStillOurs(cfgText string, key *secrets.Key, kind string) bool {
 		}
 		desc := strings.TrimSpace(strings.TrimPrefix(line, "description:"))
 		m := reMarker.FindStringSubmatch(desc)
-		if m == nil || m[1] != kind {
+		if m == nil || !accept(m[1], m[2]) {
 			return false
 		}
 		unix, err := strconv.ParseInt(m[4], 10, 64)
@@ -159,7 +159,13 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 
 	discard := func(reason string) {
 		// 归属复核：标记必须仍是本 spare 的有效 HMAC，才允许销毁（与 reap 同一纪律）
-		if cfg, cerr := t.QmConfig(ctx, vmid); cerr != nil || !markerStillOurs(string(cfg), key, "spare") {
+		cfgText := ""
+		if cfg, cerr := t.QmConfig(ctx, vmid); cerr == nil {
+			cfgText = string(cfg)
+		}
+		if !markerStillOurs(cfgText, key, func(kind, id string) bool {
+			return kind == "spare" || (kind == "run" && id == runID)
+		}) {
 			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
 				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "ownership-unconfirmed"}})
 			return

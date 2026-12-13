@@ -29,7 +29,7 @@ import (
 func main() {
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: template verify\n")
+		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check\n")
 	}
 	flag.Parse()
 

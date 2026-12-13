@@ -32,8 +32,8 @@ import (
 	"example.local/pve-ci/internal/pipeline"
 	"example.local/pve-ci/internal/preflight"
 	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/qga"
+	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/verdict"
 	"example.local/pve-ci/internal/version"
 )
@@ -128,10 +128,11 @@ func runMain(args []string) int {
 		BuildFn: func(ctx context.Context) (string, error) {
 			return runBuild(ctx, ci)
 		},
-		StepRunner:  stepRunner,
-		RandomNonce: func() string { return nonce },
-		RunID:       runID,
-		HMACKey:     hmacKey,
+		StepRunner:    stepRunner,
+		RandomNonce:   func() string { return nonce },
+		RunID:         runID,
+		HMACKey:       hmacKey,
+		ProductsExist: productsExist,
 	}
 	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
@@ -172,6 +173,11 @@ func slugFromProject(project string) string {
 // makeRunID 生成项目无关的 runID：<ts>-<slug>-<nonce4>（spec §5.6-B 格式）。
 func makeRunID(now time.Time, project, nonce string) string {
 	return now.UTC().Format("20060102T150405") + "-" + slugFromProject(project) + "-" + nonce
+}
+
+// readGuestLog：日志读回的唯一入口（错误必须上浮，绝不静默；可单测注入故障）。
+func readGuestLog(ctx context.Context, tr pvetransport.Transport, vmid int, path string) ([]byte, error) {
+	return tr.FileReadAll(ctx, vmid, path)
 }
 
 // probeFileExists：guest 侧 Test-Path；路径来自受信 ci.json，单引号字符串内嵌前校验。
@@ -348,17 +354,8 @@ func runBuild(ctx context.Context, ci *ciproj.Project) (string, error) {
 			return "", fmt.Errorf("build guard %s: %w", g.Type, err)
 		}
 	}
-	// 产物内容寻址摘要 = stage 源文件的联合哈希
-	h := sha256.New()
-	for _, se := range ci.Stage {
-		b, err := os.ReadFile(filepath.Join(ci.RepoDir, se.From))
-		if err != nil {
-			return "", fmt.Errorf("products: %w", err)
-		}
-		sum := sha256.Sum256(b)
-		fmt.Fprintf(h, "%s:%s\n", se.From, hex.EncodeToString(sum[:]))
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	// 产物写入内容寻址存储（缓存 no_change 的第三道门在生产真实生效）
+	return storeProducts(ci)
 }
 
 // runGuestStep：经 run-step.ps1 异步执行；读回 stdout/appLog；fileExists 探测。
@@ -386,17 +383,17 @@ func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 		return pipeline.StepOutcome{}, err
 	}
 	out := pipeline.StepOutcome{ExitCode: res.ExitCode, Files: map[string][]byte{}}
-	if b, err := tr.FileReadAll(ctx, vmid, `C:\ci\logs\`+st.ID+`.out.log`); err != nil {
+	stdout, err := readGuestLog(ctx, tr, vmid, `C:\ci\logs\`+st.ID+`.out.log`)
+	if err != nil {
 		return pipeline.StepOutcome{}, fmt.Errorf("read stdout log (infra): %w", err)
-	} else {
-		out.Stdout = b
 	}
+	out.Stdout = stdout
 	if st.LogPath != "" {
-		b, err := tr.FileReadAll(ctx, vmid, st.LogPath)
+		appLog, err := readGuestLog(ctx, tr, vmid, st.LogPath)
 		if err != nil {
 			return pipeline.StepOutcome{}, fmt.Errorf("read app log %s (infra): %w", st.LogPath, err)
 		}
-		out.AppLog = b
+		out.AppLog = appLog
 	}
 	if st.Assert != nil {
 		for _, f := range append(append([]string{}, st.Assert.FileExists...), st.Assert.FileAbsent...) {
@@ -407,7 +404,10 @@ func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 			}
 		}
 		if st.Assert.RecordProbe != "" {
-			if b, rerr := tr.FileReadAll(ctx, vmid, `C:\ci\evidence\`+st.Assert.RecordProbe); rerr == nil {
+			b, rerr := tr.FileReadAll(ctx, vmid, `C:\ci\evidence\`+st.Assert.RecordProbe)
+			if rerr != nil {
+				out.Files["probe-error:"+st.Assert.RecordProbe] = []byte(rerr.Error())
+			} else {
 				out.Files["probe:"+st.Assert.RecordProbe] = b
 			}
 		}

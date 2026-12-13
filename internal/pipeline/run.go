@@ -106,17 +106,17 @@ type Deps struct {
 	Now   func() time.Time
 	Loc   *time.Location
 
-	StateDir    string
-	PreflightFn func(ctx context.Context) error
-	IdentityFn  func(ctx context.Context) (IdentityResult, error)
-	BuildFn     func(ctx context.Context) (string, error)
-	StepRunner  func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (StepOutcome, error)
-	RandomNonce func() string
-	RunID       string
-	ISOBuild    func(staging.BuildRequest) (staging.ISOInfo, error)
-	FullKeyFn   func(productsSHA string) string
-	HMACKey     *secrets.Key
-	Sleep       func(ctx context.Context, d time.Duration)
+	StateDir      string
+	PreflightFn   func(ctx context.Context) error
+	IdentityFn    func(ctx context.Context) (IdentityResult, error)
+	BuildFn       func(ctx context.Context) (string, error)
+	StepRunner    func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (StepOutcome, error)
+	RandomNonce   func() string
+	RunID         string
+	ISOBuild      func(staging.BuildRequest) (staging.ISOInfo, error)
+	FullKeyFn     func(productsSHA string) string
+	HMACKey       *secrets.Key
+	Sleep         func(ctx context.Context, d time.Duration)
 	ProductsExist func(productsSHA string) bool
 }
 
@@ -480,6 +480,8 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				} else {
 					ev(ledger.TypeUnknownOp, map[string]any{"op": "probe_parse", "step": st.ID})
 				}
+			} else if _, perr := out.Files["probe-error:"+st.Assert.RecordProbe]; perr {
+				ev(ledger.TypeUnknownOp, map[string]any{"op": "probe_error", "step": st.ID})
 			} else {
 				ev(ledger.TypeUnknownOp, map[string]any{"op": "probe_missing", "step": st.ID})
 			}

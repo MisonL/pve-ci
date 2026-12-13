@@ -91,9 +91,23 @@ func runSpareProvision(args []string) int {
 		fmt.Fprintln(os.Stderr, "spare provision:", err)
 		return cliexit.Infra
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
 	tr := pvetransport.New(cfg)
-	view, _ := l.View()
-	rows, _ := tr.QmList(context.Background())
+	view, err := l.View()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision: view:", err)
+		return cliexit.Infra
+	}
+	rows, err := tr.QmList(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision: qm list:", err)
+		return cliexit.Infra
+	}
+	if ci.Policy.Reuse.WarmSpare <= 0 {
+		fmt.Fprintln(os.Stderr, "spare provision: project policy disables warm spare")
+		return cliexit.SchemaInvalid
+	}
 	used := map[int]bool{}
 	for _, r := range rows {
 		used[r.VMID] = true
@@ -105,7 +119,7 @@ func runSpareProvision(args []string) int {
 		if _, alloc := view.VMIDsAllocated[vmid]; alloc {
 			continue
 		}
-		if err := pipeline.ProvisionSpare(context.Background(), tr, l, key, vmid, ci.VM.Template, time.Now()); err != nil {
+		if err := pipeline.ProvisionSpare(ctx, tr, l, key, vmid, ci.VM.Template, time.Now()); err != nil {
 			fmt.Fprintln(os.Stderr, "spare provision:", err)
 			return cliexit.Infra
 		}

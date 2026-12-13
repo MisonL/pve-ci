@@ -589,16 +589,16 @@ type scriptDef struct {
 
 // 常量脚本：不得包含单引号（外层以 sh -c '...' 包裹）；变量一律经 stdin。
 var scriptDefs = map[ScriptID]scriptDef{
-	SProbeThinWater: {body: `exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent pve/data`},
-	SProbeVgs:       {body: `exec vgs --noheadings --nosuffix --units b`},
-	SSha256:         {keys: []string{"path"}, body: `IFS= read -r P; exec sha256sum -- "$P"`},
-	SISOPathResolve: {keys: []string{"volid"}, body: `IFS= read -r V; exec pvesm path "$V"`},
+	SProbeThinWater:  {body: `exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent pve/data`},
+	SProbeVgs:        {body: `exec vgs --noheadings --nosuffix --units b`},
+	SSha256:          {keys: []string{"path"}, body: `IFS= read -r P; exec sha256sum -- "$P"`},
+	SISOPathResolve:  {keys: []string{"volid"}, body: `IFS= read -r V; exec pvesm path "$V"`},
 	SISOVerifyDelete: {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in */template/iso/ci-*.iso) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
-	SLogMirrorPut:   {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; cat >> "$P"`},
-	SLogMirrorGet:   {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; exec cat -- "$P"`},
-	SSHSessionAudit: {keys: []string{"since"}, body: `IFS= read -r S; exec journalctl -u ssh --since "$S" --no-pager -o short-iso`},
-	STaskStatus:     {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/status" --output-format json`},
-	STaskLog:        {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/log" --output-format json`},
+	SLogMirrorPut:    {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; cat >> "$P"`},
+	SLogMirrorGet:    {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; exec cat -- "$P"`},
+	SSHSessionAudit:  {keys: []string{"since"}, body: `IFS= read -r S; exec journalctl -u ssh --since "$S" --no-pager -o short-iso`},
+	STaskStatus:      {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/status" --output-format json`},
+	STaskLog:         {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/log" --output-format json`},
 }
 
 // LogMirrorPut：stdin = 路径行 + 原始内容；远端 cat >> 追加（受控前缀）。
@@ -654,8 +654,8 @@ func (t *SSHTransport) ScpUpload(ctx context.Context, localPath, volid string) e
 	resolved := strings.TrimSpace(string(out))
 	dir := path.Dir(resolved)
 	base := path.Base(resolved)
-	if dir != "/mnt/pve-data/template/iso" || !strings.HasPrefix(base, "ci-") || !strings.HasSuffix(base, ".iso") {
-		return fmt.Errorf("%w: resolved ISO path %q outside /template/iso", ErrTokenInvalid, resolved)
+	if !strings.HasSuffix(strings.TrimSuffix(dir, "/"), "/template/iso") || !strings.HasPrefix(base, "ci-") || !strings.HasSuffix(base, ".iso") {
+		return fmt.Errorf("%w: resolved ISO path %q not under <mount>/template/iso", ErrTokenInvalid, resolved)
 	}
 	argv := []string{"-O", "-P", strconv.Itoa(t.cfg.SSHPort), "--", localPath,
 		t.cfg.SSHUser + "@" + t.cfg.SSHHost + ":" + resolved}
