@@ -65,7 +65,10 @@ func (r *Runner) RunStep(ctx context.Context, vmid int, spec StepExec) (pvetrans
 	if err != nil {
 		return pvetransport.ExecResult{}, err
 	}
-	for {
+	for iter := 0; ; iter++ {
+		if iter >= 100000 {
+			return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s poll cap exceeded", ErrUnknown, spec.ID)
+		}
 		if r.Now().Sub(start) > spec.Timeout {
 			return r.killAndVerify(ctx, vmid, pid, spec)
 		}
@@ -123,11 +126,11 @@ func base64Std(b []byte) string { return b64Enc.EncodeToString(b) }
 // Bootstrap：QGA ping 就绪 + 稳定性复核后取指纹（MachineGuid / bootId / 首块网卡 MAC）。
 func (r *Runner) Bootstrap(ctx context.Context, vmid int, deadline time.Time) (Attestation, error) {
 	r.defaults()
-	for {
+	for attempt := 0; ; attempt++ {
 		if _, err := r.T.GuestCmd(ctx, vmid, "ping"); err == nil {
 			break
 		}
-		if r.Now().After(deadline) {
+		if r.Now().After(deadline) || attempt >= 500 {
 			return Attestation{}, fmt.Errorf("qga bootstrap: ping deadline exceeded")
 		}
 		r.Sleep(ctx, r.PollInterval)

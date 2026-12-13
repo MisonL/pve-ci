@@ -1,0 +1,306 @@
+// pve-ci run 的生产接线：真实 transport/lock/ledger/cache/identity/build/steps。
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"example.local/pve-ci/internal/assert"
+	"example.local/pve-ci/internal/ciproj"
+	"example.local/pve-ci/internal/cliexit"
+	"example.local/pve-ci/internal/clock"
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/lock"
+	"example.local/pve-ci/internal/paths"
+	"example.local/pve-ci/internal/pipeline"
+	"example.local/pve-ci/internal/preflight"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/qga"
+	"example.local/pve-ci/internal/verdict"
+	"example.local/pve-ci/internal/version"
+)
+
+func runMain(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	ciFile := fs.String("ci-file", "projects/demoapp-uninstaller/ci.json", "project ci.json")
+	keep := fs.Bool("keep-on-failure", false, "retain the failed VM")
+	noDestroy := fs.Bool("no-destroy", false, "equal to keep-on-failure with retainUntil=2h")
+	force := fs.Bool("force", false, "bypass result cache")
+	wait := fs.Duration("wait", 0, "queue wait limit")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return cliexit.PreflightNotReady
+	}
+	ci, err := ciproj.Load(*ciFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return cliexit.SchemaInvalid
+	}
+	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v (mode=attach/queue)\n", err)
+		return cliexit.QueueRefused
+	}
+	defer tok.Release()
+	l, err := ledger.Open(paths.LedgerPath(), tok, clock.System())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return cliexit.Infra
+	}
+	cache, err := pipeline.OpenCache(filepath.Join(paths.StateDir(), "cache.jsonl"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return cliexit.Infra
+	}
+	tr := pvetransport.New(cfg)
+	nonce := randomNonce()
+	runID := time.Now().UTC().Format("20060102T150405") + "-demoapp-" + nonce
+	em := verdict.NewEmitter(os.Stdout, os.Stderr)
+
+	var idInputs pipeline.IdentityInputs
+	stepRunner := func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
+		return runGuestStep(ctx, tr, vmid, st, w)
+	}
+
+	d := pipeline.Deps{
+		T: tr, L: l, Cache: cache, Emit: em, Cfg: cfg, Now: time.Now, StateDir: paths.StateDir(),
+		PreflightFn: func(ctx context.Context) error {
+			res, err := preflight.Run(ctx, tr, cfg, preflight.Options{
+				Phase: "pre-run", Now: time.Now(), StateDir: paths.StateDir(),
+				LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
+			})
+			if err != nil {
+				return err
+			}
+			if !res.Ready {
+				return fmt.Errorf("preflight not ready")
+			}
+			return nil
+		},
+		IdentityFn: func(ctx context.Context) (pipeline.IdentityResult, error) {
+			in, err := computeIdentityInputs(ctx, tr, cfg, ci)
+			if err != nil {
+				return pipeline.IdentityResult{}, err
+			}
+			idInputs = in
+			pre, full, id := pipeline.Compute(in)
+			dirty := parseDirty(&in)
+			return pipeline.IdentityResult{PreKey: pre, FullKey: full, Identity: id,
+				SourceSHA: in.GitHead, Dirty: dirty}, nil
+		},
+		FullKeyFn: func(productsSHA string) string {
+			in := idInputs
+			in.ProductsSHA = productsSHA
+			_, full, _ := pipeline.Compute(in)
+			return full
+		},
+		BuildFn: func(ctx context.Context) (string, error) {
+			return runBuild(ctx, ci)
+		},
+		StepRunner:  stepRunner,
+		RandomNonce: func() string { return nonce },
+		RunID:       runID,
+	}
+	_, code := pipeline.Run(context.Background(), d, ci, pipeline.RunOptions{
+		KeepOnFailure: *keep, NoDestroy: *noDestroy, Force: *force, Wait: *wait,
+	})
+	return code
+}
+
+func randomNonce() string {
+	b := make([]byte, 2)
+	if _, err := rand.Read(b); err != nil {
+		b = []byte{0xab, 0xcd}
+	}
+	allowed := "abcdefghijklmnopqrstuvwxyz0123456789"
+	out := make([]byte, 4)
+	for i := range out {
+		out[i] = allowed[int(b[i%2])%len(allowed)]
+	}
+	return string(out)
+}
+
+func gitOut(repo string, args ...string) (string, error) {
+	full := append([]string{"-C", repo}, args...)
+	out, err := exec.Command("git", full...).Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, ci *ciproj.Project) (pipeline.IdentityInputs, error) {
+	head, err := gitOut(ci.RepoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("git head: %w", err)
+	}
+	status, err := gitOut(ci.RepoDir, "status", "--porcelain")
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("git status: %w", err)
+	}
+	dirty := dirtyPaths(status)
+	if err := pipeline.CheckDirty(ci.Source.AllowedDirty, dirty); err != nil {
+		return pipeline.IdentityInputs{}, err
+	}
+	// 工作树快照：脏文件内容哈希集合
+	h := sha256.New()
+	for _, d := range append([]string{}, dirty...) {
+		p := filepath.Join(ci.RepoDir, d)
+		if b, err := os.ReadFile(p); err == nil {
+			sum := sha256.Sum256(b)
+			fmt.Fprintf(h, "%s:%s\n", d, hex.EncodeToString(sum[:]))
+		}
+	}
+	wtSnap := hex.EncodeToString(h.Sum(nil))
+	// guest 脚本摘要
+	set, err := guestScriptSHA()
+	if err != nil {
+		return pipeline.IdentityInputs{}, err
+	}
+	// 模板内容摘要
+	tplCfg, err := tr.QmConfig(ctx, cfg.VMID.Template)
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("template digest: %w", err)
+	}
+	tplSum := sha256.Sum256(tplCfg)
+	ciRaw, err := os.ReadFile(filepath.Join("projects", ci.Project, "ci.json"))
+	if err != nil {
+		ciRaw = nil
+	}
+	nodeOut, _ := tr.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus})
+	var env struct{}
+	_ = env
+	buildEnv := runtime.Version() + "|" + os.Getenv("GOFLAGS") + "|" + os.Getenv("CGO_ENABLED")
+	return pipeline.IdentityInputs{
+		GitHead: head, TrackedDiff: status, WorktreeSnapshot: wtSnap,
+		CIJSONRaw: ciRaw, CLIVersion: version.Version, GuestScriptsSHA: set,
+		TemplateDigest: hex.EncodeToString(tplSum[:]),
+		PVEVersion:     string(nodeOut), MachineType: "q35",
+		BuildEnvSHA: buildEnv,
+	}, nil
+}
+
+func dirtyPaths(porcelain string) []string {
+	var out []string
+	for _, line := range strings.Split(porcelain, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		p := strings.TrimSpace(line[3:])
+		if i := strings.Index(p, " -> "); i >= 0 {
+			p = p[i+4:]
+		}
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func parseDirty(in *pipeline.IdentityInputs) []string { return dirtyPaths(in.TrackedDiff) }
+
+func guestScriptSHA() (string, error) {
+	set, err := guestassetsSHA()
+	if err != nil {
+		return "", err
+	}
+	var keys []string
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		fmt.Fprintf(h, "%s:%s\n", k, set[k])
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func runBuild(ctx context.Context, ci *ciproj.Project) (string, error) {
+	var steps []pipeline.BuildStep
+	for _, b := range ci.Build {
+		steps = append(steps, pipeline.BuildStep{ID: b.ID, Cmd: b.Cmd, Cwd: b.Cwd, Shell: b.Shell,
+			Timeout: b.TimeoutDuration(), Env: b.Env})
+	}
+	if err := pipeline.RunBuild(ctx, ci.RepoDir, steps); err != nil {
+		return "", err
+	}
+	for _, g := range ci.BuildGuards {
+		if err := assert.Check(g, ci.RepoDir); err != nil {
+			return "", fmt.Errorf("build guard %s: %w", g.Type, err)
+		}
+	}
+	// 产物内容寻址摘要 = stage 源文件的联合哈希
+	h := sha256.New()
+	for _, se := range ci.Stage {
+		b, err := os.ReadFile(filepath.Join(ci.RepoDir, se.From))
+		if err != nil {
+			return "", fmt.Errorf("products: %w", err)
+		}
+		sum := sha256.Sum256(b)
+		fmt.Fprintf(h, "%s:%s\n", se.From, hex.EncodeToString(sum[:]))
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// runGuestStep：经 run-step.ps1 异步执行；读回 stdout/appLog；fileExists 探测。
+func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
+	var cmdLine string
+	if st.Run.Shell == "ps1" {
+		cmdLine = st.Run.Script
+	} else {
+		cmdLine = st.Run.Command
+	}
+	b64 := base64.StdEncoding.EncodeToString([]byte(cmdLine))
+	args := []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+		"-File", `C:\ci\run-step.ps1`,
+		"-Id", st.ID, "-Shell", st.Run.Shell, "-CommandB64", b64,
+		"-LogDir", `C:\ci\logs`, "-Nonce", w.Nonce}
+	if st.LogPath != "" {
+		args = append(args, "-AppLog", st.LogPath)
+	}
+	r := &qga.Runner{T: tr, PollInterval: 2 * time.Second}
+	res, err := r.RunStep(ctx, vmid, qga.StepExec{ID: st.ID, Args: args, Timeout: st.TimeoutDuration()})
+	if err != nil {
+		if strings.Contains(err.Error(), "timeout") {
+			return pipeline.StepOutcome{}, fmt.Errorf("%w: %v", pipeline.ErrStepTimeout, err)
+		}
+		return pipeline.StepOutcome{}, err
+	}
+	out := pipeline.StepOutcome{ExitCode: res.ExitCode, Files: map[string][]byte{}}
+	if b, err := tr.FileReadAll(ctx, vmid, `C:\ci\logs\`+st.ID+`.out.log`); err == nil {
+		out.Stdout = b
+	}
+	if st.LogPath != "" {
+		if b, err := tr.FileReadAll(ctx, vmid, st.LogPath); err == nil {
+			out.AppLog = b
+		}
+	}
+	if st.Assert != nil {
+		for _, f := range st.Assert.FileExists {
+			if b, err := tr.FileReadAll(ctx, vmid, f); err == nil {
+				out.Files[f] = b
+			}
+		}
+		if st.Assert.Powershell != nil {
+			res, err := tr.GuestExecSync(ctx, vmid, 60, []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `C:\ci\` + st.Assert.Powershell.Script})
+			if err == nil {
+				out.Files["psresult:"+st.Assert.Powershell.Script] = []byte(fmt.Sprintf("%d", res.ExitCode))
+			}
+		}
+	}
+	return out, nil
+}

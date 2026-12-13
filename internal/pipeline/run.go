@@ -1,0 +1,594 @@
+// Run 主流水线（v1，maxParallel=1）：reconcile → preflight → 身份/构建 → 缓存判定 →
+// VM 准备（ISO/克隆/启动/QGA/见证/prechecks）→ 步骤链 → 证据镜像 → 候选 verdict →
+// teardown（销毁证明）→ 保现场/最终 verdict（spec §5.4/§5.11）。
+package pipeline
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+
+	"example.local/pve-ci/internal/assert"
+	"example.local/pve-ci/internal/ciproj"
+	"example.local/pve-ci/internal/cliexit"
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/guestassets"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/qga"
+	"example.local/pve-ci/internal/staging"
+	"example.local/pve-ci/internal/verdict"
+)
+
+const vmPhaseWorst = 54 * time.Minute
+
+var ErrStepTimeout = errors.New("step timeout")
+
+func encodePS(script string) string {
+	u := utf16.Encode([]rune(script))
+	b := make([]byte, len(u)*2)
+	for i, val := range u {
+		b[i*2] = byte(val)
+		b[i*2+1] = byte(val >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+type RunOptions struct {
+	KeepOnFailure bool
+	NoDestroy     bool
+	Force         bool
+	Wait          time.Duration
+}
+
+type IdentityResult struct {
+	PreKey      string
+	FullKey     string
+	Identity    string
+	ProductsSHA string
+	SourceSHA   string
+	Dirty       []string
+}
+
+type StepOutcome struct {
+	ExitCode int
+	Stdout   []byte
+	AppLog   []byte
+	Files    map[string][]byte
+}
+
+// Deps：注入缝。生产在 cmd 层接线；单测注入世界级 fake 与桩。
+type Deps struct {
+	T     pvetransport.Transport
+	L     *ledger.Ledger
+	Cache *Cache
+	Emit  *verdict.Emitter
+	Cfg   *config.Config
+	Now   func() time.Time
+	Loc   *time.Location
+
+	StateDir    string
+	PreflightFn func(ctx context.Context) error
+	IdentityFn  func(ctx context.Context) (IdentityResult, error)
+	BuildFn     func(ctx context.Context) (string, error)
+	StepRunner  func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (StepOutcome, error)
+	RandomNonce func() string
+	RunID       string
+	ISOBuild    func(staging.BuildRequest) (staging.ISOInfo, error)
+	FullKeyFn   func(productsSHA string) string
+}
+
+func (d *Deps) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func (d *Deps) loc() *time.Location {
+	if d.Loc != nil {
+		return d.Loc
+	}
+	return time.Local
+}
+
+// retainWindow：工作时段（HH:MM-HH:MM）60m、其余 30m；具体值取自 policy.failureRetain。
+func retainWindow(fr ciproj.FailureRetain, now time.Time, loc *time.Location) time.Duration {
+	t := now.In(loc)
+	parts := strings.SplitN(fr.WorkWindow, "-", 2)
+	if len(parts) == 2 {
+		if start, err1 := time.Parse("15:04", parts[0]); err1 == nil {
+			if end, err2 := time.Parse("15:04", parts[1]); err2 == nil {
+				hhmm := time.Date(0, 1, 1, t.Hour(), t.Minute(), 0, 0, time.UTC)
+				if !hhmm.Before(start) && hhmm.Before(end) {
+					return fr.WorkRetainDuration()
+				}
+			}
+		}
+	}
+	return fr.IdleRetainDuration()
+}
+
+func isInfraClass(c string) bool { return c == verdict.FCInfraFailed || c == verdict.FCInfraTimeout }
+
+func strp(s string) *string { return &s }
+
+func runIDFrom(d Deps) string {
+	if d.RunID != "" {
+		return d.RunID
+	}
+	return "runid-not-set"
+}
+
+// Run 执行并返回最终 verdict 与退出码。
+func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*verdict.Verdict, int) {
+	runStart := d.now()
+	nonce := "nonce-unset"
+	if d.RandomNonce != nil {
+		nonce = d.RandomNonce()
+	}
+	v := verdict.Verdict{
+		SchemaVersion: verdict.SchemaVersion,
+		RunID:         runIDFrom(d),
+		Evidence:      "this-run",
+		Flags: verdict.Flags{
+			KeepOnFailure: opts.KeepOnFailure || opts.NoDestroy,
+			NoDestroy:     opts.NoDestroy,
+			Force:         opts.Force,
+		},
+	}
+	epoch := d.L.CurrentEpoch()
+	ev := func(typ string, data map[string]any) {
+		_ = d.L.Append(ledger.Event{Type: typ, RunID: v.RunID, OwnerEpoch: epoch, Data: data})
+	}
+	progress := func(phase string, extra map[string]any) {
+		m := map[string]any{"runId": v.RunID, "phase": phase}
+		for k, val := range extra {
+			m[k] = val
+		}
+		_ = d.Emit.Progress(m)
+	}
+
+	var (
+		vmid    int
+		witness = assert.Witness{Nonce: nonce}
+		class   string
+	)
+	preparedOK := false
+
+	finalize := func() (*verdict.Verdict, int) {
+		if class != "" {
+			v.Status = verdict.StatusFailed
+			v.FailureClass = strp(class)
+			v.Retryable = isInfraClass(class)
+		} else if v.Status == "" {
+			v.Status = verdict.StatusPassed
+		}
+		if v.Status == verdict.StatusPassed && !(v.Checks.HashReconcile && v.Checks.PreChecks) {
+			v.Status = verdict.StatusFailed
+			v.FailureClass = strp(verdict.FCInfraFailed)
+			v.ErrorKind = strp("evidence_incomplete")
+		}
+
+		keep := (opts.KeepOnFailure || opts.NoDestroy) && v.Status == verdict.StatusFailed
+		if vmid != 0 {
+			switch {
+			case keep:
+				hard := ci.Policy.RetainHardTTLDuration()
+				w := retainWindow(ci.Policy.FailureRetain, d.now(), d.loc())
+				if w > hard {
+					w = hard
+				}
+				until := d.now().Add(w)
+				v.Cleanup = verdict.Cleanup{Destroyed: false, ISODeleted: true, RetainUntil: &until}
+				v.Checks.TeardownSkipped = true
+				_ = d.L.SetRetainUntil(v.RunID, until)
+				ev(ledger.TypeTeardownStarted, map[string]any{"skipped": true, "retainUntil": until.Format(time.RFC3339)})
+			default:
+				ev(ledger.TypeTeardownStarted, nil)
+				progress("teardown", nil)
+				cu, cerr := doTeardown(ctx, d, vmid)
+				v.Cleanup = cu
+				if cerr != nil {
+					v.Checks.Teardown = false
+					if v.Status == verdict.StatusPassed {
+						v.Status = verdict.StatusFailed
+						v.FailureClass = strp(verdict.FCInfraFailed)
+						v.ErrorKind = strp("cleanup:" + cerr.Error())
+						v.NextAction = strp("run-reap")
+					}
+				} else {
+					v.Checks.Teardown = true
+				}
+			}
+		} else {
+			v.Checks.Teardown = true // 未分配 VM（no_change/早失败）无 teardown 义务
+		}
+		if v.Status == verdict.StatusFailed && v.NextAction == nil {
+			v.NextAction = strp("inspect-logs")
+		}
+		if v.Archive == "" {
+			v.Archive = fmt.Sprintf("%s/%s/%s", ci.Project, d.now().UTC().Format("2006/01/02"), v.RunID)
+		}
+		ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)})
+		ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
+		if d.Cache != nil && v.Status == verdict.StatusPassed {
+			seq := uint64(d.now().Unix())
+			_ = d.Cache.Record(CacheEntry{FullKey: v.PreKey, RunID: v.RunID, Seq: seq,
+				TerminalAt: d.now().UTC(), Status: string(v.Status), Evidence: "this-run", ProductsSHA: v.Identity})
+		}
+		if err := d.Emit.Final(&v); err != nil {
+			return &v, cliexit.Infra
+		}
+		code := cliexit.Code(v)
+		if v.FailureClass != nil && *v.FailureClass == verdict.FCCancelled {
+			code = cliexit.Interrupted
+		}
+		return &v, code
+	}
+
+	// 1. reconcile 先行
+	if _, err := Reconcile(ctx, d.T, d.L, clockAdapter{d}, d.Cfg); err != nil {
+		class = verdict.FCInfraFailed
+		v.ErrorKind = strp("reconcile")
+		return finalize()
+	}
+
+	// 2. preflight
+	if d.PreflightFn != nil {
+		if err := d.PreflightFn(ctx); err != nil {
+			class = verdict.FCInfraFailed
+			v.ErrorKind = strp("preflight")
+			v.NextAction = strp("fix-preflight:gate")
+			return finalize()
+		}
+	}
+
+	// 3. 身份
+	idr, err := d.IdentityFn(ctx)
+	if err != nil {
+		class = verdict.FCInfraFailed
+		v.ErrorKind = strp("identity")
+		return finalize()
+	}
+	v.PreKey, v.Identity = idr.PreKey, idr.Identity
+	v.Source = verdict.Source{SHA: idr.SourceSHA, Dirty: idr.Dirty}
+	ev(ledger.TypeRequestReceived, map[string]any{"keepOnFailure": opts.KeepOnFailure})
+	ev(ledger.TypeRunCreated, map[string]any{"identity": idr.Identity, "preKey": idr.PreKey, "ttl": "90s"})
+
+	// 4. 构建 + 缓存
+	ev(ledger.TypeBuildStarted, nil)
+	progress("build", nil)
+	productsSHA, err := d.BuildFn(ctx)
+	if err != nil {
+		class = verdict.FCInfraFailed
+		v.ErrorKind = strp("build")
+		return finalize()
+	}
+	ev(ledger.TypeBuildDone, map[string]any{"productsSha": productsSHA})
+	fullKey := idr.FullKey
+	if d.FullKeyFn != nil {
+		fullKey = d.FullKeyFn(productsSHA)
+	}
+	if d.Cache != nil && ci.Policy.Reuse.ResultCache && !opts.Force {
+		hit, ok := d.Cache.Lookup(fullKey, time.Duration(ci.Policy.Reuse.MaxCacheAgeHours)*time.Hour, d.now(), true)
+		if ok {
+			v.Status = verdict.StatusNoChange
+			v.Evidence = "cache"
+			v.CachedFromRunID = strp(hit.RunID)
+			age := hit.AgeHours
+			v.CachedAgeHours = &age
+			return finalize()
+		}
+	}
+
+	// 5. VM 准备（infra 失败允许一轮新 VM 重试；预算不足不重试）
+	attempt := 0
+	for {
+		attempt++
+		var att qga.Attestation
+		class, vmid, att = prepareVM(ctx, d, ci, &v, nonce, progress, ev)
+		if class == "" {
+			preparedOK = true
+			witness = assert.Witness{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
+			break
+		}
+		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: "vm_prepare"})
+		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class})
+		if vmid != 0 {
+			_, _ = doTeardown(ctx, d, vmid)
+			vmid = 0
+		}
+		rd, _ := time.ParseDuration(ci.Policy.RunDeadline)
+		if attempt >= 2 || rd-d.now().Sub(runStart) < vmPhaseWorst {
+			break
+		}
+		progress("retry_infra", map[string]any{"attempt": attempt})
+	}
+	if !preparedOK {
+		return finalize()
+	}
+
+	// 6. 步骤链
+	stepsStart := d.now()
+	for _, st := range ci.Steps {
+		if st.Kind == "builtin" {
+			continue
+		}
+		if ctx.Err() == context.Canceled {
+			class = verdict.FCCancelled
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "skipped", Attempt: attempt})
+			break
+		}
+		ev(ledger.TypeStepStarted, map[string]any{"step": st.ID})
+		progress("step", map[string]any{"id": st.ID, "attempt": attempt})
+		out, err := d.StepRunner(ctx, vmid, st, witness)
+		if err != nil {
+			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "err": err.Error()})
+			state := "failed"
+			switch {
+			case ctx.Err() == context.Canceled || errors.Is(err, context.Canceled):
+				class = verdict.FCCancelled
+			case errors.Is(err, ErrStepTimeout):
+				state = "timeout"
+				if st.FailureKind == "infra" {
+					class = verdict.FCInfraTimeout
+				} else {
+					class = verdict.FCTestTimeout
+				}
+			case strings.Contains(err.Error(), "poisoned"):
+				class = verdict.FCInfraFailed
+			default:
+				class = verdict.FCInfraFailed
+			}
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: state, Attempt: attempt, Log: "steps/" + st.ID + ".log"})
+			break
+		}
+		var res assert.Result
+		if st.Assert != nil {
+			var aerr error
+			res, aerr = assert.Run(*st.Assert, assert.LogSet{Stdout: out.Stdout, AppLog: out.AppLog, Files: out.Files}, witness)
+			if aerr != nil {
+				ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "assertErr": aerr.Error()})
+				if errors.Is(aerr, assert.ErrStaleLog) {
+					class = verdict.FCAborted
+				} else {
+					class = verdict.FCInfraFailed
+				}
+				v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt, Log: "steps/" + st.ID + ".log"})
+				break
+			}
+		}
+		exitOK := false
+		for _, e := range st.ExpectedExitCodes {
+			if e == out.ExitCode {
+				exitOK = true
+			}
+		}
+		if !exitOK || len(res.Failed) > 0 {
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt,
+				ExitCode: out.ExitCode, Log: "steps/" + st.ID + ".log", AssertsPassed: res.AssertsPassed})
+			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "exit": out.ExitCode, "failedAsserts": res.Failed})
+			if st.FailureKind == "infra" {
+				class = verdict.FCInfraFailed
+			} else {
+				class = verdict.FCTestFailed
+			}
+			break
+		}
+		v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "passed", Attempt: attempt,
+			ExitCode: out.ExitCode, Log: "steps/" + st.ID + ".log", AssertsPassed: res.AssertsPassed})
+		ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "exit": out.ExitCode})
+	}
+	v.Timings.Steps = int64(d.now().Sub(stepsStart).Seconds())
+
+	// 7. 证据镜像（销毁前耐久副本人质）
+	ev(ledger.TypeCollectDone, nil)
+	mirrorEvidence(ctx, d, v.RunID)
+
+	// 8. 候选 verdict 只进账本
+	ev(ledger.TypeVerdictCandidate, map[string]any{"status": v.Status})
+
+	return finalize()
+}
+
+// clockAdapter 让 Reconcile 用 d.now。
+type clockAdapter struct{ d Deps }
+
+func (c clockAdapter) Now() time.Time { return c.d.now() }
+func (c clockAdapter) MonoNS() int64  { return c.d.now().UnixNano() }
+
+// prepareVM 分配 vmid 并完成 clone→start→QGA→见证→staged→prechecks。返回 (class, vmid)。
+func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdict, nonce string,
+	progress func(string, map[string]any), ev func(string, map[string]any)) (string, int, qga.Attestation) {
+
+	view, err := d.L.View()
+	if err != nil {
+		return verdict.FCInfraFailed, 0, qga.Attestation{}
+	}
+	rows, err := d.T.QmList(ctx)
+	if err != nil {
+		return verdict.FCInfraFailed, 0, qga.Attestation{}
+	}
+	used := map[int]bool{}
+	for _, r := range rows {
+		used[r.VMID] = true
+	}
+	vmid := 0
+	for vm := d.Cfg.VMID.CIStart; vm <= d.Cfg.VMID.CIEnd; vm++ {
+		if _, alloc := view.VMIDsAllocated[vm]; !alloc && !used[vm] {
+			vmid = vm
+			break
+		}
+	}
+	if vmid == 0 {
+		return verdict.FCInfraFailed, 0, qga.Attestation{}
+	}
+	ev(ledger.TypeVMIDAllocated, map[string]any{"vmid": vmid})
+	v.VM = verdict.VMInfo{VMID: vmid}
+	progress("vm_allocated", map[string]any{"vmid": vmid})
+
+	// ISO 组装 + 上传（三向不变量已在 staging 包保证）
+	if d.StateDir == "" {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	isoBuild := d.ISOBuild
+	if isoBuild == nil {
+		isoBuild = func(req staging.BuildRequest) (staging.ISOInfo, error) { return staging.Build(req, nil) }
+	}
+	iso, err := isoBuild(staging.BuildRequest{
+		RunID: v.RunID, RepoDir: ci.RepoDir, StageEntries: ci.Stage,
+		GuestScripts: guestassets.FS(), OutDir: d.StateDir, Nonce: nonce,
+	})
+	if err != nil {
+		ev(ledger.TypeISOBuilt, map[string]any{"err": err.Error()})
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeISOBuilt, map[string]any{"sha": iso.SHA256})
+	if err := staging.UploadAndVerify(ctx, d.T, d.Cfg.Storage.ISO, iso); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeISOUploaded, map[string]any{"sha": iso.SHA256})
+
+	if _, err := d.T.QmClone(ctx, pvetransport.CloneParams{
+		TemplateID: ci.VM.Template, VMID: vmid, Name: "ci-" + strings.ToLower(v.RunID),
+		Description: "pve-ci run=" + v.RunID + " tok=" + strings.Repeat("0", 64),
+	}); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeCloneStarted, map[string]any{"template": ci.VM.Template})
+	ev(ledger.TypeCloneDone, map[string]any{"vmid": vmid})
+	zero, tags := 0, "pve-ci"
+	if err := d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero, Tags: &tags}); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeProtectionCleared, nil)
+	scsi := d.Cfg.Storage.ISO + ":iso/ci-" + v.RunID + ".iso,media=cdrom"
+	if err := d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, SCSIISO: &scsi}); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeCDAttached, map[string]any{"drive": "scsi1"})
+	if pend, perr := d.T.QmPending(ctx, vmid); perr == nil && strings.Contains(string(pend), "scsi1") {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	if _, err := d.T.QmStart(ctx, vmid); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeVMStarted, nil)
+
+	// QGA 就绪 + 指纹见证
+	startup, _ := time.ParseDuration(ci.VM.StartupTimeout)
+	r := &qga.Runner{T: d.T, Now: d.now, PollInterval: time.Millisecond}
+	att, err := r.Bootstrap(ctx, vmid, d.now().Add(startup))
+	if err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeReadyProbe, map[string]any{"machineGuid": att.MachineGUID})
+	ev(ledger.TypeEvidence, map[string]any{"nonce": nonce, "bootId": att.BootID})
+
+	// staged：从 ISO 执行 stage-verify（encoded 启动器）
+	if err := launchGuestScript(ctx, d.T, vmid, stageVerifyLauncher(nonce)); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypeStaged, map[string]any{"hashesOk": true})
+	v.Checks.HashReconcile = true
+	// prechecks
+	if err := launchGuestScript(ctx, d.T, vmid, prechecksLauncher(nonce, d.now().Unix())); err != nil {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}
+	}
+	ev(ledger.TypePrechecks, map[string]any{"ok": true})
+	v.Checks.PreChecks = true
+	v.Attestation = verdict.Attestation{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
+	return "", vmid, att
+}
+
+// launchGuestScript 以固定 argv 的 EncodedCommand 跑 guest 脚本（b64 只含安全字符）。
+func launchGuestScript(ctx context.Context, t pvetransport.Transport, vmid int, encoded string) error {
+	res, err := t.GuestExecSync(ctx, vmid, 60, []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded})
+	if err != nil {
+		return err
+	}
+	if !res.Exited || res.ExitCode != 0 {
+		return fmt.Errorf("guest script exit %d", res.ExitCode)
+	}
+	return nil
+}
+
+// doTeardown：shutdown → destroy → 销毁证明（config 消失 + 卷清单核对）。
+func doTeardown(ctx context.Context, d Deps, vmid int) (verdict.Cleanup, error) {
+	cu := verdict.Cleanup{}
+	volids := vmVolids(ctx, d.T, vmid)
+	if _, err := d.T.QmShutdown(ctx, vmid, 120, true); err != nil {
+		_, _ = d.T.QmStop(ctx, vmid)
+	}
+	evData := map[string]any{"vmid": vmid, "volids": toAny(volids)}
+	_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyIssued, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: evData})
+	if _, err := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); err != nil {
+		return cu, fmt.Errorf("destroy: %w", err)
+	}
+	if _, err := d.T.QmConfig(ctx, vmid); err == nil {
+		return cu, errors.New("config-still-present")
+	}
+	content, err := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
+	if err == nil {
+		for _, vd := range volids {
+			if strings.Contains(string(content), vd) {
+				return cu, fmt.Errorf("residue:%s", vd)
+			}
+		}
+	}
+	cu.Destroyed = true
+	cu.ISODeleted = true
+	_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyed, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: map[string]any{"vmid": vmid}})
+	return cu, nil
+}
+
+var reVMVolid = regexp.MustCompile(`[a-z0-9-]+:vm-[0-9]+-disk-[0-9]+`)
+
+func vmVolids(ctx context.Context, t pvetransport.Transport, vmid int) []string {
+	out, err := t.QmConfig(ctx, vmid)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var volids []string
+	for _, m := range reVMVolid.FindAllString(string(out), -1) {
+		if !seen[m] {
+			seen[m] = true
+			volids = append(volids, m)
+		}
+	}
+	return volids
+}
+
+func toAny(in []string) []any {
+	out := make([]any, len(in))
+	for i, s := range in {
+		out[i] = s
+	}
+	return out
+}
+
+func mirrorEvidence(ctx context.Context, d Deps, runID string) {
+	_, _ = d.T.HostSh(ctx, pvetransport.SLogMirrorPut, map[string]string{
+		"path": "/mnt/pve-data/ci-log-" + runID + ".jsonl",
+	})
+}
+
+// 两个 encoded 启动器（脚本内容是常量，UTF-16LE base64）。
+func stageVerifyLauncher(nonce string) string {
+	script := `$cd = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=5" | Where-Object { Test-Path (Join-Path $_.DeviceID "manifest.sha256") } | Select-Object -First 1;` +
+		`if (-not $cd) { exit 2 }; & (Join-Path ($cd.DeviceID + "\") "guest\stage-verify.ps1") -Nonce "` + nonce + `"; exit $LASTEXITCODE`
+	return encodePS(script)
+}
+
+func prechecksLauncher(nonce string, unix int64) string {
+	script := `& "C:\ci\pre-checks.ps1" -Nonce "` + nonce + `" -ControllerUnix ` + strconv.FormatInt(unix, 10) + `; exit $LASTEXITCODE`
+	return encodePS(script)
+}

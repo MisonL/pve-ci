@@ -41,6 +41,8 @@ func main() {
 		os.Exit(runTemplateVerify(args[2:]))
 	case len(args) >= 1 && args[0] == "status":
 		os.Exit(runStatus(args[1:]))
+	case len(args) >= 1 && args[0] == "run":
+		os.Exit(runMain(args[1:]))
 	case len(args) >= 1 && args[0] == "preflight":
 		os.Exit(runPreflight(args[1:]))
 	case len(args) >= 1 && args[0] == "reap":

@@ -1,0 +1,610 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf16"
+
+	"example.local/pve-ci/internal/assert"
+	"example.local/pve-ci/internal/ciproj"
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/staging"
+	"example.local/pve-ci/internal/verdict"
+)
+
+// ---------- FakeWorld：PVE + guest 的最小状态机 ----------
+
+type fwVM struct {
+	status     string
+	protection int
+	desc       string
+	scsi       string
+	lock       string
+}
+
+type FakeWorld struct {
+	Calls       []string
+	VMs         map[int]*fwVM
+	Storage     map[string]bool
+	StageExit   int
+	PreExit     int
+	PendingScsi bool
+	KeepResidue bool
+	DestroyErr  error
+	PingFail    bool
+	ISOSha      string
+}
+
+func NewFakeWorld() *FakeWorld {
+	return &FakeWorld{VMs: map[int]*fwVM{}, Storage: map[string]bool{}, ISOSha: strings.Repeat("ab", 32)}
+}
+
+func (w *FakeWorld) rec(s string) { w.Calls = append(w.Calls, s) }
+func (w *FakeWorld) index(s string) int {
+	for i, c := range w.Calls {
+		if c == s {
+			return i
+		}
+	}
+	return -1
+}
+
+func (w *FakeWorld) QmList(context.Context) ([]pvetransport.VMRow, error) {
+	var rows []pvetransport.VMRow
+	for id, vm := range w.VMs {
+		rows = append(rows, pvetransport.VMRow{VMID: id, Status: vm.status})
+	}
+	return rows, nil
+}
+
+func (w *FakeWorld) QmClone(_ context.Context, p pvetransport.CloneParams) (pvetransport.TaskUPID, error) {
+	w.rec("clone")
+	w.VMs[p.VMID] = &fwVM{status: "stopped", protection: 1, desc: p.Description}
+	for i := 0; i <= 2; i++ {
+		w.Storage[fmt.Sprintf("local-lvm:vm-%d-disk-%d", p.VMID, i)] = true
+	}
+	return "UPID:pve-node-1:1:2:3:qmclone:912:root@pam:", nil
+}
+
+func (w *FakeWorld) QmSet(_ context.Context, p pvetransport.SetParams) error {
+	vm := w.VMs[p.VMID]
+	if vm == nil {
+		return fmt.Errorf("no vm %d", p.VMID)
+	}
+	if p.Protection != nil {
+		w.rec("set-protection")
+		vm.protection = *p.Protection
+	}
+	if p.SCSIISO != nil {
+		w.rec("set-scsi")
+		vm.scsi = *p.SCSIISO
+	}
+	if p.Description != nil {
+		vm.desc = *p.Description
+	}
+	return nil
+}
+
+func (w *FakeWorld) QmStart(_ context.Context, vmid int) (pvetransport.TaskUPID, error) {
+	w.rec("start")
+	w.VMs[vmid].status = "running"
+	return "UPID:pve-node-1:1:2:3:qmstart:912:root@pam:", nil
+}
+
+func (w *FakeWorld) QmShutdown(_ context.Context, vmid, _ int, _ bool) (pvetransport.TaskUPID, error) {
+	w.rec("shutdown")
+	if vm := w.VMs[vmid]; vm != nil {
+		vm.status = "stopped"
+	}
+	return "UPID:pve-node-1:1:2:3:qmshutdown:912:root@pam:", nil
+}
+
+func (w *FakeWorld) QmStop(_ context.Context, vmid int) (pvetransport.TaskUPID, error) {
+	w.rec("stop")
+	if vm := w.VMs[vmid]; vm != nil {
+		vm.status = "stopped"
+	}
+	return "UPID:pve-node-1:1:2:3:qmstop:912:root@pam:", nil
+}
+
+func (w *FakeWorld) QmDestroy(_ context.Context, p pvetransport.QmDestroyParams) (pvetransport.TaskUPID, error) {
+	w.rec("destroy")
+	if w.DestroyErr != nil {
+		return "", w.DestroyErr
+	}
+	vm := w.VMs[p.VMID]
+	if vm == nil {
+		return "", fmt.Errorf("no vm")
+	}
+	if vm.protection == 1 {
+		return "", fmt.Errorf("vm is protected")
+	}
+	if !w.KeepResidue {
+		for i := 0; i <= 2; i++ {
+			delete(w.Storage, fmt.Sprintf("local-lvm:vm-%d-disk-%d", p.VMID, i))
+		}
+	}
+	delete(w.VMs, p.VMID)
+	return "UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:", nil
+}
+
+func (w *FakeWorld) QmUnlock(context.Context, int, *pvetransport.TaskSettled) error { return nil }
+
+func (w *FakeWorld) QmConfig(_ context.Context, vmid int) ([]byte, error) {
+	vm := w.VMs[vmid]
+	if vm == nil {
+		return nil, fmt.Errorf("configuration file does not exist")
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "description: %s\n", vm.desc)
+	fmt.Fprintf(&b, "protection: %d\n", vm.protection)
+	b.WriteString("boot: order=sata0\n")
+	for i := 0; i <= 2; i++ {
+		fmt.Fprintf(&b, "disk%d: local-lvm:vm-%d-disk-%d,size=1G\n", i, vmid, i)
+	}
+	if vm.lock != "" {
+		fmt.Fprintf(&b, "lock: %s\n", vm.lock)
+	}
+	return []byte(b.String()), nil
+}
+
+func (w *FakeWorld) QmStatus(_ context.Context, vmid int) ([]byte, error) {
+	vm := w.VMs[vmid]
+	if vm == nil {
+		return nil, fmt.Errorf("no vm")
+	}
+	return []byte("status: " + vm.status + "\n"), nil
+}
+
+func (w *FakeWorld) QmPending(_ context.Context, vmid int) ([]byte, error) {
+	if w.PendingScsi {
+		return []byte(`{"scsi1": "pending"}`), nil
+	}
+	return []byte("[]"), nil
+}
+
+func (w *FakeWorld) QmListSnapshot(context.Context, int) ([]byte, error) { return nil, nil }
+
+func decodeB64Arg(s string) string {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return ""
+	}
+	var r []rune
+	for i := 0; i+1 < len(raw); i += 2 {
+		r = append(r, rune(raw[i])|rune(raw[i+1])<<8)
+	}
+	return string(r)
+}
+
+func (w *FakeWorld) GuestExecSync(_ context.Context, vmid, _ int, argv []string) (pvetransport.ExecResult, error) {
+	last := argv[len(argv)-1]
+	if argv[0] == "taskkill" {
+		return pvetransport.ExecResult{Exited: true, ExitCode: 0}, nil
+	}
+	script := decodeB64Arg(last)
+	switch {
+	case strings.Contains(script, "MachineGuid"):
+		return pvetransport.ExecResult{Exited: true, ExitCode: 0, OutData: []byte("GUID=G-1 BOOT=B-2026")}, nil
+	case strings.Contains(script, "stage-verify"):
+		w.rec("stage-verify")
+		return pvetransport.ExecResult{Exited: true, ExitCode: w.StageExit}, nil
+	case strings.Contains(script, "pre-checks"):
+		w.rec("pre-checks")
+		return pvetransport.ExecResult{Exited: true, ExitCode: w.PreExit}, nil
+	}
+	return pvetransport.ExecResult{Exited: true, ExitCode: 0}, nil
+}
+
+func (w *FakeWorld) GuestExecAsync(context.Context, int, []string) (int, error) {
+	return 1, nil
+}
+
+func (w *FakeWorld) ExecStatus(context.Context, int, int) (pvetransport.ExecResult, error) {
+	return pvetransport.ExecResult{Exited: true, ExitCode: 0}, nil
+}
+
+func (w *FakeWorld) GuestCmd(_ context.Context, _ int, cmd string) ([]byte, error) {
+	if w.PingFail && cmd == "ping" {
+		return nil, fmt.Errorf("qga not ready")
+	}
+	return []byte(`{"return": {"name": "x", "interfaces": [{"hardware-address": "52:54:00:aa:bb:cc"}]}}`), nil
+}
+
+func (w *FakeWorld) FileRead(context.Context, int, string, int64, int64) (pvetransport.FileReadResult, error) {
+	return pvetransport.FileReadResult{Data: []byte(`{"ok": true}`)}, nil
+}
+
+func (w *FakeWorld) FileReadAll(context.Context, int, string) ([]byte, error) {
+	return []byte(`{"ok": true}`), nil
+}
+
+func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byte, error) {
+	switch p.Kind {
+	case pvetransport.PStorageContent:
+		var b strings.Builder
+		b.WriteString("[")
+		first := true
+		for v := range w.Storage {
+			if !first {
+				b.WriteString(",")
+			}
+			first = false
+			fmt.Fprintf(&b, `{"volid":%q}`, v)
+		}
+		b.WriteString("]")
+		return []byte(b.String()), nil
+	case pvetransport.PTasksList:
+		return []byte("[]"), nil
+	case pvetransport.PNodeStatus:
+		return []byte(`{"pveversion":"pve-manager/9.3.1/x","time":1765600000}`), nil
+	}
+	return []byte("{}"), nil
+}
+
+func (w *FakeWorld) HostSh(_ context.Context, id pvetransport.ScriptID, vars map[string]string) ([]byte, error) {
+	switch id {
+	case pvetransport.SLogMirrorPut:
+		w.rec("mirror")
+		return nil, nil
+	case pvetransport.SISOPathResolve:
+		base := vars["volid"]
+		if i := strings.Index(base, ":"); i >= 0 {
+			base = base[i+1:]
+		}
+		return []byte("/mnt/pve-data/" + base + "\n"), nil
+	case pvetransport.SSha256:
+		return []byte(w.ISOSha + "  x\n"), nil
+	}
+	return nil, nil
+}
+
+func (w *FakeWorld) ScpUpload(context.Context, string, string) error {
+	w.rec("scp")
+	return nil
+}
+
+func (w *FakeWorld) Audit() []pvetransport.AuditRecord { return nil }
+
+var _ pvetransport.Transport = (*FakeWorld)(nil)
+
+// ---------- 测试装置 ----------
+
+type runFx struct {
+	d    Deps
+	w    *FakeWorld
+	clk  *fakeClock
+	out  bytes.Buffer
+	errw bytes.Buffer
+	ci   *ciproj.Project
+}
+
+func newRunFx(t *testing.T) *runFx {
+	t.Helper()
+	l, _, clk := newLedger(t)
+	clk.wall = time.Date(2026, 12, 13, 9, 30, 0, 0, time.Local) // 工作时段内
+	w := NewFakeWorld()
+	ci, err := ciproj.Load(filepath.Join("..", "..", "projects", "demoapp-uninstaller", "ci.json"))
+	if err != nil {
+		t.Fatalf("load ci.json: %v", err)
+	}
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{SSHHost: "h", SSHUser: "root", SSHPort: 8164, Node: "pve-node-1"}
+	cfg.VMID.Template = 899
+	cfg.VMID.CIStart = 900
+	cfg.VMID.CIEnd = 999
+	cfg.Storage.Thin = "local-lvm"
+	cfg.Storage.ISO = "hdd"
+	fx := &runFx{w: w, clk: clk, ci: ci}
+	fx.d = Deps{
+		T: w, L: l, Cache: cache, Emit: verdict.NewEmitter(&fx.out, &fx.errw),
+		Cfg: cfg, Now: clk.Now, Loc: time.Local, StateDir: t.TempDir(),
+		IdentityFn: func(context.Context) (IdentityResult, error) {
+			return IdentityResult{PreKey: "pk1", FullKey: "fk1", Identity: "id1", ProductsSHA: "prod1", SourceSHA: "deadbeef"}, nil
+		},
+		BuildFn:     func(context.Context) (string, error) { return "prod1", nil },
+		RandomNonce: func() string { return "abcd" },
+		RunID:       "20261213T023000-demoapp-abcd",
+		ISOBuild: func(req staging.BuildRequest) (staging.ISOInfo, error) {
+			return staging.ISOInfo{Path: "/tmp/x/ci-" + req.RunID + ".iso", SHA256: w.ISOSha, Size: 1}, nil
+		},
+	}
+	fx.d.StepRunner = satisfySteps(t, w)
+	return fx
+}
+
+// satisfySteps 为每个 step 生成满足其 assert 的日志（见证首行 + 断言闭集命中）。
+func satisfySteps(t *testing.T, w *FakeWorld) func(context.Context, int, ciproj.StepSpec, assert.Witness) (StepOutcome, error) {
+	return func(_ context.Context, _ int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		hdr := fmt.Sprintf("%s step=%s seq=1 machine=%s boot=%s\n", wt.Nonce, st.ID, wt.MachineGUID, wt.BootID)
+		out := StepOutcome{ExitCode: 0, Files: map[string][]byte{}}
+		if st.Assert != nil {
+			a := st.Assert
+			var sb, ab strings.Builder
+			sb.WriteString(hdr)
+			for _, s := range a.StdoutContains {
+				sb.WriteString(s)
+			}
+			ab.WriteString(hdr)
+			for _, s := range a.AppLogContains {
+				ab.WriteString(s)
+			}
+			if len(a.AppLogContainsOneOf) > 0 {
+				ab.WriteString(a.AppLogContainsOneOf[0])
+			}
+			out.Stdout = []byte(sb.String())
+			if len(ab.String()) > len(hdr) {
+				out.AppLog = []byte(ab.String())
+			}
+			for _, f := range a.FileExists {
+				out.Files[f] = []byte("x")
+			}
+			if a.Powershell != nil {
+				out.Files["psresult:"+a.Powershell.Script] = []byte(fmt.Sprintf("%d", a.Powershell.ExpectExit))
+			}
+		}
+		return out, nil
+	}
+}
+
+func (fx *runFx) run(t *testing.T, opts RunOptions) (*verdict.Verdict, int) {
+	t.Helper()
+	return Run(context.Background(), fx.d, fx.ci, opts)
+}
+
+// ---------- 用例 ----------
+
+func TestHappyPathEmitsSingleFinalVerdict(t *testing.T) {
+	fx := newRunFx(t)
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 || v.Status != verdict.StatusPassed {
+		t.Fatalf("code=%d status=%s checks=%+v failed=%+v errw=%s", code, v.Status, v.Checks, v.Steps, fx.errw.String())
+	}
+	if v.Status == verdict.StatusPassed && !(v.Checks.HashReconcile && v.Checks.PreChecks && v.Checks.Teardown) {
+		t.Fatalf("四条件未齐却判绿: %+v", v.Checks)
+	}
+	if fx.w.index("destroy") < 0 {
+		t.Fatal("happy path must destroy the VM")
+	}
+}
+
+func TestNoChangeShortCircuit(t *testing.T) {
+	fx := newRunFx(t)
+	// 预置缓存命中（fullKey=fk1，passed+this-run，新鲜）
+	if err := fx.d.Cache.Record(CacheEntry{FullKey: "fk1", RunID: "prev", Seq: 100,
+		TerminalAt: fx.clk.Now().Add(-time.Hour), Status: "passed", Evidence: "this-run"}); err != nil {
+		t.Fatal(err)
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 5 || v.Status != verdict.StatusNoChange || v.Evidence != "cache" {
+		t.Fatalf("code=%d status=%s evidence=%s", code, v.Status, v.Evidence)
+	}
+	if fx.w.index("clone") >= 0 {
+		t.Fatal("no_change must not clone a VM")
+	}
+}
+
+func TestInfraRetryBudget(t *testing.T) {
+	// 预算充足 → 重试一轮（两轮都失败 → attempts=2）
+	fx := newRunFx(t)
+	fx.w.PingFail = true
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) != 2 {
+		t.Fatalf("attempts = %d, want 2 (budget allows one retry)", len(v.Attempts))
+	}
+	// 预算不足 → 不重试
+	fx2 := newRunFx(t)
+	fx2.w.PingFail = true
+	base2 := fx2.clk.wall
+	calls := 0
+	fx2.d.Now = func() time.Time {
+		calls++
+		if calls > 100 { // 首轮 Bootstrap 的 ping 轮询把预算耗到 130-100=30m < 54m
+			return base2.Add(100 * time.Minute)
+		}
+		return base2
+	}
+	v2, _ := fx2.run(t, RunOptions{})
+	if len(v2.Attempts) != 1 {
+		t.Fatalf("attempts = %d, want 1 (no budget for retry)", len(v2.Attempts))
+	}
+}
+
+func TestTestFailedNeverRetried(t *testing.T) {
+	fx := newRunFx(t)
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		if st.ID == "fixture-amd64-test" {
+			hdr := fmt.Sprintf("%s step=x seq=1 machine=%s boot=%s\n", wt.Nonce, wt.MachineGUID, wt.BootID)
+			return StepOutcome{ExitCode: 1, AppLog: []byte(hdr + "[失败] 校验失败")}, nil
+		}
+		return base(ctx, vmid, st, wt)
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 10 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s class=%v", code, v.Status, v.FailureClass)
+	}
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCTestFailed {
+		t.Fatalf("class = %v, want test_failed", v.FailureClass)
+	}
+	if len(v.Attempts) != 0 {
+		t.Fatalf("test failures must never retry, attempts=%v", v.Attempts)
+	}
+}
+
+func TestRetainWindowByLocalHour(t *testing.T) {
+	caseAt := func(hour int) (*verdict.Verdict, int) {
+		fx := newRunFx(t)
+		fx.clk.wall = time.Date(2026, 12, 13, hour, 0, 0, 0, time.Local)
+		base := fx.d.StepRunner
+		fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+			if st.ID == "selftest" {
+				hdr := fmt.Sprintf("%s step=x seq=1 machine=%s boot=%s\n", wt.Nonce, wt.MachineGUID, wt.BootID)
+				return StepOutcome{ExitCode: 1, Stdout: []byte(hdr)}, nil
+			}
+			return base(ctx, vmid, st, wt)
+		}
+		return fx.run(t, RunOptions{KeepOnFailure: true})
+	}
+	vWork, code := caseAt(9)
+	if code != 10 || vWork.Cleanup.RetainUntil == nil || vWork.Cleanup.Destroyed {
+		t.Fatalf("work-hours failure: code=%d cleanup=%+v", code, vWork.Cleanup)
+	}
+	if d := vWork.Cleanup.RetainUntil.Sub(fxWall(9)); d != 60*time.Minute {
+		t.Fatalf("work window retain = %v, want 60m", d)
+	}
+	vIdle, _ := caseAt(23)
+	if d := vIdle.Cleanup.RetainUntil.Sub(fxWall(23)); d != 30*time.Minute {
+		t.Fatalf("idle window retain = %v, want 30m", d)
+	}
+}
+
+func fxWall(hour int) time.Time { return time.Date(2026, 12, 13, hour, 0, 0, 0, time.Local) }
+
+func TestSIGINTCancelsAndTearsDown(t *testing.T) {
+	fx := newRunFx(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(c context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		if st.ID == "mutex" {
+			cancel()
+			return StepOutcome{}, context.Canceled
+		}
+		return base(c, vmid, st, wt)
+	}
+	v, code := Run(ctx, fx.d, fx.ci, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCCancelled {
+		t.Fatalf("class = %v, want cancelled", v.FailureClass)
+	}
+	if code != 130 {
+		t.Fatalf("code = %d, want 130 (SIGINT)", code)
+	}
+	if fx.w.index("destroy") < 0 {
+		t.Fatal("cancelled run must still tear down its VM")
+	}
+}
+
+func TestDestroyResidueNotGreen(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.KeepResidue = true
+	v, code := fx.run(t, RunOptions{})
+	if v.Status == verdict.StatusPassed {
+		t.Fatal("residue volumes must not yield green")
+	}
+	if code != 20 || v.Checks.Teardown {
+		t.Fatalf("code=%d teardown=%v, want 20/false", code, v.Checks.Teardown)
+	}
+	if fx.w.index("destroy") < 0 {
+		t.Fatal("destroy attempt must still happen")
+	}
+}
+
+func TestEvidenceMirrorBeforeTeardown(t *testing.T) {
+	fx := newRunFx(t)
+	if _, code := fx.run(t, RunOptions{}); code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	if i, j := fx.w.index("mirror"), fx.w.index("destroy"); i < 0 || j < 0 || i > j {
+		t.Fatalf("mirror(%d) must precede destroy(%d)", i, j)
+	}
+}
+
+// 反例必红表（§8 P2 验收清单的流水线级覆盖）。
+func TestNegativeScenariosNeverGreen(t *testing.T) {
+	cases := []struct {
+		name      string
+		mutate    func(fx *runFx)
+		wantClass string
+	}{
+		{"log-success-but-exit-1", func(fx *runFx) {
+			base := fx.d.StepRunner
+			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+				o, err := base(ctx, vmid, st, wt)
+				if st.ID == "selftest" {
+					o.ExitCode = 1 // 日志里成功字样齐全，但退出码非 0
+				}
+				return o, err
+			}
+		}, verdict.FCTestFailed},
+		{"exit-0-but-marker-missing", func(fx *runFx) {
+			base := fx.d.StepRunner
+			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+				o, err := base(ctx, vmid, st, wt)
+				if st.ID == "fixture-amd64-test" {
+					o.AppLog = bytes.ReplaceAll(o.AppLog, []byte("服务定义已删除"), []byte("xx"))
+				}
+				return o, err
+			}
+		}, verdict.FCTestFailed},
+		{"empty-log", func(fx *runFx) {
+			base := fx.d.StepRunner
+			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+				o, err := base(ctx, vmid, st, wt)
+				if st.ID == "selftest" {
+					o.Stdout = nil
+				}
+				return o, err
+			}
+		}, verdict.FCTestFailed},
+		{"stale-nonce-log", func(fx *runFx) {
+			base := fx.d.StepRunner
+			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+				o, err := base(ctx, vmid, st, wt)
+				if st.ID == "mutex" {
+					o.AppLog = bytes.ReplaceAll(o.AppLog, []byte(wt.Nonce), []byte("nonce-OLD"))
+				}
+				return o, err
+			}
+		}, verdict.FCAborted},
+		{"stage-hash-tamper", func(fx *runFx) {
+			fx.w.StageExit = 5
+		}, verdict.FCInfraFailed},
+		{"scsi1-pending", func(fx *runFx) {
+			fx.w.PendingScsi = true
+		}, verdict.FCInfraFailed},
+		{"protection-not-cleared", func(fx *runFx) {
+			fx.w.DestroyErr = fmt.Errorf("vm is protected")
+		}, verdict.FCInfraFailed},
+		{"truncated-log", func(fx *runFx) {
+			base := fx.d.StepRunner
+			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+				if st.ID == "fixture-x86-test" {
+					return StepOutcome{}, fmt.Errorf("truncated log: evidence_overflow")
+				}
+				return base(ctx, vmid, st, wt)
+			}
+		}, verdict.FCInfraFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRunFx(t)
+			tc.mutate(fx)
+			v, code := fx.run(t, RunOptions{})
+			if v.Status == verdict.StatusPassed {
+				t.Fatalf("scenario must not be green")
+			}
+			if code != 10 && code != 20 {
+				t.Fatalf("code=%d", code)
+			}
+			if v.FailureClass == nil || *v.FailureClass != tc.wantClass {
+				t.Fatalf("class = %v, want %s", v.FailureClass, tc.wantClass)
+			}
+		})
+	}
+}
+
+// 编译护栏：runFx.run 里用的 cancel 注入（SIGINT 用）
+var _ = utf16.Encode

@@ -19,12 +19,13 @@ $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
+$cmdLine = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandB64))
 if ($Shell -eq "ps1") {
   $psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $CommandB64
+  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File ' + $cmdLine
 } else {
   $psi.FileName = "$env:SystemRoot\System32\cmd.exe"
-  $psi.Arguments = '/d /s /c "' + $CommandB64 + '"'
+  $psi.Arguments = '/d /s /c "' + $cmdLine + '"'
 }
 $p = [System.Diagnostics.Process]::Start($psi)
 $stdout = $p.StandardOutput.ReadToEnd()
