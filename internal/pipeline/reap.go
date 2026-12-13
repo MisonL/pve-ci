@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +60,9 @@ func parseMarker(desc string) (marker, bool) {
 	return marker{kind: m[1], id: m[2], tok: m[3], ts: time.Unix(unix, 0).UTC()}, true
 }
 
-func (m marker) purpose() string { return m.kind + "=" + m.id + ":" + strconv.FormatInt(m.ts.Unix(), 10) }
+func (m marker) purpose() string {
+	return m.kind + "=" + m.id + ":" + strconv.FormatInt(m.ts.Unix(), 10)
+}
 
 const reapGrace = 15 * time.Minute
 
@@ -180,6 +183,12 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 		}); err != nil {
 			return rep, err
 		}
+		if err := l.Append(ledger.Event{
+			Type: ledger.TypeDestroyed, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": a.VMID},
+		}); err != nil {
+			return rep, err
+		}
 		rep.Destroyed = append(rep.Destroyed, a.VMID)
 	}
 	return rep, nil
@@ -210,4 +219,89 @@ func tasksSettledProof(ctx context.Context, t pvetransport.Transport) (bool, *pv
 		return true, &pvetransport.TaskSettled{UPID: lastUPID, Status: "settled:last-task-finished"}, nil
 	}
 	return true, &pvetransport.TaskSettled{Status: "settled:no-running-tasks"}, nil
+}
+
+// 孤儿 ISO 巡检：存储里 ci-<runid>.iso 且该 run 无活动/保留引用 → 受控删除。
+var reCIISO = regexp.MustCompile(`^[a-z0-9-]+:iso/(ci-([0-9]{8}T[0-9]{6}-[a-z0-9]+-[a-z0-9]{4})\.iso)$`)
+
+// PlanOrphanISOs 纯判定：输入存储 content JSON，返回可回收的 ISO 文件名。
+func PlanOrphanISOs(l *ledger.Ledger, contentJSON []byte) ([]string, error) {
+	var vols []struct {
+		VolID string `json:"volid"`
+	}
+	if err := json.Unmarshal(contentJSON, &vols); err != nil {
+		return nil, fmt.Errorf("parse storage content: %w", err)
+	}
+	evs, err := l.Events()
+	if err != nil {
+		return nil, err
+	}
+	type runRef struct {
+		finished bool
+		retained bool
+	}
+	runs := map[string]*runRef{}
+	retain := map[string]bool{}
+	now := time.Now().UTC()
+	for _, e := range evs {
+		if e.RunID == "" {
+			continue
+		}
+		r, ok := runs[e.RunID]
+		if !ok {
+			r = &runRef{}
+			runs[e.RunID] = r
+		}
+		switch e.Type {
+		case ledger.TypeVerdictFinal, ledger.TypeLost, ledger.TypeAbandon:
+			r.finished = true
+		case ledger.TypeRetainSet:
+			if s, ok := e.Data["until"].(string); ok {
+				if t, perr := time.Parse(time.RFC3339, s); perr == nil && now.Before(t) {
+					retain[e.RunID] = true
+					r.retained = true
+				}
+			}
+		}
+	}
+	var plan []string
+	for _, v := range vols {
+		m := reCIISO.FindStringSubmatch(v.VolID)
+		if m == nil {
+			continue
+		}
+		runID := m[2]
+		if r := runs[runID]; r != nil && (!r.finished || r.retained) {
+			continue // 活动或保留中
+		}
+		plan = append(plan, m[1])
+	}
+	sort.Strings(plan)
+	return plan, nil
+}
+
+// ReapOrphanISOs：对 PlanOrphanISOs 结果执行受控删除（三验证），返回已删文件名。
+func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, isoStorage string) ([]string, error) {
+	content, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: isoStorage})
+	if err != nil {
+		return nil, err
+	}
+	plan, err := PlanOrphanISOs(l, content)
+	if err != nil {
+		return nil, err
+	}
+	var deleted []string
+	for _, base := range plan {
+		out, derr := t.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{
+			"path": "/mnt/pve-data/template/iso/" + base,
+		})
+		if derr != nil || strings.TrimSpace(string(out)) != "GONE" {
+			continue
+		}
+		if m := reCIISO.FindStringSubmatch(isoStorage + ":iso/" + base); m != nil {
+			_ = l.Append(ledger.Event{Type: ledger.TypeISODeleted, RunID: m[2], OwnerEpoch: l.CurrentEpoch()})
+		}
+		deleted = append(deleted, base)
+	}
+	return deleted, nil
 }

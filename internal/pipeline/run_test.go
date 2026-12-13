@@ -3,9 +3,9 @@ package pipeline
 import (
 	"bytes"
 	"context"
-	"os"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,6 +50,7 @@ type FakeWorld struct {
 	MirrorPayload  string
 	Clones         []string
 	IPTmpRemoved   bool
+	DestroyCtxErr  string
 }
 
 func NewFakeWorld() *FakeWorld {
@@ -135,8 +136,11 @@ func (w *FakeWorld) QmStop(_ context.Context, vmid int) (pvetransport.TaskUPID, 
 	return "UPID:pve-node-1:1:2:3:qmstop:912:root@pam:", nil
 }
 
-func (w *FakeWorld) QmDestroy(_ context.Context, p pvetransport.QmDestroyParams) (pvetransport.TaskUPID, error) {
+func (w *FakeWorld) QmDestroy(ctx context.Context, p pvetransport.QmDestroyParams) (pvetransport.TaskUPID, error) {
 	w.rec("destroy")
+	if ctx.Err() != nil {
+		w.DestroyCtxErr = ctx.Err().Error()
+	}
 	if w.DestroyErr != nil {
 		return "", w.DestroyErr
 	}
@@ -498,7 +502,7 @@ func TestTestFailedNeverRetried(t *testing.T) {
 	base := fx.d.StepRunner
 	fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
 		if st.ID == "fixture-amd64-test" {
-			hdr := fmt.Sprintf("%s step=x seq=1 machine=%s boot=%s\n", wt.Nonce, wt.MachineGUID, wt.BootID)
+			hdr := fmt.Sprintf("%s step=%s seq=1 machine=%s boot=%s\n", wt.Nonce, st.ID, wt.MachineGUID, wt.BootID)
 			return StepOutcome{ExitCode: 1, AppLog: []byte(hdr + "[失败] 校验失败")}, nil
 		}
 		return base(ctx, vmid, st, wt)
@@ -522,7 +526,7 @@ func TestRetainWindowByLocalHour(t *testing.T) {
 		base := fx.d.StepRunner
 		fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
 			if st.ID == "selftest" {
-				hdr := fmt.Sprintf("%s step=x seq=1 machine=%s boot=%s\n", wt.Nonce, wt.MachineGUID, wt.BootID)
+				hdr := fmt.Sprintf("%s step=%s seq=1 machine=%s boot=%s\n", wt.Nonce, st.ID, wt.MachineGUID, wt.BootID)
 				return StepOutcome{ExitCode: 1, Stdout: []byte(hdr)}, nil
 			}
 			return base(ctx, vmid, st, wt)

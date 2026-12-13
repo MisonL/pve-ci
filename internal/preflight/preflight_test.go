@@ -12,6 +12,7 @@ import (
 	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/lock"
 	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
 )
 
 func testConfig() *config.Config {
@@ -122,21 +123,25 @@ func TestLeaseHolderReturnsAttachInfo(t *testing.T) {
 func TestRunHappyBootstrap(t *testing.T) {
 	dir := t.TempDir()
 	ciPath := filepath.Join(dir, "ci.json")
+	keyFile := filepath.Join(dir, "reap-hmac.key")
+	if _, kerr := secrets.LoadOrCreate(keyFile); kerr != nil {
+		t.Fatal(kerr)
+	}
 	if err := os.WriteFile(ciPath, []byte(`{"schemaVersion":2}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.Local)
 	nodeJSON := fmt.Sprintf(`{"pveversion":"pve-manager/9.3.1/abc","time":%d}`, now.Unix())
 	f := pvetransport.NewFake().
-		On("PveshGet", []byte(nodeJSON), nil).                       // PNodeStatus
-		On("PveshGet", []byte(`{"active":1}`), nil).                  // PStorageStatus
-		On("PveshGet", []byte(`[]`), nil).                            // PTasksList
+		On("PveshGet", []byte(nodeJSON), nil).       // PNodeStatus
+		On("PveshGet", []byte(`{"active":1}`), nil). // PStorageStatus
+		On("PveshGet", []byte(`[]`), nil).           // PTasksList
 		On("QmList", []pvetransport.VMRow{{VMID: 100, Status: "running"}}, nil).
 		On("HostSh", []byte("15.08,1.06\n"), nil) // thin water
 	opts := Options{
 		Phase: "bootstrap", OfflineSafe: true,
-		Now: now,
-		StateDir: dir, LedgerFile: filepath.Join(dir, "ledger.jsonl"), CIJSONPath: ciPath,
+		Now:      now,
+		StateDir: dir, LedgerFile: filepath.Join(dir, "ledger.jsonl"), CIJSONPath: ciPath, KeyFile: keyFile,
 		Lookup: func(string) (string, error) { return "/usr/bin/x", nil },
 	}
 	res, err := Run(context.Background(), f, testConfig(), opts)
@@ -151,5 +156,18 @@ func TestRunHappyBootstrap(t *testing.T) {
 		if (it.ID == "template" || it.ID == "identity") && it.State != "skipped" {
 			t.Errorf("item %s state=%s, want skipped in bootstrap", it.ID, it.State)
 		}
+	}
+}
+
+func TestHMACKeyItem(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "reap-hmac.key")
+	if it := CheckHMACKey(key, true); it.State != "fail" {
+		t.Fatalf("offline-safe missing key must fail, got %+v", it)
+	}
+	if it := CheckHMACKey(key, false); it.State != "ok" {
+		t.Fatalf("online first-run must create key, got %+v", it)
+	}
+	if it := CheckHMACKey(key, true); it.State != "ok" {
+		t.Fatalf("present key must pass, got %+v", it)
 	}
 }

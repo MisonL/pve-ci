@@ -2,12 +2,13 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/pvetransport"
 )
 
@@ -131,9 +132,17 @@ func TestAdoptVsAbandon(t *testing.T) {
 			seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
 			clk.wall = clk.wall.Add(10 * time.Minute)
 
-			f := pvetransport.NewFake().
+			fk := pvetransport.NewFake().
 				On("QmList", []pvetransport.VMRow{{VMID: 912, Name: "ci-" + testRunID, Status: "running"}}, nil).
 				On("QmConfig", []byte(tc.cfgLine), nil)
+			var f *pvetransport.Fake
+			if tc.adopt {
+				f = fk.On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
+					On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
+					On("QmConfig", nil, errors.New("configuration file does not exist"))
+			} else {
+				f = fk
+			}
 			rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
 			if err != nil {
 				t.Fatalf("Reconcile: %v", err)

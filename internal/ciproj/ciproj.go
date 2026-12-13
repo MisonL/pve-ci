@@ -257,6 +257,15 @@ func Load(path string) (*Project, error) {
 		if st.FailureKind == "infra" && !strings.HasSuffix(st.ID, "-setup") {
 			return nil, fmt.Errorf("step %s: failureKind=infra only for setup steps", st.ID)
 		}
+		for _, lp := range []string{st.LogPath, st.StdoutLog} {
+			if lp == "" {
+				continue
+			}
+			norm := strings.ToLower(strings.ReplaceAll(lp, "/", `\`))
+			if !strings.HasPrefix(norm, `c:\ci\`) {
+				return nil, fmt.Errorf("step %s: log path %q must be under C:\\ci\\", st.ID, lp)
+			}
+		}
 		for _, need := range st.Needs {
 			idx, ok := seen[need]
 			if !ok || idx >= i {

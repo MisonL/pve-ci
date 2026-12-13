@@ -131,3 +131,11 @@ func replaceOnce(t *testing.T, s, old, new string) string {
 	t.Fatalf("pattern not found: %q", old)
 	return ""
 }
+
+func TestLogPathMustBeUnderCI(t *testing.T) {
+	bad := replaceOnce(t, validJSON, `"timeout": "2m", "expectedExitCodes": [0] }`,
+		`"timeout": "2m", "expectedExitCodes": [0], "logPath": "C:\\Windows\\x.log" }`)
+	if _, err := load(t, bad); err == nil {
+		t.Fatal("logPath outside C:\\ci\\ must fail (silent infra red otherwise)")
+	}
+}

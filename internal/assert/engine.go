@@ -22,6 +22,7 @@ type Witness struct {
 	Nonce       string
 	MachineGUID string
 	BootID      string
+	StepID      string // 非空时校验日志首行 step=<id>（防共用 LogPath 的跨步串味）
 }
 
 type LogSet struct {
@@ -155,6 +156,9 @@ func checkStreamWitness(stream []byte, w Witness, source string) error {
 	if h.Nonce != w.Nonce || h.MachineGUID != w.MachineGUID || h.BootID != w.BootID {
 		return fmt.Errorf("%w: %s witness mismatch (nonce=%q machine=%q boot=%q)", ErrStaleLog, source, h.Nonce, h.MachineGUID, h.BootID)
 	}
+	if w.StepID != "" && h.StepID != w.StepID {
+		return fmt.Errorf("%w: %s step id %q != expected %q (log crossed steps)", ErrStaleLog, source, h.StepID, w.StepID)
+	}
 	return nil
 }
 
@@ -182,6 +186,12 @@ func Run(spec AssertSpec, logs LogSet, w Witness) (Result, error) {
 	if len(logs.Stdout) > 0 {
 		if err := checkStreamWitness(logs.Stdout, w, "stdout"); err != nil {
 			return Result{}, err
+		}
+	}
+	// 探测错误必须上浮（infra），不得让 fileAbsent 方向假绿
+	for _, f := range append(append([]string{}, spec.FileExists...), spec.FileAbsent...) {
+		if _, bad := logs.Files["probe-error:"+f]; bad {
+			return Result{}, fmt.Errorf("file probe failed for %s (infra)", f)
 		}
 	}
 	var res Result

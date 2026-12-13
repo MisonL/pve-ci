@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"example.local/pve-ci/internal/archive"
 	"example.local/pve-ci/internal/assert"
 	"example.local/pve-ci/internal/ciproj"
 	"example.local/pve-ci/internal/cliexit"
@@ -28,7 +29,6 @@ import (
 	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/pvetransport"
 	"example.local/pve-ci/internal/qga"
-	"example.local/pve-ci/internal/archive"
 	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/staging"
 	"example.local/pve-ci/internal/verdict"
@@ -179,6 +179,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		},
 	}
 	fullKeyUsed := ""
+	productsUsed := ""
 	epoch := d.L.CurrentEpoch()
 	ev := func(typ string, data map[string]any) {
 		_ = d.L.Append(ledger.Event{Type: typ, RunID: v.RunID, OwnerEpoch: epoch, Data: data})
@@ -223,7 +224,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 					w = hard
 				}
 				until := d.now().Add(w)
-				isoOK, isoErr := deleteISO(ctx, d, v.RunID)
+				isoOK, isoErr := deleteISO(context.WithoutCancel(ctx), d, v.RunID)
 				v.Cleanup = verdict.Cleanup{Destroyed: false, ISODeleted: isoOK, RetainUntil: &until}
 				cleanupLocalISO(isoInfo)
 				if !isoOK {
@@ -236,7 +237,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			default:
 				ev(ledger.TypeTeardownStarted, nil)
 				progress("teardown", nil)
-				cu, cerr := doTeardown(ctx, d, vmid, v.RunID)
+				tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+				defer tcancel()
+				cu, cerr := doTeardown(tctx, d, vmid, v.RunID)
 				v.Cleanup = cu
 				if cerr != nil {
 					v.Checks.Teardown = false
@@ -252,7 +255,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				}
 			}
 			if v.Status == verdict.StatusPassed && v.Checks.Teardown && !v.Checks.TeardownSkipped && d.HMACKey != nil && ci.Policy.Reuse.WarmSpare > 0 {
-				provisionSpareAfterRun(ctx, d, ci)
+				if perr := provisionSpareAfterRun(context.WithoutCancel(ctx), d, ci); perr != nil {
+					ev(ledger.TypeUnknownOp, map[string]any{"op": "spare_provision", "err": perr.Error()})
+				}
 			}
 		} else {
 			v.Checks.Teardown = true // 未分配 VM（no_change/早失败）无 teardown 义务
@@ -260,14 +265,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		if v.Status == verdict.StatusFailed && v.NextAction == nil {
 			v.NextAction = strp("inspect-logs")
 		}
-		if v.Archive == "" {
-			v.Archive = fmt.Sprintf("%s/%s/%s", ci.Project, d.now().UTC().Format("2006/01/02"), v.RunID)
-		}
 		ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)})
 		ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
-		if d.Cache != nil && fullKeyUsed != "" {
+		if d.Cache != nil && fullKeyUsed != "" && v.Status != verdict.StatusNoChange {
+			evidence := "this-run"
 			_ = d.Cache.Record(CacheEntry{FullKey: fullKeyUsed, PreKey: v.PreKey, RunID: v.RunID,
-				TerminalAt: d.now().UTC(), Status: string(v.Status), Evidence: "this-run", ProductsSHA: v.Identity})
+				TerminalAt: d.now().UTC(), Status: string(v.Status), Evidence: evidence, ProductsSHA: productsUsed})
 		}
 		if err := d.Emit.Final(&v); err != nil {
 			return &v, cliexit.Infra
@@ -320,6 +323,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		v.ErrorKind = strp("build")
 		return finalize()
 	}
+	productsUsed = productsSHA
 	ev(ledger.TypeBuildDone, map[string]any{"productsSha": productsSHA})
 	fullKey := idr.FullKey
 	if d.FullKeyFn != nil {
@@ -401,7 +405,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		ev(ledger.TypeStepStarted, map[string]any{"step": st.ID})
 		progress("step", map[string]any{"id": st.ID, "attempt": attempt})
 		stepStart := d.now()
-		out, err := d.StepRunner(ctx, vmid, st, witness)
+		stepWitness := witness
+		stepWitness.StepID = st.ID
+		out, err := d.StepRunner(ctx, vmid, st, stepWitness)
 		stepMs := d.now().Sub(stepStart).Milliseconds()
 		if err != nil {
 			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "err": err.Error()})
@@ -437,7 +443,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		var res assert.Result
 		if st.Assert != nil {
 			var aerr error
-			res, aerr = assert.Run(*st.Assert, assert.LogSet{Stdout: out.Stdout, AppLog: out.AppLog, Files: out.Files}, witness)
+			res, aerr = assert.Run(*st.Assert, assert.LogSet{Stdout: out.Stdout, AppLog: out.AppLog, Files: out.Files}, stepWitness)
 			if aerr != nil {
 				ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "assertErr": aerr.Error()})
 				if errors.Is(aerr, assert.ErrStaleLog) {
@@ -483,18 +489,18 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	v.Timings.Steps = int64(d.now().Sub(stepsStart).Seconds())
 
 	// 7. 本地归档封存（先归档再 teardown；脱敏在读回层由 logs 命令执行）
-	if class == "" || v.Status != "" || true {
-		if aerr := writeRunArchive(d, ci, &v, collected); aerr != nil {
-			ev(ledger.TypeUnknownOp, map[string]any{"op": "archive", "err": aerr.Error()})
-			if class == "" {
-				class = verdict.FCInfraFailed
-				v.ErrorKind = strp("evidence:archive")
-			}
+	if aerr := writeRunArchive(d, ci, &v, collected); aerr != nil {
+		ev(ledger.TypeUnknownOp, map[string]any{"op": "archive", "err": aerr.Error()})
+		if class == "" {
+			class = verdict.FCInfraFailed
+			v.ErrorKind = strp("evidence:archive")
 		}
 	}
 	// 7b. 证据镜像（销毁前耐久副本人质）
 	ev(ledger.TypeCollectDone, nil)
-	mirrorEvidence(ctx, d, v.RunID)
+	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer mcancel()
+	mirrorEvidence(mctx, d, v.RunID)
 
 	// 8. 候选 verdict 只进账本
 	ev(ledger.TypeVerdictCandidate, map[string]any{"status": v.Status})
@@ -873,15 +879,15 @@ func dataIntAny(data map[string]any, key string) (int, bool) {
 	return 0, false
 }
 
-// provisionSpareAfterRun：teardown 成功后异步补建一台 spare（一次性短命令，失败不影响结论）。
-func provisionSpareAfterRun(ctx context.Context, d Deps, ci *ciproj.Project) {
+// provisionSpareAfterRun：teardown 成功后补建一台 spare（同步一次性命令；失败只记事件，不影响结论）。
+func provisionSpareAfterRun(ctx context.Context, d Deps, ci *ciproj.Project) error {
 	view, err := d.L.View()
 	if err != nil {
-		return
+		return err
 	}
 	rows, err := d.T.QmList(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	used := map[int]bool{}
 	for _, r := range rows {
@@ -894,7 +900,7 @@ func provisionSpareAfterRun(ctx context.Context, d Deps, ci *ciproj.Project) {
 		if _, alloc := view.VMIDsAllocated[vmid]; alloc {
 			continue
 		}
-		_ = ProvisionSpare(ctx, d.T, d.L, d.HMACKey, vmid, ci.VM.Template, d.now())
-		return
+		return ProvisionSpare(ctx, d.T, d.L, d.HMACKey, vmid, ci.VM.Template, d.now())
 	}
+	return nil
 }

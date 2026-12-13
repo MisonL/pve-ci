@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +18,9 @@ import (
 	"example.local/pve-ci/internal/config"
 	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/lock"
+	"example.local/pve-ci/internal/paths"
 	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/templateverify"
 )
 
@@ -33,13 +36,14 @@ type Result struct {
 }
 
 type Options struct {
-	Phase      string // bootstrap | pre-build | pre-run
+	Phase       string // bootstrap | pre-build | pre-run
 	OfflineSafe bool
-	Now        time.Time
-	StateDir   string
-	LedgerFile string
-	CIJSONPath string
-	Lookup     func(string) (string, error)
+	Now         time.Time
+	StateDir    string
+	LedgerFile  string
+	CIJSONPath  string
+	KeyFile     string
+	Lookup      func(string) (string, error)
 }
 
 func CheckBackupWindow(now time.Time) Item {
@@ -150,6 +154,26 @@ func CheckBuildChain(lookup func(string) (string, error)) Item {
 		return Item{ID: "build-chain", State: "fail", Reason: "missing: " + strings.Join(missing, ", ")}
 	}
 	return Item{ID: "build-chain", State: "ok"}
+}
+
+// CheckHMACKey：key 缺失时 offline-safe 不得静默通过（scheduler 自愈依赖它）。
+func CheckHMACKey(keyFile string, offlineSafe bool) Item {
+	b, err := os.ReadFile(keyFile)
+	switch {
+	case err == nil && len(b) == 32:
+		return Item{ID: "hmac-key", State: "ok"}
+	case err == nil:
+		return Item{ID: "hmac-key", State: "fail", Reason: "key file has wrong size"}
+	case os.IsNotExist(err) && offlineSafe:
+		return Item{ID: "hmac-key", State: "fail", Reason: "missing reap-hmac.key; run pve-ci once or re-check without --offline-safe"}
+	case os.IsNotExist(err):
+		if _, cerr := secrets.LoadOrCreate(keyFile); cerr != nil {
+			return Item{ID: "hmac-key", State: "fail", Reason: cerr.Error()}
+		}
+		return Item{ID: "hmac-key", State: "ok", Reason: "created"}
+	default:
+		return Item{ID: "hmac-key", State: "fail", Reason: err.Error()}
+	}
 }
 
 // Run 汇总全部检查项；Ready = 无 fail。
@@ -270,6 +294,13 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 
 	// 11 identity：产物缺席时标注 post-build
 	add(Item{ID: "identity", State: "skipped", Reason: "post-build 复核"})
+
+	// 12 hmac-key：run 与 reap 共用的所有权签名 key（缺失时在线创建；offline-safe 下 fail）
+	keyFile := opts.KeyFile
+	if keyFile == "" {
+		keyFile = filepath.Join(paths.ConfigDir(), "reap-hmac.key")
+	}
+	add(CheckHMACKey(keyFile, opts.OfflineSafe))
 
 	// 夹具附加
 	add(CheckBackupWindow(opts.Now))

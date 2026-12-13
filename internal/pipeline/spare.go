@@ -136,7 +136,17 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 	runID string, vmid int, expectedDigest, runDesc string) (bool, error) {
 
 	discard := func(reason string) {
-		_, _ = t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid})
+		// 销毁证明纪律：destroy 成功且 config 真消失才记 discarded/destroyed；否则记 unknown 保预留
+		if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
+			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
+				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": derr.Error()}})
+			return
+		}
+		if _, cerr := t.QmConfig(ctx, vmid); cerr == nil || !isConfigGone(cerr) {
+			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
+				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "config-verify-unresolved"}})
+			return
+		}
 		_ = l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
 			Data: map[string]any{"vmid": vmid, "reason": reason}})
 		_ = l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: l.CurrentEpoch(),
@@ -152,7 +162,8 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 		discard("readback-mismatch")
 		return false, nil
 	}
-	// 预留转移：vmid 现在归 run
+	// 预留转移：vmid 现在归 run（此前极短崩溃窗内 vmid 预留 RunID 为空，
+	// 由 reconcile lost→reap 收敛，不会与冷克隆撞号）
 	if err := l.Append(ledger.Event{Type: ledger.TypeVMIDAllocated, OwnerEpoch: l.CurrentEpoch(),
 		Data: map[string]any{"vmid": vmid, "runId": runID}}); err != nil {
 		return false, err

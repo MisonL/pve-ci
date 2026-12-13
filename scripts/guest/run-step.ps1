@@ -3,7 +3,7 @@
 # 用法：run-step.ps1 -Id <id> -Shell cmd|ps1 -CommandB64 <b64> -LogDir <dir> -Nonce <nonce> -ArgList <a,b,c>
 param([Parameter(Mandatory=$true)][string]$Id, [Parameter(Mandatory=$true)][ValidateSet("cmd","ps1")][string]$Shell,
       [Parameter(Mandatory=$true)][string]$CommandB64, [Parameter(Mandatory=$true)][string]$LogDir,
-      [Parameter(Mandatory=$true)][string]$Nonce, [string[]]$ArgList = @(), [string]$AppLog = "")
+      [Parameter(Mandatory=$true)][string]$Nonce, [string]$AppLog = "")
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $logPath = Join-Path $LogDir ($Id + ".out.log")

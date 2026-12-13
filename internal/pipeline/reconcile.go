@@ -141,6 +141,22 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 				if err := appendEvent(ledger.TypeAdopt, map[string]any{"vmid": vmid, "action": "adopt_teardown"}); err != nil {
 					return rep, err
 				}
+				// 认领 = 执行收尾：stop → destroy → config-gone 证明；失败留待 supervisor 重试
+				_, _ = t.QmStop(ctx, vmid)
+				if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
+					if _, cerr := t.QmConfig(ctx, vmid); cerr != nil && isConfigGone(cerr) {
+						if err := appendEvent(ledger.TypeDestroyed, map[string]any{"vmid": vmid}); err != nil {
+							return rep, err
+						}
+						if err := appendEvent(ledger.TypeLost, map[string]any{"vmid": vmid, "by": "adopt"}); err != nil {
+							return rep, err
+						}
+					} else {
+						_ = appendEvent(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "adopt_verify"})
+					}
+				} else {
+					_ = appendEvent(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "adopt_destroy", "err": derr.Error()})
+				}
 				rep.Adopted = append(rep.Adopted, runID)
 			} else {
 				if err := appendEvent(ledger.TypeAbandon, map[string]any{"vmid": vmid}); err != nil {

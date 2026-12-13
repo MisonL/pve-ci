@@ -32,6 +32,7 @@ import (
 	"example.local/pve-ci/internal/pipeline"
 	"example.local/pve-ci/internal/preflight"
 	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/qga"
 	"example.local/pve-ci/internal/verdict"
 	"example.local/pve-ci/internal/version"
@@ -76,6 +77,11 @@ func runMain(args []string) int {
 		return cliexit.Infra
 	}
 	tr := pvetransport.New(cfg)
+	hmacKey, err := loadHMACKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: hmac key: %v\n", err)
+		return cliexit.Infra
+	}
 	keyrefresh()
 	nonce := randomNonce()
 	runID := makeRunID(time.Now(), ci.Project, nonce)
@@ -125,6 +131,7 @@ func runMain(args []string) int {
 		StepRunner:  stepRunner,
 		RandomNonce: func() string { return nonce },
 		RunID:       runID,
+		HMACKey:     hmacKey,
 	}
 	ctx := context.Background()
 	stopSig := func() {}
@@ -200,15 +207,20 @@ func utf16LEBytes(s string) []byte {
 	return b
 }
 
+// loadHMACKey：run 与 reap 必须共用同一把 key（reap-hmac.key），否则回收链断裂。
+func loadHMACKey() (*secrets.Key, error) {
+	return secrets.LoadOrCreate(filepath.Join(paths.ConfigDir(), "reap-hmac.key"))
+}
+
 func randomNonce() string {
-	b := make([]byte, 2)
+	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {
-		b = []byte{0xab, 0xcd}
+		b = []byte{0xab, 0xcd, 0xef, 0x01}
 	}
 	allowed := "abcdefghijklmnopqrstuvwxyz0123456789"
 	out := make([]byte, 4)
 	for i := range out {
-		out[i] = allowed[int(b[i%2])%len(allowed)]
+		out[i] = allowed[int(b[i])%len(allowed)]
 	}
 	return string(out)
 }
@@ -369,9 +381,16 @@ func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 		}
 	}
 	if st.Assert != nil {
-		for _, f := range st.Assert.FileExists {
-			if err, found := probeFileExists(ctx, tr, vmid, f); err == nil && found {
+		for _, f := range append(append([]string{}, st.Assert.FileExists...), st.Assert.FileAbsent...) {
+			if err, found := probeFileExists(ctx, tr, vmid, f); err != nil {
+				out.Files["probe-error:"+f] = []byte(err.Error())
+			} else if found {
 				out.Files[f] = []byte("exists")
+			}
+		}
+		if st.Assert.RecordProbe != "" {
+			if b, rerr := tr.FileReadAll(ctx, vmid, `C:\ci\evidence\`+st.Assert.RecordProbe); rerr == nil {
+				out.Files["probe:"+st.Assert.RecordProbe] = b
 			}
 		}
 		if st.Assert.Powershell != nil {

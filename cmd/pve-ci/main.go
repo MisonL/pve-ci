@@ -267,13 +267,17 @@ func runReap(args []string) int {
 		fmt.Fprintf(os.Stderr, "reap: execute: %v\n", err)
 		return 20
 	}
+	var isosDeleted []string
+	if !dryRun {
+		isosDeleted, _ = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
+	}
 	if *jsonOut {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep})
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted})
 	} else {
 		for _, a := range plan {
 			fmt.Printf("vm %d  %-7s %s\n", a.VMID, a.Class, a.Reason)
 		}
-		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors)
+		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted)
 	}
 	return 0
 }
@@ -310,6 +314,12 @@ func runVMDestroy(args []string) int {
 		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
 		return 20
 	}
+	if l, lerr := ledger.Open(paths.LedgerPath(), tok, clock.System()); lerr == nil {
+		_ = l.Append(ledger.Event{Type: ledger.TypeReapEvent, OwnerEpoch: tok.Epoch(),
+			Data: map[string]any{"vmid": *vmid, "reason": "escape-hatch"}})
+		_ = l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: tok.Epoch(),
+			Data: map[string]any{"vmid": *vmid}})
+	}
 	fmt.Printf("destroyed vm %d\n", *vmid)
 	return 0
 }
@@ -318,7 +328,7 @@ func runPreflight(args []string) int {
 	fs := flag.NewFlagSet("preflight", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	phase := fs.String("phase", "pre-run", "bootstrap|pre-build|pre-run")
-	offlineSafe := fs.Bool("offline-safe", false, "skip write probes (for Orca precheck)")
+	offlineSafe := fs.Bool("offline-safe", false, "skip write probes (for scheduler precheck)")
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json path")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)

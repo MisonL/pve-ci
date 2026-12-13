@@ -74,7 +74,7 @@ func TestFailureTombstoneBlocksOldGreen(t *testing.T) {
 	fx2 := newRunFxWithCache(t, cachePath)
 	failStep := func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
 		if st.ID == "selftest" {
-			hdr := wt.Nonce + " step=x seq=1 machine=" + wt.MachineGUID + " boot=" + wt.BootID + "\n"
+			hdr := wt.Nonce + " step=" + st.ID + " seq=1 machine=" + wt.MachineGUID + " boot=" + wt.BootID + "\n"
 			return StepOutcome{ExitCode: 1, Stdout: []byte(hdr)}, nil
 		}
 		return fx2.baseRunner(ctx, vmid, st, wt)
