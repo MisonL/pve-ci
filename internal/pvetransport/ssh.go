@@ -347,8 +347,13 @@ func (t *SSHTransport) QmUnlock(ctx context.Context, vmid int, proof *TaskSettle
 	if proof == nil {
 		return fmt.Errorf("%w: unlock without settled-task proof", ErrTokenInvalid)
 	}
-	if err := validUPIDToken(proof.UPID); err != nil {
-		return err
+	if !strings.HasPrefix(proof.Status, "settled") && !strings.HasPrefix(proof.Status, "stopped") {
+		return fmt.Errorf("%w: unlock proof status %q not settled", ErrTokenInvalid, proof.Status)
+	}
+	if proof.UPID != "" {
+		if err := validUPIDToken(proof.UPID); err != nil {
+			return err
+		}
 	}
 	_, err := t.call(ctx, "QmUnlock", varPrefix(1)+`exec qm unlock "$V0"`, stdinOf(strconv.Itoa(vmid)))
 	return err

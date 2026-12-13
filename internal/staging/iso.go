@@ -39,9 +39,10 @@ type StagingTree struct {
 }
 
 type ISOInfo struct {
-	Path   string
-	SHA256 string
-	Size   int64
+	Path    string
+	SHA256  string
+	Size    int64
+	TempDir string // staging 临时树，供调用方在 teardown 后清理
 }
 
 // ISOBuilder 默认为 hdiutil；测试可注入。
@@ -277,7 +278,7 @@ func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
 	if err != nil {
 		return ISOInfo{}, err
 	}
-	return ISOInfo{Path: outPath, SHA256: sum, Size: fi.Size()}, nil
+	return ISOInfo{Path: outPath, SHA256: sum, Size: fi.Size(), TempDir: tree.Dir}, nil
 }
 
 // UploadAndVerify：解析完整 volid → scp 唯一形态上传 → 宿主 sha256sum 对账（三向第一环）。

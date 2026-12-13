@@ -132,6 +132,7 @@ func readGuestScript(name string) ([]byte, error) {
 // ProvisionSpare 是一次性短命令：写完事件即返回（无后台常驻写者）。
 func TestSpareProvisionerExitsAfterWrite(t *testing.T) {
 	w := NewFakeWorld()
+	w.Digests[903] = "dig-tpl"
 	l, _, _ := newLedger(t)
 	key, err := secrets.LoadOrCreate(t.TempDir() + "/k")
 	if err != nil {
@@ -139,7 +140,7 @@ func TestSpareProvisionerExitsAfterWrite(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- ProvisionSpare(context.Background(), w, l, key, 903, 899, "tpl-digest", time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
+		done <- ProvisionSpare(context.Background(), w, l, key, 903, 899, time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC))
 	}()
 	select {
 	case err := <-done:

@@ -4,10 +4,22 @@ package supervisor
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"example.local/pve-ci/internal/ledger"
 )
+
+// ParseJournalTimestamp 兼容 journalctl short-iso（+0800 无冒号）与 RFC3339。
+func ParseJournalTimestamp(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05-0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
 
 type Session struct {
 	Begin time.Time `json:"begin"`

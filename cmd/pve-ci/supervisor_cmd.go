@@ -124,7 +124,7 @@ func runAudit(args []string) int {
 		if i := strings.Index(line, " "); i > 0 {
 			ts = line[:i]
 		}
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		if t, ok := supervisor.ParseJournalTimestamp(ts); ok {
 			sessions = append(sessions, supervisor.Session{Begin: t, End: t.Add(time.Minute), Who: "root"})
 		}
 	}

@@ -156,7 +156,7 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 			continue
 		}
 		if hasLock {
-			settled, err := tasksSettled(ctx, t)
+			settled, proof, err := tasksSettledProof(ctx, t)
 			if err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: task check: %v", a.VMID, err))
 				continue
@@ -165,7 +165,6 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 				rep.Waiting = append(rep.Waiting, a.VMID)
 				continue
 			}
-			proof := &pvetransport.TaskSettled{UPID: "UPID:pve-node-1:0:0:0:0:0:", Status: "stopped"}
 			if err := t.QmUnlock(ctx, a.VMID, proof); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: unlock: %v", a.VMID, err))
 				continue
@@ -186,23 +185,29 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 	return rep, nil
 }
 
-// tasksSettled 检查该节点是否还有运行中的任务（有 → 锁不能清）。
-func tasksSettled(ctx context.Context, t pvetransport.Transport) (bool, error) {
+// tasksSettledProof：证明"相关任务已收敛"，返回可审计的证明结构——
+// 有历史任务用其真实 UPID；无任何任务时用 settled 理由（不再伪造 UPID）。
+func tasksSettledProof(ctx context.Context, t pvetransport.Transport) (bool, *pvetransport.TaskSettled, error) {
 	out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PTasksList})
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	var tasks []struct {
 		UPID   string `json:"upid"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(out, &tasks); err != nil {
-		return false, fmt.Errorf("parse tasks: %w", err)
+		return false, nil, fmt.Errorf("parse tasks: %w", err)
 	}
+	lastUPID := ""
 	for _, tk := range tasks {
 		if tk.Status == "running" {
-			return false, nil
+			return false, nil, nil
 		}
+		lastUPID = tk.UPID
 	}
-	return true, nil
+	if lastUPID != "" {
+		return true, &pvetransport.TaskSettled{UPID: lastUPID, Status: "settled:last-task-finished"}, nil
+	}
+	return true, &pvetransport.TaskSettled{Status: "settled:no-running-tasks"}, nil
 }

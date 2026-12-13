@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"os"
 	"encoding/base64"
 	"fmt"
 	"path/filepath"
@@ -47,6 +48,8 @@ type FakeWorld struct {
 	ISODeleteStuck bool
 	LastCloneDesc  string
 	MirrorPayload  string
+	Clones         []string
+	IPTmpRemoved   bool
 }
 
 func NewFakeWorld() *FakeWorld {
@@ -73,7 +76,10 @@ func (w *FakeWorld) QmList(context.Context) ([]pvetransport.VMRow, error) {
 
 func (w *FakeWorld) QmClone(_ context.Context, p pvetransport.CloneParams) (pvetransport.TaskUPID, error) {
 	w.rec("clone")
-	w.LastCloneDesc = p.Description
+	w.Clones = append(w.Clones, p.Name)
+	if w.LastCloneDesc == "" {
+		w.LastCloneDesc = p.Description
+	}
 	w.VMs[p.VMID] = &fwVM{status: "stopped", protection: 1, desc: p.Description}
 	for i := 0; i <= 2; i++ {
 		w.Storage[fmt.Sprintf("local-lvm:vm-%d-disk-%d", p.VMID, i)] = true
@@ -94,8 +100,11 @@ func (w *FakeWorld) QmSet(_ context.Context, p pvetransport.SetParams) error {
 		w.rec("set-scsi")
 		vm.scsi = *p.SCSIISO
 	}
-	if p.Digest != nil && *p.Digest != w.Digests[p.VMID] {
-		return fmt.Errorf("wrong property value for 'digest' (digest mismatch)")
+	if p.Digest != nil {
+		w.rec("spare-consume")
+		if *p.Digest != w.Digests[p.VMID] {
+			return fmt.Errorf("wrong property value for 'digest' (digest mismatch)")
+		}
 	}
 	if p.Description != nil {
 		vm.desc = *p.Description
@@ -257,6 +266,8 @@ func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byt
 		return []byte("[]"), nil
 	case pvetransport.PNodeStatus:
 		return []byte(`{"pveversion":"pve-manager/9.3.1/x","time":1765600000}`), nil
+	case pvetransport.PQemuStatusCurrent:
+		return []byte(`{"digest":"` + w.Digests[p.VMID] + `"}`), nil
 	}
 	return []byte("{}"), nil
 }
@@ -364,7 +375,7 @@ func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 		T: w, L: l, Cache: cache, Emit: verdict.NewEmitter(&fx.out, &fx.errw),
 		Cfg: cfg, Now: clk.Now, Loc: time.Local, StateDir: t.TempDir(),
 		IdentityFn: func(context.Context) (IdentityResult, error) {
-			return IdentityResult{PreKey: "pk1", FullKey: "fk1", Identity: "id1", ProductsSHA: "prod1", SourceSHA: "deadbeef"}, nil
+			return IdentityResult{PreKey: "pk1", FullKey: "fk1", Identity: "id1", ProductsSHA: "prod1", SourceSHA: "deadbeef", TemplateDigest: "tpl-dig"}, nil
 		},
 		BuildFn:     func(context.Context) (string, error) { return "prod1", nil },
 		RandomNonce: func() string { return "abcd" },
@@ -372,7 +383,9 @@ func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 		HMACKey:     key,
 		Sleep:       func(context.Context, time.Duration) {},
 		ISOBuild: func(req staging.BuildRequest) (staging.ISOInfo, error) {
-			return staging.ISOInfo{Path: "/tmp/x/ci-" + req.RunID + ".iso", SHA256: w.ISOSha, Size: 1}, nil
+			isoPath := filepath.Join(t.TempDir(), "ci-"+req.RunID+".iso")
+			_ = os.WriteFile(isoPath, []byte("iso"), 0o600)
+			return staging.ISOInfo{Path: isoPath, SHA256: w.ISOSha, Size: 3, TempDir: t.TempDir()}, nil
 		},
 	}
 	fx.baseRunner = satisfySteps(t, w)

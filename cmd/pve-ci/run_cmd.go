@@ -59,7 +59,7 @@ func runMain(args []string) int {
 		fmt.Fprintf(os.Stderr, "run: %v\n", err)
 		return cliexit.SchemaInvalid
 	}
-	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
+	tok, err := lock.AcquireWait(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second}, *wait, 2*time.Second)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run: %v (mode=attach/queue)\n", err)
 		return cliexit.QueueRefused
@@ -111,7 +111,7 @@ func runMain(args []string) int {
 			pre, full, id := pipeline.Compute(in)
 			dirty := parseDirty(&in)
 			return pipeline.IdentityResult{PreKey: pre, FullKey: full, Identity: id,
-				SourceSHA: in.GitHead, Dirty: dirty}, nil
+				SourceSHA: in.GitHead, TemplateDigest: in.TemplateDigest, Dirty: dirty}, nil
 		},
 		FullKeyFn: func(productsSHA string) string {
 			in := idInputs

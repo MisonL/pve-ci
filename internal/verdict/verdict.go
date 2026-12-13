@@ -144,7 +144,8 @@ type Verdict struct {
 	Timings         Timings      `json:"timings"`
 	Cleanup         Cleanup      `json:"cleanup"`
 	NextAction      *string      `json:"nextAction"`
-	Archive         string       `json:"archive"`
+	Archive         string         `json:"archive"`
+	Probe           map[string]any `json:"probe,omitempty"`
 	Flags           Flags        `json:"flags"`
 }
 

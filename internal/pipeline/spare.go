@@ -95,7 +95,7 @@ func (c *Coalesce) Release(key string) {
 
 // ProvisionSpare 一次性短命令：克隆 spare、打 HMAC 标记、记账后返回（无后台常驻写者）。
 func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger,
-	key *secrets.Key, vmid, templateID int, templateDigest string, now time.Time) error {
+	key *secrets.Key, vmid, templateID int, now time.Time) error {
 
 	sid := fmt.Sprintf("s%d", now.Unix())
 	ts := strconv.FormatInt(now.Unix(), 10)
@@ -109,9 +109,25 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 	if err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero, Tags: &tags}); err != nil {
 		return fmt.Errorf("provision spare set: %w", err)
 	}
-	return l.Append(ledger.Event{
+	// 配置指纹：PVE status/current 的 digest，消费时作 --digest CAS 的期望值
+	digest := ""
+	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PQemuStatusCurrent, VMID: vmid}); err == nil {
+		var st struct {
+			Digest string `json:"digest"`
+		}
+		_ = json.Unmarshal(out, &st)
+		digest = st.Digest
+	}
+	if err := l.Append(ledger.Event{
 		Type: ledger.TypeSpareProvisioned, OwnerEpoch: l.CurrentEpoch(),
-		Data: map[string]any{"vmid": vmid, "state": "ready", "templateDigest": templateDigest},
+		Data: map[string]any{"vmid": vmid, "state": "ready", "configDigest": digest},
+	}); err != nil {
+		return err
+	}
+	// vmid 预留覆盖 spare（RunID 为空，不生成伪 run）
+	return l.Append(ledger.Event{
+		Type: ledger.TypeVMIDAllocated, OwnerEpoch: l.CurrentEpoch(),
+		Data: map[string]any{"vmid": vmid, "spare": true},
 	})
 }
 
@@ -119,19 +135,27 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger,
 	runID string, vmid int, expectedDigest, runDesc string) (bool, error) {
 
-	err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Digest: &expectedDigest, Description: &runDesc})
-	if err != nil {
+	discard := func(reason string) {
 		_, _ = t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid})
 		_ = l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
-			Data: map[string]any{"vmid": vmid, "reason": err.Error()}})
+			Data: map[string]any{"vmid": vmid, "reason": reason}})
+		_ = l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": vmid}})
+	}
+	err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Digest: &expectedDigest, Description: &runDesc})
+	if err != nil {
+		discard(err.Error())
 		return false, nil
 	}
 	cfg, cerr := t.QmConfig(ctx, vmid)
 	if cerr != nil || !strings.Contains(string(cfg), "run="+runID) {
-		_, _ = t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid})
-		_ = l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
-			Data: map[string]any{"vmid": vmid, "reason": "readback-mismatch"}})
+		discard("readback-mismatch")
 		return false, nil
+	}
+	// 预留转移：vmid 现在归 run
+	if err := l.Append(ledger.Event{Type: ledger.TypeVMIDAllocated, OwnerEpoch: l.CurrentEpoch(),
+		Data: map[string]any{"vmid": vmid, "runId": runID}}); err != nil {
+		return false, err
 	}
 	if err := l.Append(ledger.Event{Type: ledger.TypeSpareConsumed, OwnerEpoch: l.CurrentEpoch(),
 		Data: map[string]any{"vmid": vmid, "runId": runID}}); err != nil {

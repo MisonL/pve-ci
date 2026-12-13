@@ -85,6 +85,25 @@ func bumpEpoch(dir string) (uint64, error) {
 	return next, nil
 }
 
+// AcquireWait 在锁被占时按 interval 轮询至 wait，仍占则 ErrHeld（--wait 排队语义）。
+func AcquireWait(dir string, spec LeaseSpec, wait, interval time.Duration) (*Token, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		tok, err := Acquire(dir, spec)
+		if err == nil {
+			return tok, nil
+		}
+		var held *ErrHeld
+		if !errors.As(err, &held) {
+			return nil, err
+		}
+		if wait <= 0 || time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(interval)
+	}
+}
+
 // CheckEpoch 断言 e 仍是当前 epoch；任何不一致（过期或超前）都返回 ErrFenced。
 func CheckEpoch(dir string, epoch uint64) error {
 	cur, err := readEpoch(dir)
