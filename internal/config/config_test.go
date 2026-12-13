@@ -1,0 +1,76 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const fullJSON = `{
+  "sshHost": "192.0.2.251",
+  "sshUser": "root",
+  "sshPort": 8164,
+  "node": "pve-node-1",
+  "vmid": { "template": 899, "ciStart": 900, "ciEnd": 999 },
+  "storage": { "thin": "local-lvm", "iso": "hdd" },
+  "thresholds": { "thinWarn": 70, "thinRefuse": 80, "thinStop": 90, "metaRefuse": 50 },
+  "reuse": { "resultCache": true, "maxCacheAgeHours": 72, "warmSpare": 1, "spareMaxAgeHours": 24 }
+}`
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "default.json")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	return p
+}
+
+func TestLoadHappy(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullJSON))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SSHHost != "192.0.2.251" || cfg.SSHUser != "root" || cfg.SSHPort != 8164 || cfg.Node != "pve-node-1" {
+		t.Errorf("ssh/node fields = %+v", *cfg)
+	}
+	if cfg.VMID.Template != 899 || cfg.VMID.CIStart != 900 || cfg.VMID.CIEnd != 999 {
+		t.Errorf("vmid = %+v", cfg.VMID)
+	}
+	if cfg.Storage.Thin != "local-lvm" || cfg.Storage.ISO != "hdd" {
+		t.Errorf("storage = %+v", cfg.Storage)
+	}
+	if cfg.Thresholds.ThinWarn != 70 || cfg.Thresholds.ThinRefuse != 80 ||
+		cfg.Thresholds.ThinStop != 90 || cfg.Thresholds.MetaRefuse != 50 {
+		t.Errorf("thresholds = %+v", cfg.Thresholds)
+	}
+	if !cfg.Reuse.ResultCache || cfg.Reuse.MaxCacheAgeHours != 72 ||
+		cfg.Reuse.WarmSpare != 1 || cfg.Reuse.SpareMaxAgeHours != 24 {
+		t.Errorf("reuse = %+v", cfg.Reuse)
+	}
+}
+
+func TestLoadRequiresAllFields(t *testing.T) {
+	noPort := strings.Replace(fullJSON, `"sshPort": 8164,`, "", 1)
+	_, err := Load(writeConfig(t, noPort))
+	if err == nil {
+		t.Fatal("expected error for missing sshPort, got nil")
+	}
+	if !strings.Contains(err.Error(), "sshPort") {
+		t.Errorf("error %q must name the missing field sshPort", err)
+	}
+}
+
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	unknown := strings.Replace(fullJSON, `"node": "pve-node-1",`, `"node": "pve-node-1", "bogus": 1,`, 1)
+	if _, err := Load(writeConfig(t, unknown)); err == nil {
+		t.Fatal("expected error for unknown key, got nil")
+	}
+}
+
+func TestLoadRejectsMissingFile(t *testing.T) {
+	if _, err := Load(filepath.Join(t.TempDir(), "absent.json")); err == nil {
+		t.Fatal("expected error for missing file, got nil")
+	}
+}
