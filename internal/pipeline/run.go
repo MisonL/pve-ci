@@ -728,8 +728,12 @@ func toAny(in []string) []any {
 	return out
 }
 
+// mirrorRoot 是宿主 log 镜像目录（环境事实，挂载根 /mnt/pve-data；preflight log-mirror 项
+// 会做真实 put/get 探针暴露不匹配，失败事件 log_mirror 也会记账）。
+const mirrorRoot = "/mnt/pve-data"
+
 func mirrorEvidence(ctx context.Context, d Deps, runID string) {
-	path := "/mnt/pve-data/ci-log-" + runID + ".jsonl"
+	path := mirrorRoot + "/ci-log-" + runID + ".jsonl"
 	var payload []byte
 	if evs, err := d.L.Events(); err == nil {
 		for _, e := range evs {
@@ -741,7 +745,10 @@ func mirrorEvidence(ctx context.Context, d Deps, runID string) {
 			payload = append(payload, '\n')
 		}
 	}
-	_ = d.T.LogMirrorPut(ctx, path, payload)
+	if err := d.T.LogMirrorPut(ctx, path, payload); err != nil {
+		_ = d.L.Append(ledger.Event{Type: ledger.TypeUnknownOp, RunID: runID, OwnerEpoch: d.L.CurrentEpoch(),
+			Data: map[string]any{"op": "log_mirror", "err": err.Error()}})
+	}
 }
 
 func isConfigGone(err error) bool {
@@ -909,6 +916,9 @@ func dataIntAny(data map[string]any, key string) (int, bool) {
 
 // provisionSpareAfterRun：teardown 成功后补建一台 spare（同步一次性命令；失败只记事件，不影响结论）。
 func provisionSpareAfterRun(ctx context.Context, d Deps, ci *ciproj.Project) error {
+	if ready, rerr := ReadySpares(d.L); rerr == nil && len(ready) >= ci.Policy.Reuse.WarmSpare {
+		return nil
+	}
 	view, err := d.L.View()
 	if err != nil {
 		return err

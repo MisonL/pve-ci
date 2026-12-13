@@ -174,3 +174,24 @@ func TestSpareFlagBlocksLeaseWatchdog(t *testing.T) {
 		t.Error("watchdog must never reboot (fake CP hazard)")
 	}
 }
+
+// m1：discard 归属复核接受 run+本 runID 标记，拒绝他人 run 标记。
+func TestMarkerStillOursForms(t *testing.T) {
+	key := testKey(t)
+	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	runCfg := "description: " + markerDesc(key, "run", "run-9", ts) + "\n"
+	accept := func(kind, id string) bool { return kind == "spare" || (kind == "run" && id == "run-9") }
+	if !markerStillOurs(runCfg, key, accept) {
+		t.Fatal("own run marker must be accepted")
+	}
+	if markerStillOurs(runCfg, key, func(kind, id string) bool { return kind == "spare" }) {
+		t.Fatal("run marker must be rejected when only spare accepted")
+	}
+	other := "description: " + markerDesc(key, "run", "run-other", ts) + "\n"
+	if markerStillOurs(other, key, accept) {
+		t.Fatal("foreign run marker must be rejected")
+	}
+	if markerStillOurs("", key, accept) {
+		t.Fatal("empty config must be rejected")
+	}
+}

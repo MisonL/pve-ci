@@ -58,3 +58,9 @@ func TestReadGuestLogErrorSurfaces(t *testing.T) {
 		t.Fatal("read error must surface")
 	}
 }
+
+func TestProductsExistRejectsBadSHA(t *testing.T) {
+	if productsExist("../etc") || productsExist("xyz") {
+		t.Fatal("non-hex sha must be rejected")
+	}
+}

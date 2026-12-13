@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -277,6 +278,9 @@ func Load(path string) (*Project, error) {
 	for _, se := range p.Stage {
 		if se.From == "" || se.To == "" {
 			return nil, fmt.Errorf("stage entry incomplete: %+v", se)
+		}
+		if filepath.IsAbs(se.From) || strings.Contains(se.From, "..") {
+			return nil, fmt.Errorf("stage.from %q must be a repo-relative path (no absolute/..)", se.From)
 		}
 	}
 	return &p, nil

@@ -180,6 +180,23 @@ func CheckHMACKey(keyFile string, offlineSafe bool) Item {
 	}
 }
 
+// CheckLogMirror：镜像通道真实 put/get 往返（挂载根不符或不可写时显性失败）。
+func CheckLogMirror(ctx context.Context, t pvetransport.Transport, offlineSafe bool) Item {
+	if offlineSafe {
+		return Item{ID: "log-mirror", State: "skipped", Reason: "offline-safe"}
+	}
+	probe := fmt.Sprintf("/mnt/pve-data/ci-log-probe-%d.jsonl", time.Now().Unix())
+	payload := []byte("pve-ci mirror probe\n")
+	if err := t.LogMirrorPut(ctx, probe, payload); err != nil {
+		return Item{ID: "log-mirror", State: "fail", Reason: err.Error()}
+	}
+	got, err := t.LogMirrorGet(ctx, probe)
+	if err != nil || !strings.Contains(string(got), "mirror probe") {
+		return Item{ID: "log-mirror", State: "fail", Reason: "readback mismatch"}
+	}
+	return Item{ID: "log-mirror", State: "ok"}
+}
+
 // Run 汇总全部检查项；Ready = 无 fail。
 func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts Options) (Result, error) {
 	if opts.Lookup == nil {
@@ -305,6 +322,8 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 		keyFile = filepath.Join(paths.ConfigDir(), "reap-hmac.key")
 	}
 	add(CheckHMACKey(keyFile, opts.OfflineSafe))
+
+	add(CheckLogMirror(ctx, t, opts.OfflineSafe))
 
 	// 夹具附加
 	add(CheckBackupWindow(opts.Now))

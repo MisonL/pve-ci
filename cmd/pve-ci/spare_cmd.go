@@ -108,6 +108,10 @@ func runSpareProvision(args []string) int {
 		fmt.Fprintln(os.Stderr, "spare provision: project policy disables warm spare")
 		return cliexit.SchemaInvalid
 	}
+	if ready, rerr := pipeline.ReadySpares(l); rerr == nil && len(ready) >= ci.Policy.Reuse.WarmSpare {
+		fmt.Printf("already have %d ready spare(s): %v (target %d)\n", len(ready), ready, ci.Policy.Reuse.WarmSpare)
+		return 0
+	}
 	used := map[int]bool{}
 	for _, r := range rows {
 		used[r.VMID] = true

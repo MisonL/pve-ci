@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,4 +208,31 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 		return false, err
 	}
 	return true, nil
+}
+
+// ReadySpares：账本里当前 ready（未消费/未弃用/未销毁）的 spare vmid 列表。
+func ReadySpares(l *ledger.Ledger) ([]int, error) {
+	evs, err := l.Events()
+	if err != nil {
+		return nil, err
+	}
+	ready := map[int]bool{}
+	for _, e := range evs {
+		vmid, ok := dataIntAny(e.Data, "vmid")
+		if !ok {
+			continue
+		}
+		switch e.Type {
+		case ledger.TypeSpareProvisioned:
+			ready[vmid] = true
+		case ledger.TypeSpareConsumed, ledger.TypeSpareDiscarded, ledger.TypeDestroyed:
+			delete(ready, vmid)
+		}
+	}
+	ids := make([]int, 0, len(ready))
+	for v := range ready {
+		ids = append(ids, v)
+	}
+	sort.Ints(ids)
+	return ids, nil
 }

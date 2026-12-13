@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"example.local/pve-ci/internal/ciproj"
 	"example.local/pve-ci/internal/paths"
@@ -61,6 +62,7 @@ func storeProducts(ci *ciproj.Project) (string, error) {
 	if err := os.WriteFile(filepath.Join(tmp, "manifest.json"), mb, 0o600); err != nil {
 		return "", err
 	}
+	// 崩溃窗（RemoveAll 与 Rename 之间）只会丢该 SHA 目录 → productsExist=false → 冷启动重建（fail-safe 向）
 	_ = os.RemoveAll(dir)
 	if err := os.Rename(tmp, dir); err != nil {
 		return "", err
@@ -69,8 +71,10 @@ func storeProducts(ci *ciproj.Project) (string, error) {
 }
 
 // productsExist：manifest 存在且每个 blob 的内容哈希与命名一致才算可寻址。
+var reHex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 func productsExist(productsSHA string) bool {
-	if productsSHA == "" {
+	if !reHex64.MatchString(productsSHA) {
 		return false
 	}
 	dir := productsDir(productsSHA)
@@ -83,6 +87,9 @@ func productsExist(productsSHA string) bool {
 		return false
 	}
 	for _, fileSHA := range m.Files {
+		if !reHex64.MatchString(fileSHA) {
+			return false // manifest 被外部篡改时防越目录读
+		}
 		b, err := os.ReadFile(filepath.Join(dir, fileSHA))
 		if err != nil {
 			return false

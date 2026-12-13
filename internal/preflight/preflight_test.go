@@ -2,6 +2,7 @@ package preflight
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -169,5 +170,21 @@ func TestHMACKeyItem(t *testing.T) {
 	}
 	if it := CheckHMACKey(key, true); it.State != "ok" {
 		t.Fatalf("present key must pass, got %+v", it)
+	}
+}
+
+func TestLogMirrorProbe(t *testing.T) {
+	f := pvetransport.NewFake().
+		On("LogMirrorPut", nil, nil).
+		On("LogMirrorGet", []byte("pve-ci mirror probe\n"), nil)
+	if it := CheckLogMirror(context.Background(), f, false); it.State != "ok" {
+		t.Fatalf("mirror probe: %+v", it)
+	}
+	f2 := pvetransport.NewFake().On("LogMirrorPut", nil, errors.New("mount missing"))
+	if it := CheckLogMirror(context.Background(), f2, false); it.State != "fail" {
+		t.Fatalf("mirror mount failure must be visible: %+v", it)
+	}
+	if it := CheckLogMirror(context.Background(), pvetransport.NewFake(), true); it.State != "skipped" {
+		t.Fatalf("offline-safe must skip: %+v", it)
 	}
 }

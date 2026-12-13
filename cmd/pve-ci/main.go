@@ -274,20 +274,34 @@ func runReap(args []string) int {
 		return 20
 	}
 	var isosDeleted []string
+	var isoErr error
+	var prunedProducts []string
 	if !dryRun {
-		var isoErr error
 		isosDeleted, isoErr = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
 		if isoErr != nil {
 			fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", isoErr)
 		}
+		if cache, cerr := pipeline.OpenCache(filepath.Join(paths.StateDir(), "cache.jsonl")); cerr == nil {
+			keep := map[string]bool{}
+			window := time.Duration(cfg.Reuse.MaxCacheAgeHours) * time.Hour
+			for _, e := range cache.Entries() {
+				if time.Since(e.TerminalAt) <= window && e.ProductsSHA != "" {
+					keep[e.ProductsSHA] = true
+				}
+			}
+			prunedProducts, _ = pipeline.PruneProducts(filepath.Join(paths.StateDir(), "products"), keep, window, time.Now())
+		}
 	}
 	if *jsonOut {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted})
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})
 	} else {
 		for _, a := range plan {
 			fmt.Printf("vm %d  %-7s %s\n", a.VMID, a.Class, a.Reason)
 		}
-		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted)
+		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v prunedProducts=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted, prunedProducts)
+	}
+	if !dryRun && (len(rep.Errors) > 0 || isoErr != nil) {
+		return 20
 	}
 	return 0
 }

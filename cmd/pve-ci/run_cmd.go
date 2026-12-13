@@ -281,7 +281,7 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 	if err != nil {
 		return pipeline.IdentityInputs{}, err
 	}
-	buildEnv := runtime.Version() + "|" + os.Getenv("GOFLAGS") + "|" + os.Getenv("CGO_ENABLED")
+	buildEnv := collectBuildEnv()
 	return pipeline.IdentityInputs{
 		GitHead: head, TrackedDiff: status, WorktreeSnapshot: wtSnap,
 		CIJSONRaw: ciRaw, CLIVersion: version.Version, GuestScriptsSHA: set,
@@ -289,6 +289,24 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 		PVEVersion:     pveVer, MachineType: "q35",
 		BuildEnvSHA: buildEnv,
 	}, nil
+}
+
+// collectBuildEnv：构建环境摘要（spec D8：go/python3/bash/go-winres/shasum 版本 + 有效环境）。
+func collectBuildEnv() string {
+	parts := []string{runtime.Version(), os.Getenv("GOFLAGS"), os.Getenv("CGO_ENABLED")}
+	for _, cmdline := range [][]string{
+		{"go", "version"}, {"python3", "--version"}, {"bash", "--version"},
+		{"go-winres", "--version"}, {"shasum", "--version"},
+	} {
+		out, err := exec.Command(cmdline[0], cmdline[1:]...).Output()
+		if err != nil {
+			parts = append(parts, cmdline[0]+":missing")
+			continue
+		}
+		first := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
+		parts = append(parts, first)
+	}
+	return strings.Join(parts, "|")
 }
 
 // parsePVEVersion：节点状态必须给出 pveversion，缺失/坏 JSON 时身份不得带空值继续（防缓存假绿入口）。

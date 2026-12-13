@@ -89,6 +89,15 @@ func (c *Cache) Record(e CacheEntry) error {
 	return nil
 }
 
+// Entries 返回全部缓存条目（只读快照，供 GC/巡检）。
+func (c *Cache) Entries() []CacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]CacheEntry, len(c.entries))
+	copy(out, c.entries)
+	return out
+}
+
 // Lookup 取同一 fullKey 下 Seq 最大的一条；必须是 passed+this-run、未过期、产物可寻址。
 func (c *Cache) Lookup(fullKey string, maxAge time.Duration, now time.Time, productsExist bool) (CacheHit, bool) {
 	c.mu.Lock()
