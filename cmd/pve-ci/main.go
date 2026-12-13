@@ -308,7 +308,7 @@ func runPreflight(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	phase := fs.String("phase", "pre-run", "bootstrap|pre-build|pre-run")
 	offlineSafe := fs.Bool("offline-safe", false, "skip write probes (for Orca precheck)")
-	ciFile := fs.String("ci-file", "projects/demoapp-uninstaller/ci.json", "project ci.json path")
+	ciFile := fs.String("ci-file", "ci.json", "project ci.json path")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
 

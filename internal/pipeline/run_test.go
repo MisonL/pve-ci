@@ -291,7 +291,7 @@ func newRunFx(t *testing.T) *runFx {
 	l, _, clk := newLedger(t)
 	clk.wall = time.Date(2026, 12, 13, 9, 30, 0, 0, time.Local) // 工作时段内
 	w := NewFakeWorld()
-	ci, err := ciproj.Load(filepath.Join("..", "..", "projects", "demoapp-uninstaller", "ci.json"))
+	ci, err := ciproj.Load(filepath.Join("..", "..", "examples", "demoapp-uninstaller", "ci.json"))
 	if err != nil {
 		t.Fatalf("load ci.json: %v", err)
 	}

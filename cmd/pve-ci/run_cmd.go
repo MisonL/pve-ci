@@ -35,7 +35,7 @@ import (
 
 func runMain(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	ciFile := fs.String("ci-file", "projects/demoapp-uninstaller/ci.json", "project ci.json")
+	ciFile := fs.String("ci-file", "ci.json", "project ci.json (any path; typically the target repo or an examples/ file)")
 	keep := fs.Bool("keep-on-failure", false, "retain the failed VM")
 	noDestroy := fs.Bool("no-destroy", false, "equal to keep-on-failure with retainUntil=2h")
 	force := fs.Bool("force", false, "bypass result cache")
@@ -71,7 +71,7 @@ func runMain(args []string) int {
 	}
 	tr := pvetransport.New(cfg)
 	nonce := randomNonce()
-	runID := time.Now().UTC().Format("20060102T150405") + "-demoapp-" + nonce
+	runID := makeRunID(time.Now(), ci.Project, nonce)
 	em := verdict.NewEmitter(os.Stdout, os.Stderr)
 
 	var idInputs pipeline.IdentityInputs
@@ -95,7 +95,7 @@ func runMain(args []string) int {
 			return nil
 		},
 		IdentityFn: func(ctx context.Context) (pipeline.IdentityResult, error) {
-			in, err := computeIdentityInputs(ctx, tr, cfg, ci)
+			in, err := computeIdentityInputs(ctx, tr, cfg, ci, *ciFile)
 			if err != nil {
 				return pipeline.IdentityResult{}, err
 			}
@@ -124,6 +124,32 @@ func runMain(args []string) int {
 	return code
 }
 
+// slugFromProject 把任意项目名收敛成 runID 的安全段：取首个分隔段、小写、≤8，空则 proj。
+func slugFromProject(project string) string {
+	lower := strings.ToLower(project)
+	var b strings.Builder
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			continue
+		}
+		break
+	}
+	slug := b.String()
+	if slug == "" {
+		slug = "proj"
+	}
+	if len(slug) > 8 {
+		slug = slug[:8]
+	}
+	return slug
+}
+
+// makeRunID 生成项目无关的 runID：<ts>-<slug>-<nonce4>（spec §5.6-B 格式）。
+func makeRunID(now time.Time, project, nonce string) string {
+	return now.UTC().Format("20060102T150405") + "-" + slugFromProject(project) + "-" + nonce
+}
+
 func randomNonce() string {
 	b := make([]byte, 2)
 	if _, err := rand.Read(b); err != nil {
@@ -143,7 +169,7 @@ func gitOut(repo string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, ci *ciproj.Project) (pipeline.IdentityInputs, error) {
+func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, ci *ciproj.Project, ciFilePath string) (pipeline.IdentityInputs, error) {
 	head, err := gitOut(ci.RepoDir, "rev-parse", "HEAD")
 	if err != nil {
 		return pipeline.IdentityInputs{}, fmt.Errorf("git head: %w", err)
@@ -177,9 +203,9 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 		return pipeline.IdentityInputs{}, fmt.Errorf("template digest: %w", err)
 	}
 	tplSum := sha256.Sum256(tplCfg)
-	ciRaw, err := os.ReadFile(filepath.Join("projects", ci.Project, "ci.json"))
+	ciRaw, err := os.ReadFile(ciFilePath)
 	if err != nil {
-		ciRaw = nil
+		return pipeline.IdentityInputs{}, fmt.Errorf("read ci.json %s: %w", ciFilePath, err)
 	}
 	nodeOut, _ := tr.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus})
 	var env struct{}
