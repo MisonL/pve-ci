@@ -1,0 +1,155 @@
+package preflight
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/lock"
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+func testConfig() *config.Config {
+	cfg := &config.Config{SSHHost: "h", SSHUser: "root", SSHPort: 8164, Node: "pve-node-1"}
+	cfg.VMID.Template = 899
+	cfg.VMID.CIStart = 900
+	cfg.VMID.CIEnd = 999
+	cfg.Storage.Thin = "local-lvm"
+	cfg.Storage.ISO = "hdd"
+	cfg.Thresholds.ThinWarn = 70
+	cfg.Thresholds.ThinRefuse = 80
+	cfg.Thresholds.ThinStop = 90
+	cfg.Thresholds.MetaRefuse = 50
+	cfg.Reuse.WarmSpare = 1
+	return cfg
+}
+
+func TestBackupWindowRefusesWithin30min(t *testing.T) {
+	// 周日 05:00 前后 ±30 分钟拒跑（vzdump cron `0 5 * * 0`）
+	sun := func(h, m int) time.Time { return time.Date(2026, 12, 13, h, m, 0, 0, time.Local) } // 2026-12-13 是周日
+	cases := []struct {
+		at   time.Time
+		fail bool
+	}{
+		{sun(4, 45), true},
+		{sun(5, 0), true},
+		{sun(5, 29), true},
+		{sun(5, 31), false},
+		{sun(12, 0), false},
+		{time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local), false}, // 周一凌晨不拦
+	}
+	for _, tc := range cases {
+		item := CheckBackupWindow(tc.at)
+		if tc.fail && item.State != "fail" {
+			t.Errorf("%v: state=%s, want fail", tc.at, item.State)
+		}
+		if !tc.fail && item.State == "fail" {
+			t.Errorf("%v: state=fail (%s), want pass", tc.at, item.Reason)
+		}
+	}
+}
+
+func TestThinWaterGrading(t *testing.T) {
+	cfg := testConfig()
+	cases := []struct {
+		out  string
+		want string
+	}{
+		{"15.08,1.06", "ok"},
+		{"71.00,2.00", "ok"},   // 70+ 告警但仍可跑（reason 带 warn）
+		{"81.00,2.00", "fail"}, // 80+ 停止新建
+		{"91.00,2.00", "fail"}, // 90+ 本轮放弃
+	}
+	for _, tc := range cases {
+		f := pvetransport.NewFake().On("HostSh", []byte(tc.out+"\n"), nil)
+		item := CheckThinWater(context.Background(), f, cfg)
+		if item.State != tc.want {
+			t.Errorf("thin %q: state=%s(%s), want %s", tc.out, item.State, item.Reason, tc.want)
+		}
+	}
+}
+
+func TestVMIDFreeIntersection(t *testing.T) {
+	cfg := testConfig()
+	// 仅 100 存活、账本占 912/913 → 富余，通过
+	f := pvetransport.NewFake().On("QmList", []pvetransport.VMRow{{VMID: 100, Status: "running"}}, nil)
+	view := &ledger.View{VMIDsAllocated: map[int]string{912: "r1", 913: "r2"}}
+	if item := CheckVMIDFree(context.Background(), f, cfg, view); item.State != "ok" {
+		t.Fatalf("state=%s(%s), want ok", item.State, item.Reason)
+	}
+	// PVE 上 900-998 全占（且账本没有）→ 富余 1 < 2 → fail
+	var rows []pvetransport.VMRow
+	for v := 900; v <= 998; v++ {
+		rows = append(rows, pvetransport.VMRow{VMID: v, Status: "running"})
+	}
+	f2 := pvetransport.NewFake().On("QmList", rows, nil)
+	view2 := &ledger.View{VMIDsAllocated: map[int]string{}}
+	if item := CheckVMIDFree(context.Background(), f2, cfg, view2); item.State != "fail" {
+		t.Fatalf("state=%s, want fail", item.State)
+	}
+	// 账本占的 lost 不计（view 只含非 lost 分配——由 ledger 保证，这里验证交集逻辑不重复扣）
+}
+
+func TestOfflineSafeSkipsWriteProbe(t *testing.T) {
+	f := pvetransport.NewFake() // 不需要任何响应：offline-safe 不允许触达
+	item := CheckStorageISO(context.Background(), f, testConfig(), true, t.TempDir())
+	if item.State != "skipped" {
+		t.Fatalf("state=%s, want skipped", item.State)
+	}
+	if len(f.Calls) != 0 {
+		t.Fatalf("offline-safe must not call transport, got %d calls", len(f.Calls))
+	}
+}
+
+func TestLeaseHolderReturnsAttachInfo(t *testing.T) {
+	dir := t.TempDir()
+	tok, err := lock.Acquire(dir, lock.LeaseSpec{PID: os.Getpid(), TTL: 60 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Release()
+	item := CheckLockLease(dir)
+	if item.State != "ok" {
+		t.Fatalf("held lease must be ok+attach, got %s(%s)", item.State, item.Reason)
+	}
+}
+
+func TestRunHappyBootstrap(t *testing.T) {
+	dir := t.TempDir()
+	ciPath := filepath.Join(dir, "ci.json")
+	if err := os.WriteFile(ciPath, []byte(`{"schemaVersion":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.Local)
+	nodeJSON := fmt.Sprintf(`{"pveversion":"pve-manager/9.3.1/abc","time":%d}`, now.Unix())
+	f := pvetransport.NewFake().
+		On("PveshGet", []byte(nodeJSON), nil).                       // PNodeStatus
+		On("PveshGet", []byte(`{"active":1}`), nil).                  // PStorageStatus
+		On("PveshGet", []byte(`[]`), nil).                            // PTasksList
+		On("QmList", []pvetransport.VMRow{{VMID: 100, Status: "running"}}, nil).
+		On("HostSh", []byte("15.08,1.06\n"), nil) // thin water
+	opts := Options{
+		Phase: "bootstrap", OfflineSafe: true,
+		Now: now,
+		StateDir: dir, LedgerFile: filepath.Join(dir, "ledger.jsonl"), CIJSONPath: ciPath,
+		Lookup: func(string) (string, error) { return "/usr/bin/x", nil },
+	}
+	res, err := Run(context.Background(), f, testConfig(), opts)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Ready {
+		t.Fatalf("bootstrap+happy must be ready, items=%+v", res.Items)
+	}
+	// bootstrap 阶段模板/身份项必须 skipped 而非假装检查过
+	for _, it := range res.Items {
+		if (it.ID == "template" || it.ID == "identity") && it.State != "skipped" {
+			t.Errorf("item %s state=%s, want skipped in bootstrap", it.ID, it.State)
+		}
+	}
+}

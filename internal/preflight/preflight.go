@@ -1,0 +1,291 @@
+// Preflight 三阶段门禁（spec §5.11.5）：bootstrap 豁免 template/identity/repo 部分项；
+// offline-safe 跳过一切写探针。fixture 附加项：备份窗口、备份任务锁、宿主时钟偏差。
+package preflight
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"example.local/pve-ci/internal/clock"
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/lock"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/templateverify"
+)
+
+type Item struct {
+	ID     string `json:"id"`
+	State  string `json:"state"` // ok | fail | skipped
+	Reason string `json:"reason,omitempty"`
+}
+
+type Result struct {
+	Ready bool   `json:"ready"`
+	Items []Item `json:"items"`
+}
+
+type Options struct {
+	Phase      string // bootstrap | pre-build | pre-run
+	OfflineSafe bool
+	Now        time.Time
+	StateDir   string
+	LedgerFile string
+	CIJSONPath string
+	Lookup     func(string) (string, error)
+}
+
+func CheckBackupWindow(now time.Time) Item {
+	if now.Weekday() != time.Sunday {
+		return Item{ID: "backup-window", State: "ok"}
+	}
+	mins := now.Hour()*60 + now.Minute()
+	if mins >= 4*60+30 && mins <= 5*60+30 {
+		return Item{ID: "backup-window", State: "fail", Reason: "within vzdump window (Sun 05:00 ±30m)"}
+	}
+	return Item{ID: "backup-window", State: "ok"}
+}
+
+func CheckThinWater(ctx context.Context, t pvetransport.Transport, cfg *config.Config) Item {
+	out, err := t.HostSh(ctx, pvetransport.SProbeThinWater, nil)
+	if err != nil {
+		return Item{ID: "thin-water", State: "fail", Reason: err.Error()}
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), ",")
+	if len(parts) != 2 {
+		return Item{ID: "thin-water", State: "fail", Reason: "unparsable lvs output: " + string(out)}
+	}
+	data, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+	meta, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	if err1 != nil || err2 != nil {
+		return Item{ID: "thin-water", State: "fail", Reason: "bad percentages"}
+	}
+	switch {
+	case meta >= float64(cfg.Thresholds.MetaRefuse):
+		return Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("meta %.2f%% >= %d%%", meta, cfg.Thresholds.MetaRefuse)}
+	case data >= float64(cfg.Thresholds.ThinStop):
+		return Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("data %.2f%% >= stop %d%% (abort run)", data, cfg.Thresholds.ThinStop)}
+	case data >= float64(cfg.Thresholds.ThinRefuse):
+		return Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("data %.2f%% >= refuse %d%% (stop new VMs)", data, cfg.Thresholds.ThinRefuse)}
+	case data >= float64(cfg.Thresholds.ThinWarn):
+		return Item{ID: "thin-water", State: "ok", Reason: fmt.Sprintf("warn: data %.2f%% >= %d%%", data, cfg.Thresholds.ThinWarn)}
+	}
+	return Item{ID: "thin-water", State: "ok"}
+}
+
+func CheckVMIDFree(ctx context.Context, t pvetransport.Transport, cfg *config.Config, view *ledger.View) Item {
+	rows, err := t.QmList(ctx)
+	if err != nil {
+		return Item{ID: "vmid-free", State: "fail", Reason: err.Error()}
+	}
+	live := map[int]bool{}
+	for _, r := range rows {
+		live[r.VMID] = true
+	}
+	free := 0
+	for v := cfg.VMID.CIStart; v <= cfg.VMID.CIEnd; v++ {
+		if live[v] {
+			continue
+		}
+		if _, allocated := view.VMIDsAllocated[v]; allocated {
+			continue
+		}
+		free++
+	}
+	need := 1 + cfg.Reuse.WarmSpare // maxParallel(v1)=1 + spare
+	if free < need {
+		return Item{ID: "vmid-free", State: "fail", Reason: fmt.Sprintf("free vmid %d < need %d", free, need)}
+	}
+	return Item{ID: "vmid-free", State: "ok", Reason: fmt.Sprintf("free=%d", free)}
+}
+
+func CheckStorageISO(ctx context.Context, t pvetransport.Transport, cfg *config.Config, offlineSafe bool, tmpDir string) Item {
+	if offlineSafe {
+		return Item{ID: "storage-iso", State: "skipped", Reason: "offline-safe"}
+	}
+	ts := time.Now().Unix()
+	name := fmt.Sprintf("ci-probe-%d.iso", ts)
+	local := tmpDir + "/" + name
+	if err := os.WriteFile(local, []byte("pve-ci probe"), 0o600); err != nil {
+		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
+	}
+	defer os.Remove(local)
+	if err := t.ScpUpload(ctx, local, cfg.Storage.ISO+":iso/"+name); err != nil {
+		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
+	}
+	if _, err := t.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": "/mnt/pve-data/template/iso/" + name}); err != nil {
+		return Item{ID: "storage-iso", State: "fail", Reason: "probe cleanup: " + err.Error()}
+	}
+	return Item{ID: "storage-iso", State: "ok"}
+}
+
+func CheckLockLease(stateDir string) Item {
+	tok, err := lock.Acquire(stateDir, lock.LeaseSpec{PID: os.Getpid(), TTL: 60 * time.Second})
+	if err != nil {
+		var held *lock.ErrHeld
+		if errors.As(err, &held) {
+			return Item{ID: "lock-lease", State: "ok", Reason: "mode=attach/queue (lease held by live leader)"}
+		}
+		return Item{ID: "lock-lease", State: "fail", Reason: err.Error()}
+	}
+	_ = tok.Release()
+	return Item{ID: "lock-lease", State: "ok"}
+}
+
+func CheckBuildChain(lookup func(string) (string, error)) Item {
+	var missing []string
+	for _, bin := range []string{"bash", "go", "python3", "go-winres", "shasum", "hdiutil", "ssh", "scp"} {
+		if _, err := lookup(bin); err != nil {
+			missing = append(missing, bin)
+		}
+	}
+	if len(missing) > 0 {
+		return Item{ID: "build-chain", State: "fail", Reason: "missing: " + strings.Join(missing, ", ")}
+	}
+	return Item{ID: "build-chain", State: "ok"}
+}
+
+// Run 汇总全部检查项；Ready = 无 fail。
+func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts Options) (Result, error) {
+	if opts.Lookup == nil {
+		opts.Lookup = exec.LookPath
+	}
+	if opts.Now.IsZero() {
+		opts.Now = time.Now()
+	}
+	var res Result
+	add := func(it Item) { res.Items = append(res.Items, it) }
+
+	// 1/2/宿主时钟：节点状态一次取回
+	nodeOK := false
+	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus}); err != nil {
+		add(Item{ID: "ssh", State: "fail", Reason: err.Error()})
+		add(Item{ID: "pve-version", State: "skipped", Reason: "no node status"})
+		add(Item{ID: "host-clock", State: "skipped", Reason: "no node status"})
+	} else {
+		var st struct {
+			PVEVersion string `json:"pveversion"`
+			Time       int64  `json:"time"`
+		}
+		_ = json.Unmarshal(out, &st)
+		add(Item{ID: "ssh", State: "ok"})
+		nodeOK = true
+		if strings.HasPrefix(st.PVEVersion, "pve-manager/9.3.") {
+			add(Item{ID: "pve-version", State: "ok", Reason: st.PVEVersion})
+		} else {
+			add(Item{ID: "pve-version", State: "fail", Reason: st.PVEVersion})
+		}
+		if st.Time > 0 {
+			skew := opts.Now.Unix() - st.Time
+			if skew < 0 {
+				skew = -skew
+			}
+			if skew > 120 {
+				add(Item{ID: "host-clock", State: "fail", Reason: fmt.Sprintf("skew %ds > 120s", skew)})
+			} else {
+				add(Item{ID: "host-clock", State: "ok"})
+			}
+		} else {
+			add(Item{ID: "host-clock", State: "skipped", Reason: "no time in node status"})
+		}
+	}
+	_ = nodeOK
+
+	// 3 template
+	if opts.Phase == "bootstrap" {
+		add(Item{ID: "template", State: "skipped", Reason: "bootstrap phase"})
+	} else {
+		tv, err := templateverify.Run(ctx, t, cfg)
+		switch {
+		case err != nil:
+			add(Item{ID: "template", State: "fail", Reason: err.Error()})
+		case !tv.OK():
+			var failed []string
+			for _, c := range tv.Checks {
+				if !c.OK {
+					failed = append(failed, c.ID)
+				}
+			}
+			add(Item{ID: "template", State: "fail", Reason: "checks failed: " + strings.Join(failed, ",")})
+		default:
+			add(Item{ID: "template", State: "ok"})
+		}
+	}
+
+	// 4 storage-vm
+	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageStatus, Storage: cfg.Storage.Thin}); err != nil {
+		add(Item{ID: "storage-vm", State: "fail", Reason: err.Error()})
+	} else if strings.Contains(string(out), `"active":1`) || strings.Contains(string(out), `"active": 1`) {
+		add(Item{ID: "storage-vm", State: "ok"})
+	} else {
+		add(Item{ID: "storage-vm", State: "fail", Reason: "storage not active: " + strings.TrimSpace(string(out))})
+	}
+
+	// 5 storage-iso
+	add(CheckStorageISO(ctx, t, cfg, opts.OfflineSafe, os.TempDir()))
+
+	// 6 thin-water
+	add(CheckThinWater(ctx, t, cfg))
+
+	// 7 lock/lease
+	add(CheckLockLease(opts.StateDir))
+
+	// 8 vmid-free
+	var view *ledger.View
+	if l, err := ledger.Open(opts.LedgerFile, nil, clock.System()); err == nil {
+		if v, verr := l.View(); verr == nil {
+			view = v
+		}
+	}
+	if view == nil {
+		view = &ledger.View{VMIDsAllocated: map[int]string{}}
+	}
+	add(CheckVMIDFree(ctx, t, cfg, view))
+
+	// 9 build-chain
+	add(CheckBuildChain(opts.Lookup))
+
+	// 10 repo：ci.json 存在且为合法 JSON（schema 校验在 Task 15 接线 LoadCIJSON）
+	if b, err := os.ReadFile(opts.CIJSONPath); err != nil {
+		if opts.Phase == "bootstrap" {
+			add(Item{ID: "repo", State: "skipped", Reason: "bootstrap phase"})
+		} else {
+			add(Item{ID: "repo", State: "fail", Reason: err.Error()})
+		}
+	} else {
+		var probe map[string]any
+		if err := json.Unmarshal(b, &probe); err != nil {
+			add(Item{ID: "repo", State: "fail", Reason: "ci.json unparsable"})
+		} else {
+			add(Item{ID: "repo", State: "ok"})
+		}
+	}
+
+	// 11 identity：产物缺席时标注 post-build
+	add(Item{ID: "identity", State: "skipped", Reason: "post-build 复核"})
+
+	// 夹具附加
+	add(CheckBackupWindow(opts.Now))
+	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PTasksList}); err != nil {
+		add(Item{ID: "backup-lock", State: "skipped", Reason: err.Error()})
+	} else if strings.Contains(string(out), `"status":"running"`) && strings.Contains(string(out), "vzdump") {
+		add(Item{ID: "backup-lock", State: "fail", Reason: "vzdump task running"})
+	} else {
+		add(Item{ID: "backup-lock", State: "ok"})
+	}
+
+	res.Ready = true
+	for _, it := range res.Items {
+		if it.State == "fail" {
+			res.Ready = false
+		}
+	}
+	return res, nil
+}

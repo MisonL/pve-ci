@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"example.local/pve-ci/internal/lock"
 	"example.local/pve-ci/internal/paths"
 	"example.local/pve-ci/internal/pipeline"
+	"example.local/pve-ci/internal/preflight"
 	"example.local/pve-ci/internal/pvetransport"
 	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/templateverify"
@@ -39,6 +41,8 @@ func main() {
 		os.Exit(runTemplateVerify(args[2:]))
 	case len(args) >= 1 && args[0] == "status":
 		os.Exit(runStatus(args[1:]))
+	case len(args) >= 1 && args[0] == "preflight":
+		os.Exit(runPreflight(args[1:]))
 	case len(args) >= 1 && args[0] == "reap":
 		os.Exit(runReap(args[1:]))
 	case len(args) >= 3 && args[0] == "vm" && args[1] == "destroy":
@@ -294,5 +298,45 @@ func runVMDestroy(args []string) int {
 		return 20
 	}
 	fmt.Printf("destroyed vm %d\n", *vmid)
+	return 0
+}
+
+func runPreflight(args []string) int {
+	fs := flag.NewFlagSet("preflight", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "output JSON")
+	phase := fs.String("phase", "pre-run", "bootstrap|pre-build|pre-run")
+	offlineSafe := fs.Bool("offline-safe", false, "skip write probes (for Orca precheck)")
+	ciFile := fs.String("ci-file", "projects/demoapp-uninstaller/ci.json", "project ci.json path")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	_ = fs.Parse(args)
+
+	// preflight 首步：把 key 装回 ssh-agent（存在时才调，失败不阻塞——随后 ssh 项会给出真相）
+	if p, err := exec.LookPath("pve-ci-keyrefresh"); err == nil {
+		_ = exec.Command(p).Run()
+	}
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "preflight: %v\n", err)
+		return 40
+	}
+	opts := preflight.Options{
+		Phase: *phase, OfflineSafe: *offlineSafe, Now: time.Now(),
+		StateDir: paths.StateDir(), LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
+	}
+	res, err := preflight.Run(context.Background(), pvetransport.New(cfg), cfg, opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "preflight: %v\n", err)
+		return 40
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(res)
+	} else {
+		for _, it := range res.Items {
+			fmt.Printf("%-14s %-8s %s\n", it.ID, it.State, it.Reason)
+		}
+	}
+	if !res.Ready {
+		return 40
+	}
 	return 0
 }
