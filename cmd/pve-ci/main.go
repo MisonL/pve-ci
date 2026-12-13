@@ -49,6 +49,8 @@ func main() {
 		os.Exit(runStatus(args[1:]))
 	case len(args) >= 1 && args[0] == "run":
 		os.Exit(runMain(args[1:]))
+	case len(args) >= 1 && args[0] == "precheck-wrapper":
+		os.Exit(runPrecheckWrapper(args[1:]))
 	case len(args) >= 1 && args[0] == "preflight":
 		os.Exit(runPreflight(args[1:]))
 	case len(args) >= 1 && args[0] == "reap":

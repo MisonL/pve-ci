@@ -1,0 +1,63 @@
+// precheck-wrapper：调度器 precheck 契约。就绪 exit 0；否则 exit 1 且写 durable alert。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"example.local/pve-ci/internal/paths"
+	"example.local/pve-ci/internal/preflight"
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+// wrapperOutput 是纯函数：Result → (exit code, alert JSON)。alert 逐项带 state/reason。
+func wrapperOutput(res preflight.Result) (int, []byte) {
+	if res.Ready {
+		return 0, nil
+	}
+	b, _ := json.Marshal(res)
+	return 1, b
+}
+
+func runPrecheckWrapper(args []string) int {
+	fs := flag.NewFlagSet("precheck-wrapper", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "output JSON")
+	ciFile := fs.String("ci-file", "ci.json", "project ci.json")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	_ = fs.Parse(args)
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "precheck-wrapper:", err)
+		return 1
+	}
+	res, err := preflight.Run(context.Background(), pvetransport.New(cfg), cfg, preflight.Options{
+		Phase: "pre-run", OfflineSafe: true, Now: time.Now(),
+		StateDir: paths.StateDir(), LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
+	})
+	if err != nil {
+		res = preflight.Result{Ready: false, Items: []preflight.Item{{ID: "runtime", State: "fail", Reason: err.Error()}}}
+	}
+	code, alert := wrapperOutput(res)
+	if alert != nil {
+		dir := paths.AlertsDir()
+		_ = os.MkdirAll(dir, 0o700)
+		name := fmt.Sprintf("%d.json", time.Now().Unix())
+		if werr := os.WriteFile(filepath.Join(dir, name), alert, 0o600); werr != nil {
+			fmt.Fprintln(os.Stderr, "precheck-wrapper: write alert:", werr)
+		}
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(res)
+	} else {
+		for _, it := range res.Items {
+			fmt.Printf("%-14s %-8s %s\n", it.ID, it.State, it.Reason)
+		}
+	}
+	return code
+}

@@ -38,6 +38,7 @@ type FakeWorld struct {
 	PreExit     int
 	PendingScsi bool
 	KeepResidue bool
+	WaterPct    string
 	DestroyErr  error
 	PingFail    bool
 	ISOSha      string
@@ -256,6 +257,11 @@ func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byt
 
 func (w *FakeWorld) HostSh(_ context.Context, id pvetransport.ScriptID, vars map[string]string) ([]byte, error) {
 	switch id {
+	case pvetransport.SProbeThinWater:
+		if w.WaterPct == "" {
+			return []byte("15.08,1.06\n"), nil
+		}
+		return []byte(w.WaterPct + "\n"), nil
 	case pvetransport.SLogMirrorPut:
 		w.rec("mirror")
 		return nil, nil
@@ -310,6 +316,10 @@ func newRunFx(t *testing.T) *runFx {
 	cfg.VMID.CIEnd = 999
 	cfg.Storage.Thin = "local-lvm"
 	cfg.Storage.ISO = "hdd"
+	cfg.Thresholds.ThinWarn = 70
+	cfg.Thresholds.ThinRefuse = 80
+	cfg.Thresholds.ThinStop = 90
+	cfg.Thresholds.MetaRefuse = 50
 	fx := &runFx{w: w, clk: clk, ci: ci}
 	fx.d = Deps{
 		T: w, L: l, Cache: cache, Emit: verdict.NewEmitter(&fx.out, &fx.errw),

@@ -288,10 +288,18 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 	}
 
-	// 5. VM 准备（infra 失败允许一轮新 VM 重试；预算不足不重试）
+	// 5. VM 准备（infra 失败允许一轮新 VM 重试；预算/水位不足不重试）
 	attempt := 0
 	for {
 		attempt++
+		if ws, why := probeWater(ctx, d); ws == "stop" || ws == "refuse" {
+			class = verdict.FCInfraFailed
+			v.ErrorKind = strp("capacity:" + ws + ":" + why)
+			v.Attempts = append(v.Attempts, verdict.Attempt{VMID: 0, Class: class, Reason: why})
+			break
+		} else if ws == "warn" {
+			progress("thin_water_warn", map[string]any{"detail": why})
+		}
 		var att qga.Attestation
 		class, vmid, att = prepareVM(ctx, d, ci, &v, nonce, progress, ev)
 		if class == "" {
@@ -325,6 +333,14 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			class = verdict.FCCancelled
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "skipped", Attempt: attempt})
 			break
+		}
+		if ws, why := probeWater(ctx, d); ws == "stop" || ws == "refuse" {
+			class = verdict.FCInfraFailed
+			v.ErrorKind = strp("capacity:" + ws + ":" + why)
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "skipped", Attempt: attempt})
+			break
+		} else if ws == "warn" {
+			progress("thin_water_warn", map[string]any{"detail": why})
 		}
 		ev(ledger.TypeStepStarted, map[string]any{"step": st.ID})
 		progress("step", map[string]any{"id": st.ID, "attempt": attempt})
