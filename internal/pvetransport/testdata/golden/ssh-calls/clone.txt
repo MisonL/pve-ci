@@ -1,0 +1,1 @@
+IFS= read -r V0; IFS= read -r V1; IFS= read -r V2; IFS= read -r V3; exec qm clone "$V0" "$V1" --full 0 --name "$V2" --description "$V3"

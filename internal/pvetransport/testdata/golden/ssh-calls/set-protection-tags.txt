@@ -1,0 +1,1 @@
+IFS= read -r V0; IFS= read -r V1; IFS= read -r V2; exec qm set "$V0" --protection "$V1" --tags "$V2"

@@ -1,0 +1,1 @@
+IFS= read -r V0; IFS= read -r V1; IFS= read -r V2; IFS= read -r V3; exec pvesh get "$V0" --file "$V1" --count "$V2" --offset "$V3" --decode 0 --output-format json
