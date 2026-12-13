@@ -1,0 +1,274 @@
+// ci.json（schemaVersion 2）加载与校验：未知键、枚举闭集、needs 闭合、超时预算
+// 必须落在 spec §5.11.1 表值全集内（预算唯一来源；偏离 exit 30）。
+package ciproj
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"example.local/pve-ci/internal/assert"
+	"example.local/pve-ci/internal/staging"
+)
+
+// §5.11.1 超时预算表值全集（任何 ci.json 的 timeout 必须命中其一）。
+var allowedTimeouts = map[time.Duration]bool{
+	60 * time.Second:  true,
+	90 * time.Second:  true,
+	2 * time.Minute:   true,
+	3 * time.Minute:   true,
+	5 * time.Minute:   true,
+	8 * time.Minute:   true,
+	10 * time.Minute:  true,
+	90 * time.Minute:  true,
+	130 * time.Minute: true,
+	2 * time.Hour:     true,
+}
+
+func parseDurationField(field, s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("%s: bad duration %q", field, s)
+	}
+	if !allowedTimeouts[d] {
+		return 0, fmt.Errorf("%s: duration %s outside §5.11.1 budget table", field, d)
+	}
+	return d, nil
+}
+
+type Project struct {
+	SchemaVersion int                  `json:"schemaVersion"`
+	Project       string               `json:"project"`
+	RepoDir       string               `json:"repoDir"`
+	Source        SourceSpec           `json:"source"`
+	Build         []BuildSpec          `json:"build"`
+	BuildGuards   []assert.GuardSpec   `json:"buildGuards"`
+	Stage         []staging.StageEntry `json:"stage"`
+	VM            VMSpec               `json:"vm"`
+	Policy        PolicySpec           `json:"policy"`
+	Steps         []StepSpec           `json:"steps"`
+}
+
+type SourceSpec struct {
+	RequireClean bool     `json:"requireClean"`
+	AllowedDirty []string `json:"allowedDirty"`
+}
+
+type BuildSpec struct {
+	ID         string            `json:"id"`
+	Cmd        string            `json:"cmd"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Shell      string            `json:"shell,omitempty"`
+	TimeoutStr string            `json:"timeout"`
+	Env        map[string]string `json:"env,omitempty"`
+}
+
+func (b BuildSpec) TimeoutDuration() time.Duration {
+	d, _ := time.ParseDuration(b.TimeoutStr)
+	return d
+}
+
+// RunSpec：string（builtin 脚本路径）或 {shell, command|script} 对象。
+type RunSpec struct {
+	Shell   string `json:"shell,omitempty"`
+	Command string `json:"command,omitempty"`
+	Script  string `json:"script,omitempty"`
+}
+
+func (r *RunSpec) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		r.Script = s
+		return nil
+	}
+	type alias RunSpec
+	var a alias
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return err
+	}
+	*r = RunSpec(a)
+	return nil
+}
+
+type StepSpec struct {
+	ID                string             `json:"id"`
+	Kind              string             `json:"kind,omitempty"`
+	Needs             []string           `json:"needs,omitempty"`
+	Run               RunSpec            `json:"run"`
+	TimeoutStr        string             `json:"timeout"`
+	ExpectedExitCodes []int              `json:"expectedExitCodes,omitempty"`
+	StdoutLog         string             `json:"stdoutLog,omitempty"`
+	LogPath           string             `json:"logPath,omitempty"`
+	FailureKind       string             `json:"failureKind,omitempty"`
+	Assert            *assert.AssertSpec `json:"assert,omitempty"`
+}
+
+func (s StepSpec) TimeoutDuration() time.Duration {
+	d, _ := time.ParseDuration(s.TimeoutStr)
+	return d
+}
+
+type VMSpec struct {
+	Template        int    `json:"template"`
+	Clone           string `json:"clone"`
+	Network         string `json:"network"`
+	CPU             int    `json:"cpu"`
+	MemoryMiB       int    `json:"memoryMiB"`
+	StartupTimeout  string `json:"startupTimeout"`
+	StabilityWindow string `json:"stabilityWindow"`
+	VMIDAgeDeadline string `json:"vmAgeDeadline"`
+}
+
+type FailureRetain struct {
+	WorkWindow string `json:"workWindow"`
+	WorkRetain string `json:"workRetain"`
+	IdleRetain string `json:"idleRetain"`
+}
+
+func (f FailureRetain) WorkRetainDuration() time.Duration {
+	d, _ := time.ParseDuration(f.WorkRetain)
+	return d
+}
+
+func (f FailureRetain) IdleRetainDuration() time.Duration {
+	d, _ := time.ParseDuration(f.IdleRetain)
+	return d
+}
+
+var reWindow = regexp.MustCompile(`^([0-2][0-9]):([0-5][0-9])-([0-2][0-9]):([0-5][0-9])$`)
+
+func (f FailureRetain) Validate() error {
+	m := reWindow.FindStringSubmatch(f.WorkWindow)
+	if m == nil {
+		return fmt.Errorf("failureRetain.workWindow %q must be HH:MM-HH:MM", f.WorkWindow)
+	}
+	h1, _ := strconv.Atoi(m[1])
+	h2, _ := strconv.Atoi(m[3])
+	if h1 > 23 || h2 > 23 {
+		return fmt.Errorf("failureRetain.workWindow %q out of range", f.WorkWindow)
+	}
+	if _, err := time.ParseDuration(f.WorkRetain); err != nil {
+		return fmt.Errorf("failureRetain.workRetain: %w", err)
+	}
+	if _, err := time.ParseDuration(f.IdleRetain); err != nil {
+		return fmt.Errorf("failureRetain.idleRetain: %w", err)
+	}
+	return nil
+}
+
+type ReuseSpec struct {
+	ResultCache      bool `json:"resultCache"`
+	MaxCacheAgeHours int  `json:"maxCacheAgeHours"`
+	WarmSpare        int  `json:"warmSpare"`
+	SpareMaxAgeHours int  `json:"spareMaxAgeHours"`
+}
+
+type PolicySpec struct {
+	MaxParallel   int           `json:"maxParallel"`
+	KeepOnFailure bool          `json:"keepOnFailure"`
+	FailureRetain FailureRetain `json:"failureRetain"`
+	RetainHardTTL string        `json:"retainHardTtl"`
+	RunDeadline   string        `json:"runDeadline"`
+	ArtifactsDir  string        `json:"artifactsDir"`
+	Reuse         ReuseSpec     `json:"reuse"`
+}
+
+func (p PolicySpec) RetainHardTTLDuration() time.Duration {
+	d, _ := time.ParseDuration(p.RetainHardTTL)
+	return d
+}
+
+var reStepID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+func Load(path string) (*Project, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open ci.json: %w", err)
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	var p Project
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("parse ci.json %s: %w", path, err)
+	}
+	if p.SchemaVersion != 2 {
+		return nil, fmt.Errorf("ci.json schemaVersion = %d, want 2", p.SchemaVersion)
+	}
+	if p.Project == "" || p.RepoDir == "" {
+		return nil, fmt.Errorf("ci.json project/repoDir must be set")
+	}
+	for _, b := range p.Build {
+		if b.Shell != "" && b.Shell != "bash" {
+			return nil, fmt.Errorf("build step %s: shell must be bash", b.ID)
+		}
+		if _, err := parseDurationField("build."+b.ID+".timeout", b.TimeoutStr); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := parseDurationField("vm.startupTimeout", p.VM.StartupTimeout); err != nil {
+		return nil, err
+	}
+	if _, err := parseDurationField("vm.stabilityWindow", p.VM.StabilityWindow); err != nil {
+		return nil, err
+	}
+	if _, err := parseDurationField("vm.vmAgeDeadline", p.VM.VMIDAgeDeadline); err != nil {
+		return nil, err
+	}
+	if _, err := parseDurationField("policy.retainHardTtl", p.Policy.RetainHardTTL); err != nil {
+		return nil, err
+	}
+	if _, err := parseDurationField("policy.runDeadline", p.Policy.RunDeadline); err != nil {
+		return nil, err
+	}
+	if err := p.Policy.FailureRetain.Validate(); err != nil {
+		return nil, err
+	}
+	seen := map[string]int{}
+	for i := range p.Steps {
+		st := &p.Steps[i]
+		if !reStepID.MatchString(st.ID) {
+			return nil, fmt.Errorf("step id %q invalid", st.ID)
+		}
+		if _, dup := seen[st.ID]; dup {
+			return nil, fmt.Errorf("duplicate step id %q", st.ID)
+		}
+		if _, err := parseDurationField("steps."+st.ID+".timeout", st.TimeoutStr); err != nil {
+			return nil, err
+		}
+		switch st.Kind {
+		case "":
+		case "builtin":
+			if st.ID != "pre-checks" {
+				return nil, fmt.Errorf("kind=builtin only allowed for pre-checks, got %q", st.ID)
+			}
+		default:
+			return nil, fmt.Errorf("step %s: unknown kind %q", st.ID, st.Kind)
+		}
+		if st.FailureKind != "" && st.FailureKind != "infra" {
+			return nil, fmt.Errorf("step %s: failureKind %q invalid", st.ID, st.FailureKind)
+		}
+		if st.FailureKind == "infra" && !strings.HasSuffix(st.ID, "-setup") {
+			return nil, fmt.Errorf("step %s: failureKind=infra only for setup steps", st.ID)
+		}
+		for _, need := range st.Needs {
+			idx, ok := seen[need]
+			if !ok || idx >= i {
+				return nil, fmt.Errorf("step %s: needs %q must reference an earlier step", st.ID, need)
+			}
+		}
+		seen[st.ID] = i
+	}
+	for _, se := range p.Stage {
+		if se.From == "" || se.To == "" {
+			return nil, fmt.Errorf("stage entry incomplete: %+v", se)
+		}
+	}
+	return &p, nil
+}
