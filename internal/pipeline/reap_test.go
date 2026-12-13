@@ -1,0 +1,185 @@
+package pipeline
+
+import (
+	"context"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
+)
+
+func testKey(t *testing.T) *secrets.Key {
+	t.Helper()
+	k, err := secrets.LoadOrCreate(filepath.Join(t.TempDir(), "reap.key"))
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	return k
+}
+
+func markerDesc(k *secrets.Key, kind, id string, ts time.Time) string {
+	unix := ts.Unix()
+	p := kind + "=" + id + ":" + strconv.FormatInt(unix, 10)
+	return "pve-ci " + kind + "=" + id + " tok=" + k.Sign(p) + " ts=" + strconv.FormatInt(unix, 10)
+}
+
+func repoTNow() time.Time { return time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC) }
+
+func replanOne(t *testing.T, vm VMInfo, view *ledger.View, k *secrets.Key) []Action {
+	t.Helper()
+	return ReapPlan(ReapInput{
+		VMs: []VMInfo{vm}, View: view, Now: repoTNow(), Key: k,
+		SpareMaxAge: 24 * time.Hour,
+	})
+}
+
+func TestReapNeverTouchesBelow900(t *testing.T) {
+	k := testKey(t)
+	v, _, _ := newLedger(t) // 空账本
+	view, _ := v.View()
+	acts := ReapPlan(ReapInput{
+		VMs: []VMInfo{
+			{VMID: 100, Description: markerDesc(k, "run", testRunID, repoTNow().Add(-time.Hour))},
+			{VMID: 899, Description: markerDesc(k, "run", testRunID, repoTNow().Add(-time.Hour))},
+		},
+		View: view, Now: repoTNow(), Key: k, SpareMaxAge: 24 * time.Hour,
+	})
+	if len(acts) != 0 {
+		t.Fatalf("reap must never touch <=899, got %+v", acts)
+	}
+}
+
+func TestBadHMACOnlyWarns(t *testing.T) {
+	k := testKey(t)
+	dl, _, _ := newLedger(t)
+	view, _ := dl.View()
+	vm := VMInfo{VMID: 912, Description: "pve-ci run=" + testRunID + " tok=" + strings.Repeat("0", 64) + " ts=1765600000"}
+	acts := replanOne(t, vm, view, k)
+	if len(acts) != 1 || acts[0].Class != "warn" {
+		t.Fatalf("acts = %+v, want single warn", acts)
+	}
+	// 执行层：warn 不产生任何 PVE 写
+	f := pvetransport.NewFake()
+	rep, err := ReapExecute(context.Background(), f, dl, acts, false, k, testConfig())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if f.CallsOf("QmDestroy") != 0 || len(rep.Destroyed) != 0 {
+		t.Fatalf("warn action must not destroy anything, calls=%d", f.CallsOf("QmDestroy"))
+	}
+}
+
+func TestGraceWindow15m(t *testing.T) {
+	k := testKey(t)
+	dl, _, _ := newLedger(t)
+	view, _ := dl.View()
+	// 5 分钟前创建、账本无记录 → skip
+	young := VMInfo{VMID: 913, Description: markerDesc(k, "run", "20261213T090000-demoapp-aaaa", repoTNow().Add(-5*time.Minute))}
+	// 16 分钟前 → destroy
+	old := VMInfo{VMID: 914, Description: markerDesc(k, "run", "20261213T090000-demoapp-bbbb", repoTNow().Add(-16*time.Minute))}
+	acts := ReapPlan(ReapInput{VMs: []VMInfo{young, old}, View: view, Now: repoTNow(), Key: k, SpareMaxAge: 24 * time.Hour})
+	var destroy914 bool
+	for _, a := range acts {
+		if a.VMID == 913 && a.Class == "destroy" {
+			t.Fatal("young unrecorded VM must stay within grace")
+		}
+		if a.VMID == 914 && a.Class == "destroy" {
+			destroy914 = true
+		}
+	}
+	if !destroy914 {
+		t.Fatalf("old unrecorded VM must be reclaimed after grace, acts=%+v", acts)
+	}
+}
+
+func TestConsumedSpareDefersToRunRetain(t *testing.T) {
+	k := testKey(t)
+	dl, _, _ := newLedger(t)
+	seedRun(t, dl, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, dl, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, dl, ledger.TypeVerdictFinal, map[string]any{"status": "passed"})
+	until := repoTNow().Add(45 * time.Minute)
+	if err := dl.SetRetainUntil(testRunID, until); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := dl.View()
+	vm := VMInfo{VMID: 912, Description: markerDesc(k, "run", testRunID, repoTNow().Add(-time.Hour))}
+	acts := replanOne(t, vm, view, k)
+	for _, a := range acts {
+		if a.Class == "destroy" {
+			t.Fatalf("retained run VM must not be destroyed, acts=%+v", acts)
+		}
+	}
+}
+
+func TestDryRunDefault(t *testing.T) {
+	k := testKey(t)
+	dl, _, _ := newLedger(t)
+	acts := []Action{{VMID: 912, Class: "destroy", Reason: "test", Purpose: "run=x"}}
+	f := pvetransport.NewFake()
+	if _, err := ReapExecute(context.Background(), f, dl, acts, true, k, testConfig()); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if f.CallsOf("QmDestroy") != 0 || f.CallsOf("QmUnlock") != 0 || f.CallsOf("QmConfig") != 0 {
+		t.Fatal("dry run must not call transport")
+	}
+}
+
+func descLine(desc string) []byte { return []byte("description: " + desc + "\n") }
+
+func TestUnlockRequiresSettledTask(t *testing.T) {
+	k := testKey(t)
+	ts := repoTNow().Add(-time.Hour)
+	desc := markerDesc(k, "run", testRunID, ts)
+	purpose := "run=" + testRunID + ":" + strconv.FormatInt(ts.Unix(), 10)
+	acts := []Action{{VMID: 912, Class: "destroy", Reason: "test", Purpose: purpose}}
+
+	// 有运行中的任务 → 等待，不得 unlock/destroy
+	dl1, _, _ := newLedger(t)
+	f1 := pvetransport.NewFake().
+		On("QmConfig", append(descLine(desc), []byte("lock: clone\n")...), nil).
+		On("PveshGet", []byte(`[{"upid":"UPID:pve-node-1:1:2:3:qmclone:912:root@pam:","status":"running"}]`), nil)
+	rep1, err := ReapExecute(context.Background(), f1, dl1, acts, false, k, testConfig())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(rep1.Waiting) != 1 || f1.CallsOf("QmUnlock") != 0 || f1.CallsOf("QmDestroy") != 0 {
+		t.Fatalf("running task must block unlock/destroy, rep=%+v", rep1)
+	}
+
+	// 无运行中任务（锁是 stale）→ 带证明 unlock 后 destroy
+	dl2, _, _ := newLedger(t)
+	f2 := pvetransport.NewFake().
+		On("QmConfig", append(descLine(desc), []byte("lock: backup\n")...), nil).
+		On("PveshGet", []byte(`[]`), nil).
+		On("QmUnlock", nil, nil).
+		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil)
+	rep2, err := ReapExecute(context.Background(), f2, dl2, acts, false, k, testConfig())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(rep2.Destroyed) != 1 || f2.CallsOf("QmUnlock") != 1 || f2.CallsOf("QmDestroy") != 1 {
+		t.Fatalf("settled task should unlock+destroy, rep=%+v calls=%+v", rep2, f2.Calls)
+	}
+	// unlock 的证明必须非 nil
+	for _, c := range f2.Calls {
+		if c.Method == "QmUnlock" {
+			if args := c.Args.([]any); args[1] == nil {
+				t.Fatal("unlock proof must not be nil")
+			}
+		}
+	}
+	// 账本必须有 reap_event
+	v2, _ := dl2.View()
+	if len(v2.ReapEvents) != 1 {
+		t.Fatalf("reap events = %d, want 1", len(v2.ReapEvents))
+	}
+}
+
+var _ = config.Config{} // keep import

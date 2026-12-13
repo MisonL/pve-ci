@@ -159,6 +159,11 @@ func (f *Fake) QmDestroy(_ context.Context, p QmDestroyParams) (TaskUPID, error)
 	return asUPID(v), err
 }
 
+func (f *Fake) QmUnlock(_ context.Context, vmid int, proof *TaskSettled) error {
+	_, err := f.next("QmUnlock", []any{vmid, proof})
+	return err
+}
+
 func (f *Fake) GuestExecSync(_ context.Context, vmid, timeoutSec int, argv []string) (ExecResult, error) {
 	v, err := f.next("GuestExecSync", []any{vmid, timeoutSec, argv})
 	return asExec(v), err

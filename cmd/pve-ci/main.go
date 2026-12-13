@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"example.local/pve-ci/internal/clock"
@@ -18,6 +19,7 @@ import (
 	"example.local/pve-ci/internal/paths"
 	"example.local/pve-ci/internal/pipeline"
 	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/templateverify"
 	"example.local/pve-ci/internal/version"
 )
@@ -37,6 +39,10 @@ func main() {
 		os.Exit(runTemplateVerify(args[2:]))
 	case len(args) >= 1 && args[0] == "status":
 		os.Exit(runStatus(args[1:]))
+	case len(args) >= 1 && args[0] == "reap":
+		os.Exit(runReap(args[1:]))
+	case len(args) >= 3 && args[0] == "vm" && args[1] == "destroy":
+		os.Exit(runVMDestroy(args[2:]))
 	default:
 		flag.Usage()
 		os.Exit(30)
@@ -160,5 +166,133 @@ func runTemplateVerify(args []string) int {
 	if !res.OK() {
 		return 40
 	}
+	return 0
+}
+
+// runReap 实现 reaper 命令：默认预览（Plan 输出）；--execute --yes 才执行。
+func runReap(args []string) int {
+	fs := flag.NewFlagSet("reap", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "output JSON")
+	execute := fs.Bool("execute", false, "execute destructive actions")
+	yes := fs.Bool("yes", false, "confirm execution")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	_ = fs.Parse(args)
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reap: %v\n", err)
+		return 40
+	}
+	key, err := secrets.LoadOrCreate(filepath.Join(paths.ConfigDir(), "reap-hmac.key"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reap: key: %v\n", err)
+		return 20
+	}
+	tr := pvetransport.New(cfg)
+	rows, err := tr.QmList(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reap: qm list: %v\n", err)
+		return 20
+	}
+	var vms []pipeline.VMInfo
+	for _, r := range rows {
+		if r.VMID < 900 || r.VMID > 999 {
+			continue
+		}
+		cfgOut, err := tr.QmConfig(context.Background(), r.VMID)
+		if err != nil {
+			continue
+		}
+		desc := ""
+		for _, line := range strings.Split(string(cfgOut), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "description:") {
+				desc = strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+			}
+		}
+		vms = append(vms, pipeline.VMInfo{VMID: r.VMID, Name: r.Name, Description: desc, Status: r.Status})
+	}
+
+	dryRun := !(*execute && *yes)
+	var l *ledger.Ledger
+	var tok *lock.Token
+	if dryRun {
+		l, err = ledger.Open(paths.LedgerPath(), nil, clock.System())
+	} else {
+		tok, err = lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
+		if err != nil {
+			var held *lock.ErrHeld
+			if errors.As(err, &held) {
+				fmt.Fprintf(os.Stderr, "reap: %v (mode=attach/queue)\n", err)
+				return 22
+			}
+			fmt.Fprintf(os.Stderr, "reap: %v\n", err)
+			return 20
+		}
+		defer tok.Release()
+		l, err = ledger.Open(paths.LedgerPath(), tok, clock.System())
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reap: ledger: %v\n", err)
+		return 20
+	}
+	view, err := l.View()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reap: view: %v\n", err)
+		return 20
+	}
+	plan := pipeline.ReapPlan(pipeline.ReapInput{
+		VMs: vms, View: view, Now: time.Now().UTC(), Key: key,
+		SpareMaxAge: time.Duration(cfg.Reuse.SpareMaxAgeHours) * time.Hour,
+	})
+	rep, err := pipeline.ReapExecute(context.Background(), tr, l, plan, dryRun, key, cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reap: execute: %v\n", err)
+		return 20
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep})
+	} else {
+		for _, a := range plan {
+			fmt.Printf("vm %d  %-7s %s\n", a.VMID, a.Class, a.Reason)
+		}
+		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors)
+	}
+	return 0
+}
+
+// runVMDestroy 是逃生舱：唯一常态使用 exit 4 的命令（未确认即预览）。
+func runVMDestroy(args []string) int {
+	fs := flag.NewFlagSet("vm destroy", flag.ExitOnError)
+	vmid := fs.Int("vmid", 0, "VMID (900-999)")
+	execute := fs.Bool("execute", false, "execute destroy")
+	yes := fs.Bool("yes", false, "confirm destroy")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	_ = fs.Parse(args)
+	if *vmid < 900 || *vmid > 999 {
+		fmt.Fprintf(os.Stderr, "vm destroy: vmid %d outside 900-999\n", *vmid)
+		return 30
+	}
+	if !(*execute && *yes) {
+		fmt.Printf("preview: would destroy vm %d (pass --execute --yes to confirm)\n", *vmid)
+		return 4
+	}
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
+		return 40
+	}
+	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
+		return 22
+	}
+	defer tok.Release()
+	tr := pvetransport.New(cfg)
+	if _, err := tr.QmDestroy(context.Background(), pvetransport.QmDestroyParams{VMID: *vmid}); err != nil {
+		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
+		return 20
+	}
+	fmt.Printf("destroyed vm %d\n", *vmid)
 	return 0
 }

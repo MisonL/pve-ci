@@ -336,6 +336,21 @@ func (t *SSHTransport) QmDestroy(ctx context.Context, p QmDestroyParams) (TaskUP
 	return parseUPID(out)
 }
 
+// QmUnlock 清残留锁；没有「任务已收敛」证明（TaskSettled）一律拒绝——spec §5.11.4。
+func (t *SSHTransport) QmUnlock(ctx context.Context, vmid int, proof *TaskSettled) error {
+	if err := t.checkCI(vmid); err != nil {
+		return err
+	}
+	if proof == nil {
+		return fmt.Errorf("%w: unlock without settled-task proof", ErrTokenInvalid)
+	}
+	if err := validUPIDToken(proof.UPID); err != nil {
+		return err
+	}
+	_, err := t.call(ctx, "QmUnlock", varPrefix(1)+`exec qm unlock "$V0"`, stdinOf(strconv.Itoa(vmid)))
+	return err
+}
+
 func boolFlag(b bool) string {
 	if b {
 		return "1"

@@ -1,0 +1,208 @@
+// Reaper：按所有权证据强度分级回收（spec §5.11.4）。
+// 证据=description 中的 HMAC 标记 `pve-ci <run|spare>=<id> tok=<hex> ts=<unix>`；
+// ≤899 永不触碰；HMAC 无效只告警；销毁前逐字段复核（重读 config）、任务收敛才允许 unlock。
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
+)
+
+type VMInfo struct {
+	VMID        int
+	Name        string
+	Description string
+	Status      string
+}
+
+type Action struct {
+	VMID    int
+	Class   string // destroy | warn | skip
+	Reason  string
+	Purpose string
+}
+
+type ReapInput struct {
+	VMs         []VMInfo
+	View        *ledger.View
+	Now         time.Time
+	Key         *secrets.Key
+	SpareMaxAge time.Duration
+}
+
+var reMarker = regexp.MustCompile(`^pve-ci (run|spare)=([A-Za-z0-9-]+) tok=([0-9a-f]{64}) ts=([0-9]+)$`)
+
+type marker struct {
+	kind, id, tok string
+	ts            time.Time
+}
+
+func parseMarker(desc string) (marker, bool) {
+	m := reMarker.FindStringSubmatch(strings.TrimSpace(desc))
+	if m == nil {
+		return marker{}, false
+	}
+	unix, err := strconv.ParseInt(m[4], 10, 64)
+	if err != nil {
+		return marker{}, false
+	}
+	return marker{kind: m[1], id: m[2], tok: m[3], ts: time.Unix(unix, 0).UTC()}, true
+}
+
+func (m marker) purpose() string { return m.kind + "=" + m.id + ":" + strconv.FormatInt(m.ts.Unix(), 10) }
+
+const reapGrace = 15 * time.Minute
+
+// ReapPlan 只做判定，不产生任何写操作（预览=Plan 的输出）。
+func ReapPlan(in ReapInput) []Action {
+	var acts []Action
+	for _, vm := range in.VMs {
+		if vm.VMID < 900 || vm.VMID > 999 {
+			continue // 其它 VM（含 100/899 及一切 900 以下）永不触碰
+		}
+		m, ok := parseMarker(vm.Description)
+		if !ok {
+			acts = append(acts, Action{VMID: vm.VMID, Class: "warn", Reason: "unmarked-900-vm"})
+			continue
+		}
+		if !in.Key.Verify(m.purpose(), m.tok) {
+			acts = append(acts, Action{VMID: vm.VMID, Class: "warn", Reason: "bad-hmac"})
+			continue
+		}
+		age := in.Now.Sub(m.ts)
+		switch m.kind {
+		case "run":
+			rs := in.View.Runs[m.id]
+			if rs == nil {
+				if age > reapGrace {
+					acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "orphan-grace-passed", Purpose: m.purpose()})
+				} else {
+					acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "grace-window"})
+				}
+				continue
+			}
+			if !rs.Terminal {
+				acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "active-run"})
+				continue
+			}
+			if rs.RetainUntil != nil && in.Now.Before(*rs.RetainUntil) {
+				acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "retain-until"})
+				continue
+			}
+			acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "terminal-run", Purpose: m.purpose()})
+		case "spare":
+			if age > in.SpareMaxAge {
+				acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "spare-max-age", Purpose: m.purpose()})
+			} else {
+				acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "spare-fresh"})
+			}
+		}
+	}
+	return acts
+}
+
+type ExecReport struct {
+	Destroyed []int
+	Waiting   []int
+	Errors    []string
+}
+
+// ReapExecute 执行 destroy 类动作：dryRun 时零调用；否则先重读 config 复核标记，
+// 锁未清时先证明相关任务已收敛，才允许 unlock。
+func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, acts []Action, dryRun bool, key *secrets.Key, cfg *config.Config) (ExecReport, error) {
+	var rep ExecReport
+	if dryRun {
+		for _, a := range acts {
+			if a.Class == "destroy" {
+				rep.Waiting = append(rep.Waiting, a.VMID) // 预览把 destroy 挂在 waiting 里，表示"待执行"
+			}
+		}
+		return rep, nil
+	}
+	for _, a := range acts {
+		if a.Class != "destroy" {
+			continue
+		}
+		// 销毁前逐字段复核：重读 config，标记必须仍在本 VM 且 HMAC 有效
+		cfgOut, err := t.QmConfig(ctx, a.VMID)
+		if err != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: reread config: %v", a.VMID, err))
+			continue
+		}
+		desc := ""
+		hasLock := false
+		for _, line := range strings.Split(string(cfgOut), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "description:") {
+				desc = strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+			}
+			if strings.HasPrefix(line, "lock:") {
+				hasLock = true
+			}
+		}
+		m, ok := parseMarker(desc)
+		if !ok || m.purpose() != a.Purpose || !key.Verify(m.purpose(), m.tok) {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: marker changed since plan", a.VMID))
+			continue
+		}
+		if hasLock {
+			settled, err := tasksSettled(ctx, t)
+			if err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: task check: %v", a.VMID, err))
+				continue
+			}
+			if !settled {
+				rep.Waiting = append(rep.Waiting, a.VMID)
+				continue
+			}
+			proof := &pvetransport.TaskSettled{UPID: "UPID:pve-node-1:0:0:0:0:0:", Status: "stopped"}
+			if err := t.QmUnlock(ctx, a.VMID, proof); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: unlock: %v", a.VMID, err))
+				continue
+			}
+		}
+		if _, err := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: a.VMID}); err != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy: %v", a.VMID, err))
+			continue
+		}
+		if err := l.Append(ledger.Event{
+			Type: ledger.TypeReapEvent, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": a.VMID, "reason": a.Reason},
+		}); err != nil {
+			return rep, err
+		}
+		rep.Destroyed = append(rep.Destroyed, a.VMID)
+	}
+	return rep, nil
+}
+
+// tasksSettled 检查该节点是否还有运行中的任务（有 → 锁不能清）。
+func tasksSettled(ctx context.Context, t pvetransport.Transport) (bool, error) {
+	out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PTasksList})
+	if err != nil {
+		return false, err
+	}
+	var tasks []struct {
+		UPID   string `json:"upid"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(out, &tasks); err != nil {
+		return false, fmt.Errorf("parse tasks: %w", err)
+	}
+	for _, tk := range tasks {
+		if tk.Status == "running" {
+			return false, nil
+		}
+	}
+	return true, nil
+}

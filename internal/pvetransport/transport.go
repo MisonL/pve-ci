@@ -123,6 +123,7 @@ type Transport interface {
 	QmListSnapshot(ctx context.Context, vmid int) ([]byte, error)
 	QmList(ctx context.Context) ([]VMRow, error)
 	QmDestroy(ctx context.Context, p QmDestroyParams) (TaskUPID, error)
+	QmUnlock(ctx context.Context, vmid int, proof *TaskSettled) error
 
 	GuestExecSync(ctx context.Context, vmid, timeoutSec int, argv []string) (ExecResult, error)
 	GuestExecAsync(ctx context.Context, vmid int, argv []string) (int, error)
