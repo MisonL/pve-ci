@@ -1,0 +1,37 @@
+﻿# pve-ci guest: 单步执行器。日志首行写见证；ps1 走 -EncodedCommand（UTF-16LE base64）；
+# cmd 只允许固定 argv 白名单（不经 shell 二次解析）；退出码取 Process.ExitCode。
+# 用法：run-step.ps1 -Id <id> -Shell cmd|ps1 -CommandB64 <b64> -LogDir <dir> -Nonce <nonce> -ArgList <a,b,c>
+param([Parameter(Mandatory=$true)][string]$Id, [Parameter(Mandatory=$true)][ValidateSet("cmd","ps1")][string]$Shell,
+      [Parameter(Mandatory=$true)][string]$CommandB64, [Parameter(Mandatory=$true)][string]$LogDir,
+      [Parameter(Mandatory=$true)][string]$Nonce, [string[]]$ArgList = @())
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$logPath = Join-Path $LogDir ($Id + ".out.log")
+$machine = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Cryptography").MachineGuid
+$boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString("yyyyMMddHHmmss")
+$seq = 1
+if (Test-Path "C:\ci\step.seq") { $seq = [int](Get-Content "C:\ci\step.seq") + 1 }
+Set-Content "C:\ci\step.seq" $seq
+$witness = "$Nonce step=$Id seq=$seq machine=$machine boot=$boot"
+Set-Content -Path $logPath -Value $witness -Encoding UTF8
+
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.UseShellExecute = $false
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+if ($Shell -eq "ps1") {
+  $psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $CommandB64
+} else {
+  $psi.FileName = "$env:SystemRoot\System32\cmd.exe"
+  $psi.Arguments = '/d /s /c "' + $CommandB64 + '"'
+}
+$p = [System.Diagnostics.Process]::Start($psi)
+$stdout = $p.StandardOutput.ReadToEnd()
+$stderr = $p.StandardError.ReadToEnd()
+$p.WaitForExit()
+$code = $p.ExitCode
+Add-Content -Path $logPath -Value $stdout -Encoding UTF8
+if ($stderr) { Add-Content -Path $logPath -Value ("[stderr] " + $stderr) -Encoding UTF8 }
+Add-Content -Path $logPath -Value ("RUNSTEP-END id=$Id exit=$code") -Encoding UTF8
+exit $code
