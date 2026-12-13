@@ -1,6 +1,10 @@
 package guestassets
 
-import "testing"
+import (
+	"bytes"
+	"io/fs"
+	"testing"
+)
 
 func TestAllScriptsEmbedded(t *testing.T) {
 	names, err := Names()
@@ -34,5 +38,18 @@ func TestAllScriptsEmbedded(t *testing.T) {
 func TestBOMContract(t *testing.T) {
 	if err := VerifyBOM(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// run-step 契约：必须有 AppLog 参数与见证盖戳实现；witness 语义不得只写 out.log。
+func TestRunStepAppLogContract(t *testing.T) {
+	b, err := fs.ReadFile(FS(), "run-step.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, must := range []string{"$AppLog", "WriteAllBytes"} {
+		if !bytes.Contains(b, []byte(must)) {
+			t.Errorf("run-step.ps1 missing %q", must)
+		}
 	}
 }

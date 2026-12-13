@@ -144,6 +144,10 @@ func firstLine(b []byte) []byte {
 }
 
 func checkStreamWitness(stream []byte, w Witness, source string) error {
+	// PS 5.1 日志带 UTF-8 BOM；controller 读回层统一剥离（spec §5.11.2）
+	if bytes.HasPrefix(stream, []byte{0xEF, 0xBB, 0xBF}) {
+		stream = stream[3:]
+	}
 	h, ok := ParseWitnessHeader(firstLine(stream))
 	if !ok {
 		return fmt.Errorf("%w: %s missing witness header", ErrStaleLog, source)

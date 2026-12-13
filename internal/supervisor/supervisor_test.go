@@ -25,8 +25,15 @@ type tinyWorld struct {
 	pvetransport.Fake
 	rows      []pvetransport.VMRow
 	destroyed []int
+	cfgText   string
 }
 
+func (w *tinyWorld) QmConfig(context.Context, int) ([]byte, error) {
+	if w.cfgText != "" {
+		return []byte(w.cfgText), nil
+	}
+	return []byte("description: pve-ci run=r1 tok=x ts=1\n"), nil
+}
 func (w *tinyWorld) QmList(context.Context) ([]pvetransport.VMRow, error) { return w.rows, nil }
 func (w *tinyWorld) QmStop(context.Context, int) (pvetransport.TaskUPID, error) {
 	return "UPID:pve-node-1:1:2:3:qmstop:900:root@pam:", nil
@@ -90,6 +97,22 @@ func TestTickIdempotentAcrossSleep(t *testing.T) {
 	}
 	if len(w.destroyed) != 1 {
 		t.Fatalf("destroy called %d times, want 1", len(w.destroyed))
+	}
+}
+
+func TestSupervisorSkipsForeignVM(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}},
+		cfgText: "description: pve-ci run=OTHER tok=x ts=1\n"}
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.destroyed) != 0 {
+		t.Fatal("foreign VM must never be destroyed")
+	}
+	if len(rep.Alerts) == 0 {
+		t.Fatal("abandon must alert")
 	}
 }
 

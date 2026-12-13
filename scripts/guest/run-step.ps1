@@ -3,7 +3,7 @@
 # 用法：run-step.ps1 -Id <id> -Shell cmd|ps1 -CommandB64 <b64> -LogDir <dir> -Nonce <nonce> -ArgList <a,b,c>
 param([Parameter(Mandatory=$true)][string]$Id, [Parameter(Mandatory=$true)][ValidateSet("cmd","ps1")][string]$Shell,
       [Parameter(Mandatory=$true)][string]$CommandB64, [Parameter(Mandatory=$true)][string]$LogDir,
-      [Parameter(Mandatory=$true)][string]$Nonce, [string[]]$ArgList = @())
+      [Parameter(Mandatory=$true)][string]$Nonce, [string[]]$ArgList = @(), [string]$AppLog = "")
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $logPath = Join-Path $LogDir ($Id + ".out.log")
@@ -35,4 +35,10 @@ $code = $p.ExitCode
 Add-Content -Path $logPath -Value $stdout -Encoding UTF8
 if ($stderr) { Add-Content -Path $logPath -Value ("[stderr] " + $stderr) -Encoding UTF8 }
 Add-Content -Path $logPath -Value ("RUNSTEP-END id=$Id exit=$code") -Encoding UTF8
+# appLog 见证盖戳：guest 侧在步骤结束后把见证首行前置写回（controller 不伪造）
+if ($AppLog -and (Test-Path $AppLog)) {
+  $orig = [IO.File]::ReadAllBytes($AppLog)
+  $witnessBytes = [Text.Encoding]::UTF8.GetBytes($witness + [Environment]::NewLine)
+  [IO.File]::WriteAllBytes($AppLog, $witnessBytes + $orig)
+}
 exit $code

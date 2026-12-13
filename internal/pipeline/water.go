@@ -13,7 +13,7 @@ import (
 )
 
 // waterState 返回 ok|warn|refuse|stop 与原始百分比文本。
-func waterState(pct string, refuse, stop, metaRefuse int) (string, string) {
+func waterState(pct string, warn, refuse, stop, metaRefuse int) (string, string) {
 	parts := strings.Split(strings.TrimSpace(pct), ",")
 	if len(parts) != 2 {
 		return "refuse", "unparsable lvs output: " + pct
@@ -30,8 +30,8 @@ func waterState(pct string, refuse, stop, metaRefuse int) (string, string) {
 		return "stop", fmt.Sprintf("data %.2f%% >= stop %d%%", data, stop)
 	case data >= float64(refuse):
 		return "refuse", fmt.Sprintf("data %.2f%% >= refuse %d%%", data, refuse)
-	case data >= 70:
-		return "warn", fmt.Sprintf("data %.2f%% >= warn 70%%", data)
+	case data >= float64(warn):
+		return "warn", fmt.Sprintf("data %.2f%% >= warn %d%%", data, warn)
 	}
 	return "ok", ""
 }
@@ -42,5 +42,5 @@ func probeWater(ctx context.Context, d Deps) (string, string) {
 	if err != nil {
 		return "refuse", "probe error: " + err.Error()
 	}
-	return waterState(string(out), d.Cfg.Thresholds.ThinRefuse, d.Cfg.Thresholds.ThinStop, d.Cfg.Thresholds.MetaRefuse)
+	return waterState(string(out), d.Cfg.Thresholds.ThinWarn, d.Cfg.Thresholds.ThinRefuse, d.Cfg.Thresholds.ThinStop, d.Cfg.Thresholds.MetaRefuse)
 }

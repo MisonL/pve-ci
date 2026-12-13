@@ -61,6 +61,15 @@ func OpenCache(path string) (*Cache, error) {
 func (c *Cache) Record(e CacheEntry) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if e.Seq == 0 { // 单调序号由库分配，不依赖墙钟（时钟跳变/冻结也保持裁决正确）
+		var max uint64
+		for _, x := range c.entries {
+			if x.Seq > max {
+				max = x.Seq
+			}
+		}
+		e.Seq = max + 1
+	}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err

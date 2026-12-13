@@ -105,6 +105,13 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 			Data: map[string]any{"vmid": vmid}})
 		rep.Fenced = append(rep.Fenced, runID)
 		if vmid != 0 && live[vmid] {
+			cfgOut, cerr := d.T.QmConfig(ctx, vmid)
+			if cerr != nil || !strings.Contains(string(cfgOut), "run="+runID) {
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d does not belong to run %s; abandon", vmid, runID))
+				_ = d.L.Append(ledger.Event{Type: ledger.TypeAbandon, RunID: runID, OwnerEpoch: tok.Epoch(),
+					Data: map[string]any{"vmid": vmid, "by": "supervisor"}})
+				continue
+			}
 			_, _ = d.T.QmStop(ctx, vmid)
 			if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
 				rep.Destroyed = append(rep.Destroyed, vmid)

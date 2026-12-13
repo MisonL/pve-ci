@@ -61,6 +61,9 @@ func (t *SSHTransport) call(ctx context.Context, method, remote, stdin string) (
 	argv := []string{
 		"-p", strconv.Itoa(t.cfg.SSHPort),
 		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "ServerAliveInterval=30",
+		"-o", "ServerAliveCountMax=3",
 		t.cfg.SSHUser + "@" + t.cfg.SSHHost,
 		remote,
 	}
@@ -591,6 +594,28 @@ var scriptDefs = map[ScriptID]scriptDef{
 	SSHSessionAudit: {keys: []string{"since"}, body: `IFS= read -r S; exec journalctl -u ssh --since "$S" --no-pager -o short-iso`},
 	STaskStatus:     {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/status" --output-format json`},
 	STaskLog:        {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/log" --output-format json`},
+}
+
+// LogMirrorPut：stdin = 路径行 + 原始内容；远端 cat >> 追加（受控前缀）。
+func (t *SSHTransport) LogMirrorPut(ctx context.Context, path string, content []byte) error {
+	if err := validSafeLine(path); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(path, "/mnt/pve-data/ci-log-") || !strings.HasSuffix(path, ".jsonl") {
+		return fmt.Errorf("%w: mirror path %q", ErrTokenInvalid, path)
+	}
+	_, err := t.call(ctx, "LogMirrorPut", `exec sh -c 'IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; cat >> "$P"'`, path+"\n"+string(content))
+	return err
+}
+
+func (t *SSHTransport) LogMirrorGet(ctx context.Context, path string) ([]byte, error) {
+	if err := validSafeLine(path); err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(path, "/mnt/pve-data/ci-log-") || !strings.HasSuffix(path, ".jsonl") {
+		return nil, fmt.Errorf("%w: mirror path %q", ErrTokenInvalid, path)
+	}
+	return t.call(ctx, "LogMirrorGet", `exec sh -c 'IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; exec cat -- "$P"'`, path+"\n")
 }
 
 func (t *SSHTransport) HostSh(ctx context.Context, id ScriptID, vars map[string]string) ([]byte, error) {

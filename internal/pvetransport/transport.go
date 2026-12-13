@@ -135,6 +135,8 @@ type Transport interface {
 
 	PveshGet(ctx context.Context, p PveshPath) ([]byte, error)
 	HostSh(ctx context.Context, id ScriptID, vars map[string]string) ([]byte, error)
+	LogMirrorPut(ctx context.Context, path string, content []byte) error
+	LogMirrorGet(ctx context.Context, path string) ([]byte, error)
 	ScpUpload(ctx context.Context, localPath, volid string) error
 
 	Audit() []AuditRecord

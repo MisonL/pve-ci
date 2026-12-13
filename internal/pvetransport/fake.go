@@ -209,6 +209,16 @@ func (f *Fake) ScpUpload(_ context.Context, localPath, volid string) error {
 	return err
 }
 
+func (f *Fake) LogMirrorPut(_ context.Context, path string, content []byte) error {
+	_, err := f.next("LogMirrorPut", []any{path, content})
+	return err
+}
+
+func (f *Fake) LogMirrorGet(_ context.Context, path string) ([]byte, error) {
+	v, err := f.next("LogMirrorGet", path)
+	return asBytes(v), err
+}
+
 func (f *Fake) Audit() []AuditRecord { return nil }
 
 var _ Transport = (*Fake)(nil)

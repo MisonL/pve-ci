@@ -191,6 +191,7 @@ func runReap(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	execute := fs.Bool("execute", false, "execute destructive actions")
 	yes := fs.Bool("yes", false, "confirm execution")
+	dryRunFlag := fs.Bool("dry-run", false, "explicit preview (default behavior; accepted for skill/scheduler compatibility)")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
 
@@ -229,7 +230,7 @@ func runReap(args []string) int {
 		vms = append(vms, pipeline.VMInfo{VMID: r.VMID, Name: r.Name, Description: desc, Status: r.Status})
 	}
 
-	dryRun := !(*execute && *yes)
+	dryRun := !(*execute && *yes) || *dryRunFlag
 	var l *ledger.Ledger
 	var tok *lock.Token
 	if dryRun {

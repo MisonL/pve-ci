@@ -14,7 +14,9 @@ import (
 	"example.local/pve-ci/internal/assert"
 	"example.local/pve-ci/internal/ciproj"
 	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/staging"
 	"example.local/pve-ci/internal/verdict"
 )
@@ -30,18 +32,21 @@ type fwVM struct {
 }
 
 type FakeWorld struct {
-	Calls       []string
-	VMs         map[int]*fwVM
-	Digests     map[int]string
-	Storage     map[string]bool
-	StageExit   int
-	PreExit     int
-	PendingScsi bool
-	KeepResidue bool
-	WaterPct    string
-	DestroyErr  error
-	PingFail    bool
-	ISOSha      string
+	Calls          []string
+	VMs            map[int]*fwVM
+	Digests        map[int]string
+	Storage        map[string]bool
+	StageExit      int
+	PreExit        int
+	PendingScsi    bool
+	KeepResidue    bool
+	WaterPct       string
+	DestroyErr     error
+	PingFail       bool
+	ISOSha         string
+	ISODeleteStuck bool
+	LastCloneDesc  string
+	MirrorPayload  string
 }
 
 func NewFakeWorld() *FakeWorld {
@@ -68,6 +73,7 @@ func (w *FakeWorld) QmList(context.Context) ([]pvetransport.VMRow, error) {
 
 func (w *FakeWorld) QmClone(_ context.Context, p pvetransport.CloneParams) (pvetransport.TaskUPID, error) {
 	w.rec("clone")
+	w.LastCloneDesc = p.Description
 	w.VMs[p.VMID] = &fwVM{status: "stopped", protection: 1, desc: p.Description}
 	for i := 0; i <= 2; i++ {
 		w.Storage[fmt.Sprintf("local-lvm:vm-%d-disk-%d", p.VMID, i)] = true
@@ -257,6 +263,12 @@ func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byt
 
 func (w *FakeWorld) HostSh(_ context.Context, id pvetransport.ScriptID, vars map[string]string) ([]byte, error) {
 	switch id {
+	case pvetransport.SISOVerifyDelete:
+		w.rec("iso-delete")
+		if w.ISODeleteStuck {
+			return []byte("STILL_THERE\n"), nil
+		}
+		return []byte("GONE\n"), nil
 	case pvetransport.SProbeThinWater:
 		if w.WaterPct == "" {
 			return []byte("15.08,1.06\n"), nil
@@ -282,6 +294,16 @@ func (w *FakeWorld) ScpUpload(context.Context, string, string) error {
 	return nil
 }
 
+func (w *FakeWorld) LogMirrorPut(_ context.Context, path string, content []byte) error {
+	w.rec("mirror")
+	w.MirrorPayload = string(content)
+	return nil
+}
+
+func (w *FakeWorld) LogMirrorGet(context.Context, string) ([]byte, error) {
+	return []byte(w.MirrorPayload), nil
+}
+
 func (w *FakeWorld) Audit() []pvetransport.AuditRecord { return nil }
 
 var _ pvetransport.Transport = (*FakeWorld)(nil)
@@ -289,15 +311,25 @@ var _ pvetransport.Transport = (*FakeWorld)(nil)
 // ---------- 测试装置 ----------
 
 type runFx struct {
-	d    Deps
-	w    *FakeWorld
-	clk  *fakeClock
-	out  bytes.Buffer
-	errw bytes.Buffer
-	ci   *ciproj.Project
+	d          Deps
+	w          *FakeWorld
+	clk        *fakeClock
+	out        bytes.Buffer
+	errw       bytes.Buffer
+	ci         *ciproj.Project
+	l          *ledger.Ledger
+	cachePath  string
+	hmacKey    *secrets.Key
+	baseRunner func(context.Context, int, ciproj.StepSpec, assert.Witness) (StepOutcome, error)
 }
 
-func newRunFx(t *testing.T) *runFx {
+func (fx *runFx) artifactDir(v *verdict.Verdict) string {
+	return filepath.Join(fx.d.StateDir, filepath.FromSlash(v.Archive))
+}
+
+func newRunFx(t *testing.T) *runFx { t.Helper(); return newRunFxWithCache(t, "") }
+
+func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 	t.Helper()
 	l, _, clk := newLedger(t)
 	clk.wall = time.Date(2026, 12, 13, 9, 30, 0, 0, time.Local) // 工作时段内
@@ -306,7 +338,14 @@ func newRunFx(t *testing.T) *runFx {
 	if err != nil {
 		t.Fatalf("load ci.json: %v", err)
 	}
-	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.jsonl"))
+	if cachePath == "" {
+		cachePath = filepath.Join(t.TempDir(), "cache.jsonl")
+	}
+	cache, err := OpenCache(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := secrets.LoadOrCreate(filepath.Join(t.TempDir(), "hmac.key"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +359,7 @@ func newRunFx(t *testing.T) *runFx {
 	cfg.Thresholds.ThinRefuse = 80
 	cfg.Thresholds.ThinStop = 90
 	cfg.Thresholds.MetaRefuse = 50
-	fx := &runFx{w: w, clk: clk, ci: ci}
+	fx := &runFx{w: w, clk: clk, ci: ci, l: l, cachePath: cachePath, hmacKey: key}
 	fx.d = Deps{
 		T: w, L: l, Cache: cache, Emit: verdict.NewEmitter(&fx.out, &fx.errw),
 		Cfg: cfg, Now: clk.Now, Loc: time.Local, StateDir: t.TempDir(),
@@ -330,11 +369,14 @@ func newRunFx(t *testing.T) *runFx {
 		BuildFn:     func(context.Context) (string, error) { return "prod1", nil },
 		RandomNonce: func() string { return "abcd" },
 		RunID:       "20261213T023000-demoapp-abcd",
+		HMACKey:     key,
+		Sleep:       func(context.Context, time.Duration) {},
 		ISOBuild: func(req staging.BuildRequest) (staging.ISOInfo, error) {
 			return staging.ISOInfo{Path: "/tmp/x/ci-" + req.RunID + ".iso", SHA256: w.ISOSha, Size: 1}, nil
 		},
 	}
-	fx.d.StepRunner = satisfySteps(t, w)
+	fx.baseRunner = satisfySteps(t, w)
+	fx.d.StepRunner = fx.baseRunner
 	return fx
 }
 
@@ -573,7 +615,7 @@ func TestNegativeScenariosNeverGreen(t *testing.T) {
 				}
 				return o, err
 			}
-		}, verdict.FCTestFailed},
+		}, verdict.FCInfraFailed},
 		{"stale-nonce-log", func(fx *runFx) {
 			base := fx.d.StepRunner
 			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {

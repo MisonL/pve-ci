@@ -6,8 +6,11 @@ package pipeline
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +25,8 @@ import (
 	"example.local/pve-ci/internal/ledger"
 	"example.local/pve-ci/internal/pvetransport"
 	"example.local/pve-ci/internal/qga"
+	"example.local/pve-ci/internal/archive"
+	"example.local/pve-ci/internal/secrets"
 	"example.local/pve-ci/internal/staging"
 	"example.local/pve-ci/internal/verdict"
 )
@@ -29,6 +34,30 @@ import (
 const vmPhaseWorst = 54 * time.Minute
 
 var ErrStepTimeout = errors.New("step timeout")
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+type stepEvidence struct {
+	id     string
+	stdout []byte
+	appLog []byte
+}
+
+// runMarker 构造可被 reaper 验证的 run 标记：pve-ci run=<id> tok=<hmac> ts=<unix>。
+func runMarker(key *secrets.Key, runID string, now time.Time) string {
+	ts := strconv.FormatInt(now.Unix(), 10)
+	purpose := "run=" + runID + ":" + ts
+	tok := strings.Repeat("0", 64)
+	if key != nil {
+		tok = key.Sign(purpose)
+	}
+	return "pve-ci run=" + runID + " tok=" + tok + " ts=" + ts
+}
 
 func encodePS(script string) string {
 	u := utf16.Encode([]rune(script))
@@ -82,6 +111,8 @@ type Deps struct {
 	RunID       string
 	ISOBuild    func(staging.BuildRequest) (staging.ISOInfo, error)
 	FullKeyFn   func(productsSHA string) string
+	HMACKey     *secrets.Key
+	Sleep       func(ctx context.Context, d time.Duration)
 }
 
 func (d *Deps) now() time.Time {
@@ -143,6 +174,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			Force:         opts.Force,
 		},
 	}
+	fullKeyUsed := ""
 	epoch := d.L.CurrentEpoch()
 	ev := func(typ string, data map[string]any) {
 		_ = d.L.Append(ledger.Event{Type: typ, RunID: v.RunID, OwnerEpoch: epoch, Data: data})
@@ -186,14 +218,19 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 					w = hard
 				}
 				until := d.now().Add(w)
-				v.Cleanup = verdict.Cleanup{Destroyed: false, ISODeleted: true, RetainUntil: &until}
+				isoOK, isoErr := deleteISO(ctx, d, v.RunID)
+				v.Cleanup = verdict.Cleanup{Destroyed: false, ISODeleted: isoOK, RetainUntil: &until}
+				if !isoOK {
+					v.Checks.Teardown = false
+					ev(ledger.TypeUnknownOp, map[string]any{"op": "iso_delete", "err": errString(isoErr)})
+				}
 				v.Checks.TeardownSkipped = true
 				_ = d.L.SetRetainUntil(v.RunID, until)
 				ev(ledger.TypeTeardownStarted, map[string]any{"skipped": true, "retainUntil": until.Format(time.RFC3339)})
 			default:
 				ev(ledger.TypeTeardownStarted, nil)
 				progress("teardown", nil)
-				cu, cerr := doTeardown(ctx, d, vmid)
+				cu, cerr := doTeardown(ctx, d, vmid, v.RunID)
 				v.Cleanup = cu
 				if cerr != nil {
 					v.Checks.Teardown = false
@@ -218,9 +255,8 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)})
 		ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
-		if d.Cache != nil && v.Status == verdict.StatusPassed {
-			seq := uint64(d.now().Unix())
-			_ = d.Cache.Record(CacheEntry{FullKey: v.PreKey, RunID: v.RunID, Seq: seq,
+		if d.Cache != nil && fullKeyUsed != "" {
+			_ = d.Cache.Record(CacheEntry{FullKey: fullKeyUsed, PreKey: v.PreKey, RunID: v.RunID,
 				TerminalAt: d.now().UTC(), Status: string(v.Status), Evidence: "this-run", ProductsSHA: v.Identity})
 		}
 		if err := d.Emit.Final(&v); err != nil {
@@ -276,6 +312,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	if d.FullKeyFn != nil {
 		fullKey = d.FullKeyFn(productsSHA)
 	}
+	fullKeyUsed = fullKey
 	if d.Cache != nil && ci.Policy.Reuse.ResultCache && !opts.Force {
 		hit, ok := d.Cache.Lookup(fullKey, time.Duration(ci.Policy.Reuse.MaxCacheAgeHours)*time.Hour, d.now(), true)
 		if ok {
@@ -310,7 +347,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: "vm_prepare"})
 		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class})
 		if vmid != 0 {
-			_, _ = doTeardown(ctx, d, vmid)
+			_, _ = doTeardown(ctx, d, vmid, v.RunID)
 			vmid = 0
 		}
 		rd, _ := time.ParseDuration(ci.Policy.RunDeadline)
@@ -323,8 +360,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		return finalize()
 	}
 
-	// 6. 步骤链
+	// 6. 步骤链（收集证据供归档）
 	stepsStart := d.now()
+	var collected []stepEvidence
 	for _, st := range ci.Steps {
 		if st.Kind == "builtin" {
 			continue
@@ -341,6 +379,11 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			break
 		} else if ws == "warn" {
 			progress("thin_water_warn", map[string]any{"detail": why})
+		}
+		if rd, perr := time.ParseDuration(ci.Policy.RunDeadline); perr == nil && d.now().Sub(runStart) > rd {
+			class = verdict.FCInfraTimeout
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "skipped", Attempt: attempt})
+			break
 		}
 		ev(ledger.TypeStepStarted, map[string]any{"step": st.ID})
 		progress("step", map[string]any{"id": st.ID, "attempt": attempt})
@@ -364,6 +407,16 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				class = verdict.FCInfraFailed
 			}
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: state, Attempt: attempt, Log: "steps/" + st.ID + ".log"})
+			break
+		}
+		if (st.LogPath != "" && len(out.AppLog) == 0) || (st.StdoutLog != "" && len(out.Stdout) == 0) {
+			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "err": "empty-log"})
+			if st.FailureKind == "infra" {
+				class = verdict.FCInfraFailed
+			} else {
+				class = verdict.FCInfraFailed
+			}
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt, Log: "steps/" + st.ID + ".log"})
 			break
 		}
 		var res assert.Result
@@ -401,10 +454,22 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "passed", Attempt: attempt,
 			ExitCode: out.ExitCode, Log: "steps/" + st.ID + ".log", AssertsPassed: res.AssertsPassed})
 		ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "exit": out.ExitCode})
+		collected = append(collected, stepEvidence{id: st.ID, stdout: out.Stdout, appLog: out.AppLog})
+		heartbeatLease(ctx, d, vmid)
 	}
 	v.Timings.Steps = int64(d.now().Sub(stepsStart).Seconds())
 
-	// 7. 证据镜像（销毁前耐久副本人质）
+	// 7. 本地归档封存（先归档再 teardown；脱敏在读回层由 logs 命令执行）
+	if class == "" || v.Status != "" || true {
+		if aerr := writeRunArchive(d, ci, &v, collected); aerr != nil {
+			ev(ledger.TypeUnknownOp, map[string]any{"op": "archive", "err": aerr.Error()})
+			if class == "" {
+				class = verdict.FCInfraFailed
+				v.ErrorKind = strp("evidence:archive")
+			}
+		}
+	}
+	// 7b. 证据镜像（销毁前耐久副本人质）
 	ev(ledger.TypeCollectDone, nil)
 	mirrorEvidence(ctx, d, v.RunID)
 
@@ -474,7 +539,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 
 	if _, err := d.T.QmClone(ctx, pvetransport.CloneParams{
 		TemplateID: ci.VM.Template, VMID: vmid, Name: "ci-" + strings.ToLower(v.RunID),
-		Description: "pve-ci run=" + v.RunID + " tok=" + strings.Repeat("0", 64),
+		Description: runMarker(d.HMACKey, v.RunID, d.now()),
 	}); err != nil {
 		return verdict.FCInfraFailed, vmid, qga.Attestation{}
 	}
@@ -500,7 +565,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 
 	// QGA 就绪 + 指纹见证
 	startup, _ := time.ParseDuration(ci.VM.StartupTimeout)
-	r := &qga.Runner{T: d.T, Now: d.now, PollInterval: time.Millisecond}
+	r := &qga.Runner{T: d.T, Now: d.now, PollInterval: 2 * time.Second, Sleep: d.Sleep}
 	att, err := r.Bootstrap(ctx, vmid, d.now().Add(startup))
 	if err != nil {
 		return verdict.FCInfraFailed, vmid, qga.Attestation{}
@@ -536,10 +601,15 @@ func launchGuestScript(ctx context.Context, t pvetransport.Transport, vmid int, 
 	return nil
 }
 
-// doTeardown：shutdown → destroy → 销毁证明（config 消失 + 卷清单核对）。
-func doTeardown(ctx context.Context, d Deps, vmid int) (verdict.Cleanup, error) {
+// doTeardown：shutdown → destroy → 销毁证明（config 真消失 + 卷清单核对）→ ISO 受控删除。
+func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cleanup, error) {
 	cu := verdict.Cleanup{}
 	volids := vmVolids(ctx, d.T, vmid)
+	isoOK, isoErr := deleteISO(ctx, d, runID)
+	cu.ISODeleted = isoOK
+	if !isoOK {
+		return cu, fmt.Errorf("iso-delete:%v", isoErr)
+	}
 	if _, err := d.T.QmShutdown(ctx, vmid, 120, true); err != nil {
 		_, _ = d.T.QmStop(ctx, vmid)
 	}
@@ -550,6 +620,9 @@ func doTeardown(ctx context.Context, d Deps, vmid int) (verdict.Cleanup, error) 
 	}
 	if _, err := d.T.QmConfig(ctx, vmid); err == nil {
 		return cu, errors.New("config-still-present")
+	} else if !isConfigGone(err) {
+		// 传输错误 ≠ config 已消失（防伪证）
+		return cu, fmt.Errorf("config-verify-unresolved:%v", err)
 	}
 	content, err := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
 	if err == nil {
@@ -560,7 +633,6 @@ func doTeardown(ctx context.Context, d Deps, vmid int) (verdict.Cleanup, error) 
 		}
 	}
 	cu.Destroyed = true
-	cu.ISODeleted = true
 	_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyed, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: map[string]any{"vmid": vmid}})
 	return cu, nil
 }
@@ -592,9 +664,85 @@ func toAny(in []string) []any {
 }
 
 func mirrorEvidence(ctx context.Context, d Deps, runID string) {
-	_, _ = d.T.HostSh(ctx, pvetransport.SLogMirrorPut, map[string]string{
-		"path": "/mnt/pve-data/ci-log-" + runID + ".jsonl",
-	})
+	path := "/mnt/pve-data/ci-log-" + runID + ".jsonl"
+	var payload []byte
+	if evs, err := d.L.Events(); err == nil {
+		for _, e := range evs {
+			if e.RunID != runID {
+				continue
+			}
+			b, _ := json.Marshal(e)
+			payload = append(payload, b...)
+			payload = append(payload, '\n')
+		}
+	}
+	_ = d.T.LogMirrorPut(ctx, path, payload)
+}
+
+func isConfigGone(err error) bool {
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "does not exist") || strings.Contains(s, "no such")
+}
+
+// deleteISO：受控删除 + 三验证（pvesm 解析路径来自 HostSh 常数脚本；删后 test ! -e 在远端完成）。
+func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
+	path := "/mnt/pve-data/template/iso/ci-" + runID + ".iso"
+	out, err := d.T.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": path})
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(string(out)) != "GONE" {
+		return false, fmt.Errorf("iso still present")
+	}
+	_ = d.L.Append(ledger.Event{Type: ledger.TypeISODeleted, RunID: runID, OwnerEpoch: d.L.CurrentEpoch()})
+	return true, nil
+}
+
+// heartbeatLease：每步成功后更新 guest 心跳文件（watchdog 第二层兜底的输入）。
+func heartbeatLease(ctx context.Context, d Deps, vmid int) {
+	script := "$ts=(Get-Date).ToUniversalTime().ToString('o');[IO.File]::WriteAllText('C:\\ci\\lease',$ts)"
+	_, _ = d.T.GuestExecSync(ctx, vmid, 30, []string{"powershell", "-NoProfile", "-EncodedCommand", encodePS(script)})
+}
+
+// writeRunArchive：steps 日志/prechecks/attestation 落盘 → TruncateNonAssert → Seal。
+func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, collected []stepEvidence) error {
+	if d.StateDir == "" {
+		return fmt.Errorf("state dir unset")
+	}
+	rel := archive.RelPath(ci.Project, d.now(), v.RunID)
+	dir := filepath.Join(d.StateDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Join(dir, "steps"), 0o700); err != nil {
+		return err
+	}
+	write := func(relPath string, b []byte) error {
+		p := filepath.Join(dir, filepath.FromSlash(relPath))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(p, b, 0o600)
+	}
+	var assertPaths []string
+	for _, se := range collected {
+		merged := append(append([]byte{}, se.stdout...), '\n')
+		merged = append(merged, se.appLog...)
+		relPath := "steps/" + se.id + ".log"
+		if err := write(relPath, merged); err != nil {
+			return err
+		}
+		assertPaths = append(assertPaths, relPath)
+	}
+	att, _ := json.MarshalIndent(v.Attestation, "", "  ")
+	if err := write("attestation.json", att); err != nil {
+		return err
+	}
+	if err := archive.TruncateNonAssert(dir, assertPaths, 500<<20); err != nil {
+		return fmt.Errorf("truncate: %w", err)
+	}
+	if err := archive.Seal(dir); err != nil {
+		return fmt.Errorf("seal: %w", err)
+	}
+	v.Archive = rel
+	return nil
 }
 
 // 两个 encoded 启动器（脚本内容是常量，UTF-16LE base64）。

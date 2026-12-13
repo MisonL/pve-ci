@@ -19,7 +19,7 @@ func TestWaterGateGrading(t *testing.T) {
 		{"95,60", "stop"}, // meta 超限并入 stop 语义（均禁止本轮）
 	}
 	for _, tc := range cases {
-		state, _ := waterState(tc.pct, 80, 90, 50)
+		state, _ := waterState(tc.pct, 70, 80, 90, 50)
 		if state != tc.want {
 			t.Errorf("waterState(%q) = %s, want %s", tc.pct, state, tc.want)
 		}

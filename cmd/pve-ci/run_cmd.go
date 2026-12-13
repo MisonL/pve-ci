@@ -7,15 +7,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"example.local/pve-ci/internal/assert"
 	"example.local/pve-ci/internal/ciproj"
@@ -39,9 +43,11 @@ func runMain(args []string) int {
 	keep := fs.Bool("keep-on-failure", false, "retain the failed VM")
 	noDestroy := fs.Bool("no-destroy", false, "equal to keep-on-failure with retainUntil=2h")
 	force := fs.Bool("force", false, "bypass result cache")
+	jsonOut := fs.Bool("json", false, "output JSON verdict on stdout (always the case; flag accepted for scheduler/skill compatibility)")
 	wait := fs.Duration("wait", 0, "queue wait limit")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	_ = jsonOut
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -70,6 +76,7 @@ func runMain(args []string) int {
 		return cliexit.Infra
 	}
 	tr := pvetransport.New(cfg)
+	keyrefresh()
 	nonce := randomNonce()
 	runID := makeRunID(time.Now(), ci.Project, nonce)
 	em := verdict.NewEmitter(os.Stdout, os.Stderr)
@@ -82,6 +89,7 @@ func runMain(args []string) int {
 	d := pipeline.Deps{
 		T: tr, L: l, Cache: cache, Emit: em, Cfg: cfg, Now: time.Now, StateDir: paths.StateDir(),
 		PreflightFn: func(ctx context.Context) error {
+			keyrefresh()
 			res, err := preflight.Run(ctx, tr, cfg, preflight.Options{
 				Phase: "pre-run", Now: time.Now(), StateDir: paths.StateDir(),
 				LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
@@ -118,10 +126,25 @@ func runMain(args []string) int {
 		RandomNonce: func() string { return nonce },
 		RunID:       runID,
 	}
-	_, code := pipeline.Run(context.Background(), d, ci, pipeline.RunOptions{
+	ctx := context.Background()
+	stopSig := func() {}
+	if true {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		stopSig = stop
+	}
+	defer stopSig()
+	_, code := pipeline.Run(ctx, d, ci, pipeline.RunOptions{
 		KeepOnFailure: *keep, NoDestroy: *noDestroy, Force: *force, Wait: *wait,
 	})
 	return code
+}
+
+// keyrefresh：把 pve-ci-keyrefresh 装回 agent（存在才调；失败不阻塞，随后 preflight 给真相）。
+func keyrefresh() {
+	if p, err := exec.LookPath("pve-ci-keyrefresh"); err == nil {
+		_ = exec.Command(p).Run()
+	}
 }
 
 // slugFromProject 把任意项目名收敛成 runID 的安全段：取首个分隔段、小写、≤8，空则 proj。
@@ -148,6 +171,33 @@ func slugFromProject(project string) string {
 // makeRunID 生成项目无关的 runID：<ts>-<slug>-<nonce4>（spec §5.6-B 格式）。
 func makeRunID(now time.Time, project, nonce string) string {
 	return now.UTC().Format("20060102T150405") + "-" + slugFromProject(project) + "-" + nonce
+}
+
+// probeFileExists：guest 侧 Test-Path；路径来自受信 ci.json，单引号字符串内嵌前校验。
+func probeFileExists(ctx context.Context, tr pvetransport.Transport, vmid int, path string) (error, bool) {
+	if strings.Contains(path, "'") {
+		return fmt.Errorf("fileExists path %q contains single quote", path), false
+	}
+	script := "if (Test-Path '" + path + "') { exit 0 } else { exit 1 }"
+	res, err := tr.GuestExecSync(ctx, vmid, 30, []string{"powershell", "-NoProfile", "-EncodedCommand",
+		base64.StdEncoding.EncodeToString(utf16LEBytes(script))})
+	if err != nil {
+		return err, false
+	}
+	if res.Exited && res.ExitCode == 0 {
+		return nil, true
+	}
+	return nil, false
+}
+
+func utf16LEBytes(s string) []byte {
+	u := utf16.Encode([]rune(s))
+	b := make([]byte, len(u)*2)
+	for i, v := range u {
+		b[i*2] = byte(v)
+		b[i*2+1] = byte(v >> 8)
+	}
+	return b
 }
 
 func randomNonce() string {
@@ -208,14 +258,17 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 		return pipeline.IdentityInputs{}, fmt.Errorf("read ci.json %s: %w", ciFilePath, err)
 	}
 	nodeOut, _ := tr.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus})
-	var env struct{}
-	_ = env
+	// P3：只取稳定字段进身份（node status 含 time/uptime，全量会把 preKey 变成每轮必变 → 缓存永不命中）
+	var nodeInfo struct {
+		PVEVersion string `json:"pveversion"`
+	}
+	_ = json.Unmarshal(nodeOut, &nodeInfo)
 	buildEnv := runtime.Version() + "|" + os.Getenv("GOFLAGS") + "|" + os.Getenv("CGO_ENABLED")
 	return pipeline.IdentityInputs{
 		GitHead: head, TrackedDiff: status, WorktreeSnapshot: wtSnap,
 		CIJSONRaw: ciRaw, CLIVersion: version.Version, GuestScriptsSHA: set,
 		TemplateDigest: hex.EncodeToString(tplSum[:]),
-		PVEVersion:     string(nodeOut), MachineType: "q35",
+		PVEVersion:     nodeInfo.PVEVersion, MachineType: "q35",
 		BuildEnvSHA: buildEnv,
 	}, nil
 }
@@ -317,8 +370,8 @@ func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 	}
 	if st.Assert != nil {
 		for _, f := range st.Assert.FileExists {
-			if b, err := tr.FileReadAll(ctx, vmid, f); err == nil {
-				out.Files[f] = b
+			if err, found := probeFileExists(ctx, tr, vmid, f); err == nil && found {
+				out.Files[f] = []byte("exists")
 			}
 		}
 		if st.Assert.Powershell != nil {
