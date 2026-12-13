@@ -39,6 +39,10 @@ func main() {
 		fmt.Printf("%s (contract %s)\n", version.Version, version.ContractVersion)
 	case len(args) >= 2 && args[0] == "template" && args[1] == "verify":
 		os.Exit(runTemplateVerify(args[2:]))
+	case len(args) >= 1 && args[0] == "supervisor":
+		os.Exit(runSupervisor(args[1:]))
+	case len(args) >= 1 && args[0] == "audit":
+		os.Exit(runAudit(args[1:]))
 	case len(args) >= 1 && args[0] == "logs":
 		os.Exit(runLogs(args[1:]))
 	case len(args) >= 1 && args[0] == "status":

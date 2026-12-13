@@ -1,0 +1,122 @@
+// Supervisor：launchd 分钟级 tick（与 run 无关的独立进程）。
+// 规则：锁空闲 + 非终态 run + 租约失效 → 夺锁（epoch 单调抬升）→ 写 timeout_intent →
+// 停 VM → 销毁 → 记 lost；幂等：已终态不再动作。锁被占但心跳停滞 → 只告警（设计已知限制）。
+package supervisor
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"example.local/pve-ci/internal/config"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/lock"
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+type Deps struct {
+	T        pvetransport.Transport
+	L        *ledger.Ledger
+	Cfg      *config.Config
+	StateDir string
+	Now      func() time.Time
+}
+
+type Report struct {
+	Fenced    []string `json:"fenced"`
+	Destroyed []int    `json:"destroyed"`
+	Lost      []string `json:"lost"`
+	Alerts    []string `json:"alerts"`
+}
+
+func (d *Deps) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func leaseStale(rs *ledger.RunState, now time.Time) bool {
+	ttl := 90 * time.Second
+	for _, ev := range rs.Events {
+		if ev.Type == ledger.TypeRunCreated {
+			if s, ok := ev.Data["ttl"].(string); ok {
+				if parsed, err := time.ParseDuration(s); err == nil {
+					ttl = parsed
+				}
+			}
+		}
+	}
+	if len(rs.Events) == 0 {
+		return false
+	}
+	return now.Sub(rs.Events[len(rs.Events)-1].TS) > 3*ttl
+}
+
+func vmidOf(view *ledger.View, runID string) int {
+	for vmid, rid := range view.VMIDsAllocated {
+		if rid == runID {
+			return vmid
+		}
+	}
+	return 0
+}
+
+// Tick 执行一轮监督。锁被运行中的 run 持有时（ErrHeld）不做任何 PVE 写。
+func Tick(ctx context.Context, d Deps) (Report, error) {
+	var rep Report
+	tok, err := lock.Acquire(d.StateDir, lock.LeaseSpec{PID: -1, TTL: 120 * time.Second})
+	if err != nil {
+		if held, ok := err.(*lock.ErrHeld); ok || strings.Contains(err.Error(), "lease held") {
+			_ = held
+			view, verr := d.L.View()
+			if verr == nil {
+				for runID, rs := range view.Runs {
+					if !rs.Terminal && leaseStale(rs, d.now()) {
+						rep.Alerts = append(rep.Alerts, fmt.Sprintf("lease held but run %s heartbeat stale", runID))
+					}
+				}
+			}
+			return rep, nil
+		}
+		return rep, err
+	}
+	defer tok.Release()
+
+	view, err := d.L.View()
+	if err != nil {
+		return rep, err
+	}
+	qmRows, err := d.T.QmList(ctx)
+	if err != nil {
+		return rep, err
+	}
+	live := map[int]bool{}
+	for _, r := range qmRows {
+		live[r.VMID] = true
+	}
+	for runID, rs := range view.Runs {
+		if rs.Terminal || !leaseStale(rs, d.now()) {
+			continue
+		}
+		vmid := vmidOf(view, runID)
+		_ = d.L.Append(ledger.Event{Type: ledger.TypeTimeoutIntent, RunID: runID, OwnerEpoch: tok.Epoch(),
+			Data: map[string]any{"vmid": vmid}})
+		rep.Fenced = append(rep.Fenced, runID)
+		if vmid != 0 && live[vmid] {
+			_, _ = d.T.QmStop(ctx, vmid)
+			if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
+				rep.Destroyed = append(rep.Destroyed, vmid)
+				_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyed, RunID: runID, OwnerEpoch: tok.Epoch(),
+					Data: map[string]any{"vmid": vmid}})
+			} else {
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d: %v", vmid, derr))
+			}
+		}
+		_ = d.L.Append(ledger.Event{Type: ledger.TypeLost, RunID: runID, OwnerEpoch: tok.Epoch(),
+			Data: map[string]any{"vmid": vmid, "by": "supervisor"}})
+		rep.Lost = append(rep.Lost, runID)
+	}
+	return rep, nil
+}

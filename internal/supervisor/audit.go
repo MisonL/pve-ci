@@ -1,0 +1,68 @@
+// audit：检测补偿——把 PVE 上的 SSH 会话时间线与账本轮次窗口对账，
+// 不落在任何 run 窗口（±2 分钟余量）里的 root 会话即告警（spec §5.6-K）。
+package supervisor
+
+import (
+	"fmt"
+	"time"
+
+	"example.local/pve-ci/internal/ledger"
+)
+
+type Session struct {
+	Begin time.Time `json:"begin"`
+	End   time.Time `json:"end"`
+	Who   string    `json:"who"`
+}
+
+type Finding struct {
+	Kind   string `json:"kind"`
+	Detail string `json:"detail"`
+}
+
+// RunAudit 返回账本外的 root 会话清单。
+func RunAudit(sessions []Session, events []ledger.Event) ([]Finding, error) {
+	type window struct {
+		runID      string
+		start, end time.Time
+		open       bool
+	}
+	byRun := map[string]*window{}
+	var windows []*window
+	for i := range events {
+		ev := &events[i]
+		if ev.RunID == "" {
+			continue
+		}
+		w, ok := byRun[ev.RunID]
+		if !ok {
+			w = &window{runID: ev.RunID, start: ev.TS, open: true}
+			byRun[ev.RunID] = w
+			windows = append(windows, w)
+		}
+		if ev.Type == ledger.TypeVerdictFinal || ev.Type == ledger.TypeLost {
+			w.end = ev.TS
+			w.open = false
+		}
+	}
+	margin := 2 * time.Minute
+	var findings []Finding
+	for _, s := range sessions {
+		covered := false
+		for _, w := range windows {
+			end := w.end
+			if w.open {
+				end = s.End
+			}
+			if !s.End.Before(w.start.Add(-margin)) && !s.Begin.After(end.Add(margin)) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			findings = append(findings, Finding{Kind: "unledgered-root-session",
+				Detail: fmt.Sprintf("%s %s..%s", s.Who, s.Begin.Format(time.RFC3339), s.End.Format(time.RFC3339))})
+		}
+	}
+	return findings, nil
+}
