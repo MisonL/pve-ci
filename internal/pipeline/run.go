@@ -117,6 +117,7 @@ type Deps struct {
 	FullKeyFn   func(productsSHA string) string
 	HMACKey     *secrets.Key
 	Sleep       func(ctx context.Context, d time.Duration)
+	ProductsExist func(productsSHA string) bool
 }
 
 func (d *Deps) now() time.Time {
@@ -224,7 +225,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 					w = hard
 				}
 				until := d.now().Add(w)
-				isoOK, isoErr := deleteISO(context.WithoutCancel(ctx), d, v.RunID)
+				ictx, icancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+				isoOK, isoErr := deleteISO(ictx, d, v.RunID)
+				icancel()
 				v.Cleanup = verdict.Cleanup{Destroyed: false, ISODeleted: isoOK, RetainUntil: &until}
 				cleanupLocalISO(isoInfo)
 				if !isoOK {
@@ -330,8 +333,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		fullKey = d.FullKeyFn(productsSHA)
 	}
 	fullKeyUsed = fullKey
+	productsOK := productsUsed != ""
+	if d.ProductsExist != nil {
+		productsOK = d.ProductsExist(productsUsed)
+	}
 	if d.Cache != nil && ci.Policy.Reuse.ResultCache && !opts.Force {
-		hit, ok := d.Cache.Lookup(fullKey, time.Duration(ci.Policy.Reuse.MaxCacheAgeHours)*time.Hour, d.now(), true)
+		hit, ok := d.Cache.Lookup(fullKey, time.Duration(ci.Policy.Reuse.MaxCacheAgeHours)*time.Hour, d.now(), productsOK)
 		if ok {
 			v.Status = verdict.StatusNoChange
 			v.Evidence = "cache"
@@ -364,7 +371,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: "vm_prepare"})
 		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class})
 		if vmid != 0 {
-			_, _ = doTeardown(ctx, d, vmid, v.RunID)
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+			_, rerr := doTeardown(rctx, d, vmid, v.RunID)
+			rcancel()
+			if rerr != nil {
+				ev(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "retry_teardown", "err": rerr.Error()})
+			}
 			vmid = 0
 		}
 		rd, _ := time.ParseDuration(ci.Policy.RunDeadline)
@@ -459,8 +471,17 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			if b, ok := out.Files["probe:"+st.Assert.RecordProbe]; ok {
 				var m map[string]any
 				if json.Unmarshal(b, &m) == nil {
-					v.Probe = m
+					if v.Probe == nil {
+						v.Probe = map[string]any{}
+					}
+					for k, val := range m {
+						v.Probe[k] = val
+					}
+				} else {
+					ev(ledger.TypeUnknownOp, map[string]any{"op": "probe_parse", "step": st.ID})
 				}
+			} else {
+				ev(ledger.TypeUnknownOp, map[string]any{"op": "probe_missing", "step": st.ID})
 			}
 		}
 		exitOK := false
@@ -726,9 +747,14 @@ func isConfigGone(err error) bool {
 	return strings.Contains(s, "does not exist") || strings.Contains(s, "no such")
 }
 
-// deleteISO：受控删除 + 三验证（pvesm 解析路径来自 HostSh 常数脚本；删后 test ! -e 在远端完成）。
+// deleteISO：volid 经 pvesm path 解析（不硬编码挂载根）→ 受控删除 + 三验证。
 func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
-	path := "/mnt/pve-data/template/iso/ci-" + runID + ".iso"
+	volid := d.Cfg.Storage.ISO + ":iso/ci-" + runID + ".iso"
+	resolved, err := d.T.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{"volid": volid})
+	if err != nil {
+		return false, err
+	}
+	path := strings.TrimSpace(string(resolved))
 	out, err := d.T.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": path})
 	if err != nil {
 		return false, err
@@ -852,7 +878,7 @@ func tryConsumeReadySpare(ctx context.Context, d Deps, v *verdict.Verdict, ci *c
 		if st.Digest == "" || st.Digest != ready[vmid] {
 			continue
 		}
-		ok, err := ConsumeSpare(ctx, d.T, d.L, v.RunID, vmid, st.Digest, runMarker(d.HMACKey, v.RunID, d.now()))
+		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, st.Digest, runMarker(d.HMACKey, v.RunID, d.now()))
 		if err == nil && ok {
 			return vmid, true
 		}

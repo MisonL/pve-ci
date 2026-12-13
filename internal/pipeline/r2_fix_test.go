@@ -67,11 +67,13 @@ func TestReapWritesDestroyed(t *testing.T) {
 // P2-3：spare 弃用时销毁失败不得记 destroyed（防伪证）。
 func TestSpareDiscardVerifiesDestroy(t *testing.T) {
 	w := NewFakeWorld()
-	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: "pve-ci spare=s1 tok=x ts=1"}
+	key := testKey(t)
+	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", ts)}
 	w.Digests[903] = "dig-good"
 	w.DestroyErr = errors.New("qmp timeout")
 	l, _, _ := newLedger(t)
-	ok, err := ConsumeSpare(context.Background(), w, l, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
+	ok, err := ConsumeSpare(context.Background(), w, l, key, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
@@ -105,7 +107,8 @@ func TestReapOrphanISOs(t *testing.T) {
 	content := []byte(`[{"volid":"hdd:iso/ci-20261214T000000-proj-abcd.iso"},{"volid":"hdd:iso/ci-20261214T000000-proj-efgh.iso"},{"volid":"hdd:iso/Win11_26H2.iso"}]`)
 	f := pvetransport.NewFake().
 		On("PveshGet", content, nil).
-		On("HostSh", []byte("GONE\n"), nil)
+		On("HostSh", []byte("/mnt/pve-data/template/iso/ci-20261214T000000-proj-efgh.iso\n"), nil). // SISOPathResolve
+		On("HostSh", []byte("GONE\n"), nil)                                                     // SISOVerifyDelete
 	deleted, err := ReapOrphanISOs(context.Background(), f, l, "hdd")
 	if err != nil {
 		t.Fatalf("ReapOrphanISOs: %v", err)

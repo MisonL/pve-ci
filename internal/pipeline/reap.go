@@ -292,8 +292,14 @@ func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 	}
 	var deleted []string
 	for _, base := range plan {
+		resolved, rerr := t.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{
+			"volid": isoStorage + ":iso/" + base,
+		})
+		if rerr != nil {
+			continue
+		}
 		out, derr := t.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{
-			"path": "/mnt/pve-data/template/iso/" + base,
+			"path": strings.TrimSpace(string(resolved)),
 		})
 		if derr != nil || strings.TrimSpace(string(out)) != "GONE" {
 			continue

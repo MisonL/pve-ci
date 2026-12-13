@@ -20,6 +20,28 @@ import (
 	"example.local/pve-ci/internal/secrets"
 )
 
+// markerStillOurs：config 文本中 description 的 pve-ci 标记仍属于该类且 HMAC 有效。
+func markerStillOurs(cfgText string, key *secrets.Key, kind string) bool {
+	for _, line := range strings.Split(cfgText, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "description:") {
+			continue
+		}
+		desc := strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+		m := reMarker.FindStringSubmatch(desc)
+		if m == nil || m[1] != kind {
+			return false
+		}
+		unix, err := strconv.ParseInt(m[4], 10, 64)
+		if err != nil {
+			return false
+		}
+		purpose := m[1] + "=" + m[2] + ":" + strconv.FormatInt(unix, 10)
+		return key.Verify(purpose, m[3])
+	}
+	return false
+}
+
 // ---------- 请求合并 ----------
 
 type FlagSet struct {
@@ -132,10 +154,16 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 }
 
 // ConsumeSpare 以 PVE --digest CAS 抢占 spare：不符/读回失败 → 销毁弃用，返回 false 走冷启动。
-func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger,
+func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, key *secrets.Key,
 	runID string, vmid int, expectedDigest, runDesc string) (bool, error) {
 
 	discard := func(reason string) {
+		// 归属复核：标记必须仍是本 spare 的有效 HMAC，才允许销毁（与 reap 同一纪律）
+		if cfg, cerr := t.QmConfig(ctx, vmid); cerr != nil || !markerStillOurs(string(cfg), key, "spare") {
+			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
+				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "ownership-unconfirmed"}})
+			return
+		}
 		// 销毁证明纪律：destroy 成功且 config 真消失才记 discarded/destroyed；否则记 unknown 保预留
 		if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
 			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),

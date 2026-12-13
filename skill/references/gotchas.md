@@ -7,3 +7,4 @@
 - clone 没有 --tags 参数；tags/protection 要在 clone 后 qm set。
 - destroy 后 config 消失不代表卷已回收；以卷清单核对为准。
 - 别在 Mac 睡眠/断电窗口跑长任务；supervisor 每分钟兜底，但 run 优先。
+- 同一步骤集内禁止多步共用同一 logPath：见证头可校验，但正文串味会污染 notContains 断言（引擎无法区分内容归属）。

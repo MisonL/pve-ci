@@ -293,11 +293,13 @@ func (w *FakeWorld) HostSh(_ context.Context, id pvetransport.ScriptID, vars map
 		w.rec("mirror")
 		return nil, nil
 	case pvetransport.SISOPathResolve:
-		base := vars["volid"]
-		if i := strings.Index(base, ":"); i >= 0 {
-			base = base[i+1:]
+		volid := vars["volid"]
+		base := volid
+		if i := strings.Index(volid, ":"); i >= 0 {
+			base = volid[i+1:]
 		}
-		return []byte("/mnt/pve-data/" + base + "\n"), nil
+		name := base[strings.LastIndex(base, "/")+1:]
+		return []byte("/mnt/pve-data/template/iso/" + name + "\n"), nil
 	case pvetransport.SSha256:
 		return []byte(w.ISOSha + "  x\n"), nil
 	}

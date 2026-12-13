@@ -124,7 +124,11 @@ func CheckStorageISO(ctx context.Context, t pvetransport.Transport, cfg *config.
 	if err := t.ScpUpload(ctx, local, cfg.Storage.ISO+":iso/"+name); err != nil {
 		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
 	}
-	if _, err := t.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": "/mnt/pve-data/template/iso/" + name}); err != nil {
+	resolved, rerr := t.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{"volid": cfg.Storage.ISO + ":iso/" + name})
+	if rerr != nil {
+		return Item{ID: "storage-iso", State: "fail", Reason: "probe resolve: " + rerr.Error()}
+	}
+	if _, err := t.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": strings.TrimSpace(string(resolved))}); err != nil {
 		return Item{ID: "storage-iso", State: "fail", Reason: "probe cleanup: " + err.Error()}
 	}
 	return Item{ID: "storage-iso", State: "ok"}

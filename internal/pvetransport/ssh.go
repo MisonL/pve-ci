@@ -593,7 +593,7 @@ var scriptDefs = map[ScriptID]scriptDef{
 	SProbeVgs:       {body: `exec vgs --noheadings --nosuffix --units b`},
 	SSha256:         {keys: []string{"path"}, body: `IFS= read -r P; exec sha256sum -- "$P"`},
 	SISOPathResolve: {keys: []string{"volid"}, body: `IFS= read -r V; exec pvesm path "$V"`},
-	SISOVerifyDelete: {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/template/iso/ci-*.iso) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
+	SISOVerifyDelete: {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in */template/iso/ci-*.iso) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
 	SLogMirrorPut:   {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; cat >> "$P"`},
 	SLogMirrorGet:   {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; exec cat -- "$P"`},
 	SSHSessionAudit: {keys: []string{"since"}, body: `IFS= read -r S; exec journalctl -u ssh --since "$S" --no-pager -o short-iso`},

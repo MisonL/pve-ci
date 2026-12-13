@@ -1,0 +1,136 @@
+// pve-ci spare status|provision：warm spare 的显式管理（run 成功后会自建，这里是手动入口）。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"example.local/pve-ci/internal/ciproj"
+	"example.local/pve-ci/internal/cliexit"
+	"example.local/pve-ci/internal/clock"
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/lock"
+	"example.local/pve-ci/internal/paths"
+	"example.local/pve-ci/internal/pipeline"
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+func runSpareStatus(args []string) int {
+	fs := flag.NewFlagSet("spare status", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare status:", err)
+		return 20
+	}
+	evs, err := l.Events()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare status:", err)
+		return 20
+	}
+	ready := map[int]bool{}
+	for _, e := range evs {
+		switch e.Type {
+		case ledger.TypeSpareProvisioned:
+			if vmid, ok := eventInt(e.Data, "vmid"); ok {
+				ready[vmid] = true
+			}
+		case ledger.TypeSpareConsumed, ledger.TypeSpareDiscarded, ledger.TypeDestroyed:
+			if vmid, ok := eventInt(e.Data, "vmid"); ok {
+				delete(ready, vmid)
+			}
+		}
+	}
+	var ids []int
+	for v := range ready {
+		ids = append(ids, v)
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"readySpares": ids})
+	} else {
+		fmt.Printf("readySpares=%v\n", ids)
+	}
+	return 0
+}
+
+func runSpareProvision(args []string) int {
+	fs := flag.NewFlagSet("spare provision", flag.ExitOnError)
+	ciFile := fs.String("ci-file", "ci.json", "project ci.json")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	_ = fs.Parse(args)
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		return cliexit.PreflightNotReady
+	}
+	ci, err := ciproj.Load(*ciFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		return cliexit.SchemaInvalid
+	}
+	key, err := loadHMACKey()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		return cliexit.Infra
+	}
+	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 120 * time.Second})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		return cliexit.QueueRefused
+	}
+	defer tok.Release()
+	l, err := ledger.Open(paths.LedgerPath(), tok, clock.System())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		return cliexit.Infra
+	}
+	tr := pvetransport.New(cfg)
+	view, _ := l.View()
+	rows, _ := tr.QmList(context.Background())
+	used := map[int]bool{}
+	for _, r := range rows {
+		used[r.VMID] = true
+	}
+	for vmid := cfg.VMID.CIStart; vmid <= cfg.VMID.CIEnd; vmid++ {
+		if used[vmid] {
+			continue
+		}
+		if _, alloc := view.VMIDsAllocated[vmid]; alloc {
+			continue
+		}
+		if err := pipeline.ProvisionSpare(context.Background(), tr, l, key, vmid, ci.VM.Template, time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, "spare provision:", err)
+			return cliexit.Infra
+		}
+		fmt.Printf("provisioned spare vm %d\n", vmid)
+		return 0
+	}
+	fmt.Fprintln(os.Stderr, "spare provision: no free vmid")
+	return cliexit.Infra
+}
+
+func eventInt(data map[string]any, key string) (int, bool) {
+	if data == nil {
+		return 0, false
+	}
+	switch n := data[key].(type) {
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(i), true
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	}
+	return 0, false
+}

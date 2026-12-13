@@ -43,6 +43,10 @@ func main() {
 		os.Exit(runSkill(args[1:]))
 	case len(args) >= 1 && args[0] == "supervisor":
 		os.Exit(runSupervisor(args[1:]))
+	case len(args) >= 2 && args[0] == "spare" && args[1] == "status":
+		os.Exit(runSpareStatus(args[2:]))
+	case len(args) >= 2 && args[0] == "spare" && args[1] == "provision":
+		os.Exit(runSpareProvision(args[2:]))
 	case len(args) >= 1 && args[0] == "audit":
 		os.Exit(runAudit(args[1:]))
 	case len(args) >= 1 && args[0] == "logs":
@@ -218,6 +222,8 @@ func runReap(args []string) int {
 		}
 		cfgOut, err := tr.QmConfig(context.Background(), r.VMID)
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "reap: read config vm %d: %v\n", r.VMID, err)
+			vms = append(vms, pipeline.VMInfo{VMID: r.VMID, Name: r.Name, Status: r.Status})
 			continue
 		}
 		desc := ""
@@ -269,7 +275,11 @@ func runReap(args []string) int {
 	}
 	var isosDeleted []string
 	if !dryRun {
-		isosDeleted, _ = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
+		var isoErr error
+		isosDeleted, isoErr = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
+		if isoErr != nil {
+			fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", isoErr)
+		}
 	}
 	if *jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted})
@@ -315,10 +325,14 @@ func runVMDestroy(args []string) int {
 		return 20
 	}
 	if l, lerr := ledger.Open(paths.LedgerPath(), tok, clock.System()); lerr == nil {
-		_ = l.Append(ledger.Event{Type: ledger.TypeReapEvent, OwnerEpoch: tok.Epoch(),
-			Data: map[string]any{"vmid": *vmid, "reason": "escape-hatch"}})
+		if aerr := l.Append(ledger.Event{Type: ledger.TypeReapEvent, OwnerEpoch: tok.Epoch(),
+			Data: map[string]any{"vmid": *vmid, "reason": "escape-hatch"}}); aerr != nil {
+			fmt.Fprintf(os.Stderr, "vm destroy: ledger: %v\n", aerr)
+		}
 		_ = l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: tok.Epoch(),
 			Data: map[string]any{"vmid": *vmid}})
+	} else {
+		fmt.Fprintf(os.Stderr, "vm destroy: ledger open: %v\n", lerr)
 	}
 	fmt.Printf("destroyed vm %d\n", *vmid)
 	return 0

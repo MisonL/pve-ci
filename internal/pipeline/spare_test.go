@@ -80,11 +80,13 @@ func TestFollowerFlagMismatchQueuesSeparately(t *testing.T) {
 
 // spare 消费：PVE 侧 --digest CAS 不符 → 弃用走冷启动；相符 → consumed 事件。
 func TestSpareConsumeDigestMismatchFallsBackCold(t *testing.T) {
+	key := testKey(t)
+	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 	w := NewFakeWorld()
-	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: "pve-ci spare=s1 tok=x ts=1"}
+	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", ts)}
 	w.Digests[903] = "dig-good"
 	l, _, _ := newLedger(t)
-	ok, err := ConsumeSpare(context.Background(), w, l, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
+	ok, err := ConsumeSpare(context.Background(), w, l, key, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v, want cold-start fallback", ok, err)
 	}
@@ -99,11 +101,12 @@ func TestSpareConsumeDigestMismatchFallsBackCold(t *testing.T) {
 		t.Fatal("spare_discarded event missing")
 	}
 	// 相符路径（第二个 world）
+	key2 := testKey(t)
 	w2 := NewFakeWorld()
-	w2.VMs[903] = &fwVM{status: "running", protection: 0, desc: "pve-ci spare=s1 tok=x ts=1"}
+	w2.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key2, "spare", "s1", ts)}
 	w2.Digests[903] = "dig-good"
 	l2, _, _ := newLedger(t)
-	ok2, err := ConsumeSpare(context.Background(), w2, l2, "run-2", 903, "dig-good", "pve-ci run=run-2 tok=x ts=2")
+	ok2, err := ConsumeSpare(context.Background(), w2, l2, key2, "run-2", 903, "dig-good", "pve-ci run=run-2 tok=x ts=2")
 	if err != nil || !ok2 {
 		t.Fatalf("ok=%v err=%v, want consumed", ok2, err)
 	}

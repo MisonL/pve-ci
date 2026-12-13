@@ -133,13 +133,7 @@ func runMain(args []string) int {
 		RunID:       runID,
 		HMACKey:     hmacKey,
 	}
-	ctx := context.Background()
-	stopSig := func() {}
-	if true {
-		var stop context.CancelFunc
-		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-		stopSig = stop
-	}
+	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 	_, code := pipeline.Run(ctx, d, ci, pipeline.RunOptions{
 		KeepOnFailure: *keep, NoDestroy: *noDestroy, Force: *force, Wait: *wait,
@@ -215,7 +209,10 @@ func loadHMACKey() (*secrets.Key, error) {
 func randomNonce() string {
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {
-		b = []byte{0xab, 0xcd, 0xef, 0x01}
+		n := time.Now().UnixNano()
+		for i := range b {
+			b[i] = byte(n >> (8 * i))
+		}
 	}
 	allowed := "abcdefghijklmnopqrstuvwxyz0123456789"
 	out := make([]byte, 4)
@@ -269,20 +266,37 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 	if err != nil {
 		return pipeline.IdentityInputs{}, fmt.Errorf("read ci.json %s: %w", ciFilePath, err)
 	}
-	nodeOut, _ := tr.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus})
-	// P3：只取稳定字段进身份（node status 含 time/uptime，全量会把 preKey 变成每轮必变 → 缓存永不命中）
-	var nodeInfo struct {
-		PVEVersion string `json:"pveversion"`
+	nodeOut, err := tr.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus})
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("node status (identity): %w", err)
 	}
-	_ = json.Unmarshal(nodeOut, &nodeInfo)
+	// 只取稳定字段进身份（node status 含 time/uptime，全量会把 preKey 变成每轮必变 → 缓存永不命中）
+	pveVer, err := parsePVEVersion(nodeOut)
+	if err != nil {
+		return pipeline.IdentityInputs{}, err
+	}
 	buildEnv := runtime.Version() + "|" + os.Getenv("GOFLAGS") + "|" + os.Getenv("CGO_ENABLED")
 	return pipeline.IdentityInputs{
 		GitHead: head, TrackedDiff: status, WorktreeSnapshot: wtSnap,
 		CIJSONRaw: ciRaw, CLIVersion: version.Version, GuestScriptsSHA: set,
 		TemplateDigest: hex.EncodeToString(tplSum[:]),
-		PVEVersion:     nodeInfo.PVEVersion, MachineType: "q35",
+		PVEVersion:     pveVer, MachineType: "q35",
 		BuildEnvSHA: buildEnv,
 	}, nil
+}
+
+// parsePVEVersion：节点状态必须给出 pveversion，缺失/坏 JSON 时身份不得带空值继续（防缓存假绿入口）。
+func parsePVEVersion(nodeOut []byte) (string, error) {
+	var info struct {
+		PVEVersion string `json:"pveversion"`
+	}
+	if err := json.Unmarshal(nodeOut, &info); err != nil {
+		return "", fmt.Errorf("parse node status (identity): %w", err)
+	}
+	if info.PVEVersion == "" {
+		return "", fmt.Errorf("node status missing pveversion (identity)")
+	}
+	return info.PVEVersion, nil
 }
 
 func dirtyPaths(porcelain string) []string {
@@ -372,13 +386,17 @@ func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 		return pipeline.StepOutcome{}, err
 	}
 	out := pipeline.StepOutcome{ExitCode: res.ExitCode, Files: map[string][]byte{}}
-	if b, err := tr.FileReadAll(ctx, vmid, `C:\ci\logs\`+st.ID+`.out.log`); err == nil {
+	if b, err := tr.FileReadAll(ctx, vmid, `C:\ci\logs\`+st.ID+`.out.log`); err != nil {
+		return pipeline.StepOutcome{}, fmt.Errorf("read stdout log (infra): %w", err)
+	} else {
 		out.Stdout = b
 	}
 	if st.LogPath != "" {
-		if b, err := tr.FileReadAll(ctx, vmid, st.LogPath); err == nil {
-			out.AppLog = b
+		b, err := tr.FileReadAll(ctx, vmid, st.LogPath)
+		if err != nil {
+			return pipeline.StepOutcome{}, fmt.Errorf("read app log %s (infra): %w", st.LogPath, err)
 		}
+		out.AppLog = b
 	}
 	if st.Assert != nil {
 		for _, f := range append(append([]string{}, st.Assert.FileExists...), st.Assert.FileAbsent...) {
@@ -395,7 +413,9 @@ func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 		}
 		if st.Assert.Powershell != nil {
 			res, err := tr.GuestExecSync(ctx, vmid, 60, []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `C:\ci\` + st.Assert.Powershell.Script})
-			if err == nil {
+			if err != nil {
+				out.Files["ps-error:"+st.Assert.Powershell.Script] = []byte(err.Error())
+			} else {
 				out.Files["psresult:"+st.Assert.Powershell.Script] = []byte(fmt.Sprintf("%d", res.ExitCode))
 			}
 		}

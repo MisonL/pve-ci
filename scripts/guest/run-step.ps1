@@ -1,6 +1,6 @@
 ﻿# pve-ci guest: 单步执行器。日志首行写见证；ps1 走 -EncodedCommand（UTF-16LE base64）；
 # cmd 只允许固定 argv 白名单（不经 shell 二次解析）；退出码取 Process.ExitCode。
-# 用法：run-step.ps1 -Id <id> -Shell cmd|ps1 -CommandB64 <b64> -LogDir <dir> -Nonce <nonce> -ArgList <a,b,c>
+# 用法：run-step.ps1 -Id <id> -Shell cmd|ps1 -CommandB64 <b64> -LogDir <dir> -Nonce <nonce> [-AppLog <path>]
 param([Parameter(Mandatory=$true)][string]$Id, [Parameter(Mandatory=$true)][ValidateSet("cmd","ps1")][string]$Shell,
       [Parameter(Mandatory=$true)][string]$CommandB64, [Parameter(Mandatory=$true)][string]$LogDir,
       [Parameter(Mandatory=$true)][string]$Nonce, [string]$AppLog = "")

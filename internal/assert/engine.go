@@ -253,6 +253,9 @@ func Run(spec AssertSpec, logs LogSet, w Witness) (Result, error) {
 		pass(!ok, fmt.Sprintf("fileAbsent %s", f))
 	}
 	if ps := spec.Powershell; ps != nil {
+		if _, bad := logs.Files["ps-error:"+ps.Script]; bad {
+			return Result{}, fmt.Errorf("powershell assertion %s transport error (infra)", ps.Script)
+		}
 		v, ok := logs.Files["psresult:"+ps.Script]
 		if !ok {
 			pass(false, fmt.Sprintf("powershell %s: no result", ps.Script))
