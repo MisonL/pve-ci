@@ -1,0 +1,304 @@
+// Package staging：staging ISO 组装（三向不变量：ISO 文件 = manifest 行集 = stage+guest 脚本）、
+// 上传后的宿主哈希对账（spec D3）。
+package staging
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"example.local/pve-ci/internal/pvetransport"
+)
+
+type StageEntry struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type BuildRequest struct {
+	RunID        string
+	RepoDir      string
+	StageEntries []StageEntry
+	GuestScripts fs.FS
+	OutDir       string
+	Nonce        string
+}
+
+type StagingTree struct {
+	Dir      string
+	Manifest []byte
+}
+
+type ISOInfo struct {
+	Path   string
+	SHA256 string
+	Size   int64
+}
+
+// ISOBuilder 默认为 hdiutil；测试可注入。
+type ISOBuilder func(srcDir, outPath string) error
+
+func HdiutilBuilder(srcDir, outPath string) error {
+	cmd := exec.Command("hdiutil", "makehybrid", "-udf", "-iso", "-joliet", "-o", outPath, srcDir)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("hdiutil makehybrid: %w (%s)", err, tailStr(string(b), 400))
+	}
+	return nil
+}
+
+func tailStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return "..." + s[len(s)-n:]
+}
+
+var forbiddenRootFiles = map[string]bool{
+	"autounattend.xml": true,
+	"sysprep.inf":      true,
+	"unattend.txt":     true,
+	"unattend.xml":     true,
+}
+
+// guestRelLayout 把 guest 目标映射为 ISO 内部布局：
+// C:\ci\X → /layout/ci/X；C:\X → /layout/C_/X（stage-verify.ps1 按同一规则还原）。
+func guestRelLayout(to string) (string, error) {
+	n := strings.ReplaceAll(to, "/", `\`)
+	lower := strings.ToLower(n)
+	var base string
+	switch {
+	case strings.HasPrefix(lower, `c:\ci\`):
+		base = n[len(`c:\ci\`):]
+		if base == "" || strings.Contains(base, `\`) {
+			return "", fmt.Errorf("stage target %q must be directly under C:\\ci\\", to)
+		}
+		return "/layout/ci/" + base, nil
+	case strings.HasPrefix(lower, `c:\`):
+		base = n[len(`c:\`):]
+		if base == "" || strings.Contains(base, `\`) {
+			return "", fmt.Errorf("stage target %q must be directly under C:\\", to)
+		}
+		return "/layout/C_/" + base, nil
+	}
+	return "", fmt.Errorf("stage target %q outside C:\\", to)
+}
+
+func sha256File(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// AssembleTree 生成 staging 目录与 manifest（不含 ISO 打包）。
+func AssembleTree(req BuildRequest) (*StagingTree, error) {
+	dir, err := os.MkdirTemp(req.OutDir, "staging-")
+	if err != nil {
+		return nil, err
+	}
+	manifestLines := map[string]string{} // isoRel -> local file
+
+	// guest 脚本注入 /guest/
+	scripts, err := fs.ReadDir(req.GuestScripts, ".")
+	if err != nil {
+		return nil, fmt.Errorf("read guest scripts: %w", err)
+	}
+	for _, e := range scripts {
+		if e.IsDir() {
+			return nil, fmt.Errorf("guest scripts must be flat, found dir %q", e.Name())
+		}
+		name := e.Name()
+		if forbiddenRootFiles[strings.ToLower(name)] {
+			return nil, fmt.Errorf("staging set must never contain %q at root (Windows answer replay)", name)
+		}
+		data, err := fs.ReadFile(req.GuestScripts, name)
+		if err != nil {
+			return nil, err
+		}
+		base := filepath.Join(dir, "guest", name)
+		if err := os.MkdirAll(filepath.Dir(base), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(base, data, 0o644); err != nil {
+			return nil, err
+		}
+		manifestLines["/guest/"+name] = base
+	}
+
+	// stage 文件
+	for _, se := range req.StageEntries {
+		local := filepath.Join(req.RepoDir, se.From)
+		if _, err := os.Stat(local); err != nil {
+			return nil, fmt.Errorf("stage source %q: %w", se.From, err)
+		}
+		isoRel, err := guestRelLayout(se.To)
+		if err != nil {
+			return nil, err
+		}
+		dst := filepath.Join(dir, strings.TrimPrefix(isoRel, "/"))
+		if err := copyFile(local, dst); err != nil {
+			return nil, err
+		}
+		manifestLines[isoRel] = dst
+	}
+
+	// manifest.sha256：`<64hex><SP><SP>/<iso 相对路径>`，按键排序，UTF-8 无 BOM、LF
+	keys := make([]string, 0, len(manifestLines))
+	for k := range manifestLines {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var mb strings.Builder
+	for _, k := range keys {
+		sum, err := sha256File(manifestLines[k])
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&mb, "%s  %s\n", sum, k)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.sha256"), []byte(mb.String()), 0o644); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nonce.txt"), []byte(req.Nonce+"\n"), 0o644); err != nil {
+		return nil, err
+	}
+	return &StagingTree{Dir: dir, Manifest: []byte(mb.String())}, nil
+}
+
+// CheckInvariant 校验 staging 目录实际文件集 = manifest 行集 + {manifest.sha256, nonce.txt}，
+// 且每个 manifest 条目哈希与磁盘一致。
+func CheckInvariant(tree *StagingTree) error {
+	// 磁盘实际文件
+	onDisk := map[string]bool{}
+	err := filepath.Walk(tree.Dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(tree.Dir, p)
+		if err != nil {
+			return err
+		}
+		onDisk["/"+filepath.ToSlash(rel)] = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	manifestSet := map[string]bool{"/manifest.sha256": true, "/nonce.txt": true}
+	for _, line := range strings.Split(strings.TrimSpace(string(tree.Manifest)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "  ")
+		if len(parts) != 2 || len(parts[0]) != 64 || !strings.HasPrefix(parts[1], "/") {
+			return fmt.Errorf("manifest line malformed: %q", line)
+		}
+		manifestSet[parts[1]] = true
+		sum, err := sha256File(filepath.Join(tree.Dir, filepath.FromSlash(strings.TrimPrefix(parts[1], "/"))))
+		if err != nil {
+			return fmt.Errorf("manifest entry %s missing on disk: %w", parts[1], err)
+		}
+		if sum != parts[0] {
+			return fmt.Errorf("manifest hash mismatch for %s", parts[1])
+		}
+	}
+	for f := range onDisk {
+		if !manifestSet[f] {
+			return fmt.Errorf("staging surface mismatch: %s not in manifest (three-way invariant)", f)
+		}
+	}
+	for f := range manifestSet {
+		if !onDisk[f] {
+			return fmt.Errorf("manifest lists %s but file missing", f)
+		}
+	}
+	return nil
+}
+
+// Build 组装 + 打包 ISO；builder 为 nil 时用 hdiutil。返回 ISO 的 SHA-256 与大小。
+func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
+	if builder == nil {
+		builder = HdiutilBuilder
+	}
+	tree, err := AssembleTree(req)
+	if err != nil {
+		return ISOInfo{}, err
+	}
+	if err := CheckInvariant(tree); err != nil {
+		return ISOInfo{}, fmt.Errorf("staging invariant: %w", err)
+	}
+	outPath := filepath.Join(req.OutDir, "ci-"+req.RunID+".iso")
+	if err := builder(tree.Dir, outPath); err != nil {
+		return ISOInfo{}, err
+	}
+	sum, err := sha256File(outPath)
+	if err != nil {
+		return ISOInfo{}, err
+	}
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		return ISOInfo{}, err
+	}
+	return ISOInfo{Path: outPath, SHA256: sum, Size: fi.Size()}, nil
+}
+
+// UploadAndVerify：解析完整 volid → scp 唯一形态上传 → 宿主 sha256sum 对账（三向第一环）。
+func UploadAndVerify(ctx context.Context, t pvetransport.Transport, isoStorage string, iso ISOInfo) error {
+	base := path.Base(filepath.ToSlash(iso.Path))
+	volid := isoStorage + ":iso/" + base
+	resolvedOut, err := t.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{"volid": volid})
+	if err != nil {
+		return fmt.Errorf("upload resolve: %w", err)
+	}
+	resolved := strings.TrimSpace(string(resolvedOut))
+	if err := t.ScpUpload(ctx, iso.Path, volid); err != nil {
+		return err
+	}
+	hostOut, err := t.HostSh(ctx, pvetransport.SSha256, map[string]string{"path": resolved})
+	if err != nil {
+		return fmt.Errorf("host sha256: %w", err)
+	}
+	fields := strings.Fields(strings.TrimSpace(string(hostOut)))
+	if len(fields) < 1 || !strings.EqualFold(fields[0], iso.SHA256) {
+		return fmt.Errorf("host sha mismatch: host=%v want=%s", fields, iso.SHA256)
+	}
+	return nil
+}
