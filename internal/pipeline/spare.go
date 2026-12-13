@@ -1,0 +1,141 @@
+// Warm spare 与请求合并（spec D8）。
+// spare 消费 = ledger 内 CAS + PVE 侧 --digest CAS 双重防护；任何一步失败弃用走冷启动。
+// 请求合并 = 按 fullKey 的进程间 flock 选主；follower flags 不一致时独立排队。
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/pvetransport"
+	"example.local/pve-ci/internal/secrets"
+)
+
+// ---------- 请求合并 ----------
+
+type FlagSet struct {
+	KeepOnFailure bool `json:"keepOnFailure"`
+	NoDestroy     bool `json:"noDestroy"`
+	Force         bool `json:"force"`
+}
+
+type Coalesce struct {
+	dir  string
+	mu   sync.Mutex
+	held map[string]*os.File
+}
+
+func NewCoalesce(dir string) *Coalesce { return &Coalesce{dir: dir, held: map[string]*os.File{}} }
+
+type leaderFile struct {
+	RunID string  `json:"runId"`
+	Flags FlagSet `json:"flags"`
+}
+
+// Acquire 返回 role：leader | follower | queued。follower 附带 leader 的 runID。
+func (c *Coalesce) Acquire(key, runID string, flags FlagSet) (string, string, error) {
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return "", "", err
+	}
+	lockPath := filepath.Join(c.dir, key+".lock")
+	leaderPath := filepath.Join(c.dir, key+".leader.json")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", "", err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		b, _ := json.Marshal(leaderFile{RunID: runID, Flags: flags})
+		_ = os.WriteFile(leaderPath, b, 0o600)
+		c.mu.Lock()
+		c.held[key] = f // holder 持有 fd 直到 Release（flock 随 fd 关闭释放）
+		c.mu.Unlock()
+		return "leader", "", nil
+	}
+	f.Close()
+	// follower：leader 文件可能尚未落盘（竞争窗口），短暂重试
+	var lf leaderFile
+	for i := 0; i < 100; i++ {
+		if b, err := os.ReadFile(leaderPath); err == nil {
+			if err := json.Unmarshal(b, &lf); err == nil && lf.RunID != "" {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if lf.RunID == "" {
+		return "queued", "", nil
+	}
+	if lf.Flags != flags {
+		return "queued", lf.RunID, nil
+	}
+	return "follower", lf.RunID, nil
+}
+
+// Release 由 leader 在 run 结束时调用（删除 leader 文件并释放 flock）。
+func (c *Coalesce) Release(key string) {
+	_ = os.Remove(filepath.Join(c.dir, key+".leader.json"))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f := c.held[key]; f != nil {
+		_ = f.Close()
+		delete(c.held, key)
+	}
+}
+
+// ---------- warm spare ----------
+
+// ProvisionSpare 一次性短命令：克隆 spare、打 HMAC 标记、记账后返回（无后台常驻写者）。
+func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger,
+	key *secrets.Key, vmid, templateID int, templateDigest string, now time.Time) error {
+
+	sid := fmt.Sprintf("s%d", now.Unix())
+	ts := strconv.FormatInt(now.Unix(), 10)
+	desc := "pve-ci spare=" + sid + " tok=" + key.Sign("spare="+sid+":"+ts) + " ts=" + ts
+	if _, err := t.QmClone(ctx, pvetransport.CloneParams{
+		TemplateID: templateID, VMID: vmid, Name: "ci-spare-" + sid, Description: desc,
+	}); err != nil {
+		return fmt.Errorf("provision spare clone: %w", err)
+	}
+	zero, tags := 0, "pve-ci"
+	if err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero, Tags: &tags}); err != nil {
+		return fmt.Errorf("provision spare set: %w", err)
+	}
+	return l.Append(ledger.Event{
+		Type: ledger.TypeSpareProvisioned, OwnerEpoch: l.CurrentEpoch(),
+		Data: map[string]any{"vmid": vmid, "state": "ready", "templateDigest": templateDigest},
+	})
+}
+
+// ConsumeSpare 以 PVE --digest CAS 抢占 spare：不符/读回失败 → 销毁弃用，返回 false 走冷启动。
+func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger,
+	runID string, vmid int, expectedDigest, runDesc string) (bool, error) {
+
+	err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Digest: &expectedDigest, Description: &runDesc})
+	if err != nil {
+		_, _ = t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid})
+		_ = l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": vmid, "reason": err.Error()}})
+		return false, nil
+	}
+	cfg, cerr := t.QmConfig(ctx, vmid)
+	if cerr != nil || !strings.Contains(string(cfg), "run="+runID) {
+		_, _ = t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid})
+		_ = l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": vmid, "reason": "readback-mismatch"}})
+		return false, nil
+	}
+	if err := l.Append(ledger.Event{Type: ledger.TypeSpareConsumed, OwnerEpoch: l.CurrentEpoch(),
+		Data: map[string]any{"vmid": vmid, "runId": runID}}); err != nil {
+		return false, err
+	}
+	return true, nil
+}

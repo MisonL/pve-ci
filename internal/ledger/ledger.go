@@ -262,6 +262,14 @@ func dataInt(ev *Event, key string) (int, bool) {
 	return 0, false
 }
 
+// Events 返回全部可解析事件（含无 RunID 的系统事件，供 spare/审计使用）。
+func (l *Ledger) Events() ([]Event, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	evs, _, err := l.scan()
+	return evs, err
+}
+
 // View 全量重放生成派生视图（v1 规模下线性扫描足够，不做增量缓存）。
 func (l *Ledger) View() (*View, error) {
 	l.mu.Lock()

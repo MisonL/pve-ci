@@ -32,6 +32,7 @@ type fwVM struct {
 type FakeWorld struct {
 	Calls       []string
 	VMs         map[int]*fwVM
+	Digests     map[int]string
 	Storage     map[string]bool
 	StageExit   int
 	PreExit     int
@@ -43,7 +44,7 @@ type FakeWorld struct {
 }
 
 func NewFakeWorld() *FakeWorld {
-	return &FakeWorld{VMs: map[int]*fwVM{}, Storage: map[string]bool{}, ISOSha: strings.Repeat("ab", 32)}
+	return &FakeWorld{VMs: map[int]*fwVM{}, Digests: map[int]string{}, Storage: map[string]bool{}, ISOSha: strings.Repeat("ab", 32)}
 }
 
 func (w *FakeWorld) rec(s string) { w.Calls = append(w.Calls, s) }
@@ -86,9 +87,13 @@ func (w *FakeWorld) QmSet(_ context.Context, p pvetransport.SetParams) error {
 		w.rec("set-scsi")
 		vm.scsi = *p.SCSIISO
 	}
+	if p.Digest != nil && *p.Digest != w.Digests[p.VMID] {
+		return fmt.Errorf("wrong property value for 'digest' (digest mismatch)")
+	}
 	if p.Description != nil {
 		vm.desc = *p.Description
 	}
+	w.Digests[p.VMID] = fmt.Sprintf("dig-%d", len(w.Calls))
 	return nil
 }
 
