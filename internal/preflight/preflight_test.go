@@ -176,7 +176,8 @@ func TestHMACKeyItem(t *testing.T) {
 func TestLogMirrorProbe(t *testing.T) {
 	f := pvetransport.NewFake().
 		On("LogMirrorPut", nil, nil).
-		On("LogMirrorGet", []byte("pve-ci mirror probe\n"), nil)
+		On("LogMirrorGet", []byte("pve-ci mirror probe\n"), nil).
+		On("HostSh", []byte("GONE\n"), nil) // SLogMirrorProbeDelete
 	if it := CheckLogMirror(context.Background(), f, false); it.State != "ok" {
 		t.Fatalf("mirror probe: %+v", it)
 	}

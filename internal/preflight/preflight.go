@@ -190,6 +190,7 @@ func CheckLogMirror(ctx context.Context, t pvetransport.Transport, offlineSafe b
 	if err := t.LogMirrorPut(ctx, probe, payload); err != nil {
 		return Item{ID: "log-mirror", State: "fail", Reason: err.Error()}
 	}
+	defer func() { _, _ = t.HostSh(ctx, pvetransport.SLogMirrorProbeDelete, map[string]string{"path": probe}) }()
 	got, err := t.LogMirrorGet(ctx, probe)
 	if err != nil || !strings.Contains(string(got), "mirror probe") {
 		return Item{ID: "log-mirror", State: "fail", Reason: "readback mismatch"}

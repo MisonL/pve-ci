@@ -230,7 +230,9 @@ func randomNonce() string {
 
 func gitOut(repo string, args ...string) (string, error) {
 	full := append([]string{"-C", repo}, args...)
-	out, err := exec.Command("git", full...).Output()
+	cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "git", full...).Output()
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -296,9 +298,11 @@ func collectBuildEnv() string {
 	parts := []string{runtime.Version(), os.Getenv("GOFLAGS"), os.Getenv("CGO_ENABLED")}
 	for _, cmdline := range [][]string{
 		{"go", "version"}, {"python3", "--version"}, {"bash", "--version"},
-		{"go-winres", "--version"}, {"shasum", "--version"},
+		{"go-winres", "--version"}, {"shasum", "--version"}, {"hdiutil", "version"},
 	} {
-		out, err := exec.Command(cmdline[0], cmdline[1:]...).Output()
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(cctx, cmdline[0], cmdline[1:]...).Output()
+		cancel()
 		if err != nil {
 			parts = append(parts, cmdline[0]+":missing")
 			continue

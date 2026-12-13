@@ -103,6 +103,7 @@ const (
 	SSHSessionAudit
 	STaskStatus
 	STaskLog
+	SLogMirrorProbeDelete
 )
 
 // AuditRecord 记录一次远端调用（供 manifest/audit 使用；不含业务变量值）。
