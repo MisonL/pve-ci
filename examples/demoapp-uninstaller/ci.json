@@ -357,7 +357,7 @@
           "[失败] "
         ],
         "warningCount": {
-          "source": "appLog",
+          "source": "stdout",
           "pattern": "运行记录上传失败",
           "min": 1,
           "max": 2
