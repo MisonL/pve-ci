@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"example.local/pve-ci/internal/pvetransport"
 )
@@ -49,7 +50,9 @@ type ISOInfo struct {
 type ISOBuilder func(srcDir, outPath string) error
 
 func HdiutilBuilder(srcDir, outPath string) error {
-	cmd := exec.Command("hdiutil", "makehybrid", "-udf", "-iso", "-joliet", "-o", outPath, srcDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "hdiutil", "makehybrid", "-udf", "-iso", "-joliet", "-o", outPath, srcDir)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("hdiutil makehybrid: %w (%s)", err, tailStr(string(b), 400))
 	}

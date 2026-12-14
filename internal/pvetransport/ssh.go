@@ -589,16 +589,17 @@ type scriptDef struct {
 
 // 常量脚本：不得包含单引号（外层以 sh -c '...' 包裹）；变量一律经 stdin。
 var scriptDefs = map[ScriptID]scriptDef{
-	SProbeThinWater:  {body: `exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent pve/data`},
-	SProbeVgs:        {body: `exec vgs --noheadings --nosuffix --units b`},
-	SSha256:          {keys: []string{"path"}, body: `IFS= read -r P; exec sha256sum -- "$P"`},
-	SISOPathResolve:  {keys: []string{"volid"}, body: `IFS= read -r V; exec pvesm path "$V"`},
-	SISOVerifyDelete: {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in */template/iso/ci-*.iso) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
-	SLogMirrorPut:    {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; cat >> "$P"`},
-	SLogMirrorGet:    {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; exec cat -- "$P"`},
-	SSHSessionAudit:  {keys: []string{"since"}, body: `IFS= read -r S; exec journalctl -u ssh --since "$S" --no-pager -o short-iso`},
-	STaskStatus:      {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/status" --output-format json`},
-	STaskLog:         {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/log" --output-format json`},
+	SProbeThinWater:       {body: `exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent pve/data`},
+	SProbeVgs:             {body: `exec vgs --noheadings --nosuffix --units b`},
+	SSha256:               {keys: []string{"path"}, body: `IFS= read -r P; exec sha256sum -- "$P"`},
+	SISOPathResolve:       {keys: []string{"volid"}, body: `IFS= read -r V; exec pvesm path "$V"`},
+	SISOVerifyDelete:      {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in */template/iso/ci-*.iso) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
+	SLogMirrorPut:         {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; cat >> "$P"`},
+	SLogMirrorGet:         {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-*.jsonl) ;; *) exit 66 ;; esac; exec cat -- "$P"`},
+	SSHSessionAudit:       {keys: []string{"since"}, body: `IFS= read -r S; exec journalctl -u ssh --since "$S" --no-pager -o short-iso`},
+	STaskStatus:           {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/status" --output-format json`},
+	STaskLog:              {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/log" --output-format json`},
+	SLogMirrorProbeDelete: {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-probe-*.jsonl) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
 }
 
 // LogMirrorPut：stdin = 路径行 + 原始内容；远端 cat >> 追加（受控前缀）。

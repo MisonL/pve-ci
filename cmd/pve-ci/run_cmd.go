@@ -134,6 +134,21 @@ func runMain(args []string) int {
 		HMACKey:       hmacKey,
 		ProductsExist: productsExist,
 	}
+	// 租约心跳：每 30s 刷新 leader.json（design §5.4：run 进程持有者更新心跳）
+	hbStop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-t.C:
+				_ = tok.Heartbeat()
+			}
+		}
+	}()
+	defer close(hbStop)
 	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 	_, code := pipeline.Run(ctx, d, ci, pipeline.RunOptions{

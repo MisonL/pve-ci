@@ -181,6 +181,9 @@ func TestLogMirrorProbe(t *testing.T) {
 	if it := CheckLogMirror(context.Background(), f, false); it.State != "ok" {
 		t.Fatalf("mirror probe: %+v", it)
 	}
+	if f.CallsOf("HostSh") != 1 {
+		t.Fatalf("probe cleanup must be invoked exactly once, got %d", f.CallsOf("HostSh"))
+	}
 	f2 := pvetransport.NewFake().On("LogMirrorPut", nil, errors.New("mount missing"))
 	if it := CheckLogMirror(context.Background(), f2, false); it.State != "fail" {
 		t.Fatalf("mirror mount failure must be visible: %+v", it)

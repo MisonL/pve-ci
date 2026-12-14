@@ -305,9 +305,7 @@ func runReap(args []string) int {
 				pruneErr = perr
 			}
 		}
-		if pruneErr != nil {
-			isoErr = pruneErr
-		}
+		isoErr = errors.Join(isoErr, pruneErr)
 	}
 	if *jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})
