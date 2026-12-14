@@ -197,19 +197,26 @@ func (w *FakeWorld) QmStatus(_ context.Context, vmid int) ([]byte, error) {
 }
 
 func (w *FakeWorld) QmPending(_ context.Context, vmid int) ([]byte, error) {
+	// 与 PVE 9 同形：`cur <key>:` 是当前生效配置，`new <key>:` 才是待应用变更。
 	// PendingScsiStuck：开机后仍挂着（模拟配置没生效）；PendingScsiPolls：开机后需要几轮才清掉
-	if w.PendingScsi || w.PendingScsiStuck {
-		return []byte(`{"scsi1": "pending"}`), nil
+	var sb strings.Builder
+	vm := w.VMs[vmid]
+	if vm != nil && vm.scsi != "" {
+		sb.WriteString("cur scsi1: " + vm.scsi + "\n")
 	}
-	if vm := w.VMs[vmid]; vm != nil && vm.pendingScsi {
+	pending := w.PendingScsi || w.PendingScsiStuck
+	if vm != nil && vm.pendingScsi && !pending {
 		if w.PendingScsiPolls > 0 {
 			w.PendingScsiPolls--
+			pending = true
 		} else {
 			vm.pendingScsi = false
 		}
-		return []byte(`{"scsi1": "pending"}`), nil
 	}
-	return []byte("[]"), nil
+	if pending && vm != nil && vm.scsi != "" {
+		sb.WriteString("new scsi1: " + vm.scsi + "\n")
+	}
+	return []byte(sb.String()), nil
 }
 
 func (w *FakeWorld) QmListSnapshot(context.Context, int) ([]byte, error) { return nil, nil }
@@ -535,6 +542,26 @@ func TestScsi1PendingClearedAfterBootIsWaited(t *testing.T) {
 	v, code := fx.run(t, RunOptions{})
 	if code != 0 || v.Status != verdict.StatusPassed {
 		t.Fatalf("code=%d status=%s attempts=%+v (pending clears shortly after boot and must be waited for)", code, v.Status, v.Attempts)
+	}
+}
+
+// PVE 9 的 `qm pending` 用 `cur ` / `new ` 前缀：cur 是当前生效配置，只有 new 才是待应用变更。
+func TestPendingCheckerIgnoresCurrentConfig(t *testing.T) {
+	cur := []byte("cur boot: order=sata0;scsi1\ncur scsi1: hdd:x.iso,media=cdrom\n")
+	if pendingHas(cur, "scsi1") {
+		t.Fatal("cur scsi1 is the live config, not a pending change")
+	}
+	newOnly := []byte("cur memory: 6144\nnew memory: 3072\n")
+	if !pendingHas(newOnly, "memory") {
+		t.Fatal("new memory must count as pending")
+	}
+	pve8 := []byte("pending scsi1: hdd:x.iso,media=cdrom\n")
+	if !pendingHas(pve8, "scsi1") {
+		t.Fatal("PVE 8 style 'pending <key>' must still count")
+	}
+	other := []byte("new memory: 3072\n")
+	if pendingHas(other, "scsi1") {
+		t.Fatal("unrelated pending key must not match")
 	}
 }
 

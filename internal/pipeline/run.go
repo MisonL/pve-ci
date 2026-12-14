@@ -645,7 +645,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	scsiClear := false
 	for i := 0; i < 30; i++ {
 		pend, perr := d.T.QmPending(ctx, vmid)
-		if perr != nil || !strings.Contains(string(pend), "scsi1") {
+		if perr != nil || !pendingHas(pend, "scsi1") {
 			scsiClear = true
 			break
 		}
@@ -683,6 +683,22 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	v.Attestation = verdict.Attestation{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
 	return "", vmid, att, isoInfo, nil
+}
+
+// pendingHas 判断 `qm pending` 输出里某设备是否有待应用的变更。
+// PVE 9 输出 `cur <key>: ...`（当前）与 `new <key>: ...`（待应用）；PVE 8 用 `pending <key>: ...`。
+// 只看 new/pending 行，cur 行是该设备当前就在配置里，不代表还没生效。
+func pendingHas(out []byte, key string) bool {
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) < 2 || (f[0] != "new" && f[0] != "pending") {
+			continue
+		}
+		if strings.HasPrefix(f[1], key+":") {
+			return true
+		}
+	}
+	return false
 }
 
 // launchGuestScript 以固定 argv 的 EncodedCommand 跑 guest 脚本（b64 只含安全字符）。
