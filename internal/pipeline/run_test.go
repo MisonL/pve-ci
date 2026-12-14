@@ -781,6 +781,24 @@ func TestInfraRetryBudget(t *testing.T) {
 
 // 真机 drill：prepare 两轮都失败并各自销毁 VM/ISO；verdict.cleanup 必须如实反映，
 // errorKind 要能看出失败点（此前恒为 destroyed=false、errorKind 为空）。
+// preflight 门禁失败时，verdict.errorKind 必须说清是哪一项不合格（此前只写 "preflight"）。
+func TestPreflightFailureCarriesReason(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.PreflightFn = func(context.Context) error {
+		return fmt.Errorf("preflight not ready: thin-water: meta 1.27%% >= 1%%")
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if v.ErrorKind == nil || !strings.Contains(*v.ErrorKind, "thin-water") {
+		t.Fatalf("errorKind = %v, want the failing preflight item", v.ErrorKind)
+	}
+	if v.NextAction == nil || *v.NextAction != "fix-preflight:gate" {
+		t.Fatalf("nextAction = %v", v.NextAction)
+	}
+}
+
 func TestPrepareFailureReportsCleanupAndErrorKind(t *testing.T) {
 	fx := newRunFx(t)
 	fx.w.StageExit = 5

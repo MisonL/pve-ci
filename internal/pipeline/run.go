@@ -297,7 +297,11 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	if d.PreflightFn != nil {
 		if err := d.PreflightFn(ctx); err != nil {
 			class = verdict.FCInfraFailed
-			v.ErrorKind = strp("preflight")
+			kind := "preflight: " + trimCLIXML(err.Error())
+			if len(kind) > 400 {
+				kind = kind[:400]
+			}
+			v.ErrorKind = strp(kind)
 			v.NextAction = strp("fix-preflight:gate")
 			return finalize()
 		}

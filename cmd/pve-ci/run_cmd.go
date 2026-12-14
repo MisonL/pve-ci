@@ -104,7 +104,13 @@ func runMain(args []string) int {
 				return err
 			}
 			if !res.Ready {
-				return fmt.Errorf("preflight not ready")
+				var bad []string
+				for _, it := range res.Items {
+					if it.State == "fail" {
+						bad = append(bad, it.ID+": "+it.Reason)
+					}
+				}
+				return fmt.Errorf("preflight not ready: %s", strings.Join(bad, "; "))
 			}
 			return nil
 		},
