@@ -135,8 +135,8 @@ func parseUPIDOptional(out []byte) (TaskUPID, error) {
 }
 
 type qgaExec struct {
-	PID      int    `json:"pid"`
-	Exited   bool   `json:"exited"`
+	PID      int      `json:"pid"`
+	Exited   flexBool `json:"exited"`
 	ExitCode *int   `json:"exitcode"`
 	OutData  string `json:"out-data"`
 	ErrData  string `json:"err-data"`
@@ -147,7 +147,7 @@ func parseExecResult(out []byte) (ExecResult, error) {
 	if err := json.Unmarshal(bytes.TrimSpace(out), &q); err != nil {
 		return ExecResult{}, fmt.Errorf("parse guest exec json: %w (raw: %q)", err, truncate(string(out), 200))
 	}
-	res := ExecResult{Pid: q.PID, Exited: q.Exited}
+	res := ExecResult{Pid: q.PID, Exited: bool(q.Exited)}
 	if q.ExitCode != nil {
 		res.ExitCode = *q.ExitCode
 	}

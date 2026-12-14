@@ -352,3 +352,31 @@ func TestGuestCmdEnum(t *testing.T) {
 		t.Fatalf("ping: %v", err)
 	}
 }
+
+// PVE 的 `qm guest exec` 把 GA 的 exited 布尔值改写成 0/1 数字；两种形态都要能解析。
+func TestParseExecResultAcceptsBoolOrNumericExited(t *testing.T) {
+	numeric := []byte(`{"exitcode":0,"exited":1,"out-data":"aGk=","err-data":""}`)
+	res, err := parseExecResult(numeric)
+	if err != nil {
+		t.Fatalf("numeric exited: %v", err)
+	}
+	if !res.Exited || res.ExitCode != 0 || string(res.OutData) != "hi" {
+		t.Fatalf("numeric exited parsed wrong: %+v", res)
+	}
+	boolean := []byte(`{"pid":7,"exited":true,"out-data":"aGk="}`)
+	res, err = parseExecResult(boolean)
+	if err != nil {
+		t.Fatalf("boolean exited: %v", err)
+	}
+	if !res.Exited || res.Pid != 7 {
+		t.Fatalf("boolean exited parsed wrong: %+v", res)
+	}
+	stillRunning := []byte(`{"pid":9,"exited":0}`)
+	res, err = parseExecResult(stillRunning)
+	if err != nil {
+		t.Fatalf("exited=0: %v", err)
+	}
+	if res.Exited {
+		t.Fatal("exited=0 must mean still running")
+	}
+}
