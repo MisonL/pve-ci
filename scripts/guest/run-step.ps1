@@ -19,12 +19,12 @@ $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
-# 子进程（cmd/exe）按控制台 OEM 代码页输出（zh-CN 为 936）；不显式指定时
-# ReadToEnd 会按 UTF-8 解码，中文断言全部对不上（实测 selftest 日志成了乱码）。
+# 被测程序（Go 编译，含 selftest/uninstaller）向管道写 UTF-8 字节；不显式指定时
+# ReadToEnd 按控制台 OEM 代码页（zh-CN 936）解码，中文成了乱码、断言全部落空（实测）。
 try {
-  $oem = [Text.Encoding]::GetEncoding(936)
-  $psi.StandardOutputEncoding = $oem
-  $psi.StandardErrorEncoding = $oem
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
+  $psi.StandardOutputEncoding = $utf8
+  $psi.StandardErrorEncoding = $utf8
 } catch { }
 $cmdLine = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandB64))
 if ($Shell -eq "ps1") {
