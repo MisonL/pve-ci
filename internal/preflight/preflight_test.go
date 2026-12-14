@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -187,6 +188,14 @@ func TestLogMirrorProbe(t *testing.T) {
 	f2 := pvetransport.NewFake().On("LogMirrorPut", nil, errors.New("mount missing"))
 	if it := CheckLogMirror(context.Background(), f2, false); it.State != "fail" {
 		t.Fatalf("mirror mount failure must be visible: %+v", it)
+	}
+	// 清理失败必须体现在 Reason（不再静默残留）
+	f3 := pvetransport.NewFake().
+		On("LogMirrorPut", nil, nil).
+		On("LogMirrorGet", []byte("pve-ci mirror probe\n"), nil).
+		On("HostSh", nil, errors.New("rm failed"))
+	if it := CheckLogMirror(context.Background(), f3, false); it.State != "ok" || !strings.Contains(it.Reason, "cleanup") {
+		t.Fatalf("cleanup failure must be visible in Reason: %+v", it)
 	}
 	if it := CheckLogMirror(context.Background(), pvetransport.NewFake(), true); it.State != "skipped" {
 		t.Fatalf("offline-safe must skip: %+v", it)

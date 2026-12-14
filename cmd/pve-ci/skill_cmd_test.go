@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -57,5 +58,40 @@ func TestInstallSymlinkLayout(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(target, "SKILL.md")); err != nil {
 		t.Fatalf("SKILL.md not reachable through symlink: %v", err)
+	}
+}
+
+// P3：SKILL.md 中出现的 pve-ci 旗标必须真实存在于命令定义（防文档引用不存在的旗标）。
+func TestSkillFlagsExist(t *testing.T) {
+	flagRe := regexp.MustCompile(`fs\.(?:Bool|String|Duration|Int)\(\s*"([a-z-]+)"`)
+	defined := map[string]bool{}
+	files, _ := filepath.Glob("*.go")
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, m := range flagRe.FindAllStringSubmatch(string(b), -1) {
+			defined[m[1]] = true
+		}
+	}
+	skill, err := os.ReadFile(filepath.Join("..", "..", "skill", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	usedRe := regexp.MustCompile(`--([a-z][a-z-]+)`)
+	for _, line := range strings.Split(string(skill), "\n") {
+		// 只扫"可执行调用形态"（反引号包裹的 pve-ci 命令），frontmatter 与禁则里的反例（如 --skiplist）不算
+		if !strings.Contains(line, "`pve-ci ") {
+			continue
+		}
+		for _, m := range usedRe.FindAllStringSubmatch(line, -1) {
+			if !defined[m[1]] {
+				t.Errorf("SKILL.md references undefined flag --%s (line: %s)", m[1], strings.TrimSpace(line))
+			}
+		}
 	}
 }

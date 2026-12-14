@@ -4,7 +4,9 @@ package pipeline
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"sort"
 	"os"
 	"path/filepath"
 	"sync"
@@ -55,7 +57,50 @@ func OpenCache(path string) (*Cache, error) {
 			c.entries = append(c.entries, e)
 		}
 	}
+	f.Close()
+	// 压实：文件/条目超限时按 fullKey 保留 Seq 最大 + 30 天窗口，原子重写（防慢性无界增长）。
+	if fi, serr := os.Stat(path); serr == nil && (fi.Size() > 8<<20 || len(c.entries) > 4096) {
+		_ = c.compactLocked(time.Now().UTC())
+	}
 	return c, nil
+}
+
+// compactLocked：保留每 fullKey 的 Seq 最大条目；丢弃 30 天前的非最新条目。调用方需自持锁或独占期。
+func (c *Cache) compactLocked(now time.Time) error {
+	keep := map[string]CacheEntry{}
+	for _, e := range c.entries {
+		cur, ok := keep[e.FullKey]
+		if !ok || e.Seq > cur.Seq {
+			keep[e.FullKey] = e
+		}
+	}
+	var out []CacheEntry
+	cutoff := now.Add(-30 * 24 * time.Hour)
+	for _, e := range keep {
+		if e.TerminalAt.Before(cutoff) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	var buf bytes.Buffer
+	for _, e := range out {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte(0x0a)
+	}
+	tmp := c.path + ".compact.tmp"
+	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, c.path); err != nil {
+		return err
+	}
+	c.entries = out
+	return nil
 }
 
 func (c *Cache) Record(e CacheEntry) error {

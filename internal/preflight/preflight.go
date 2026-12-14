@@ -190,10 +190,27 @@ func CheckLogMirror(ctx context.Context, t pvetransport.Transport, offlineSafe b
 	if err := t.LogMirrorPut(ctx, probe, payload); err != nil {
 		return Item{ID: "log-mirror", State: "fail", Reason: err.Error()}
 	}
-	defer func() { _, _ = t.HostSh(ctx, pvetransport.SLogMirrorProbeDelete, map[string]string{"path": probe}) }()
+	cleanup := func() string {
+		if out, cerr := t.HostSh(ctx, pvetransport.SLogMirrorProbeDelete, map[string]string{"path": probe}); cerr != nil || strings.TrimSpace(string(out)) != "GONE" {
+			if cerr != nil {
+				return "probe cleanup failed: " + cerr.Error()
+			}
+			return "probe cleanup unverified"
+		}
+		return ""
+	}
 	got, err := t.LogMirrorGet(ctx, probe)
 	if err != nil || !strings.Contains(string(got), "mirror probe") {
-		return Item{ID: "log-mirror", State: "fail", Reason: "readback mismatch"}
+		warn := cleanup()
+		reason := "readback mismatch"
+		if warn != "" {
+			reason += "; " + warn
+		}
+		return Item{ID: "log-mirror", State: "fail", Reason: reason}
+	}
+	warn := cleanup()
+	if warn != "" {
+		return Item{ID: "log-mirror", State: "ok", Reason: warn}
 	}
 	return Item{ID: "log-mirror", State: "ok"}
 }

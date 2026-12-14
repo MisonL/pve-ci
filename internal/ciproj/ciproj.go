@@ -187,6 +187,16 @@ func (p PolicySpec) RetainHardTTLDuration() time.Duration {
 
 var reStepID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
+// hasDotDotSegment：只把 ".." 作为完整路径段拒绝（a..b.exe 合法）。
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func Load(path string) (*Project, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -279,7 +289,7 @@ func Load(path string) (*Project, error) {
 		if se.From == "" || se.To == "" {
 			return nil, fmt.Errorf("stage entry incomplete: %+v", se)
 		}
-		if filepath.IsAbs(se.From) || strings.Contains(se.From, "..") {
+		if filepath.IsAbs(se.From) || hasDotDotSegment(se.From) {
 			return nil, fmt.Errorf("stage.from %q must be a repo-relative path (no absolute/..)", se.From)
 		}
 	}

@@ -104,6 +104,19 @@ func AcquireWait(dir string, spec LeaseSpec, wait, interval time.Duration) (*Tok
 	}
 }
 
+// ReadLeaderInfo 读取当前 leader.json（供 supervisor 复核心跳；读取失败返回 zero + err）。
+func ReadLeaderInfo(dir string) (LeaderInfo, error) {
+	var info LeaderInfo
+	b, err := os.ReadFile(leaderFile(dir))
+	if err != nil {
+		return info, err
+	}
+	if err := json.Unmarshal(b, &info); err != nil {
+		return info, err
+	}
+	return info, nil
+}
+
 // CheckEpoch 断言 e 仍是当前 epoch；任何不一致（过期或超前）都返回 ErrFenced。
 func CheckEpoch(dir string, epoch uint64) error {
 	cur, err := readEpoch(dir)

@@ -236,3 +236,47 @@ func ReadySpares(l *ledger.Ledger) ([]int, error) {
 	sort.Ints(ids)
 	return ids, nil
 }
+
+// ReadySparesVerified：ReadySpares 基础上校验 PVE status/current digest 与记录一致；
+// 传输失败按"存在"计入（保守防叠备机），仅 digest 明确不符才排除。
+func ReadySparesVerified(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger) ([]int, error) {
+	ids, err := ReadySpares(l)
+	if err != nil {
+		return nil, err
+	}
+	evs, err := l.Events()
+	if err != nil {
+		return nil, err
+	}
+	recorded := map[int]string{}
+	for _, e := range evs {
+		if e.Type == ledger.TypeSpareProvisioned {
+			if vmid, ok := dataIntAny(e.Data, "vmid"); ok {
+				if dg, ok := e.Data["configDigest"].(string); ok {
+					recorded[vmid] = dg
+				}
+			}
+		}
+	}
+	var out []int
+	for _, vmid := range ids {
+		want := recorded[vmid]
+		if want == "" {
+			out = append(out, vmid)
+			continue
+		}
+		res, gerr := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PQemuStatusCurrent, VMID: vmid})
+		if gerr != nil {
+			out = append(out, vmid) // 传输失败按存在计
+			continue
+		}
+		var st struct {
+			Digest string `json:"digest"`
+		}
+		_ = json.Unmarshal(res, &st)
+		if st.Digest == want {
+			out = append(out, vmid)
+		}
+	}
+	return out, nil
+}

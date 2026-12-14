@@ -139,3 +139,14 @@ func TestLogPathMustBeUnderCI(t *testing.T) {
 		t.Fatal("logPath outside C:\\ci\\ must fail (silent infra red otherwise)")
 	}
 }
+
+func TestStageFromDotDotSegmentOnly(t *testing.T) {
+	good := replaceOnce(t, validJSON, `"from": "bin/a.exe", "to": "C:\\ci\\a.exe"`, `"from": "bin/a..b.exe", "to": "C:\\ci\\a..b.exe"`)
+	if _, err := load(t, good); err != nil {
+		t.Fatalf("a..b.exe must be legal: %v", err)
+	}
+	bad := replaceOnce(t, validJSON, `"from": "bin/a.exe", "to": "C:\\ci\\a.exe"`, `"from": "bin/../etc/passwd", "to": "C:\\ci\\x"`)
+	if _, err := load(t, bad); err == nil {
+		t.Fatal("dotdot segment must be rejected")
+	}
+}

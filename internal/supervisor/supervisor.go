@@ -70,11 +70,19 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 	if err != nil {
 		if held, ok := err.(*lock.ErrHeld); ok || strings.Contains(err.Error(), "lease held") {
 			_ = held
+			// 判据统一：锁被占时以 leader.json 心跳为准（新鲜则安静相位不误报；以心跳失效为 stale 信号）
+			info, ierr := lock.ReadLeaderInfo(d.StateDir)
+			if ierr == nil && info.TTL != "" {
+				ttl, terr := time.ParseDuration(info.TTL)
+				if terr == nil && d.now().Sub(info.HeartbeatAt) <= 3*ttl {
+					return rep, nil // 心跳新鲜：安静相位（如长 build）不告警
+				}
+			}
 			view, verr := d.L.View()
 			if verr == nil {
 				for runID, rs := range view.Runs {
-					if !rs.Terminal && leaseStale(rs, d.now()) {
-						rep.Alerts = append(rep.Alerts, fmt.Sprintf("lease held but run %s heartbeat stale", runID))
+					if !rs.Terminal {
+						rep.Alerts = append(rep.Alerts, fmt.Sprintf("lease held but leader heartbeat/ledger stale (run %s)", runID))
 					}
 				}
 			}

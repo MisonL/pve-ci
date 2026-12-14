@@ -8,6 +8,7 @@ import (
 
 	"example.local/pve-ci/internal/config"
 	"example.local/pve-ci/internal/ledger"
+	"example.local/pve-ci/internal/lock"
 	"example.local/pve-ci/internal/pvetransport"
 )
 
@@ -131,5 +132,23 @@ func TestAuditDetectsUnledgeredSession(t *testing.T) {
 	}
 	if len(findings) != 1 {
 		t.Fatalf("findings = %+v, want 1", findings)
+	}
+}
+
+// 锁被占但 leader 心跳新鲜 → 安静相位不告警（判据统一为 leader.json）。
+func TestHeldLeaseFreshHeartbeatSilent(t *testing.T) {
+	dir := t.TempDir()
+	holder, err := lock.Acquire(dir, lock.LeaseSpec{PID: 4242, TTL: 60 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+	l, clk, _ := setup(t)
+	rep, err := Tick(context.Background(), Deps{T: &tinyWorld{}, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Alerts) != 0 {
+		t.Fatalf("fresh heartbeat must silence stale alert, got %v", rep.Alerts)
 	}
 }

@@ -916,7 +916,7 @@ func dataIntAny(data map[string]any, key string) (int, bool) {
 
 // provisionSpareAfterRun：teardown 成功后补建一台 spare（同步一次性命令；失败只记事件，不影响结论）。
 func provisionSpareAfterRun(ctx context.Context, d Deps, ci *ciproj.Project) error {
-	if ready, rerr := ReadySpares(d.L); rerr == nil && len(ready) >= ci.Policy.Reuse.WarmSpare {
+	if ready, rerr := ReadySparesVerified(ctx, d.T, d.L); rerr == nil && len(ready) >= ci.Policy.Reuse.WarmSpare {
 		return nil
 	}
 	view, err := d.L.View()
