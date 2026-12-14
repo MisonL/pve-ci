@@ -273,7 +273,7 @@ func (w *FakeWorld) FileRead(_ context.Context, _ int, p string, _, _ int64) (pv
 	if strings.Contains(p, "prechecks.json") && w.PrechecksJSON != "" {
 		return pvetransport.FileReadResult{Data: []byte(w.PrechecksJSON)}, nil
 	}
-	return pvetransport.FileReadResult{Data: []byte(`{"ok": true}`)}, nil
+	return pvetransport.FileReadResult{Data: []byte(`{"ok": true, "ip": "127.0.0.1"}`)}, nil
 }
 
 func (w *FakeWorld) FileReadAll(_ context.Context, _ int, p string) ([]byte, error) {
@@ -285,7 +285,7 @@ func (w *FakeWorld) FileReadAll(_ context.Context, _ int, p string) ([]byte, err
 			return []byte(w.PrechecksJSON), nil
 		}
 	}
-	return []byte(`{"ok": true}`), nil
+	return []byte(`{"ok": true, "ip": "127.0.0.1"}`), nil
 }
 
 func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byte, error) {
@@ -425,6 +425,7 @@ func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 		RunID:       "20261213T023000-demoapp-abcd",
 		HMACKey:     key,
 		Sleep:       func(context.Context, time.Duration) {},
+		PortProbe:   func(context.Context, string, []int) []int { return nil },
 		ISOBuild: func(req staging.BuildRequest) (staging.ISOInfo, error) {
 			isoPath := filepath.Join(t.TempDir(), "ci-"+req.RunID+".iso")
 			_ = os.WriteFile(isoPath, []byte("iso"), 0o600)
@@ -634,6 +635,32 @@ func TestPrechecksFailureSurfacesReadError(t *testing.T) {
 	}
 	if len(v.Attempts) == 0 || !strings.Contains(v.Attempts[0].Reason, "file-read unsupported") {
 		t.Fatalf("attempt reason = %+v, want the evidence read error", v.Attempts)
+	}
+}
+
+// 证据里没有 guest ip 时不能假装“网络无入口”，必须 fail-closed。
+func TestPrechecksRequiresGuestIPForExposureProbe(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PrechecksJSON = `{"ok":true,"checks":{}}`
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) == 0 || !strings.Contains(v.Attempts[0].Reason, "no guest ip") {
+		t.Fatalf("attempt reason = %+v, want missing-ip failure", v.Attempts)
+	}
+}
+
+// controller 侧能连上 guest 的 135/445/3389 说明网络侧有入口，必须失败。
+func TestPrechecksFailsWhenExposedPortReachable(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.PortProbe = func(context.Context, string, []int) []int { return []int{135} }
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) == 0 || !strings.Contains(v.Attempts[0].Reason, "135") {
+		t.Fatalf("attempt reason = %+v, want the exposed port named", v.Attempts)
 	}
 }
 

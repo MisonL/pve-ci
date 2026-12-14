@@ -119,6 +119,8 @@ type Deps struct {
 	HMACKey       *secrets.Key
 	Sleep         func(ctx context.Context, d time.Duration)
 	ProductsExist func(productsSHA string) bool
+	// PortProbe 从 controller 侧探测 guest 端口；nil 时用真实 TCP 探测
+	PortProbe func(ctx context.Context, host string, ports []int) []int
 }
 
 func (d *Deps) now() time.Time {
@@ -691,9 +693,25 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	ev(ledger.TypePrechecks, map[string]any{"ok": true})
 	v.Checks.PreChecks = true
-	if pc, perr := d.T.FileReadAll(ctx, vmid, `C:\ci\evidence\prechecks.json`); perr == nil {
-		sum := sha256.Sum256(pc)
-		v.Attestation.PreChecksSHA = hex.EncodeToString(sum[:])
+	pc, perr := d.T.FileReadAll(ctx, vmid, `C:\ci\evidence\prechecks.json`)
+	if perr != nil {
+		return fail(fmt.Errorf("prechecks evidence: %w", perr))
+	}
+	sum := sha256.Sum256(pc)
+	v.Attestation.PreChecksSHA = hex.EncodeToString(sum[:])
+	// 网络侧无入口只能从外部证明：guest 内部自连不走防火墙，135 永远“通”
+	ip := guestIPv4(pc)
+	if ip == "" {
+		return fail(errors.New("prechecks evidence: no guest ip, cannot verify network exposure"))
+	}
+	probe := d.PortProbe
+	if probe == nil {
+		probe = func(ctx context.Context, host string, ports []int) []int {
+			return probeReachablePorts(ctx, host, ports, 3*time.Second)
+		}
+	}
+	if reach := probe(ctx, ip, exposedPorts); len(reach) > 0 {
+		return fail(fmt.Errorf("prechecks: ports reachable from controller: %v", reach))
 	}
 	v.Attestation = verdict.Attestation{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
 	return "", vmid, att, isoInfo, nil

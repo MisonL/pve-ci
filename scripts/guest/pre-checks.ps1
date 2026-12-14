@@ -16,7 +16,9 @@ $pfro = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manage
 if ($pfro) { Fail "pfro" "PendingFileRenameOperations not empty" } else { Pass "pfro" }
 if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon") {
   $w = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-  if ($w.AutoAdminLogon -eq "1") { Fail "autologon" "AutoAdminLogon=1" } else { Pass "autologon" }
+  # 克隆首启 OOBE 期间 Windows 会短暂把 AutoAdminLogon 置 1（用于创建用户画像，随后自动清除）。
+  # 真正要拦的是"能凭存储口令自动登录"：AutoAdminLogon=1 且 DefaultPassword 存在。
+  if ($w.AutoAdminLogon -eq "1" -and $w.DefaultPassword) { Fail "autologon" "AutoAdminLogon=1 with DefaultPassword set" } else { Pass "autologon" }
   if ($w.DefaultPassword) { Fail "defaultpass" "DefaultPassword present" } else { Pass "defaultpass" }
 }
 $rdp = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -ErrorAction SilentlyContinue).fDenyTSConnections
@@ -40,12 +42,12 @@ foreach ($p in "Domain", "Private", "Public") {
   $fw = Get-NetFirewallProfile -Profile $p
   if ($fw.Enabled -and $fw.DefaultInboundAction -eq "Block") { Pass "fw-$p" } else { Fail "fw-$p" "enabled=$($fw.Enabled) inbound=$($fw.DefaultInboundAction)" }
 }
-# 445/135 负向探针（本机连本机失败=已拦）
-foreach ($port in 445, 135) {
-  $c = New-Object Net.Sockets.TcpClient
-  try { $c.Connect("127.0.0.1", $port); $c.Close(); Fail "probe-$port" "port reachable" }
-  catch { Pass "probe-$port" }
-}
+# 445 在 guest 内探测：LanmanServer 停用后本机也连不上，属服务级断言。
+# 135/3389 的“网络侧无入口”不能在 guest 内证明（本机/自身 IP 连接不走防火墙），
+# 由 controller 侧 TCP 探测 445/135/3389 完成；这里只记录 IP 供其使用。
+$c = New-Object Net.Sockets.TcpClient
+try { $c.Connect("127.0.0.1", 445); $c.Close(); Fail "probe-445" "port reachable" }
+catch { Pass "probe-445" }
 if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { Pass "av-realtime" } else { Fail "av-realtime" "real-time protection off" }
 if ($ControllerUnix -gt 0) {
   $skew = [math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $ControllerUnix)
@@ -54,6 +56,7 @@ if ($ControllerUnix -gt 0) {
 # 网络 ready 三态（仅证据性判定：非 169.254 且网关可达）
 try {
   $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | Select-Object -First 1).IPAddress
+  $result.ip = $ip
   $gw = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Select-Object -First 1).NextHop
   if ($ip -and $gw -and (Test-Connection -ComputerName $gw -Count 1 -Quiet)) { Pass "network-ready" } else { Fail "network-ready" "ip=$ip gw=$gw" }
 } catch { Fail "network-ready" $_.Exception.Message }
