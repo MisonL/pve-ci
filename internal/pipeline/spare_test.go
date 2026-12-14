@@ -132,6 +132,32 @@ func readGuestScript(name string) ([]byte, error) {
 	return fs.ReadFile(guestassets.FS(), name)
 }
 
+// P2-3：spare 的配置指纹取自 /config（PVE 9 的 status/current 没有 digest）；
+// 记空指纹会让消费端的 digest CAS 形同虚设。
+func TestSpareProvisionRecordsConfigDigest(t *testing.T) {
+	w := NewFakeWorld()
+	w.Digests[903] = "dig-tpl"
+	l, _, _ := newLedger(t)
+	key, err := secrets.LoadOrCreate(t.TempDir() + "/k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ProvisionSpare(context.Background(), w, l, key, 903, 899, time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := l.Events()
+	for _, e := range evs {
+		if e.Type != ledger.TypeSpareProvisioned {
+			continue
+		}
+		if dg, _ := e.Data["configDigest"].(string); dg == "" {
+			t.Fatal("spare_provisioned carries empty configDigest")
+		}
+		return
+	}
+	t.Fatal("spare_provisioned event missing")
+}
+
 // ProvisionSpare 是一次性短命令：写完事件即返回（无后台常驻写者）。
 func TestSpareProvisionerExitsAfterWrite(t *testing.T) {
 	w := NewFakeWorld()

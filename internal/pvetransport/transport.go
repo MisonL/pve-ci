@@ -80,6 +80,7 @@ const (
 	PTasksLog
 	PQemuPending
 	PQemuStatusCurrent
+	PQemuConfig
 )
 
 // PveshPath 是 pvesh GET 路径枚举。槽位只能来自常量集或通过 schema 校验的值。

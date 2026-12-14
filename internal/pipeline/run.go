@@ -676,6 +676,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	ev(ledger.TypeStaged, map[string]any{"hashesOk": true})
 	v.Checks.HashReconcile = true
+	v.Attestation.HashReconcile = true
 	// prechecks
 	if err := launchGuestScript(ctx, d.T, vmid, prechecksLauncher(nonce, d.now().Unix())); err != nil {
 		detail := ""
@@ -709,7 +710,10 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	if open := openPortsFromProbe(probeOut); len(open) > 0 {
 		return fail(fmt.Errorf("prechecks: ports open from the PVE host: %v", open))
 	}
-	v.Attestation = verdict.Attestation{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
+	// 逐字段写入：整体赋值会把上面刚算出的 PreChecksSHA 一起抹掉
+	v.Attestation.Nonce = nonce
+	v.Attestation.MachineGUID = att.MachineGUID
+	v.Attestation.BootID = att.BootID
 	return "", vmid, att, isoInfo, nil
 }
 
@@ -980,18 +984,12 @@ func tryConsumeReadySpare(ctx context.Context, d Deps, v *verdict.Verdict, ci *c
 	}
 	sort.Ints(ids)
 	for _, vmid := range ids {
-		out, gerr := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PQemuStatusCurrent, VMID: vmid})
-		if gerr != nil {
+		// PVE 9 的 status/current 不含 digest，配置指纹只在 /config
+		cur, gerr := vmConfigDigest(ctx, d.T, vmid)
+		if gerr != nil || cur == "" || cur != ready[vmid] {
 			continue
 		}
-		var st struct {
-			Digest string `json:"digest"`
-		}
-		_ = json.Unmarshal(out, &st)
-		if st.Digest == "" || st.Digest != ready[vmid] {
-			continue
-		}
-		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, st.Digest, runMarker(d.HMACKey, v.RunID, d.now()))
+		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, cur, runMarker(d.HMACKey, v.RunID, d.now()))
 		if err == nil && ok {
 			return vmid, true
 		}

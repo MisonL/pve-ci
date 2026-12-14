@@ -568,13 +568,17 @@ func (p PveshPath) render(node string) (string, error) {
 			leaf = "log"
 		}
 		return "/nodes/" + node + "/tasks/" + p.UPID + "/" + leaf, nil
-	case PQemuPending, PQemuStatusCurrent:
+	case PQemuPending, PQemuStatusCurrent, PQemuConfig:
 		if err := tcheckReadVmid(p.VMID); err != nil {
 			return "", err
 		}
 		leaf := "pending"
-		if p.Kind == PQemuStatusCurrent {
+		switch p.Kind {
+		case PQemuStatusCurrent:
 			leaf = "status/current"
+		case PQemuConfig:
+			// PVE 9 的 status/current 不含 digest，配置 digest 只在 /config
+			leaf = "config"
 		}
 		return fmt.Sprintf("/nodes/%s/qemu/%d/%s", node, p.VMID, leaf), nil
 	}

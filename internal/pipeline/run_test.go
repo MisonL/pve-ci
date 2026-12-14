@@ -309,6 +309,9 @@ func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byt
 	case pvetransport.PNodeStatus:
 		return []byte(`{"pveversion":"pve-manager/9.3.1/x","time":1765600000}`), nil
 	case pvetransport.PQemuStatusCurrent:
+		// PVE 9 真机：status/current 不含 digest（digest 只在 /config）
+		return []byte(`{"status":"stopped","vmid":` + fmt.Sprintf("%d", p.VMID) + `}`), nil
+	case pvetransport.PQemuConfig:
 		return []byte(`{"digest":"` + w.Digests[p.VMID] + `"}`), nil
 	}
 	return []byte("{}"), nil
@@ -490,6 +493,22 @@ func (fx *runFx) run(t *testing.T, opts RunOptions) (*verdict.Verdict, int) {
 }
 
 // ---------- 用例 ----------
+
+// 契约：verdict.attestation 必须绑定本轮的证据来源——nonce/指纹之外还有
+// preChecksSha（prechecks 文件内容哈希）与 hashReconcile（staging 对账已过）。
+func TestVerdictAttestationBindsEvidence(t *testing.T) {
+	fx := newRunFx(t)
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attestation.PreChecksSHA) != 64 {
+		t.Fatalf("preChecksSha = %q, want 64 hex chars", v.Attestation.PreChecksSHA)
+	}
+	if !v.Attestation.HashReconcile {
+		t.Fatal("attestation.hashReconcile = false, want true after staging reconcile")
+	}
+}
 
 func TestHappyPathEmitsSingleFinalVerdict(t *testing.T) {
 	fx := newRunFx(t)

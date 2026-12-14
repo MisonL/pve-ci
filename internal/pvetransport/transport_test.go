@@ -291,6 +291,23 @@ func TestPveshPathEnumGates(t *testing.T) {
 	}
 }
 
+func TestPveshConfigPathCarriesDigest(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: `{"digest":"abc"}`}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	if _, err := tr.PveshGet(context.Background(), PveshPath{Kind: PQemuConfig, VMID: 912}); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	if got := rec.calls[0].stdin; got != "/nodes/pve-node-1/qemu/912/config\n" {
+		t.Errorf("pvesh path stdin = %q", got)
+	}
+	if _, err := tr.PveshGet(context.Background(), PveshPath{Kind: PQemuConfig, VMID: 0}); !errors.Is(err, ErrTokenInvalid) {
+		t.Errorf("bad vmid err = %v", err)
+	}
+	if len(rec.calls) != 1 {
+		t.Fatalf("bad vmid must not reach exec, calls = %d", len(rec.calls))
+	}
+}
+
 func TestFileReadGuestPathGate(t *testing.T) {
 	rec := &recorder{}
 	tr := newWithExec(testConfig(), rec.exec)

@@ -132,15 +132,9 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 	if err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero, Tags: &tags}); err != nil {
 		return fmt.Errorf("provision spare set: %w", err)
 	}
-	// 配置指纹：PVE status/current 的 digest，消费时作 --digest CAS 的期望值
-	digest := ""
-	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PQemuStatusCurrent, VMID: vmid}); err == nil {
-		var st struct {
-			Digest string `json:"digest"`
-		}
-		_ = json.Unmarshal(out, &st)
-		digest = st.Digest
-	}
+	// 配置指纹：消费时作 --digest CAS 的期望值。
+	// PVE 9 的 status/current 不含 digest，只有 /config 有。
+	digest, _ := vmConfigDigest(ctx, t, vmid)
 	if err := l.Append(ledger.Event{
 		Type: ledger.TypeSpareProvisioned, OwnerEpoch: l.CurrentEpoch(),
 		Data: map[string]any{"vmid": vmid, "state": "ready", "configDigest": digest},
@@ -265,18 +259,28 @@ func ReadySparesVerified(ctx context.Context, t pvetransport.Transport, l *ledge
 			out = append(out, vmid)
 			continue
 		}
-		res, gerr := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PQemuStatusCurrent, VMID: vmid})
+		got, gerr := vmConfigDigest(ctx, t, vmid)
 		if gerr != nil {
-			out = append(out, vmid) // 传输失败按存在计
+			out = append(out, vmid) // 传输失败按存在计，保守防叠备机
 			continue
 		}
-		var st struct {
-			Digest string `json:"digest"`
-		}
-		_ = json.Unmarshal(res, &st)
-		if st.Digest == want {
+		if got == want {
 			out = append(out, vmid)
 		}
 	}
 	return out, nil
+}
+
+// vmConfigDigest 读 VM 配置的 digest（CAS 期望值）。
+// PVE 9 的 status/current 不含 digest；调用方按 err 区分“传输失败”与“指纹为空”。
+func vmConfigDigest(ctx context.Context, t pvetransport.Transport, vmid int) (string, error) {
+	out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PQemuConfig, VMID: vmid})
+	if err != nil {
+		return "", err
+	}
+	var st struct {
+		Digest string `json:"digest"`
+	}
+	_ = json.Unmarshal(out, &st)
+	return st.Digest, nil
 }
