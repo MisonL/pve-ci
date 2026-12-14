@@ -30,7 +30,8 @@ func TestProbeReachablePorts(t *testing.T) {
 }
 
 func TestGuestIPv4FromEvidence(t *testing.T) {
-	ev := []byte(`{"ok":true,"ip":"192.0.2.177","checks":{"pfro":"ok"}}`)
+	// Set-Content -Encoding UTF8（PS 5.1）会带 BOM；Go 的 json 不接受前导 BOM
+	ev := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"ok":true,"ip":"192.0.2.177","checks":{"pfro":"ok"}}`)...)
 	if ip := guestIPv4(ev); ip != "192.0.2.177" {
 		t.Fatalf("ip = %q", ip)
 	}

@@ -4,7 +4,6 @@
 package pipeline
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -739,7 +738,7 @@ func prechecksFailureDetail(b []byte) string {
 	var ev struct {
 		Checks map[string]string `json:"checks"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(b), &ev); err != nil {
+	if err := json.Unmarshal(trimJSONBOM(b), &ev); err != nil {
 		return ""
 	}
 	var bad []string
