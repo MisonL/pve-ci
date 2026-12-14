@@ -480,8 +480,13 @@ func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string,
 		return FileReadResult{}, err
 	}
 	// truncated 在 QGA 侧是 bool，部分 PVE 版本串成 0/1，统一用 flexBool 兼容。
+	// PVE 的 file-read 直接返回 {"bytes-read":N,"content":"<base64>"}（GA 原始字段叫 buffer，
+	// 经 pvesh 展开后是 content）；两个都认，优先 content。
 	var resp struct {
-		Result struct {
+		Content   string   `json:"content"`
+		BytesRead int64    `json:"bytes-read"`
+		Truncated flexBool `json:"truncated"`
+		Result    struct {
 			Buffer    string   `json:"buffer"`
 			Truncated flexBool `json:"truncated"`
 			BytesRead int64    `json:"bytes-read"`
@@ -490,11 +495,19 @@ func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string,
 	if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
 		return FileReadResult{}, fmt.Errorf("parse file-read json: %w (raw: %q)", err, truncate(string(out), 200))
 	}
-	data, err := base64.StdEncoding.DecodeString(resp.Result.Buffer)
+	raw := resp.Content
+	bytesRead := resp.BytesRead
+	truncated := bool(resp.Truncated)
+	if raw == "" && resp.Result.Buffer != "" {
+		raw = resp.Result.Buffer
+		bytesRead = resp.Result.BytesRead
+		truncated = bool(resp.Result.Truncated)
+	}
+	data, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil {
 		return FileReadResult{}, fmt.Errorf("decode file-read buffer: %w", err)
 	}
-	return FileReadResult{Data: data, Truncated: bool(resp.Result.Truncated), BytesRead: resp.Result.BytesRead}, nil
+	return FileReadResult{Data: data, Truncated: truncated, BytesRead: bytesRead}, nil
 }
 
 type flexBool bool

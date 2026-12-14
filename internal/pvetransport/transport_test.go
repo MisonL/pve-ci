@@ -381,3 +381,19 @@ func TestParseExecResultAcceptsBoolOrNumericExited(t *testing.T) {
 		t.Fatal("exited=0 must mean still running")
 	}
 }
+
+// PVE 的 agent/file-read 返回 {"bytes-read":N,"content":"<base64>"}；不是 GA 的 buffer 字段。
+func TestFileReadParsesContentField(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: `{"bytes-read":4,"content":"aGkK"}`}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	res, err := tr.FileRead(context.Background(), 912, `C:\ci\x.json`, 0, 1024)
+	if err != nil {
+		t.Fatalf("FileRead: %v", err)
+	}
+	if string(res.Data) != "hi\n" {
+		t.Fatalf("data = %q, want content decoded from the content field", res.Data)
+	}
+	if res.BytesRead != 4 {
+		t.Fatalf("bytes-read = %d", res.BytesRead)
+	}
+}
