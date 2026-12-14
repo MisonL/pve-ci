@@ -20,7 +20,7 @@ public class W { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public stati
 $found = $false
 for ($i = 0; $i -lt 75; $i++) {
   if ([W]::FindWindowW($null, $null) -ne [IntPtr]::Zero) { }
-  $hwnd = [W]::FindWindowW("DemoAppSelfTestWnd", $null)
+  $hwnd = [W]::FindWindowW("DemoAppUninstallerWnd", $null)
   if ($hwnd -ne [IntPtr]::Zero) { $found = $true; break }
   Start-Sleep -Milliseconds 200
 }
