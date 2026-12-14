@@ -16,7 +16,9 @@ func TestWaterGateGrading(t *testing.T) {
 		{"80,1", "refuse"},
 		{"89,1", "refuse"},
 		{"90,1", "stop"},
-		{"95,60", "stop"}, // meta 超限并入 stop 语义（均禁止本轮）
+		{"95,60", "stop"},         // meta 超限并入 stop 语义（均禁止本轮）
+		{"  21.40  1.27  ", "ok"}, // PVE 9.3.1 实测：空格分列、前后留白
+		{"  82.00  1.50  ", "refuse"},
 	}
 	for _, tc := range cases {
 		state, _ := waterState(tc.pct, 70, 80, 90, 50)

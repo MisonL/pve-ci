@@ -6,22 +6,15 @@ package pipeline
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
 	"example.local/pve-ci/internal/pvetransport"
 )
 
 // waterState 返回 ok|warn|refuse|stop 与原始百分比文本。
 func waterState(pct string, warn, refuse, stop, metaRefuse int) (string, string) {
-	parts := strings.Split(strings.TrimSpace(pct), ",")
-	if len(parts) != 2 {
+	data, meta, err := pvetransport.ParseThinWater(pct)
+	if err != nil {
 		return "refuse", "unparsable lvs output: " + pct
-	}
-	data, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-	meta, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-	if err1 != nil || err2 != nil {
-		return "refuse", "bad percentages: " + pct
 	}
 	switch {
 	case meta >= float64(metaRefuse):
