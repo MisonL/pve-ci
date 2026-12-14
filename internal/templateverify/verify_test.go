@@ -31,9 +31,9 @@ template: 1
 `
 
 const goodStorage = `[
- {"volid":"local-lvm:base-vm-899-disk-0","format":"raw"},
- {"volid":"local-lvm:base-vm-899-disk-1","format":"raw"},
- {"volid":"local-lvm:base-vm-899-disk-2","format":"raw"},
+ {"volid":"local-lvm:base-899-disk-0","format":"raw"},
+ {"volid":"local-lvm:base-899-disk-1","format":"raw"},
+ {"volid":"local-lvm:base-899-disk-2","format":"raw"},
  {"volid":"local-lvm:vm-100-disk-0","format":"raw"}
 ]`
 

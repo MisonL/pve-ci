@@ -1,4 +1,4 @@
-# pve-ci 模板构建：防火墙 D2 全部项 + 出站收口（构建期执行，运行期由 pre-checks.ps1 断言）
+﻿# pve-ci 模板构建：防火墙 D2 全部项 + 出站收口（构建期执行，运行期由 pre-checks.ps1 断言）
 $ErrorActionPreference = "SilentlyContinue"
 $log = "C:\ci\fw.json"
 $result = [ordered]@{}
@@ -15,8 +15,10 @@ Set-Service -Name LanmanServer -StartupType Disabled
 Stop-Service -Name LanmanServer -Force
 $result["lanmanserver"] = "disabled"
 # LLMNR / NetBIOS
-Set-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name EnableMulticast -Value 1 -Type DWord
-$result["llmnr-policy"] = "set"
+New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Force | Out-Null
+Set-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name EnableMulticast -Value 0 -Type DWord
+Set-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name EnableNetbios -Value 0 -Type DWord
+$result["llmnr-policy"] = "multicast-off"
 Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces" | ForEach-Object {
   Set-ItemProperty $_.PSPath -Name NetbiosOptions -Value 2
 }

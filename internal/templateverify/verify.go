@@ -92,7 +92,8 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config) (Res
 	if err := json.Unmarshal(contentJSON, &vols); err != nil {
 		return res, fmt.Errorf("template verify: parse storage content: %w", err)
 	}
-	basePrefix := fmt.Sprintf("base-vm-%d-", vmid)
+	// PVE 转模板时把 vm-<id>-disk-N 重命名为 base-<id>-disk-N（实测 PVE 8，非 base-vm-<id>-）
+	basePrefix := fmt.Sprintf("base-%d-", vmid)
 	baseCount := 0
 	for _, v := range vols {
 		if strings.Contains(v.VolID, basePrefix) {
