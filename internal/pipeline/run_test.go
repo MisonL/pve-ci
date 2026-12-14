@@ -25,11 +25,12 @@ import (
 // ---------- FakeWorld：PVE + guest 的最小状态机 ----------
 
 type fwVM struct {
-	status     string
-	protection int
-	desc       string
-	scsi       string
-	lock       string
+	status      string
+	protection  int
+	desc        string
+	scsi        string
+	lock        string
+	pendingScsi bool
 }
 
 type FakeWorld struct {
@@ -39,7 +40,9 @@ type FakeWorld struct {
 	Storage        map[string]bool
 	StageExit      int
 	PreExit        int
-	PendingScsi    bool
+	PendingScsi      bool
+	PendingScsiPolls int
+	PendingScsiStuck bool
 	KeepResidue    bool
 	WaterPct       string
 	DestroyErr     error
@@ -104,6 +107,7 @@ func (w *FakeWorld) QmSet(_ context.Context, p pvetransport.SetParams) error {
 			return fmt.Errorf("scsi1 must be attached while stopped: hot-add leaves it pending")
 		}
 		vm.scsi = *p.SCSIISO
+		vm.pendingScsi = true
 	}
 	if p.Digest != nil {
 		w.rec("spare-consume")
@@ -193,7 +197,16 @@ func (w *FakeWorld) QmStatus(_ context.Context, vmid int) ([]byte, error) {
 }
 
 func (w *FakeWorld) QmPending(_ context.Context, vmid int) ([]byte, error) {
-	if w.PendingScsi {
+	// PendingScsiStuck：开机后仍挂着（模拟配置没生效）；PendingScsiPolls：开机后需要几轮才清掉
+	if w.PendingScsi || w.PendingScsiStuck {
+		return []byte(`{"scsi1": "pending"}`), nil
+	}
+	if vm := w.VMs[vmid]; vm != nil && vm.pendingScsi {
+		if w.PendingScsiPolls > 0 {
+			w.PendingScsiPolls--
+		} else {
+			vm.pendingScsi = false
+		}
 		return []byte(`{"scsi1": "pending"}`), nil
 	}
 	return []byte("[]"), nil
@@ -513,6 +526,15 @@ func TestVMPrepareFailureCarriesReason(t *testing.T) {
 	}
 	if !strings.Contains(v.Attempts[0].Reason, "scsi") {
 		t.Fatalf("attempt reason = %q, want the underlying prepare error", v.Attempts[0].Reason)
+	}
+}
+
+func TestScsi1PendingClearedAfterBootIsWaited(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PendingScsiPolls = 2 // 开机后 pending 还要再过两轮才清掉
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 || v.Status != verdict.StatusPassed {
+		t.Fatalf("code=%d status=%s attempts=%+v (pending clears shortly after boot and must be waited for)", code, v.Status, v.Attempts)
 	}
 }
 
