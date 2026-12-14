@@ -323,7 +323,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	v.Timings.Build = int64(d.now().Sub(buildStart).Seconds())
 	if err != nil {
 		class = verdict.FCInfraFailed
-		v.ErrorKind = strp("build")
+		v.ErrorKind = strp("build: " + err.Error())
 		return finalize()
 	}
 	productsUsed = productsSHA
@@ -362,14 +362,19 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			progress("thin_water_warn", map[string]any{"detail": why})
 		}
 		var att qga.Attestation
-		class, vmid, att, isoInfo = prepareVM(ctx, d, ci, &v, nonce, progress, ev)
+		var perr error
+		class, vmid, att, isoInfo, perr = prepareVM(ctx, d, ci, &v, nonce, progress, ev)
 		if class == "" {
 			preparedOK = true
 			witness = assert.Witness{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
 			break
 		}
-		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: "vm_prepare"})
-		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class})
+		reason := "vm_prepare"
+		if perr != nil {
+			reason = "vm_prepare: " + perr.Error()
+		}
+		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: reason})
+		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class, "reason": reason})
 		if vmid != 0 {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 			_, rerr := doTeardown(rctx, d, vmid, v.RunID)
@@ -539,22 +544,27 @@ func (c clockAdapter) MonoNS() int64  { return c.d.now().UnixNano() }
 
 // prepareVM 分配 vmid 并完成 clone→start→QGA→见证→staged→prechecks。返回 (class, vmid)。
 func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdict, nonce string,
-	progress func(string, map[string]any), ev func(string, map[string]any)) (string, int, qga.Attestation, staging.ISOInfo) {
+	progress func(string, map[string]any), ev func(string, map[string]any)) (string, int, qga.Attestation, staging.ISOInfo, error) {
 
+	var vmid int
+	var isoInfo staging.ISOInfo
+	fail := func(e error) (string, int, qga.Attestation, staging.ISOInfo, error) {
+		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo, e
+	}
 	view, err := d.L.View()
 	if err != nil {
-		return verdict.FCInfraFailed, 0, qga.Attestation{}, staging.ISOInfo{}
+		return fail(fmt.Errorf("ledger view: %w", err))
 	}
 	rows, err := d.T.QmList(ctx)
 	if err != nil {
-		return verdict.FCInfraFailed, 0, qga.Attestation{}, staging.ISOInfo{}
+		return fail(fmt.Errorf("qm list: %w", err))
 	}
 	used := map[int]bool{}
 	for _, r := range rows {
 		used[r.VMID] = true
 	}
-	var isoInfo staging.ISOInfo
-	vmid, spareOK := tryConsumeReadySpare(ctx, d, v, ci)
+	spareVMID, spareOK := tryConsumeReadySpare(ctx, d, v, ci)
+	vmid = spareVMID
 	if !spareOK {
 		vmid = 0
 		for vm := d.Cfg.VMID.CIStart; vm <= d.Cfg.VMID.CIEnd; vm++ {
@@ -564,7 +574,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 			}
 		}
 		if vmid == 0 {
-			return verdict.FCInfraFailed, 0, qga.Attestation{}, staging.ISOInfo{}
+			return fail(errors.New("no free vmid in range"))
 		}
 	}
 	ev(ledger.TypeVMIDAllocated, map[string]any{"vmid": vmid, "spare": spareOK})
@@ -573,7 +583,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 
 	// ISO 组装 + 上传（三向不变量已在 staging 包保证）
 	if d.StateDir == "" {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(errors.New("state dir unset"))
 	}
 	isoBuild := d.ISOBuild
 	if isoBuild == nil {
@@ -585,12 +595,12 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	})
 	if err != nil {
 		ev(ledger.TypeISOBuilt, map[string]any{"err": err.Error()})
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(fmt.Errorf("iso build: %w", err))
 	}
 	isoInfo = iso
 	ev(ledger.TypeISOBuilt, map[string]any{"sha": iso.SHA256})
 	if err := staging.UploadAndVerify(ctx, d.T, d.Cfg.Storage.ISO, iso); err != nil {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(fmt.Errorf("iso upload: %w", err))
 	}
 	ev(ledger.TypeISOUploaded, map[string]any{"sha": iso.SHA256})
 
@@ -599,27 +609,27 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 			TemplateID: ci.VM.Template, VMID: vmid, Name: "ci-" + strings.ToLower(v.RunID),
 			Description: runMarker(d.HMACKey, v.RunID, d.now()),
 		}); err != nil {
-			return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+			return fail(fmt.Errorf("clone: %w", err))
 		}
 		ev(ledger.TypeCloneStarted, map[string]any{"template": ci.VM.Template})
 		ev(ledger.TypeCloneDone, map[string]any{"vmid": vmid})
 		zero, tags := 0, "pve-ci"
 		if err := d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero, Tags: &tags}); err != nil {
-			return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+			return fail(fmt.Errorf("clear protection: %w", err))
 		}
 		ev(ledger.TypeProtectionCleared, nil)
 	}
 	scsi := d.Cfg.Storage.ISO + ":iso/ci-" + v.RunID + ".iso,media=cdrom"
 	if err := d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, SCSIISO: &scsi}); err != nil {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(fmt.Errorf("attach scsi1: %w", err))
 	}
 	ev(ledger.TypeCDAttached, map[string]any{"drive": "scsi1"})
 	if pend, perr := d.T.QmPending(ctx, vmid); perr == nil && strings.Contains(string(pend), "scsi1") {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(errors.New("scsi1 attach still pending (needs VM stop/boot)"))
 	}
 	if stOut, serr := d.T.QmStatus(ctx, vmid); serr != nil || !strings.Contains(string(stOut), "running") {
 		if _, err := d.T.QmStart(ctx, vmid); err != nil {
-			return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+			return fail(fmt.Errorf("start: %w", err))
 		}
 		ev(ledger.TypeVMStarted, nil)
 	}
@@ -629,20 +639,20 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	r := &qga.Runner{T: d.T, Now: d.now, PollInterval: 2 * time.Second, Sleep: d.Sleep}
 	att, err := r.Bootstrap(ctx, vmid, d.now().Add(startup))
 	if err != nil {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(fmt.Errorf("guest agent bootstrap: %w", err))
 	}
 	ev(ledger.TypeReadyProbe, map[string]any{"machineGuid": att.MachineGUID})
 	ev(ledger.TypeEvidence, map[string]any{"nonce": nonce, "bootId": att.BootID})
 
 	// staged：从 ISO 执行 stage-verify（encoded 启动器）
 	if err := launchGuestScript(ctx, d.T, vmid, stageVerifyLauncher(nonce)); err != nil {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(fmt.Errorf("stage-verify: %w", err))
 	}
 	ev(ledger.TypeStaged, map[string]any{"hashesOk": true})
 	v.Checks.HashReconcile = true
 	// prechecks
 	if err := launchGuestScript(ctx, d.T, vmid, prechecksLauncher(nonce, d.now().Unix())); err != nil {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo
+		return fail(fmt.Errorf("prechecks: %w", err))
 	}
 	ev(ledger.TypePrechecks, map[string]any{"ok": true})
 	v.Checks.PreChecks = true
@@ -651,7 +661,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 		v.Attestation.PreChecksSHA = hex.EncodeToString(sum[:])
 	}
 	v.Attestation = verdict.Attestation{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
-	return "", vmid, att, isoInfo
+	return "", vmid, att, isoInfo, nil
 }
 
 // launchGuestScript 以固定 argv 的 EncodedCommand 跑 guest 脚本（b64 只含安全字符）。
@@ -678,6 +688,9 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 	if _, err := d.T.QmShutdown(ctx, vmid, 120, true); err != nil {
 		_, _ = d.T.QmStop(ctx, vmid)
 	}
+	// 克隆继承模板的 protection=1；prepare 可能没走到清保护位就失败，这里幂等清一次
+	zero := 0
+	_ = d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero})
 	evData := map[string]any{"vmid": vmid, "volids": toAny(volids)}
 	_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyIssued, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: evData})
 	if _, err := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); err != nil {

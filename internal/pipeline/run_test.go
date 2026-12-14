@@ -454,6 +454,57 @@ func TestHappyPathEmitsSingleFinalVerdict(t *testing.T) {
 	}
 }
 
+func TestTeardownClearsInheritedProtection(t *testing.T) {
+	fx := newRunFx(t)
+	// 克隆会继承模板的 protection=1；prepare 在清保护位之前失败时，teardown 必须自己先解锁。
+	fx.w.VMs[913] = &fwVM{status: "stopped", protection: 1}
+	for i := 0; i <= 2; i++ {
+		fx.w.Storage[fmt.Sprintf("local-lvm:vm-913-disk-%d", i)] = true
+	}
+	cu, err := doTeardown(context.Background(), fx.d, 913, fx.d.RunID)
+	if err != nil {
+		t.Fatalf("teardown must clear inherited protection before destroy: %v", err)
+	}
+	if !cu.Destroyed {
+		t.Fatal("vm must be destroyed")
+	}
+	if _, still := fx.w.VMs[913]; still {
+		t.Fatal("vm 913 still present in fake world")
+	}
+}
+
+func TestVMPrepareFailureCarriesReason(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PendingScsi = true // scsi1 挂载悬而未决 → prepare 判 infra 失败
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) == 0 {
+		t.Fatal("expected a failed attempt")
+	}
+	if !strings.Contains(v.Attempts[0].Reason, "scsi") {
+		t.Fatalf("attempt reason = %q, want the underlying prepare error", v.Attempts[0].Reason)
+	}
+}
+
+func TestBuildFailureCarriesReason(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.BuildFn = func(context.Context) (string, error) {
+		return "", fmt.Errorf("guards: filesExist missing bin/hang.exe")
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if v.ErrorKind == nil || !strings.Contains(*v.ErrorKind, "bin/hang.exe") {
+		t.Fatalf("errorKind=%v, want the build failure reason", v.ErrorKind)
+	}
+	if fx.w.index("clone") >= 0 {
+		t.Fatal("a failed build must not clone a VM")
+	}
+}
+
 func TestNoChangeShortCircuit(t *testing.T) {
 	fx := newRunFx(t)
 	// 预置缓存命中（fullKey=fk1，passed+this-run，新鲜）
