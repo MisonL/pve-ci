@@ -341,8 +341,8 @@
         "gui-liveness"
       ],
       "run": {
-        "shell": "cmd",
-        "command": "C:\\ci\\UninstallDemoApp.exe -s -log C:\\ci\\logs\\r4.log"
+        "shell": "ps1",
+        "script": "C:\\ci\\step-sls.ps1"
       },
       "timeout": "90s",
       "expectedExitCodes": [
