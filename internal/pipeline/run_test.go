@@ -458,6 +458,30 @@ func TestHappyPathEmitsSingleFinalVerdict(t *testing.T) {
 	}
 }
 
+func TestLocalArtifactsCleanedWhenTeardownFails(t *testing.T) {
+	fx := newRunFx(t)
+	var isoPath, tmpDir string
+	fx.d.ISOBuild = func(staging.BuildRequest) (staging.ISOInfo, error) {
+		tmpDir = t.TempDir()
+		isoPath = filepath.Join(t.TempDir(), "ci.iso")
+		if err := os.WriteFile(isoPath, []byte("iso"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return staging.ISOInfo{Path: isoPath, SHA256: fx.w.ISOSha, Size: 3, TempDir: tmpDir}, nil
+	}
+	fx.w.DestroyErr = fmt.Errorf("destroy boom")
+	v, _ := fx.run(t, RunOptions{})
+	if v.Checks.Teardown {
+		t.Fatal("fixture must fail teardown")
+	}
+	if _, err := os.Stat(isoPath); !os.IsNotExist(err) {
+		t.Fatalf("local iso must be cleaned even when teardown fails (stat err=%v)", err)
+	}
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("staging temp dir must be cleaned even when teardown fails (stat err=%v)", err)
+	}
+}
+
 func TestTeardownClearsInheritedProtection(t *testing.T) {
 	fx := newRunFx(t)
 	// 克隆会继承模板的 protection=1；prepare 在清保护位之前失败时，teardown 必须自己先解锁。

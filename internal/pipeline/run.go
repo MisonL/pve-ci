@@ -244,6 +244,8 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				defer tcancel()
 				cu, cerr := doTeardown(tctx, d, vmid, v.RunID)
 				v.Cleanup = cu
+				// 本地 ISO/staging 只服务于本次执行；VM 保现场不依赖它们，失败时也要清
+				defer cleanupLocalISO(isoInfo)
 				if cerr != nil {
 					v.Checks.Teardown = false
 					if v.Status == verdict.StatusPassed {
@@ -254,7 +256,6 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 					}
 				} else {
 					v.Checks.Teardown = true
-					cleanupLocalISO(isoInfo)
 				}
 			}
 			if v.Status == verdict.StatusPassed && v.Checks.Teardown && !v.Checks.TeardownSkipped && d.HMACKey != nil && ci.Policy.Reuse.WarmSpare > 0 {
