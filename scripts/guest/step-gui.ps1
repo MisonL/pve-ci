@@ -16,14 +16,31 @@ for ($i = 0; $i -lt 25; $i++) {
 Write-Output ("alive=" + $alive)
 if (-not $alive) { exit 1 }
 Add-Type @'
-using System; using System.Runtime.InteropServices;
-public class W { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title); }
+using System; using System.Runtime.InteropServices; using System.Text;
+public class W {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int n);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
 '@
+# 不用 FindWindowW：CharSet=Unicode 下声明带 W 的入口点会被 CLR 再追加后缀解析不到，
+# 恒返回 0（实测窗口存在却找不到）。EnumWindows + PID/类名匹配是已验证可靠的路径。
 $found = $false
+$target = $p.Id
 for ($i = 0; $i -lt 75; $i++) {
-  if ([W]::FindWindowW($null, $null) -ne [IntPtr]::Zero) { }
-  $hwnd = [W]::FindWindowW("DemoAppUninstallerWnd", $null)
-  if ($hwnd -ne [IntPtr]::Zero) { $found = $true; break }
+  $classes = New-Object System.Collections.Generic.List[string]
+  $cb = [W+EnumProc]{
+    param($h, $l)
+    $sb = New-Object System.Text.StringBuilder 256
+    [void][W]::GetClassNameW($h, $sb, 256)
+    $procId = [uint32]0
+    [void][W]::GetWindowThreadProcessId($h, [ref]$procId)
+    if ($procId -eq $target) { $classes.Add($sb.ToString()) }
+    return $true
+  }
+  [void][W]::EnumWindows($cb, [IntPtr]::Zero)
+  if ($classes -contains "DemoAppUninstallerWnd") { $found = $true; break }
   Start-Sleep -Milliseconds 200
 }
 Write-Output ("found=" + $found)
