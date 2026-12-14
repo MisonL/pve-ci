@@ -19,6 +19,13 @@ $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
+# 子进程（cmd/exe）按控制台 OEM 代码页输出（zh-CN 为 936）；不显式指定时
+# ReadToEnd 会按 UTF-8 解码，中文断言全部对不上（实测 selftest 日志成了乱码）。
+try {
+  $oem = [Text.Encoding]::GetEncoding(936)
+  $psi.StandardOutputEncoding = $oem
+  $psi.StandardErrorEncoding = $oem
+} catch { }
 $cmdLine = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandB64))
 if ($Shell -eq "ps1") {
   $psi.FileName = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
