@@ -165,7 +165,9 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "ownership-unconfirmed"}})
 			return
 		}
-		// 销毁证明纪律：destroy 成功且 config 真消失才记 discarded/destroyed；否则记 unknown 保预留
+		// 销毁证明纪律：destroy 成功且 config 真消失才记 discarded/destroyed；否则记 unknown 保预留。
+		// 备机原则上已停机，但若它正在运行，qm destroy 会拒绝——先强制停机（与 reap 同一纪律）。
+		_, _ = t.QmStop(ctx, vmid)
 		if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
 			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
 				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": derr.Error()}})

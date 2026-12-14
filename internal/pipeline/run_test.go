@@ -159,6 +159,10 @@ func (w *FakeWorld) QmDestroy(ctx context.Context, p pvetransport.QmDestroyParam
 	if vm == nil {
 		return "", fmt.Errorf("no vm")
 	}
+	if vm.status == "running" {
+		// 真机：qm destroy 拒绝运行中的 VM
+		return "", fmt.Errorf("VM %d is running - destroy failed", p.VMID)
+	}
 	if vm.protection == 1 {
 		return "", fmt.Errorf("vm is protected")
 	}

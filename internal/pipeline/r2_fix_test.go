@@ -51,6 +51,7 @@ func TestReapWritesDestroyed(t *testing.T) {
 	purpose := "run=r1:" + strconv.FormatInt(ts.Unix(), 10)
 	f := pvetransport.NewFake().
 		On("QmConfig", []byte("description: "+desc+"\n"), nil).
+		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil)
 	_ = l.Append(ledger.Event{Type: ledger.TypeVMIDAllocated, OwnerEpoch: 1, Data: map[string]any{"vmid": 912, "runId": "r1"}})
 	acts := []Action{{VMID: 912, Class: "destroy", Reason: "t", Purpose: purpose}}

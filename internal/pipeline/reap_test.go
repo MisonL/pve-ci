@@ -75,6 +75,24 @@ func TestBadHMACOnlyWarns(t *testing.T) {
 	}
 }
 
+// 真机：保现场的 VM 仍在运行，qm destroy 会拒绝；reap 执行销毁前必须先停机。
+func TestReapStopsRunningRetainedVM(t *testing.T) {
+	w := NewFakeWorld()
+	k := testKey(t)
+	ts := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	w.VMs[908] = &fwVM{status: "running", desc: markerDesc(k, "run", testRunID, ts)}
+	l, _, _ := newLedger(t)
+	purpose := "run=" + testRunID + ":" + strconv.FormatInt(ts.Unix(), 10)
+	acts := []Action{{VMID: 908, Class: "destroy", Purpose: purpose, Reason: "retain-until"}}
+	rep, err := ReapExecute(context.Background(), w, l, acts, false, k, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Destroyed) != 1 || rep.Destroyed[0] != 908 {
+		t.Fatalf("destroyed=%v errors=%v, want 908 collected", rep.Destroyed, rep.Errors)
+	}
+}
+
 func TestGraceWindow15m(t *testing.T) {
 	k := testKey(t)
 	dl, _, _ := newLedger(t)
@@ -159,6 +177,7 @@ func TestUnlockRequiresSettledTask(t *testing.T) {
 		On("QmConfig", append(descLine(desc), []byte("lock: backup\n")...), nil).
 		On("PveshGet", []byte(`[]`), nil).
 		On("QmUnlock", nil, nil).
+		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil)
 	rep2, err := ReapExecute(context.Background(), f2, dl2, acts, false, k, testConfig())
 	if err != nil {

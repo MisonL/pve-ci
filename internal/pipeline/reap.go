@@ -174,6 +174,9 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 				continue
 			}
 		}
+		// 保现场的 VM 仍在运行，qm destroy 会拒绝（真机：VM is running - destroy failed）；
+		// 保留窗口已过，先强制停机。已停机的 VM 这里可能报错，交给 destroy 兜底。
+		_, _ = t.QmStop(ctx, a.VMID)
 		if _, err := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: a.VMID}); err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy: %v", a.VMID, err))
 			continue
