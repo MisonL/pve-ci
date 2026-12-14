@@ -2,6 +2,8 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -83,6 +85,26 @@ func TestTickFencesThenActs(t *testing.T) {
 	}
 	if !hasIntent {
 		t.Fatal("timeout_intent event missing")
+	}
+}
+
+// SIGKILL 后：内核释放 flock、心跳停在死亡时刻。即使离 deadline 还远、最后事件很新，
+// 下一轮 tick 也必须收现场（spec：跨进程复核 = 墙钟 + 心跳失效 + 锁实况）。
+func TestTickCollectsWhenOwnerPidIsGone(t *testing.T) {
+	l, clk, dir := setup(t)
+	_ = l.Append(ledger.Event{Type: ledger.TypeStepStarted, RunID: "r1", OwnerEpoch: 1, Data: map[string]any{"step": "selftest"}})
+	info := lock.LeaderInfo{PID: 999999, Epoch: 1, HeartbeatAt: clk.wall.UTC(), TTL: "90s"}
+	b, _ := json.Marshal(info)
+	if err := os.WriteFile(filepath.Join(dir, "leader.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}}
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Destroyed) != 1 || rep.Destroyed[0] != 912 {
+		t.Fatalf("destroyed = %v, want the leaked VM collected", rep.Destroyed)
 	}
 }
 

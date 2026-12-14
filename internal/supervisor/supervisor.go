@@ -6,7 +6,9 @@ package supervisor
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"example.local/pve-ci/internal/config"
@@ -66,6 +68,8 @@ func vmidOf(view *ledger.View, runID string) int {
 // Tick 执行一轮监督。锁被运行中的 run 持有时（ErrHeld）不做任何 PVE 写。
 func Tick(ctx context.Context, d Deps) (Report, error) {
 	var rep Report
+	// 先读心跳再夺锁：Acquire 会覆盖 leader.json，之后就读不到死者的记录了
+	prior, priorErr := lock.ReadLeaderInfo(d.StateDir)
 	tok, err := lock.Acquire(d.StateDir, lock.LeaseSpec{PID: -1, TTL: 120 * time.Second})
 	if err != nil {
 		if held, ok := err.(*lock.ErrHeld); ok || strings.Contains(err.Error(), "lease held") {
@@ -104,8 +108,9 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 	for _, r := range qmRows {
 		live[r.VMID] = true
 	}
+	ownerGone := ownerDied(prior, priorErr, d.now())
 	for runID, rs := range view.Runs {
-		if rs.Terminal || !leaseStale(rs, d.now()) {
+		if rs.Terminal || (!leaseStale(rs, d.now()) && !ownerGone) {
 			continue
 		}
 		vmid := vmidOf(view, runID)
@@ -134,4 +139,33 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 		rep.Lost = append(rep.Lost, runID)
 	}
 	return rep, nil
+}
+
+// ownerDied：锁已空闲时判断上一个持锁进程是否已经不在了。
+// SIGKILL 后 flock 由内核释放、心跳停在死亡时刻——此时离 deadline 可能还很远，
+// 但现场必须收（spec：墙钟 + 心跳失效 + 锁实况）。PID 不可见时退回心跳年龄判据。
+func ownerDied(prior lock.LeaderInfo, readErr error, now time.Time) bool {
+	if readErr != nil || prior.PID <= 0 {
+		return false
+	}
+	if !processAlive(prior.PID) {
+		return true
+	}
+	if prior.TTL != "" {
+		if ttl, err := time.ParseDuration(prior.TTL); err == nil && now.Sub(prior.HeartbeatAt) > 3*ttl {
+			return true
+		}
+	}
+	return false
+}
+
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
 }
