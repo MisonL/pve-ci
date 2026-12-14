@@ -675,8 +675,10 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	// prechecks
 	if err := launchGuestScript(ctx, d.T, vmid, prechecksLauncher(nonce, d.now().Unix())); err != nil {
 		detail := ""
-		if pc, perr := d.T.FileReadAll(ctx, vmid, `C:\ci\evidence\prechecks.json`); perr == nil {
-			detail = prechecksFailureDetail(pc)
+		if pc, perr := d.T.FileReadAll(ctx, vmid, `C:\ci\evidence\prechecks.json`); perr != nil {
+			detail = "evidence read: " + perr.Error()
+		} else if bad := prechecksFailureDetail(pc); bad != "" {
+			detail = bad
 		}
 		if detail != "" {
 			return fail(fmt.Errorf("prechecks: %w (%s)", err, detail))
@@ -734,6 +736,14 @@ func launchGuestScript(ctx context.Context, t pvetransport.Transport, vmid int, 
 		return err
 	}
 	if !res.Exited || res.ExitCode != 0 {
+		tail := strings.TrimSpace(string(res.ErrData) + " " + string(res.OutData))
+		tail = strings.Join(strings.Fields(tail), " ")
+		if len(tail) > 300 {
+			tail = tail[:300] + "..."
+		}
+		if tail != "" {
+			return fmt.Errorf("guest script exit %d (%s)", res.ExitCode, tail)
+		}
 		return fmt.Errorf("guest script exit %d", res.ExitCode)
 	}
 	return nil

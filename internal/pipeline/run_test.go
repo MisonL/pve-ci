@@ -41,6 +41,7 @@ type FakeWorld struct {
 	StageExit      int
 	PreExit        int
 	PrechecksJSON  string
+	PrechecksReadErr error
 	PendingScsi      bool
 	PendingScsiPolls int
 	PendingScsiStuck bool
@@ -276,8 +277,13 @@ func (w *FakeWorld) FileRead(_ context.Context, _ int, p string, _, _ int64) (pv
 }
 
 func (w *FakeWorld) FileReadAll(_ context.Context, _ int, p string) ([]byte, error) {
-	if strings.Contains(p, "prechecks.json") && w.PrechecksJSON != "" {
-		return []byte(w.PrechecksJSON), nil
+	if strings.Contains(p, "prechecks.json") {
+		if w.PrechecksReadErr != nil {
+			return nil, w.PrechecksReadErr
+		}
+		if w.PrechecksJSON != "" {
+			return []byte(w.PrechecksJSON), nil
+		}
 	}
 	return []byte(`{"ok": true}`), nil
 }
@@ -592,6 +598,20 @@ func TestPrechecksFailureNamesFailedCheck(t *testing.T) {
 	}
 	if len(v.Attempts) == 0 || !strings.Contains(v.Attempts[0].Reason, "network-ready") {
 		t.Fatalf("attempt reason = %+v, want the failing precheck name", v.Attempts)
+	}
+}
+
+// 证据读不回来时，原因里要带读取错误本身，不能只剩 "guest script exit 1"。
+func TestPrechecksFailureSurfacesReadError(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PreExit = 1
+	fx.w.PrechecksReadErr = fmt.Errorf("file-read unsupported")
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) == 0 || !strings.Contains(v.Attempts[0].Reason, "file-read unsupported") {
+		t.Fatalf("attempt reason = %+v, want the evidence read error", v.Attempts)
 	}
 }
 
