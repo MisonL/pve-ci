@@ -377,6 +377,10 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: reason})
 		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class, "reason": reason})
+		if (opts.KeepOnFailure || opts.NoDestroy) && vmid != 0 {
+			// 保现场：不销毁、不换 VM 重试，留给 finalize 的 retain 分支
+			break
+		}
 		if vmid != 0 {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 			_, rerr := doTeardown(rctx, d, vmid, v.RunID)

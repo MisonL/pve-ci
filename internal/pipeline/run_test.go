@@ -578,6 +578,28 @@ func TestPendingCheckerIgnoresCurrentConfig(t *testing.T) {
 	}
 }
 
+// 保现场：prepare 阶段失败也要留住 VM（不销毁、不重试），否则 keep-on-failure 名存实亡。
+func TestKeepOnFailureRetainsPrepareFailure(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PendingScsiStuck = true
+	v, code := fx.run(t, RunOptions{KeepOnFailure: true})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) != 1 {
+		t.Fatalf("attempts = %d, want 1 (no retry when keeping the VM)", len(v.Attempts))
+	}
+	if fx.w.index("destroy") >= 0 {
+		t.Fatal("a retained failure must not destroy the VM")
+	}
+	if v.Cleanup.RetainUntil == nil || v.Cleanup.Destroyed {
+		t.Fatalf("cleanup = %+v, want retainUntil set and not destroyed", v.Cleanup)
+	}
+	if _, ok := fx.w.VMs[900]; !ok {
+		t.Fatal("VM must still exist for forensics")
+	}
+}
+
 func TestScsi1PendingWaitWorksWithoutInjectedSleep(t *testing.T) {
 	fx := newRunFx(t)
 	fx.w.PendingScsiPolls = 2
