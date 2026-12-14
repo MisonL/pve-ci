@@ -118,8 +118,6 @@ type Deps struct {
 	HMACKey       *secrets.Key
 	Sleep         func(ctx context.Context, d time.Duration)
 	ProductsExist func(productsSHA string) bool
-	// PortProbe 从 controller 侧探测 guest 端口；nil 时用真实 TCP 探测
-	PortProbe func(ctx context.Context, host string, ports []int) []int
 }
 
 func (d *Deps) now() time.Time {
@@ -703,14 +701,12 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	if ip == "" {
 		return fail(errors.New("prechecks evidence: no guest ip, cannot verify network exposure"))
 	}
-	probe := d.PortProbe
-	if probe == nil {
-		probe = func(ctx context.Context, host string, ports []int) []int {
-			return probeReachablePorts(ctx, host, ports, 3*time.Second)
-		}
+	probeOut, perr := d.T.HostSh(ctx, pvetransport.SExposureProbe, map[string]string{"ip": ip})
+	if perr != nil {
+		return fail(fmt.Errorf("prechecks: exposure probe: %w", perr))
 	}
-	if reach := probe(ctx, ip, exposedPorts); len(reach) > 0 {
-		return fail(fmt.Errorf("prechecks: ports reachable from controller: %v", reach))
+	if open := openPortsFromProbe(probeOut); len(open) > 0 {
+		return fail(fmt.Errorf("prechecks: ports open from the PVE host: %v", open))
 	}
 	v.Attestation = verdict.Attestation{Nonce: nonce, MachineGUID: att.MachineGUID, BootID: att.BootID}
 	return "", vmid, att, isoInfo, nil

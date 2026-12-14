@@ -42,6 +42,7 @@ type FakeWorld struct {
 	PreExit        int
 	PrechecksJSON  string
 	PrechecksReadErr error
+	ExposedProbeOut  string
 	PendingScsi      bool
 	PendingScsiPolls int
 	PendingScsiStuck bool
@@ -326,6 +327,9 @@ func (w *FakeWorld) HostSh(_ context.Context, id pvetransport.ScriptID, vars map
 			return []byte("15.08,1.06\n"), nil
 		}
 		return []byte(w.WaterPct + "\n"), nil
+	case pvetransport.SExposureProbe:
+		w.rec("exposure-probe")
+		return []byte(w.ExposedProbeOut), nil
 	case pvetransport.SLogMirrorPut:
 		w.rec("mirror")
 		return nil, nil
@@ -425,7 +429,6 @@ func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 		RunID:       "20261213T023000-demoapp-abcd",
 		HMACKey:     key,
 		Sleep:       func(context.Context, time.Duration) {},
-		PortProbe:   func(context.Context, string, []int) []int { return nil },
 		ISOBuild: func(req staging.BuildRequest) (staging.ISOInfo, error) {
 			isoPath := filepath.Join(t.TempDir(), "ci-"+req.RunID+".iso")
 			_ = os.WriteFile(isoPath, []byte("iso"), 0o600)
@@ -654,7 +657,7 @@ func TestPrechecksRequiresGuestIPForExposureProbe(t *testing.T) {
 // controller 侧能连上 guest 的 135/445/3389 说明网络侧有入口，必须失败。
 func TestPrechecksFailsWhenExposedPortReachable(t *testing.T) {
 	fx := newRunFx(t)
-	fx.d.PortProbe = func(context.Context, string, []int) []int { return []int{135} }
+	fx.w.ExposedProbeOut = "135 OPEN\n"
 	v, code := fx.run(t, RunOptions{})
 	if code != 20 || v.Status != verdict.StatusFailed {
 		t.Fatalf("code=%d status=%s", code, v.Status)

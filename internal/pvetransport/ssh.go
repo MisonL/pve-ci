@@ -614,6 +614,9 @@ var scriptDefs = map[ScriptID]scriptDef{
 	STaskStatus:           {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/status" --output-format json`},
 	STaskLog:              {keys: []string{"node", "upid"}, body: `IFS= read -r N; IFS= read -r U; exec pvesh get "/nodes/$N/tasks/$U/log" --output-format json`},
 	SLogMirrorProbeDelete: {keys: []string{"path"}, body: `IFS= read -r P; case "$P" in /mnt/pve-data/ci-log-probe-*.jsonl) ;; *) exit 66 ;; esac; rm -- "$P"; if [ -e "$P" ]; then echo STILL_THERE; exit 1; fi; echo GONE`},
+	// 在 PVE 宿主上探测 guest 的对外端口：宿主与 guest 同网段，是唯一可信的观察点
+	//（controller 所在网段常有 SYN 代理，任何端口看起来都“通”）。stdin 只接受 IPv4 字面量。
+	SExposureProbe: {keys: []string{"ip"}, body: `IFS= read -r IP; case "$IP" in ""|*[!0-9.]*) exit 65;; esac; for p in 445 135 3389; do if timeout 3 bash -c "exec 3<>/dev/tcp/$IP/$p" 2>/dev/null; then printf "%s OPEN\n" "$p"; fi; done; exit 0`},
 }
 
 // LogMirrorPut：stdin = 路径行 + 原始内容；远端 cat >> 追加（受控前缀）。

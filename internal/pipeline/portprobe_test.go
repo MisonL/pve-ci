@@ -1,31 +1,20 @@
 package pipeline
 
 import (
-	"context"
-	"net"
+	"reflect"
 	"testing"
-	"time"
 )
 
-func TestProbeReachablePorts(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func TestOpenPortsFromProbe(t *testing.T) {
+	out := []byte("135 OPEN\n3389 OPEN\n")
+	if got := openPortsFromProbe(out); !reflect.DeepEqual(got, []int{135, 3389}) {
+		t.Fatalf("open = %v", got)
 	}
-	defer func() { _ = ln.Close() }()
-	open := ln.Addr().(*net.TCPAddr).Port
-
-	// 取一个刚关闭的端口作为“被防火墙挡住”的代表
-	ln2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	if got := openPortsFromProbe([]byte("445 CLOSED\n8080 OPEN\n")); len(got) != 0 {
+		t.Fatalf("open = %v, want none (445 closed, 8080 out of scope)", got)
 	}
-	closed := ln2.Addr().(*net.TCPAddr).Port
-	_ = ln2.Close()
-
-	reach := probeReachablePorts(context.Background(), "127.0.0.1", []int{open, closed}, 500*time.Millisecond)
-	if len(reach) != 1 || reach[0] != open {
-		t.Fatalf("reachable = %v, want only %d", reach, open)
+	if got := openPortsFromProbe(nil); len(got) != 0 {
+		t.Fatalf("open = %v, want none", got)
 	}
 }
 
