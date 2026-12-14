@@ -667,6 +667,27 @@ func TestPrechecksFailsWhenExposedPortReachable(t *testing.T) {
 	}
 }
 
+// 失败步骤的日志也必须进归档：失败现场的第一手证据就是它。
+func TestFailedStepStillArchived(t *testing.T) {
+	fx := newRunFx(t)
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		if st.ID == "selftest" {
+			hdr := fmt.Sprintf("%s step=%s seq=1 machine=%s boot=%s\n", wt.Nonce, st.ID, wt.MachineGUID, wt.BootID)
+			return StepOutcome{ExitCode: 0, Stdout: []byte(hdr + "no expected marker here")}, nil
+		}
+		return base(ctx, vmid, st, wt)
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 10 {
+		t.Fatalf("code=%d, want test_failed", code)
+	}
+	p := filepath.Join(fx.artifactDir(v), "steps", "selftest.log")
+	if b, err := os.ReadFile(p); err != nil || !strings.Contains(string(b), "no expected marker here") {
+		t.Fatalf("failed step log missing from archive: err=%v", err)
+	}
+}
+
 func TestBuildFailureCarriesReason(t *testing.T) {
 	fx := newRunFx(t)
 	fx.d.BuildFn = func(context.Context) (string, error) {

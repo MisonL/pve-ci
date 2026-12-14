@@ -506,6 +506,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt,
 				ExitCode: out.ExitCode, Log: "steps/" + st.ID + ".log", AssertsPassed: res.AssertsPassed})
 			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "exit": out.ExitCode, "failedAsserts": res.Failed})
+			collected = append(collected, stepEvidence{id: st.ID, stdout: out.Stdout, appLog: out.AppLog})
 			if st.FailureKind == "infra" {
 				class = verdict.FCInfraFailed
 			} else {
