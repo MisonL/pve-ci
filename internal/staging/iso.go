@@ -270,7 +270,12 @@ func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
 		return ISOInfo{}, fmt.Errorf("staging invariant: %w", err)
 	}
 	outPath := filepath.Join(req.OutDir, "ci-"+req.RunID+".iso")
+	// 同一 run 的 infra 重试会复用 runID；上一次的本地 ISO 可能还在，hdiutil 不覆盖已有输出
+	if err := os.Remove(outPath); err != nil && !os.IsNotExist(err) {
+		return ISOInfo{}, err
+	}
 	if err := builder(tree.Dir, outPath); err != nil {
+		_ = os.Remove(outPath) // 半成品不能挡住下一次重试
 		return ISOInfo{}, err
 	}
 	sum, err := sha256File(outPath)

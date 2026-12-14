@@ -45,6 +45,29 @@ func fixtureRequest(t *testing.T) BuildRequest {
 	}
 }
 
+// 同一 run 重试时上一次的本地 ISO 还在：Build 必须先清掉旧产物再打盘（hdiutil 拒绝覆盖）。
+func TestBuildReplacesStaleLocalISO(t *testing.T) {
+	req := fixtureRequest(t)
+	stale := filepath.Join(req.OutDir, "ci-"+req.RunID+".iso")
+	write(t, stale, "stale")
+	builder := func(_, outPath string) error {
+		if _, err := os.Stat(outPath); err == nil {
+			return os.ErrExist
+		}
+		return os.WriteFile(outPath, []byte("iso"), 0o600)
+	}
+	info, err := Build(req, builder)
+	if err != nil {
+		t.Fatalf("stale output must be replaced, got: %v", err)
+	}
+	if info.Path != stale {
+		t.Fatalf("path = %s, want %s", info.Path, stale)
+	}
+	if b, _ := os.ReadFile(stale); string(b) != "iso" {
+		t.Fatalf("output not rewritten: %q", b)
+	}
+}
+
 // 三向不变量：staging 目录实际文件 = manifest 行集 = stage 条目 + guest 脚本集。
 func TestISOInvariantThreeWayEqual(t *testing.T) {
 	req := fixtureRequest(t)
