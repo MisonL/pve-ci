@@ -256,7 +256,7 @@ func ReadySparesVerified(ctx context.Context, t pvetransport.Transport, l *ledge
 	for _, vmid := range ids {
 		want := recorded[vmid]
 		if want == "" {
-			out = append(out, vmid)
+			// 记空指纹的 spare 无法做 digest CAS：既不能安全消费，也不能占住名额
 			continue
 		}
 		got, gerr := vmConfigDigest(ctx, t, vmid)
