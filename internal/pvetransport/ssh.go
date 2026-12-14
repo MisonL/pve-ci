@@ -124,6 +124,16 @@ func parseUPID(out []byte) (TaskUPID, error) {
 	return "", fmt.Errorf("no UPID in output: %q", truncate(string(out), 200))
 }
 
+// parseUPIDOptional：PVE 9 的 qm 子命令常在退出码 0 时只打印提示而不返回 UPID；
+// 此时视为任务已在前台完成，返回空 UPID。格式错误的 UPID 仍然报错。
+func parseUPIDOptional(out []byte) (TaskUPID, error) {
+	upid, err := parseUPID(out)
+	if err != nil && strings.HasPrefix(err.Error(), "no UPID in output") {
+		return "", nil
+	}
+	return upid, err
+}
+
 type qgaExec struct {
 	PID      int    `json:"pid"`
 	Exited   bool   `json:"exited"`
@@ -177,10 +187,7 @@ func (t *SSHTransport) QmClone(ctx context.Context, p CloneParams) (TaskUPID, er
 		return "", err
 	}
 	// PVE 9 的 qm clone 在前台完成任务时只输出任务日志、不给 UPID；退出码 0 即表示克隆已结束
-	if upid, perr := parseUPID(out); perr == nil {
-		return upid, nil
-	}
-	return "", nil
+	return parseUPIDOptional(out)
 }
 
 func (t *SSHTransport) QmSet(ctx context.Context, p SetParams) error {
@@ -250,7 +257,7 @@ func (t *SSHTransport) QmStart(ctx context.Context, vmid int) (TaskUPID, error) 
 	if err != nil {
 		return "", err
 	}
-	return parseUPID(out)
+	return parseUPIDOptional(out)
 }
 
 func (t *SSHTransport) QmShutdown(ctx context.Context, vmid, timeoutSec int, forceStop bool) (TaskUPID, error) {
@@ -265,7 +272,7 @@ func (t *SSHTransport) QmShutdown(ctx context.Context, vmid, timeoutSec int, for
 	if err != nil {
 		return "", err
 	}
-	return parseUPID(out)
+	return parseUPIDOptional(out)
 }
 
 func (t *SSHTransport) QmStop(ctx context.Context, vmid int) (TaskUPID, error) {
@@ -276,7 +283,7 @@ func (t *SSHTransport) QmStop(ctx context.Context, vmid int) (TaskUPID, error) {
 	if err != nil {
 		return "", err
 	}
-	return parseUPID(out)
+	return parseUPIDOptional(out)
 }
 
 func (t *SSHTransport) simpleQm(ctx context.Context, method, verb string, vmid int) ([]byte, error) {
@@ -340,7 +347,7 @@ func (t *SSHTransport) QmDestroy(ctx context.Context, p QmDestroyParams) (TaskUP
 	if err != nil {
 		return "", err
 	}
-	return parseUPID(out)
+	return parseUPIDOptional(out)
 }
 
 // QmUnlock 清残留锁；没有「任务已收敛」证明（TaskSettled）一律拒绝——spec §5.11.4。

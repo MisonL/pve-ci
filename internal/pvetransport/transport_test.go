@@ -105,6 +105,25 @@ func TestCloneToleratesSynchronousOutput(t *testing.T) {
 	}
 }
 
+// PVE 9 对 qm start/stop 也可能只打印设备侧提示（如 swtpm）而不给 UPID；退出码 0 即完成。
+func TestStartStopTolerateMissingUPID(t *testing.T) {
+	rec := &recorder{scripts: []script{
+		{stdout: "swtpm_setup: Not overwriting existing state file.\n"},
+		{stdout: "swtpm_setup: Not overwriting existing state file.\n"},
+		{stdout: ""},
+	}}
+	tr := newWithExec(testConfig(), rec.exec)
+	if upid, err := tr.QmStart(context.Background(), 912); err != nil || upid != "" {
+		t.Fatalf("QmStart sync output: upid=%q err=%v, want empty upid and nil error", upid, err)
+	}
+	if upid, err := tr.QmStop(context.Background(), 912); err != nil || upid != "" {
+		t.Fatalf("QmStop sync output: upid=%q err=%v, want empty upid and nil error", upid, err)
+	}
+	if upid, err := tr.QmShutdown(context.Background(), 912, 60, true); err != nil || upid != "" {
+		t.Fatalf("QmShutdown empty output: upid=%q err=%v, want empty upid and nil error", upid, err)
+	}
+}
+
 func TestCloneParamsHaveNoTags(t *testing.T) {
 	rec := &recorder{scripts: []script{{stdout: validUPID}, {stdout: ""}}}
 	tr := newWithExec(testConfig(), rec.exec)
