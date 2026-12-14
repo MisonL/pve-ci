@@ -104,6 +104,24 @@ func TestVMIDAllocReleasedAfterDestroyed(t *testing.T) {
 	}
 }
 
+// lost/abandoned 是终态：VM 已经不存在（或不再属于本 run），预留必须释放，
+// 否则一个从未克隆成功的 phantom run 会永久占住一个 vmid。
+func TestVMIDAllocReleasedAfterLostOrAbandoned(t *testing.T) {
+	for _, typ := range []string{TypeLost, TypeAbandon} {
+		l, _, _, _ := newTestLedger(t)
+		_ = l.Append(Event{Type: TypeRunCreated, RunID: runID, OwnerEpoch: 1})
+		_ = l.Append(Event{Type: TypeVMIDAllocated, RunID: runID, OwnerEpoch: 1, Data: map[string]any{"vmid": 950}})
+		_ = l.Append(Event{Type: typ, RunID: runID, OwnerEpoch: 1, Data: map[string]any{"vmid": 950}})
+		v, err := l.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, still := v.VMIDsAllocated[950]; still {
+			t.Fatalf("%s must release the vmid, got %+v", typ, v.VMIDsAllocated)
+		}
+	}
+}
+
 func TestUnknownOpNotTerminal(t *testing.T) {
 	l, _, _, _ := newTestLedger(t)
 	_ = l.Append(Event{Type: TypeRunCreated, RunID: runID, OwnerEpoch: 1})

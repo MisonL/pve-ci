@@ -320,7 +320,8 @@ func (l *Ledger) viewLocked() (*View, error) {
 			if vmid, ok := dataInt(ev, "vmid"); ok {
 				v.VMIDsAllocated[vmid] = ev.RunID
 			}
-		case TypeDestroyed:
+		case TypeDestroyed, TypeLost, TypeAbandon:
+			// lost/abandoned 是终态：VM 已不存在或不再属于本 run，预留一并释放
 			if vmid, ok := dataInt(ev, "vmid"); ok {
 				delete(v.VMIDsAllocated, vmid)
 			}
