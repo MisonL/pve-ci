@@ -6,23 +6,50 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 )
 
-// 穷举契约（AST + go/types 自动枚举，非手工清单）：transport.go 中类型为 ScriptID 的
-// 全部常量必须各有 scriptDefs 条目，且 scriptDefs 不得含未声明常量——防"加常量忘加脚本"复发。
+// 穷举契约（AST + go/types 自动枚举，非手工清单）：**包级**扫描全部非测试 .go 文件中
+// 类型为 ScriptID 的常量，必须各有 scriptDefs 条目，且不得含未声明常量——防"加常量忘加脚本"复发。
 func TestAllScriptIDsDefined(t *testing.T) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "transport.go", nil, 0)
+	var files []*ast.File
+	pkgFiles, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	conf := types.Config{Importer: importer.Default()}
-	pkg, err := conf.Check("example.local/pve-ci/internal/pvetransport", fset, []*ast.File{f}, nil)
-	if err != nil {
-		t.Fatalf("typecheck transport.go: %v", err)
+	for _, name := range pkgFiles {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, perr := parser.ParseFile(fset, name, nil, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", name, perr)
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		t.Fatal("no package files found")
+	}
+	// 空桩 importer：ScriptID 常量不依赖外部包类型；本地模块 import 无法被 importer.Default
+	// 解析（模块模式），桩返回空包并吞掉由此产生的类型错误，仅用于枚举常量值。
+	std := importer.Default()
+	imp := importerFunc(func(path string) (*types.Package, error) {
+		if strings.HasPrefix(path, "example.local/") { // 模块内包 → 空桩
+			p := types.NewPackage(path, path[strings.LastIndex(path, "/")+1:])
+			p.MarkComplete()
+			return p, nil
+		}
+		return std.Import(path) // 标准库走真 importer
+	})
+	conf := types.Config{Importer: imp, Error: func(error) {}}
+	// 桩包导致的外部符号“未定义”类型错误可忽略：常量值已在作用域内，枚举不依赖它们。
+	pkg, _ := conf.Check("example.local/pve-ci/internal/pvetransport", fset, files, nil)
+	if pkg == nil {
+		t.Fatal("typecheck produced no package scope")
 	}
 	declared := map[ScriptID]string{}
 	for _, name := range pkg.Scope().Names() {
@@ -65,3 +92,7 @@ func TestMirrorProbeDeleteGuarded(t *testing.T) {
 		t.Fatalf("probe delete must be path-guarded: %s", def.body)
 	}
 }
+
+type importerFunc func(path string) (*types.Package, error)
+
+func (f importerFunc) Import(path string) (*types.Package, error) { return f(path) }

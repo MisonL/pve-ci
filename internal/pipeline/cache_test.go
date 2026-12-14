@@ -24,6 +24,11 @@ func TestCacheCompactionKeepsLatest(t *testing.T) {
 		buf.Write(b)
 		buf.WriteByte(0x0a)
 	}
+	// 31 天前的独立键必须被压实丢弃（30 天截断分支）
+	old := CacheEntry{FullKey: "fk-old", RunID: "r-old", Seq: 1, TerminalAt: now.Add(-31 * 24 * time.Hour), Status: "passed", Evidence: "this-run"}
+	b, _ := json.Marshal(old)
+	buf.Write(b)
+	buf.WriteByte(0x0a)
 	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +42,11 @@ func TestCacheCompactionKeepsLatest(t *testing.T) {
 	}
 	if !c2.entriesMaxSeqEquals(5000) {
 		t.Fatalf("compaction must keep latest seq, got entries=%d", len(c2.entries))
+	}
+	for _, e := range c2.entries {
+		if e.FullKey == "fk-old" {
+			t.Fatal("entries older than 30d must be dropped by compaction")
+		}
 	}
 	_ = c
 }
