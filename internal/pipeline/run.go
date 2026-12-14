@@ -4,6 +4,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -673,6 +674,13 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	v.Checks.HashReconcile = true
 	// prechecks
 	if err := launchGuestScript(ctx, d.T, vmid, prechecksLauncher(nonce, d.now().Unix())); err != nil {
+		detail := ""
+		if pc, perr := d.T.FileReadAll(ctx, vmid, `C:\ci\evidence\prechecks.json`); perr == nil {
+			detail = prechecksFailureDetail(pc)
+		}
+		if detail != "" {
+			return fail(fmt.Errorf("prechecks: %w (%s)", err, detail))
+		}
 		return fail(fmt.Errorf("prechecks: %w", err))
 	}
 	ev(ledger.TypePrechecks, map[string]any{"ok": true})
@@ -702,6 +710,24 @@ func pendingHas(out []byte, key string) bool {
 }
 
 // launchGuestScript 以固定 argv 的 EncodedCommand 跑 guest 脚本（b64 只含安全字符）。
+// prechecksFailureDetail 从 guest 证据里挑出 FAIL 项，直接进 attempt reason（排障不用再登 VM）。
+func prechecksFailureDetail(b []byte) string {
+	var ev struct {
+		Checks map[string]string `json:"checks"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(b), &ev); err != nil {
+		return ""
+	}
+	var bad []string
+	for k, v := range ev.Checks {
+		if strings.HasPrefix(v, "FAIL") {
+			bad = append(bad, k+"="+v)
+		}
+	}
+	sort.Strings(bad)
+	return strings.Join(bad, "; ")
+}
+
 func launchGuestScript(ctx context.Context, t pvetransport.Transport, vmid int, encoded string) error {
 	res, err := t.GuestExecSync(ctx, vmid, 60, []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded})
 	if err != nil {

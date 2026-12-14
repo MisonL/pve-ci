@@ -40,6 +40,7 @@ type FakeWorld struct {
 	Storage        map[string]bool
 	StageExit      int
 	PreExit        int
+	PrechecksJSON  string
 	PendingScsi      bool
 	PendingScsiPolls int
 	PendingScsiStuck bool
@@ -247,7 +248,7 @@ func (w *FakeWorld) GuestExecSync(_ context.Context, vmid, _ int, argv []string)
 		return pvetransport.ExecResult{Exited: true, ExitCode: w.StageExit}, nil
 	case strings.Contains(script, "pre-checks"):
 		w.rec("pre-checks")
-		return pvetransport.ExecResult{Exited: true, ExitCode: w.PreExit}, nil
+		return pvetransport.ExecResult{Exited: true, ExitCode: w.PreExit, OutData: []byte(w.PrechecksJSON)}, nil
 	}
 	return pvetransport.ExecResult{Exited: true, ExitCode: 0}, nil
 }
@@ -267,11 +268,17 @@ func (w *FakeWorld) GuestCmd(_ context.Context, _ int, cmd string) ([]byte, erro
 	return []byte(`{"return": {"name": "x", "interfaces": [{"hardware-address": "52:54:00:aa:bb:cc"}]}}`), nil
 }
 
-func (w *FakeWorld) FileRead(context.Context, int, string, int64, int64) (pvetransport.FileReadResult, error) {
+func (w *FakeWorld) FileRead(_ context.Context, _ int, p string, _, _ int64) (pvetransport.FileReadResult, error) {
+	if strings.Contains(p, "prechecks.json") && w.PrechecksJSON != "" {
+		return pvetransport.FileReadResult{Data: []byte(w.PrechecksJSON)}, nil
+	}
 	return pvetransport.FileReadResult{Data: []byte(`{"ok": true}`)}, nil
 }
 
-func (w *FakeWorld) FileReadAll(context.Context, int, string) ([]byte, error) {
+func (w *FakeWorld) FileReadAll(_ context.Context, _ int, p string) ([]byte, error) {
+	if strings.Contains(p, "prechecks.json") && w.PrechecksJSON != "" {
+		return []byte(w.PrechecksJSON), nil
+	}
 	return []byte(`{"ok": true}`), nil
 }
 
@@ -572,6 +579,19 @@ func TestScsi1PendingWaitWorksWithoutInjectedSleep(t *testing.T) {
 	v, code := fx.run(t, RunOptions{})
 	if code != 0 || v.Status != verdict.StatusPassed {
 		t.Fatalf("code=%d status=%s attempts=%+v", code, v.Status, v.Attempts)
+	}
+}
+
+func TestPrechecksFailureNamesFailedCheck(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PreExit = 1
+	fx.w.PrechecksJSON = `{"ok":false,"checks":{"network-ready":"FAIL: ip= gw=","pfro":"ok"}}`
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) == 0 || !strings.Contains(v.Attempts[0].Reason, "network-ready") {
+		t.Fatalf("attempt reason = %+v, want the failing precheck name", v.Attempts)
 	}
 }
 
