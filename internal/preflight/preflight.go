@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -62,15 +61,9 @@ func CheckThinWater(ctx context.Context, t pvetransport.Transport, cfg *config.C
 	if err != nil {
 		return Item{ID: "thin-water", State: "fail", Reason: err.Error()}
 	}
-	// lvs 的列分隔随版本不同：PVE 8 输出逗号，PVE 9.3.1 实测为空格（含前后留白）
-	parts := strings.FieldsFunc(strings.TrimSpace(string(out)), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
-	if len(parts) != 2 {
+	data, meta, perr := pvetransport.ParseThinWater(string(out))
+	if perr != nil {
 		return Item{ID: "thin-water", State: "fail", Reason: "unparsable lvs output: " + string(out)}
-	}
-	data, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-	meta, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-	if err1 != nil || err2 != nil {
-		return Item{ID: "thin-water", State: "fail", Reason: "bad percentages"}
 	}
 	switch {
 	case meta >= float64(cfg.Thresholds.MetaRefuse):
