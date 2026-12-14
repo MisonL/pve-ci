@@ -619,19 +619,26 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 		}
 		ev(ledger.TypeProtectionCleared, nil)
 	}
+	// 供给盘只能挂在停机的 VM 上：真机实测对运行中的 guest 热插 scsi1 会落到第二个
+	// VirtIO SCSI 控制器并报 Code 12（warm spare 因此先关机再挂载、挂完重新开机）。
+	if stOut, serr := d.T.QmStatus(ctx, vmid); serr == nil && strings.Contains(string(stOut), "running") {
+		if _, err := d.T.QmStop(ctx, vmid); err != nil {
+			return fail(fmt.Errorf("stop for scsi1 attach: %w", err))
+		}
+		ev(ledger.TypeVMStopped, map[string]any{"phase": "prepare"})
+	}
 	scsi := d.Cfg.Storage.ISO + ":iso/ci-" + v.RunID + ".iso,media=cdrom"
 	if err := d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, SCSIISO: &scsi}); err != nil {
 		return fail(fmt.Errorf("attach scsi1: %w", err))
 	}
 	ev(ledger.TypeCDAttached, map[string]any{"drive": "scsi1"})
-	if pend, perr := d.T.QmPending(ctx, vmid); perr == nil && strings.Contains(string(pend), "scsi1") {
-		return fail(errors.New("scsi1 attach still pending (needs VM stop/boot)"))
+	if _, err := d.T.QmStart(ctx, vmid); err != nil {
+		return fail(fmt.Errorf("start: %w", err))
 	}
-	if stOut, serr := d.T.QmStatus(ctx, vmid); serr != nil || !strings.Contains(string(stOut), "running") {
-		if _, err := d.T.QmStart(ctx, vmid); err != nil {
-			return fail(fmt.Errorf("start: %w", err))
-		}
-		ev(ledger.TypeVMStarted, nil)
+	ev(ledger.TypeVMStarted, nil)
+	// 停机 attach 的 scsi1 在开机后才生效；开机后仍 pending 说明配置没落到 guest
+	if pend, perr := d.T.QmPending(ctx, vmid); perr == nil && strings.Contains(string(pend), "scsi1") {
+		return fail(errors.New("scsi1 still pending after boot"))
 	}
 
 	// QGA 就绪 + 指纹见证

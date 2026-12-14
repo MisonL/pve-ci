@@ -99,6 +99,10 @@ func (w *FakeWorld) QmSet(_ context.Context, p pvetransport.SetParams) error {
 	}
 	if p.SCSIISO != nil {
 		w.rec("set-scsi")
+		if vm.status == "running" {
+			// 真机实测：对运行中的 guest 热插 scsi1 会落到第二个 VirtIO SCSI 控制器并报 Code 12
+			return fmt.Errorf("scsi1 must be attached while stopped: hot-add leaves it pending")
+		}
 		vm.scsi = *p.SCSIISO
 	}
 	if p.Digest != nil {
