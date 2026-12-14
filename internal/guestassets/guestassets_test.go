@@ -14,7 +14,7 @@ func TestAllScriptsEmbedded(t *testing.T) {
 	want := []string{
 		"assert-fixture.ps1", "assert-native-dll-absent.ps1", "pre-checks.ps1",
 		"run-step.ps1", "sls-probe.ps1", "stage-verify.ps1", "step-gui.ps1",
-		"step-mutex.ps1", "watchdog.ps1",
+		"step-mutex.ps1", "step-sls.ps1", "watchdog.ps1",
 	}
 	if len(names) != len(want) {
 		t.Fatalf("scripts = %v, want %d entries", names, len(want))
