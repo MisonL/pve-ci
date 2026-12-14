@@ -480,7 +480,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		if st.Assert != nil && st.Assert.RecordProbe != "" {
 			if b, ok := out.Files["probe:"+st.Assert.RecordProbe]; ok {
 				var m map[string]any
-				if json.Unmarshal(b, &m) == nil {
+				if json.Unmarshal(trimJSONBOM(b), &m) == nil {
 					if v.Probe == nil {
 						v.Probe = map[string]any{}
 					}

@@ -58,6 +58,29 @@ func TestProbeRecordedInVerdict(t *testing.T) {
 	}
 }
 
+// P2-6：`Set-Content -Encoding UTF8`（PS 5.1）写出的证据带 BOM；probe 也要能解析。
+func TestProbeJSONToleratesBOM(t *testing.T) {
+	fx := newRunFx(t)
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		o, err := base(ctx, vmid, st, wt)
+		if st.Assert != nil && st.Assert.RecordProbe != "" {
+			if o.Files == nil {
+				o.Files = map[string][]byte{}
+			}
+			o.Files["probe:"+st.Assert.RecordProbe] = append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"endpoint":"x","ok":false}`)...)
+		}
+		return o, err
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	if v.Probe == nil || v.Probe["endpoint"] != "x" {
+		t.Fatalf("probe = %+v, want parsed from BOM-prefixed json", v.Probe)
+	}
+}
+
 // P3-7：本地 ISO 临时文件与 staging 目录在 run 结束后清理。
 func TestLocalISOCleanedUp(t *testing.T) {
 	fx := newRunFx(t)

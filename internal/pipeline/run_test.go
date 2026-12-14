@@ -459,6 +459,16 @@ func satisfySteps(t *testing.T, w *FakeWorld) func(context.Context, int, ciproj.
 			if len(a.AppLogContainsOneOf) > 0 {
 				ab.WriteString(a.AppLogContainsOneOf[0])
 			}
+			if wc := a.WarningCount; wc != nil {
+				for i := 0; i < wc.Max; i++ {
+					switch wc.Source {
+					case "stdout":
+						sb.WriteString(wc.Pattern + "\n")
+					default:
+						ab.WriteString(wc.Pattern + "\n")
+					}
+				}
+			}
 			out.Stdout = []byte(sb.String())
 			if len(ab.String()) > len(hdr) {
 				out.AppLog = []byte(ab.String())
