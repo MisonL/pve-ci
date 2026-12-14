@@ -41,6 +41,20 @@ func TestBOMContract(t *testing.T) {
 	}
 }
 
+// step-sls 契约：出站封锁必须由步骤自己证明——封锁后跑探针，探针能连通就 fail-closed，
+// 不能把“上传成功与否”押在 exe 的警告计数上（那是与进程退出竞争的偶然产物）。
+func TestStepSlsFailsWhenEgressOpen(t *testing.T) {
+	b, err := fs.ReadFile(FS(), "step-sls.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, must := range []string{"sls-probe.ps1", "sls-probe.json", "exit 3"} {
+		if !bytes.Contains(b, []byte(must)) {
+			t.Errorf("step-sls.ps1 missing %q", must)
+		}
+	}
+}
+
 // run-step 契约：必须有 AppLog 参数与见证盖戳实现；witness 语义不得只写 out.log。
 func TestRunStepAppLogContract(t *testing.T) {
 	b, err := fs.ReadFile(FS(), "run-step.ps1")

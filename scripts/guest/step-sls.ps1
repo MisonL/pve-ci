@@ -2,7 +2,13 @@
 # 正式 exe（serviceName=DemoLogin）会真的把运行记录 WebTracking 到生产 SLS；
 # Task 12 的 SLS_LOGSTORE 通道尚未落地前，本步骤在 guest 内临时封出站 443，
 # 让上传按设计失败并留一条警告，跑完移除规则。
-# exit = UninstallDemoApp.exe 的退出码
+#
+# 封锁是否生效由本步骤自证：规则装好后先跑一次 TCP 探针，能连通就 exit 3（fail-closed），
+# 不把“上传有没有成功”押在 exe 的警告计数上——那条警告写入 stdout 还是 app log 取决于
+# 异步启动事件与进程退出的竞争，逐轮不稳定（2026-12-15 实测出现过 0/1/2 条三种）。
+#
+# exit: 0 = 与 exe 一致的正常收尾；3 = 封锁失效（探针连通，可能已写生产 logstore）；
+#       4 = 规则创建失败（同样按封锁失效处理）
 param(
   [string]$Exe = "C:\ci\UninstallDemoApp.exe",
   [string]$LogPath = "C:\ci\logs\r4.log",
@@ -10,15 +16,28 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $rule = "pve-ci-no-egress"
-New-NetFirewallRule -DisplayName $rule -Direction Outbound -Action Block -Protocol TCP -RemotePort 443 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+$created = $false
 try {
-  # 探针在封锁期间跑，证据记录的是本步骤实际面对的网络状态（ok=false）
-  $probe = Join-Path $PSScriptRoot "sls-probe.ps1"
-  if (Test-Path $probe) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $probe -Endpoint $Endpoint -Port 443 | Out-Null
+  New-NetFirewallRule -DisplayName $rule -Direction Outbound -Action Block -Protocol TCP -RemotePort 443 -Profile Any -ErrorAction Stop | Out-Null
+  $created = $true
+} catch {
+  Write-Error ("创建出站封锁规则失败，拒绝在未封锁的状态下运行正式 exe：" + $_.Exception.Message)
+  exit 4
+}
+
+$probe = Join-Path $PSScriptRoot "sls-probe.ps1"
+$probeFile = "C:\ci\evidence\sls-probe.json"
+try {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $probe -Endpoint $Endpoint -Port 443 | Out-Null
+  $result = Get-Content $probeFile -Raw -ErrorAction Stop | ConvertFrom-Json
+  if ($result.ok) {
+    Write-Error "出站 443 仍然可达（探针 ok=true）：封锁未生效，拒绝运行正式 exe"
+    exit 3
   }
   $p = Start-Process -FilePath $Exe -ArgumentList @('-s', '-log', $LogPath) -Wait -PassThru -NoNewWindow
+  # 跑完再探一次，留证据：封锁是否在 exe 运行期间仍然生效
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $probe -Endpoint $Endpoint -Port 443 | Out-Null
   exit $p.ExitCode
 } finally {
-  Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue
+  if ($created) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
 }
