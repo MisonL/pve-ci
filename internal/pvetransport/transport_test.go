@@ -89,6 +89,22 @@ func TestSSHCallShapeUsesStdinOnly(t *testing.T) {
 	}
 }
 
+// PVE 9 的 qm clone 会在前台跑完任务、只打印任务日志、不给 UPID；退出码 0 即克隆完成。
+func TestCloneToleratesSynchronousOutput(t *testing.T) {
+	syncOut := "creating a clone of VM 899 with ID 912\n" +
+		"create linked clone of drive efidisk0 (local-lvm:base-899-disk-4)\n" +
+		"transferred 4.0 MiB of 4.0 MiB (100.00%)\n"
+	rec := &recorder{scripts: []script{{stdout: syncOut}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	upid, err := tr.QmClone(context.Background(), CloneParams{TemplateID: 899, VMID: 912, Name: "ci-x", Description: "pve-ci run=" + testRunID})
+	if err != nil {
+		t.Fatalf("synchronous clone (no UPID) must not fail: %v", err)
+	}
+	if upid != "" {
+		t.Fatalf("upid = %q, want empty for a finished synchronous clone", upid)
+	}
+}
+
 func TestCloneParamsHaveNoTags(t *testing.T) {
 	rec := &recorder{scripts: []script{{stdout: validUPID}, {stdout: ""}}}
 	tr := newWithExec(testConfig(), rec.exec)

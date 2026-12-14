@@ -176,7 +176,11 @@ func (t *SSHTransport) QmClone(ctx context.Context, p CloneParams) (TaskUPID, er
 	if err != nil {
 		return "", err
 	}
-	return parseUPID(out)
+	// PVE 9 的 qm clone 在前台完成任务时只输出任务日志、不给 UPID；退出码 0 即表示克隆已结束
+	if upid, perr := parseUPID(out); perr == nil {
+		return upid, nil
+	}
+	return "", nil
 }
 
 func (t *SSHTransport) QmSet(ctx context.Context, p SetParams) error {
