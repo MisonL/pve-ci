@@ -10,6 +10,14 @@
   </array>
   <key>StartCalendarInterval</key>
   <dict><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+  <!-- launchd 不读登录 shell 的 PATH：二进制与项目路径必须显式给出 -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PVE_CI_BIN</key><string>__PVE_CI_BIN__</string>
+    <key>CI_FILE</key><string>__CI_FILE__</string>
+    <key>PROJECT_DIR</key><string>__PROJECT_DIR__</string>
+  </dict>
+  <key>StandardOutPath</key><string>__HOME__/.local/state/pve-ci/nightly.out.log</string>
   <key>StandardErrorPath</key><string>__HOME__/.local/state/pve-ci/nightly.err.log</string>
 </dict>
 </plist>
