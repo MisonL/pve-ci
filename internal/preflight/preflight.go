@@ -62,7 +62,8 @@ func CheckThinWater(ctx context.Context, t pvetransport.Transport, cfg *config.C
 	if err != nil {
 		return Item{ID: "thin-water", State: "fail", Reason: err.Error()}
 	}
-	parts := strings.Split(strings.TrimSpace(string(out)), ",")
+	// lvs 的列分隔随版本不同：PVE 8 输出逗号，PVE 9.3.1 实测为空格（含前后留白）
+	parts := strings.FieldsFunc(strings.TrimSpace(string(out)), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
 	if len(parts) != 2 {
 		return Item{ID: "thin-water", State: "fail", Reason: "unparsable lvs output: " + string(out)}
 	}
