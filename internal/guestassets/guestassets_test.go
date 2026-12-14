@@ -48,7 +48,7 @@ func TestStepSlsFailsWhenEgressOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, must := range []string{"sls-probe.ps1", "sls-probe.json", "exit 3"} {
+	for _, must := range []string{"sls-probe.ps1", "sls-probe.json", "exit 3", "HTTPS_PROXY"} {
 		if !bytes.Contains(b, []byte(must)) {
 			t.Errorf("step-sls.ps1 missing %q", must)
 		}

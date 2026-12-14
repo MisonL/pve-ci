@@ -34,6 +34,14 @@ try {
     Write-Error "出站 443 仍然可达（探针 ok=true）：封锁未生效，拒绝运行正式 exe"
     exit 3
   }
+  # 代理会让“封 443”失效：Go 的 http 客户端会读 HTTPS_PROXY，走代理的 8080 隧道出去；
+  # 直连探针被拦、exe 却上传成功，就会出现“探针 blocked 但 0 条警告”（2026-12-15 实测过一次）。
+  foreach ($v in @('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy')) {
+    if (Test-Path "Env:$v") {
+      Write-Output ("env " + $v + " detected; cleared for the child so the 443 block applies")
+      Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+    }
+  }
   $p = Start-Process -FilePath $Exe -ArgumentList @('-s', '-log', $LogPath) -Wait -PassThru -NoNewWindow
   # 跑完再探一次，留证据：封锁是否在 exe 运行期间仍然生效
   & powershell -NoProfile -ExecutionPolicy Bypass -File $probe -Endpoint $Endpoint -Port 443 | Out-Null
