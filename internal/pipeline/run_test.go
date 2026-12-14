@@ -538,6 +538,16 @@ func TestScsi1PendingClearedAfterBootIsWaited(t *testing.T) {
 	}
 }
 
+func TestScsi1PendingWaitWorksWithoutInjectedSleep(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PendingScsiPolls = 2
+	fx.d.Sleep = nil // 生产 Deps 不一定注入 Sleep
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 || v.Status != verdict.StatusPassed {
+		t.Fatalf("code=%d status=%s attempts=%+v", code, v.Status, v.Attempts)
+	}
+}
+
 func TestBuildFailureCarriesReason(t *testing.T) {
 	fx := newRunFx(t)
 	fx.d.BuildFn = func(context.Context) (string, error) {

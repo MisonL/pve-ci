@@ -638,6 +638,10 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	ev(ledger.TypeVMStarted, nil)
 	// 停机 attach 的 scsi1 在开机后才生效；qm start 返回时配置可能还没落盘，轮询等到 pending 清空
+	sleep := d.Sleep
+	if sleep == nil {
+		sleep = func(_ context.Context, dur time.Duration) { time.Sleep(dur) }
+	}
 	scsiClear := false
 	for i := 0; i < 30; i++ {
 		pend, perr := d.T.QmPending(ctx, vmid)
@@ -645,7 +649,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 			scsiClear = true
 			break
 		}
-		d.Sleep(ctx, 2*time.Second)
+		sleep(ctx, 2*time.Second)
 	}
 	if !scsiClear {
 		return fail(errors.New("scsi1 still pending after boot"))
