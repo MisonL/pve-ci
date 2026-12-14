@@ -2,7 +2,7 @@
 # exit 0=存活证据齐备 / 1=失败
 $ErrorActionPreference = "Stop"
 $psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = "C:\DemoLoginSelfTest.exe"
+$psi.FileName = "C:\ci\test-amd64.exe"
 $psi.Arguments = '-gui -log C:\ci\logs\gui.log'
 $psi.UseShellExecute = $false
 $p = [System.Diagnostics.Process]::Start($psi)
