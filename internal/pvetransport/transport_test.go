@@ -355,15 +355,16 @@ func TestGuestCmdEnum(t *testing.T) {
 
 // PVE 的 `qm guest exec` 把 GA 的 exited 布尔值改写成 0/1 数字；两种形态都要能解析。
 func TestParseExecResultAcceptsBoolOrNumericExited(t *testing.T) {
-	numeric := []byte(`{"exitcode":0,"exited":1,"out-data":"aGk=","err-data":""}`)
+	// qm guest exec 的输出是纯文本；"aGk=" 这种看起来像 base64 的内容也不能被再解码
+	numeric := []byte(`{"exitcode":0,"exited":1,"out-data":"hi\r\naGk=","err-data":""}`)
 	res, err := parseExecResult(numeric)
 	if err != nil {
 		t.Fatalf("numeric exited: %v", err)
 	}
-	if !res.Exited || res.ExitCode != 0 || string(res.OutData) != "hi" {
+	if !res.Exited || res.ExitCode != 0 || string(res.OutData) != "hi\r\naGk=" {
 		t.Fatalf("numeric exited parsed wrong: %+v", res)
 	}
-	boolean := []byte(`{"pid":7,"exited":true,"out-data":"aGk="}`)
+	boolean := []byte(`{"pid":7,"exited":true,"out-data":"hi"}`)
 	res, err = parseExecResult(boolean)
 	if err != nil {
 		t.Fatalf("boolean exited: %v", err)

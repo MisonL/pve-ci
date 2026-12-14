@@ -151,20 +151,10 @@ func parseExecResult(out []byte) (ExecResult, error) {
 	if q.ExitCode != nil {
 		res.ExitCode = *q.ExitCode
 	}
-	if q.OutData != "" {
-		b, err := base64.StdEncoding.DecodeString(q.OutData)
-		if err != nil {
-			return ExecResult{}, fmt.Errorf("decode out-data: %w", err)
-		}
-		res.OutData = b
-	}
-	if q.ErrData != "" {
-		b, err := base64.StdEncoding.DecodeString(q.ErrData)
-		if err != nil {
-			return ExecResult{}, fmt.Errorf("decode err-data: %w", err)
-		}
-		res.ErrData = b
-	}
+	// `qm guest exec` 已把 GA 的 base64 输出解码成纯文本（CRLF 以 JSON 转义表示），
+	// 不能再解一次 base64——那会把正常输出判成非法字符。
+	res.OutData = []byte(q.OutData)
+	res.ErrData = []byte(q.ErrData)
 	return res, nil
 }
 
