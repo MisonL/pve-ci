@@ -779,6 +779,26 @@ func TestInfraRetryBudget(t *testing.T) {
 	}
 }
 
+// 真机 drill：prepare 两轮都失败并各自销毁 VM/ISO；verdict.cleanup 必须如实反映，
+// errorKind 要能看出失败点（此前恒为 destroyed=false、errorKind 为空）。
+func TestPrepareFailureReportsCleanupAndErrorKind(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.StageExit = 5
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if len(v.Attempts) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(v.Attempts))
+	}
+	if !v.Cleanup.Destroyed || !v.Cleanup.ISODeleted {
+		t.Fatalf("cleanup = %+v, want destroyed+isoDeleted true (each attempt tore down)", v.Cleanup)
+	}
+	if v.ErrorKind == nil || !strings.Contains(*v.ErrorKind, "stage-verify") {
+		t.Fatalf("errorKind = %v, want it to name stage-verify", v.ErrorKind)
+	}
+}
+
 func TestTestFailedNeverRetried(t *testing.T) {
 	fx := newRunFx(t)
 	base := fx.d.StepRunner

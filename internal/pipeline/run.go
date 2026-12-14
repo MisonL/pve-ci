@@ -372,9 +372,16 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		reason := "vm_prepare"
 		if perr != nil {
-			reason = "vm_prepare: " + perr.Error()
+			reason = "vm_prepare: " + trimCLIXML(perr.Error())
 		}
 		v.Attempts = append(v.Attempts, verdict.Attempt{VMID: vmid, Class: class, Reason: reason})
+		if v.ErrorKind == nil && perr != nil {
+			kind := reason
+			if len(kind) > 300 {
+				kind = kind[:300]
+			}
+			v.ErrorKind = strp(kind)
+		}
 		ev(ledger.TypeUnknownOp, map[string]any{"phase": "vm_prepare", "class": class, "reason": reason})
 		if (opts.KeepOnFailure || opts.NoDestroy) && vmid != 0 {
 			// 保现场：不销毁、不换 VM 重试，留给 finalize 的 retain 分支
@@ -382,8 +389,10 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		if vmid != 0 {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-			_, rerr := doTeardown(rctx, d, vmid, v.RunID)
+			cu, rerr := doTeardown(rctx, d, vmid, v.RunID)
 			rcancel()
+			// 重试前的清理也是本 run 的清理：verdict.cleanup 必须反映，不能留 false
+			v.Cleanup = cu
 			if rerr != nil {
 				ev(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "retry_teardown", "err": rerr.Error()})
 			}
@@ -1043,4 +1052,13 @@ func provisionSpareAfterRun(ctx context.Context, d Deps, ci *ciproj.Project) err
 		return ProvisionSpare(ctx, d.T, d.L, d.HMACKey, vmid, ci.VM.Template, d.now())
 	}
 	return nil
+}
+
+// trimCLIXML 去掉 PowerShell 进度/错误流串行化（`#< CLIXML ...`）尾巴：
+// 它跟在真正的错误信息后面，整串没法读，也会把 errorKind 撑爆。
+func trimCLIXML(s string) string {
+	if i := strings.Index(s, "#< CLIXML"); i >= 0 {
+		return strings.TrimSpace(s[:i])
+	}
+	return s
 }
