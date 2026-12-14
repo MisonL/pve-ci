@@ -1,9 +1,10 @@
-﻿# pve-ci guest: 夹具断言（服务 Running/StartPending、C:\DemoTest exe、CP 键双视图）
+﻿# pve-ci guest: 夹具断言（服务定义存在、C:\DemoTest exe、CP 键双视图）
 # exit 0=通过 / 1=失败
+# 不要求服务 Running：hangsvc 是死循环进程、没有服务控制分派器，SCM 必然回 1053 并置 Stopped。
+# 夹具要证明的是"服务定义存在、卸载器会删除它"，运行态由后续卸载测试覆盖。
 $ErrorActionPreference = "Stop"
 $svc = Get-Service -Name "DemoLoginSelfTest" -ErrorAction SilentlyContinue
 if (-not $svc) { exit 1 }
-if ($svc.Status -notin "Running","StartPending") { exit 1 }
 if (-not (Test-Path "C:\DemoTest\DemoLoginSelfTest.exe")) { exit 1 }
 $view64 = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{5FA1F1E3-7B3E-4C0D-9A2B-000000000001}" -ErrorAction SilentlyContinue
 $view32 = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{5FA1F1E3-7B3E-4C0D-9A2B-000000000001}" -ErrorAction SilentlyContinue
