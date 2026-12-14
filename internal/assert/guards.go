@@ -68,6 +68,9 @@ func Check(spec GuardSpec, repoDir string) error {
 		if err != nil {
 			return fmt.Errorf("shasumCheck: %w", err)
 		}
+		// 与 `cd <manifest dir> && shasum -c` 一致：manifest 内的相对路径先按 manifest 所在目录解析；
+		// 该处不存在时再按仓库根解析（兼容写成 repo 相对路径的 manifest）。
+		manifestDir := filepath.Dir(p)
 		for _, line := range strings.Split(string(b), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
@@ -79,9 +82,14 @@ func Check(spec GuardSpec, repoDir string) error {
 			}
 			want := strings.ToLower(f[0])
 			rel := strings.TrimPrefix(f[1], "*")
-			fp, err := safeJoin(repoDir, rel)
+			fp, err := safeJoin(manifestDir, rel)
 			if err != nil {
 				return err
+			}
+			if _, statErr := os.Stat(fp); statErr != nil {
+				if fp, err = safeJoin(repoDir, rel); err != nil {
+					return err
+				}
 			}
 			data, err := os.ReadFile(fp)
 			if err != nil {

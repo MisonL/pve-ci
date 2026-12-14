@@ -45,6 +45,24 @@ func TestShasumCheckDetectsTamper(t *testing.T) {
 	}
 }
 
+func TestShasumCheckResolvesRelativeToManifestDir(t *testing.T) {
+	dir := t.TempDir()
+	// build.sh 在 bin/ 内执行 `shasum -a 256 ... > SHA-256SUMS.txt`，manifest 里是裸文件名；
+	// 仓库根可能残留同名的旧发布产物，不能拿它来核对。
+	write(t, filepath.Join(dir, "a.exe"), "stale-root-copy")
+	write(t, filepath.Join(dir, "bin/a.exe"), "fresh")
+	write(t, filepath.Join(dir, "bin/SHA-256SUMS.txt"), sha([]byte("fresh"))+"  a.exe\n")
+	spec := GuardSpec{Type: "shasumCheck", Manifest: "bin/SHA-256SUMS.txt"}
+	if err := Check(spec, dir); err != nil {
+		t.Fatalf("bare manifest names must resolve next to the manifest: %v", err)
+	}
+	// manifest 目录内的文件被篡改仍要失败
+	write(t, filepath.Join(dir, "bin/a.exe"), "tampered")
+	if err := Check(spec, dir); err == nil {
+		t.Fatal("tampered file next to the manifest must fail shasumCheck")
+	}
+}
+
 func TestStringsContainsIndependentPatterns(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "app.exe"), "prefix Global\\DemoAppUninstaller_ but no other token")
