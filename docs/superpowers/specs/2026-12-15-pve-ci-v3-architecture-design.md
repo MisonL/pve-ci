@@ -1,8 +1,15 @@
 # pve-ci v3 架构设计：团队协作、多 agent、多 CI 实例、多 PVE 资源
 
 日期：2026-12-15
-状态：draft v3.0，待评审。本文只做架构设计，不进入实现。
+状态：draft v3.1（2026-12-15 用户拍板后修订），待评审。本文只做架构设计，不进入实现。
 前序：`docs/superpowers/specs/2026-12-12-pve-ci-design.md`（v2.3，已实施并合并 main）
+
+2026-12-15 用户拍板（本版据此修订）：
+
+- PVE 侧允许建 API token、专用用户/池/角色；不再强求“零 PVE 改动”。受限主机通道仍保留，作为少数需要宿主命令的补充。
+- 身份源一期用本地账号（bootstrap 管理员 + 邀请账号），后续再接 OIDC/企业微信等外部源；认证做成可插拔 provider，角色与权限不绑死在本地实现上。
+- 多集群、多用户、多 agent、多权限、角色管理在本文完整设计，但实施排到二期/三期；一期不为了“先跑起来”把接口或数据模型做窄。
+- 当前没有多余 PVE 做多集群真机测试；多集群逻辑先用 fake transport/集群模拟器覆盖，后续有 PVE 时补真机验收。
 
 ---
 
@@ -89,7 +96,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 | PVE | 单节点 `pve-node-1`，单模板 899 | 多集群注册、每集群模板版本与能力描述 |
 | 状态 | 本地 `ledger.jsonl`、`cache.jsonl`、文件锁、归档目录 | Postgres 事件日志 + 对象存储；worker 本地 WAL 兜底 |
 | 并发 | `maxParallel=1`，同输入合并 | 每集群多槽位；全局队列 + 公平调度 |
-| 传输 | root SSH + 固定命令模板 | 优先 PVE API token + 受限主机通道；命令模板不放松 |
+| 传输 | root SSH + 固定命令模板 | 默认 PVE API token + 受限主机通道；命令模板不放松 |
 | 调度 | launchd/cron + supervisor tick | 控制面内置调度（HA）；单机模式仍可用 launchd |
 | 身份 | preKey/fullKey/identity，含源码、ci.json、模板、构建环境 | 增加环境指纹与配置版本；跨集群缓存有明确边界 |
 | 可信 | 两阶段 verdict、nonce、三段哈希、销毁证明、HMAC 标记、写前账本 | 原样保留，作为 worker 的执行契约 |
@@ -110,7 +117,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 设计按以下量级做取舍，超出时按“控制面按组织分片”扩展，不改变单集群语义：
 
-- 用户 10–100，项目 5–50，agent/服务账号 5–50。
+- 一期：1 个集群、少量用户/项目、单控制面；二期起：2–10 个集群、10–100 用户、5–50 项目、5–50 个 agent/服务账号。
 - PVE 集群 2–10，每集群 1–4 节点；模板版本每集群 1–3 个活跃。
 - 每天 200–2000 个 run；每集群并发 2–8；单 run 5–130 分钟。
 - 对象存储 1–50 TB；归档保留 30–90 天。
@@ -226,7 +233,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 ### 6.2 控制面
 
-- 认证：OIDC adapter（人）、企业微信 OAuth adapter（可选）、本地 bootstrap 管理员（无 IdP 时）、PAT/服务账号（agent）、mTLS（worker）。本地账号只用于启动与应急，日常优先 SSO。
+- 认证：一期为本地账号 provider（bootstrap 管理员 + 邀请账号，密码哈希、失败锁定、管理员重置），通过 `AuthProvider` 接口隔离；二期接 OIDC/企业微信，不改角色与权限模型。PAT/服务账号（agent）、mTLS（worker）同期保留。
 - 授权：项目成员角色 + token scopes；破坏性操作单独权限。
 - 项目与配额：并发、每日 run 数、VM 分钟、构建分钟、存储。
 - 队列与放置：全局队列、每集群队列、优先级、公平份额、预留槽。
@@ -273,7 +280,10 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 |---|---|---|
 | project | id, slug, repo, default_branch, ci_config_version, quotas, retention | 权限与配额边界 |
 | ci_config | project_id, version, raw, sha, schema_version, published_by, published_at, status | 团队模式的权威配置；发布/审批后 run 只能引用它 |
-| project_member | project_id, subject, role | viewer/runner/maintainer/admin |
+| user | id, subject, display_name, auth_provider, status | 本地/外部身份统一主体 |
+| role | id, name, actions[], custom | 固定角色或自定义角色（三期） |
+| project_member | project_id, subject, role | viewer/runner/maintainer/project admin/auditor |
+| approval | id, action, target, requester, approver, state, expires_at | 破坏性操作审批 |
 | token | id, subject, project_id, scopes, hash, expires_at | agent/CLI 凭据；明文只出现一次 |
 | cluster | id, name, transport, nodes, storage, vmid_range, templates, capacity, state | 一个 PVE 集群 |
 | cluster_credential | cluster_id, kind(api/ssh), secret_ref, fingerprint, rotated_at | 控制面只存引用；明文只在 worker 侧密钥管理 |
@@ -429,6 +439,20 @@ slots = min(
 - 备份/维护窗口：窗口内拒绝新 run；已在跑的 run 按策略允许完成或停止；窗口变更走配置版本与审计。
 - 集群故障域：集群不可用时，未开始的 run 可重排到兼容集群；已开始的 run 按 attempt 失败处理，不在另一个集群“接着跑”；避免同一 run 两个 VM 同时存在。
 
+### 9.7 集群分组、环境与放置策略
+
+- 集群带标签：`env`（dev/test/staging/prod）、`zone`（网络区域）、`tenant`、`capabilities`（GPU、大内存、特定 CPU）、`trust`（敏感级别）。标签是放置过滤的一等输入。
+- 项目声明允许的集群组/标签，而不是逐个集群；新增同标签集群自动进入候选，减少每次扩容都改项目配置。
+- 放置策略：
+  - `pinned`：固定集群/节点，不可用就失败或排队，不静默漂移。
+  - `spread`：同一项目的子 run/矩阵尽量分散到不同故障域。
+  - `affinity`：重试/同源码优先回到上次成功集群，复用模板/缓存/spare。
+  - `cost`：低优先级任务优先低成本集群；interactive 优先低延迟。
+- 模板按环境分级：先在低环境验证，再提升到高环境；同一逻辑版本在每个集群独立注册摘要，不假设可复制。生产集群只接受已提升的模板版本。
+- 跨环境故障切换默认禁止：prod 的 run 不能因为容量不足自动落到 test；只有项目显式允许的 group 之间才可重排。
+- 数据驻留：项目可要求集群标签（如“仅内网”）；对象存储/缓存也按项目前缀和策略隔离。
+- 没有多余 PVE 时的验收：用 fake transport 构造 3 个模拟集群（不同模板摘要/容量/故障注入），覆盖过滤、评分、pinned、spread、集群故障重排、模板不可用、容量耗尽；真机至少 1 个集群跑 e2e。后续有 PVE 时按同一用例补真机，fake 用例保留为回归。
+
 ---
 
 ## 10. 多 CI 实例与并发控制
@@ -479,7 +503,7 @@ slots = min(
 
 ### 11.1 身份
 
-- 人：优先 OIDC（授权码 + PKCE，CLI 用 device code）或企业微信扫码适配；没有可用 IdP 时退到本地 bootstrap 管理员 + 邀请账号，密码哈希、失败锁定、管理员重置，不做自助找回。角色在应用内维护，不依赖 IdP 组映射（后续可加）。
+- 人：一期用本地账号（bootstrap 管理员创建/邀请，密码哈希、失败锁定、管理员重置/禁用）；认证实现藏在 `AuthProvider` 接口后，二期接 OIDC device code 或企业微信扫码，不改用户/角色数据模型。角色在应用内维护，不依赖 IdP 组映射（二期可加映射）。
 - agent：项目级 service token/PAT，scope 最小化（`runs:submit`、`runs:read`、`runs:cancel`），默认 90 天过期，支持轮换与吊销。
 - worker：mTLS 客户端证书，集群绑定；证书短周期轮换。
 - 所有写操作记 actor（人或 agent 名称）、token id、request id。
@@ -497,6 +521,11 @@ POST   /v1/runs/{id}/cancel         取消
 POST   /v1/runs/{id}/retry          新建 attempt（受预算/权限约束）
 GET    /v1/runs/{id}/wait           长轮询（timeout<=runDeadline）
 GET    /v1/projects                项目列表/配额
+GET    /v1/projects/{id}/members   成员与角色
+POST   /v1/projects/{id}/members   邀请/改角色（project admin）
+GET    /v1/projects/{id}/tokens    项目令牌（不含明文）
+POST   /v1/projects/{id}/tokens    签发/吊销（project admin）
+GET    /v1/audit                   审计查询/导出（按角色）
 GET    /v1/projects/{id}/ci-configs 已发布配置版本/摘要
 POST   /v1/projects/{id}/ci-configs 发布新配置（maintainer，可选审批）
 GET    /v1/clusters                集群/容量/健康
@@ -506,6 +535,8 @@ POST   /v1/admin/clusters          注册/更新集群（admin）
 POST   /v1/admin/tokens            签发/吊销 token（admin）
 POST   /v1/admin/reap              回收（admin，默认预览）
 POST   /v1/admin/templates/promote 模板发布（admin，审批）
+POST   /v1/approvals               发起审批（破坏性操作）
+POST   /v1/approvals/{id}/approve  批准/拒绝（授权角色）
 GET    /healthz  /readyz           存活/就绪
 ```
 
@@ -560,20 +591,54 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 
 ## 12. 团队协作与控制台
 
-### 12.1 项目与角色
+### 12.1 主体与层级
 
-| 角色 | 权限 |
-|---|---|
-| viewer | 看 run、日志、归档、容量 |
-| runner | 提交/取消自己的 run；看项目内全部 |
-| maintainer | 改 ci 配置、调度、项目配额申请、取消他人 run、重跑 |
-| admin | 集群/模板/凭据/配额/回收/审计；破坏性操作 |
+- 主体：人（本地账号，二期接 SSO）、服务账号/agent（PAT）、worker（mTLS）、调度器（内部身份）、管理员（break-glass）。
+- 层级：组织（单实例内一个 org）→ 项目（权限/配额/缓存/审计边界）→ 可选团队/用户组（只用于批量授权，不改变项目边界）。
+- 项目成员关系是权限的唯一事实来源；团队/组只是批量授予项目角色的便捷方式。
+- 跨项目默认不可见；只读共享需显式加成员或生成带时效的分享链接（二期）。
 
-- 项目成员可跨团队只读共享；跨项目默认不可见。
-- 破坏性操作（`reap --execute`、`vm destroy`、`no-destroy` 延长保留、模板发布/淘汰、集群排空）要求 maintainer/admin，可选双人审批。
-- 所有操作写审计：谁、什么、目标、请求 id、结果。
+### 12.2 角色与权限矩阵
 
-### 12.2 控制台
+一期先固定角色，二期开放自定义角色（基于同一组 action 组合），三期接外部组映射。
+
+| 动作 | viewer | runner | maintainer | project admin | org admin | auditor |
+|---|---|---|---|---|---|---|
+| 看 run/日志/归档/容量 | 是 | 是 | 是 | 是 | 是 | 是 |
+| 提交 run | 否 | 是 | 是 | 是 | 是 | 否 |
+| 取消自己的 run | 否 | 是 | 是 | 是 | 是 | 否 |
+| 取消他人 run | 否 | 否 | 是 | 是 | 是 | 否 |
+| 重跑/新建 attempt | 否 | 自己的 | 是 | 是 | 是 | 否 |
+| 发布 ci 配置 | 否 | 否 | 是 | 是 | 是 | 否 |
+| 管理调度 | 否 | 否 | 是 | 是 | 是 | 否 |
+| 管理项目成员/配额 | 否 | 否 | 否 | 是 | 是 | 否 |
+| 管理项目令牌 | 否 | 否 | 自己的 | 是 | 是 | 否 |
+| 管理集群/模板/凭据 | 否 | 否 | 否 | 否 | 是 | 否 |
+| reap / vm destroy | 否 | 否 | 否 | 需审批 | 是 | 否 |
+| 看/导出审计 | 否 | 否 | 项目内 | 项目内 | 是 | 是 |
+
+- 破坏性操作（`reap --execute`、`vm destroy`、`no-destroy` 延长保留、模板发布/淘汰、集群排空、凭据轮换）要求 project admin 或 org admin；生产敏感集群可配置双人审批。
+- 审批是一个独立对象：请求人、动作、目标、TTL、批准人；未批准前动作不执行；过期作废；全程审计。
+- 权限检查在 API 层做一次，worker 只持有本次 job 的能力令牌，不信任客户端传入的角色。
+
+### 12.3 多 agent 与服务账号
+
+- 每个 agent 建议独立服务账号/令牌，便于归因、限额和吊销；也可以共用项目令牌，但审计只能到“某项目某令牌”，不能区分 agent。
+- 令牌 scope 最小化：`runs:submit`、`runs:read`、`runs:cancel`、`runs:retry`、`configs:read`、`schedules:manage`、`admin:*`；默认只给 submit/read/cancel。
+- 令牌绑定项目、可选绑定集群 allowlist；默认 90 天过期，支持轮换与立即吊销；过期前告警。
+- 每个令牌有并发/速率/每日配额；多 agent 洪峰按令牌和项目双层限流。
+- agent 不能创建/提升自己的权限，不能读其他项目令牌，不能改审计；服务账号的创建/吊销由 project admin 操作。
+- 多 agent 同一项目并发：同源码同 flags 合并；不同源码各自排队；配额按项目汇总，避免单个 agent 占满。
+- 令牌泄漏处置：吊销令牌、审计其全部 run、必要时冻结项目提交、轮换相关密钥。
+
+### 12.4 角色生命周期与审计
+
+- 邀请/加入：project admin 邀请，成员接受后生效；离职/转岗由管理员禁用账号并撤销项目成员关系。
+- 最后一名 project admin 不能直接移除，必须先转移；org admin 可强制接管。
+- 角色变更、令牌签发/吊销、审批、登录失败、越权尝试全部写审计；审计可导出，保留期独立于 run 归档。
+- break-glass 管理员账号单独审计、单独告警；日常不用。
+
+### 12.5 控制台
 
 页面：
 
@@ -710,17 +775,17 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 ### 16.1 信任边界
 
 ```
-用户/agent --(OIDC/PAT)--> 控制面 --(mTLS)--> worker --(PVE API/受限 SSH)--> PVE
+用户/agent --(本地账号/外部 IdP/PAT)--> 控制面 --(mTLS)--> worker --(PVE API/受限 SSH)--> PVE
    |                          |                  |
    +-- 只见自己项目            +-- 不持 PVE 凭据   +-- 只执行 schema 化操作
 ```
 
 ### 16.2 PVE 凭据
 
-- 首选 PVE API token：专用用户/池/角色，权限限定到 CI 池与模板路径（VM.Clone、VM.Allocate、VM.Config.*、VM.PowerMgmt、VM.Audit、Datastore.AllocateSpace、Datastore.Audit，作用域到 CI 池与模板）；token 存 worker 侧密钥管理，控制面只存引用。
+- 默认走 PVE API token（用户已确认允许建专用用户/池/角色）：权限限定到 CI 池与模板路径（VM.Clone、VM.Allocate、VM.Config.*、VM.PowerMgmt、VM.Audit、Datastore.AllocateSpace、Datastore.Audit，作用域到 CI 池与模板）；token 存 worker 侧密钥管理，控制面只存引用。
 - QGA 操作走 PVE API agent 端点；ISO 上传走 storage upload API；VM 生命周期走 qemu API。
 - 仍需主机通道的少数操作（thin 水位 `lvs`、ISO 哈希/清理、任务日志）用受限 SSH 用户 + sudo 白名单，或专用 host agent；不使用 root 全权。
-- 若客户环境不允许 API token/专用用户，回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
+- 只有特殊集群（旧版本、ACL 受限、无法建 token）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
 - 凭据轮换：双凭据窗口；worker 热加载；旧凭据到期前告警。
 
 ### 16.3 构建与供应链
@@ -740,7 +805,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 16.5 接入面
 
-- OIDC + PKCE；企业微信 OAuth 适配；无 IdP 时本地 bootstrap 管理员（强口令、失败锁定、仅管理员重置、审计）；CSRF；CORS 白名单；请求体大小上限；速率限制。
+- 一期本地账号：强口令、失败锁定、管理员重置/禁用、会话短；二期接 OIDC/企业微信，统一走 `AuthProvider`；CSRF；CORS 白名单；请求体大小上限；速率限制。
 - Webhook 目标 allowlist，禁止内网/元数据地址；HMAC 签名；重试上限。
 - SQL 参数化；输出转义；管理端点单独鉴权。
 - 控制台默认只读；破坏性按钮二次确认 + 角色校验 + 审计。
@@ -775,6 +840,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 - 建议 SLO：API 可用性 99.9%；有容量时 interactive 排队 p95 < 10 分钟；nightly 在 07:00 前完成率 >95%；归档封存成功率 >99.5%。
 - 容量规划按历史 VM 分钟、并发峰值、存储增长；每季度复核 `maxParallel` 与 spare 数。
+- 用量按项目统计 VM 分钟、构建分钟、存储与缓存占用，既用于配额，也可导出做内部结算；统计口径写入审计/报表，避免“谁用了多少”靠猜。
 - 压测：控制面 API、队列吞吐、worker 并发 clone、对象存储上传；不在生产集群压测。
 
 ### 17.5 升级与运维
@@ -801,7 +867,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 - 完整形态：2+ 副本无状态容器，前置 LB；Postgres（主备/PITR）；对象存储（S3/MinIO）；密钥管理。
 - worker：每集群一个 active + 一个 standby；容器部署在能访问该 PVE 的 Linux 主机/LXC/VM；挂载集群凭据与 scratch 盘。
 - build runner：独立容器池；按项目镜像；无 PVE 网络。团队模式默认 Linux；首个项目需要把构建脚本从 macOS 迁到 Linux 镜像（见 §18.4）。
-- 控制台：静态资源由控制面提供，或独立前端；OIDC/企微扫码/本地 bootstrap 管理员（见 §11.1）。
+- 控制台：静态资源由控制面提供，或独立前端；一期本地账号，二期接 OIDC/企微（见 §11.1）。
 - 网络：worker 出站到 PVE API/SSH 与控制面；不接受入站；mTLS；控制面不暴露 PVE 网段。
 - 对象存储默认放内网（MinIO/LXC/VM）；源码与测试产物是否允许出云由项目的数据驻留策略决定，默认留在内网。
 
@@ -818,7 +884,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 - `pve-ci-worker`：执行引擎 + PVE 客户端；挂载凭据/scratch；非 root；健康检查 `/healthz`。
 - `pve-ci-build-<project>`：项目工具链；构建时挂源码只读、产物输出卷；无网络或 allowlist。
 - ISO 组装在 worker/构建侧完成：Linux 镜像带 `xorriso`/`genisoimage`（UDF + Joliet），macOS 单机模式继续用 `hdiutil`；构建镜像或 worker 镜像至少一个带该工具，由部署配置决定。两种实现共用同一套 manifest/文件集/nonce 校验，验收以“同一输入产出可被 Windows 读取且哈希一致”为准。preflight 的 build-chain 按平台区分：macOS 查 `hdiutil`，Linux 查 `xorriso`/`genisoimage`，不要求两边都装。
-- 团队模式默认 Linux 构建；首个项目（demoapp）需要把 `build.sh` 迁进 Linux 镜像（Go 交叉编译 + go-winres + bash + shasum，不依赖 hdiutil）。若某项目确实依赖 macOS 签名/打包，则该项目显式声明 macOS build runner，不能假设 Linux 可替代。
+- 团队模式默认 Linux 构建；首个项目（demoapp）需要把 `build.sh` 迁进 Linux 镜像（Go 交叉编译 + go-winres + bash + python3 + shasum，不依赖 hdiutil）。若某项目确实依赖 macOS 签名/打包，则该项目显式声明 macOS build runner，不能假设 Linux 可替代。
 - 镜像固定 digest；启动时校验版本兼容；健康检查区分“进程活”和“能连 PVE/控制面”。
 
 ### 18.5 部署位置
@@ -829,7 +895,33 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ---
 
-## 19. 组合场景矩阵
+## 19. 使用场景与组合矩阵
+
+### 19.1 典型使用场景
+
+| 场景 | 触发 | 关键行为 | 阶段 |
+|---|---|---|---|
+| 单人或单 agent 快速回归 | CLI `--local` 或 API 提交，interactive | 单集群、短队列、失败保现场；本地模式不需要控制面 | 一期 |
+| 团队夜间回归 | 调度 cron，nightly 优先级 | 队列平滑、报告/通知、错过策略 once | 一期/二期 |
+| 多 agent 并发验证同一提交 | 多个 token 同时提交同源码 | 同 preKey/flags 合并，leader + attach；配额按项目汇总 | 一期 |
+| 多 agent 不同分支/不同项目 | 多个项目/分支并发 | 独立 run/VM；公平份额；缓存/产物隔离 | 二期 |
+| PR/合入门禁 | Git webhook 或 CI 系统调用 API | 提交指定 ref，结果回写 webhook；可按分支策略强制 | 三期 |
+| 发布前矩阵 | 父 run + matrix（模板/架构/参数） | 子 run 独立 VM；父聚合；取消级联 | 三期 |
+| 失败排障与共享现场 | run 失败，keep-on-failure / pin | 保留 VM 与归档；按角色共享日志/证据；到期回收 | 一期/二期 |
+| 模板升级 | 管理员发布新模板版本 | 低环境验证 → 提升；新旧共存；run 固定摘要；旧版无引用后淘汰 | 二期 |
+| 多集群容量/故障 | 集群满、维护、节点故障 | 过滤/评分/重排；pinned 不漂移；跨环境默认禁止 | 二期 |
+| 维护/备份窗口 | 集群窗口配置 | 不接新 run；已排队延后；在跑按策略完成/停止 | 二期 |
+| 新项目接入 | 创建项目、发布 ci 配置、授权集群 | 首次 run 走完整 preflight；模板/构建镜像校验 | 一期/二期 |
+| 权限与审计 | 角色变更、审批、导出 | 最小权限；破坏性操作审批；审计不可变 | 二期 |
+| 离线/内网部署 | 无外网对象存储/IdP | 本地账号；MinIO/内网对象存储；构建镜像内网仓库 | 一期/二期 |
+| 应急销毁/回收 | 管理员 `reap`/`vm destroy` | 预览 → 证明 → 执行；审计；不碰非 CI 段 | 一期 |
+| 成本/配额压力 | batch 任务、配额紧张 | 低优先级排队；配额拒绝；不抢占在跑测试 | 三期 |
+| agent 断线重连 | 网络中断/超时重试 | 幂等键返回原 run；SSE/长轮询恢复 | 一期 |
+| 外部 CI 系统集成 | Jenkins/GitLab/脚本调用 API | token scope；webhook 回调；退出码映射 | 三期 |
+| pve-ci 自测 | 独立项目/集群/配额 | 预留槽防自锁；模板构建走特权流程 | 三期 |
+| 灾难恢复 | 控制面/DB/对象存储故障 | 恢复后 worker 重注册、对账；在跑 run 标 lost/aborted | 三期 |
+
+### 19.2 组合矩阵
 
 | 场景 | 行为 |
 |---|---|
@@ -966,11 +1058,13 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
-| P1 控制面骨架 | `pve-ci server`：API、项目/令牌、本地 bootstrap 管理员、ci 配置注册表（发布/摘要）、Postgres schema、事件表、run 状态机；CLI `--server`；UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
-| P2 单集群 worker | worker 注册/心跳/leader；VMID 分配；模板注册；build runner；Linux 构建镜像迁移；xorriso ISO 组装与校验；对象存储归档；单集群并发 2 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载 |
-| P3 多集群与团队 | 放置、容量、维护窗口、多集群模板；配额/角色/审计/通知；OIDC/企微认证；调度器内置；UI 操作 | 3 集群放置；配额/权限负向测试；调度 HA；SSO 登录 |
-| P4 矩阵与运维 | 矩阵 run；容器镜像/Helm；升级/排空/备份恢复演练；开源整理 | 矩阵聚合；N-1 升级；恢复演练通过 |
+| 一期 P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
+| 一期 P1 控制面骨架 | `pve-ci server`：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、ci 配置注册表（发布/摘要）、Postgres schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
+| 一期 P2 单集群 worker | worker 注册/心跳/leader；VMID 分配；模板注册；build runner；Linux 构建镜像迁移；xorriso ISO 组装与校验；对象存储归档；单集群并发 2；本地保留与回收 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载 |
+| 二期 P3 多集群与团队 | 集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计、通知；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹） | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
+| 三期 P4 外部身份与高级能力 | OIDC/企业微信等外部身份 provider、自定义角色/组映射；矩阵 run；PR/CI 系统集成；跨集群真机扩容；HA/DR、升级/排空/备份恢复演练；容器镜像/Helm；开源整理 | 外部 IdP 登录；自定义角色；矩阵聚合；N-1 升级；恢复演练通过；新增 PVE 后多集群真机验收 |
+
+一期只开放固定角色与单集群操作，但数据库/API/身份模型按多用户、多项目、多集群设计，不埋“以后再拆”的窄字段；二期开多集群/多用户/完整角色，三期接外部身份与高级能力。当前没有多余 PVE，二期验收用 fake transport 模拟 3 个集群，真机部分等新 PVE 到位后补。
 
 ### 21.2 兼容
 
@@ -991,13 +1085,13 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ## 22. 裁决与开放项
 
-以下是本设计主动做的裁决（不是用户已确认的决定），以及仍需用户拍板的点。
+以下是本设计主动做的裁决、用户已确认的取舍，以及仍需拍板的点。
 
 ### 22.1 已做裁决
 
 1. **B + 单机退化模式**：控制面 + 集群 worker；单机模式同 API。理由：安全边界与多集群；代价是多一层部署。
 2. **Postgres + 对象存储，不引入消息队列**：队列用 DB `SKIP LOCKED`，事件用表；规模再大再加 broker。代价：DB 压力，需分区/归档。
-3. **PVE 凭据优先 API token + 受限主机通道**：比 root SSH 更小权限；代价是需要在 PVE 建用户/池/角色（偏离 v1 的零改动）。回退路径保留。
+3. **PVE 凭据用 API token + 受限主机通道**：用户已确认允许建专用用户/池/角色；比 root SSH 更小权限。少数需要宿主命令的检查仍走受限 SSH/host agent，root SSH 只作为例外回退。
 4. **每集群 active/standby worker，不做多 active**：一致性与 VMID/水位简单；代价是单 worker 吞吐上限，靠集群拆分解决。
 5. **缓存按项目 + 环境指纹**：跨集群仅同指纹且项目显式允许；代价是部分可复用结果不共享。
 6. **绿色要求归档封存**：归档失败整体不绿，但不重跑测试；代价是存储故障会阻塞“绿”的发布。
@@ -1010,27 +1104,35 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 13. **worker 自治边界**：控制面不可达时，worker 可继续当前 attempt（本地 WAL），但不接新 run、不开始新 attempt；控制面在 owner 未证明死亡前不重派；接管只做 teardown/回收，不续跑测试。
 14. **团队模式 ci 配置以注册表为准**：源码快照里的 ci.json 不参与执行；本地 `--local` 仍以工作树为准。这样 agent 无法通过提交弱化断言。
 15. **staged 包含 ISO 组装**：ISO 在构建/暂存阶段组装并本地校验，放置后才上传到集群；Linux 用 xorriso/genisoimage，macOS 用 hdiutil，首个项目需把构建迁到 Linux 镜像。
-16. **认证可退化**：优先 OIDC/企微扫码；没有 IdP 时用本地 bootstrap 管理员，角色在应用内维护。
+16. **身份一期本地、二期外部**：一期本地账号 + `AuthProvider` 接口；二期接 OIDC/企微，不改用户/角色模型。
 17. **v3 不做模板自动创建、非 Windows guest、MCP server、v1 历史强制导入**：这四项列为非目标，避免把独立工程塞进首版。
+18. **多集群/多用户/多 agent/多权限/角色管理：设计完整、实施分期**。一期只开单集群、固定角色（viewer/runner/admin）和基础配额；二期开多集群、完整固定角色与权限矩阵、多用户/多 agent 服务账号；三期开外部身份、自定义角色、矩阵与高级集成。数据模型/API 一期就按多租户写，不做窄化。
+19. **当前无多余 PVE**：多集群行为先用 fake transport/集群模拟器验收；新增 PVE 后补真机矩阵，不因为暂时没有硬件而砍掉多集群设计。
 
-### 22.2 需要用户确认的点
+### 22.2 仍需你确认的点
 
 1. 规模：用户/项目/集群/每日 run 的实际量级；是否超过单组织单控制面。
-2. 现有基础设施：控制面/Postgres/对象存储/worker 主机放在哪里（PVE 内 LXC、独立 Linux、云）；首版是否要求 2 副本 HA，还是单实例+每日备份即可；是否有多台真实 PVE 做多集群验收。
-3. PVE 是否允许建 API token/专用用户/池（偏离零改动）；若不允许，接受 root SSH 回退的安全等级。
-4. 身份源：用公司 OIDC/企微扫码，还是先用本地 bootstrap 管理员；角色是否要跟 IdP 组同步。
-5. 是否允许跨集群缓存（同环境指纹）；是否允许矩阵跨集群。
-6. 团队通知渠道（企微/邮件/Slack）与 on-call 归属。
-7. 是否需要 Git 平台触发/回写（PR 状态、合并门禁）；v3 先做 webhook 可选。
-8. 归档保留期限与存储预算；是否要求 WORM/不可变桶；源码/产物是否允许出内网。
-9. 是否要求双人审批的破坏性操作；哪些集群属于生产敏感集群。
-10. v1 历史与归档是否需要在新控制台连续浏览；若需要，一次性导入工具纳入范围。
+2. 现有基础设施：控制面/Postgres/对象存储/worker 主机放在哪里（PVE 内 LXC、独立 Linux、云）；一期用单实例 + 每日备份，还是直接上 2 副本 HA；新增 PVE 的大致时间，便于安排二期真机验收。
+3. 归档保留期限与存储预算；是否要求 WORM/不可变桶；源码/产物是否允许出内网。
+4. 哪些集群属于生产敏感集群、破坏性操作是否要求双人审批；通知渠道（企微/邮件）默认用哪个。
+
+其余之前挂起的点已按“实际使用场景”默认决定：跨集群缓存仅同环境指纹且项目显式开启；矩阵与 PR 集成放三期；v1 历史默认不导入；多集群测试先用模拟器。
 
 ---
 
 ## 23. 验收标准
 
 ### 23.1 功能
+
+验收按阶段执行，前一期不为后一期“先跑起来”而降低门槛：
+
+| 阶段 | 必过门槛 |
+|---|---|
+| 一期（单集群） | 本地账号登录；viewer/runner/admin 固定角色；两个 agent 并发/合并；单集群并发 2；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载 |
+| 二期（多集群/团队） | 3 个模拟集群放置/重排；多用户/多项目/完整角色与配额/审计；调度 HA；跨集群缓存（同环境指纹）；UI 操作 |
+| 三期（外部身份/高级） | OIDC/企微登录；自定义角色/组映射；矩阵聚合；PR/CI 集成；HA/DR 与升级演练；新增 PVE 后真机多集群 |
+
+以下是功能细则（未标阶段的按对应阶段执行）：
 
 - 两个 agent 并发提交同一源码：合并为一个 leader，另一个 attach，两者都拿到同一 verdict。
 - 两个 agent 并发提交不同源码：并行执行，互不污染；事件/日志/产物按 run 隔离。
@@ -1042,7 +1144,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 - 取消：运行中取消在安全点生效；teardown 完成；verdict cancelled；无残留 VM。
 - 调度：HA 下重复触发只产生一个 run；错过策略按配置执行。
 - 矩阵：两个变体并行/串行按配额；父聚合正确；取消级联。
-- UI：只读页面完整；角色权限负向测试；SSE 日志可用。
+- UI（二期）：只读页面完整；角色权限负向测试；SSE 日志可用。
 - 审计：提交/取消/回收/模板发布/权限变更可查、可导出。
 
 ### 23.2 可信（负向测试，必须红）
@@ -1063,7 +1165,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 ### 23.3 运维
 
 - 单机模式一键启动；团队模式 Compose/Helm 起控制面 + 2 worker。
-- Postgres PITR 恢复演练；对象存储归档恢复；worker 重注册对账。
+- 完整 profile 做 Postgres PITR 恢复演练；最低 profile 做每日备份恢复；对象存储归档恢复；worker 重注册对账。
 - 控制面/worker N-1 升级；worker drain 不影响在跑 run。
 - 容量告警、队列 SLO、归档积压告警可触发并可恢复。
 - 密钥轮换演练；token 吊销生效。
