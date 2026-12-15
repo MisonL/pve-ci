@@ -242,7 +242,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				progress("teardown", nil)
 				tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 				defer tcancel()
+				tStart := d.now()
 				cu, cerr := doTeardown(tctx, d, vmid, v.RunID)
+				v.Timings.Teardown += int64(d.now().Sub(tStart).Seconds())
 				v.Cleanup = cu
 				// 本地 ISO/staging 只服务于本次执行；VM 保现场不依赖它们，失败时也要清
 				defer cleanupLocalISO(isoInfo)
@@ -393,7 +395,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		if vmid != 0 {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+			tStart := d.now()
 			cu, rerr := doTeardown(rctx, d, vmid, v.RunID)
+			v.Timings.Teardown += int64(d.now().Sub(tStart).Seconds())
 			rcancel()
 			// 重试前的清理也是本 run 的清理：verdict.cleanup 必须反映，不能留 false
 			v.Cleanup = cu
@@ -565,6 +569,8 @@ func (c clockAdapter) MonoNS() int64  { return c.d.now().UnixNano() }
 func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdict, nonce string,
 	progress func(string, map[string]any), ev func(string, map[string]any)) (string, int, qga.Attestation, staging.ISOInfo, error) {
 
+	// 每次尝试重新计 boot；失败的重试不把上一轮的 boot 留在最终 verdict 里
+	v.Timings.Boot = 0
 	var vmid int
 	var isoInfo staging.ISOInfo
 	fail := func(e error) (string, int, qga.Attestation, staging.ISOInfo, error) {
@@ -651,6 +657,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 		return fail(fmt.Errorf("attach scsi1: %w", err))
 	}
 	ev(ledger.TypeCDAttached, map[string]any{"drive": "scsi1"})
+	bootStart := d.now()
 	if _, err := d.T.QmStart(ctx, vmid); err != nil {
 		return fail(fmt.Errorf("start: %w", err))
 	}
@@ -680,6 +687,8 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	if err != nil {
 		return fail(fmt.Errorf("guest agent bootstrap: %w", err))
 	}
+	// boot = QmStart 起算到 QGA 就绪（含 scsi1 生效等待与引导轮询）
+	v.Timings.Boot = int64(d.now().Sub(bootStart).Seconds())
 	ev(ledger.TypeReadyProbe, map[string]any{"machineGuid": att.MachineGUID})
 	ev(ledger.TypeEvidence, map[string]any{"nonce": nonce, "bootId": att.BootID})
 

@@ -1006,3 +1006,25 @@ func TestNegativeScenariosNeverGreen(t *testing.T) {
 
 // 编译护栏：runFx.run 里用的 cancel 注入（SIGINT 用）
 var _ = utf16.Encode
+
+// verdict.timings 的 boot/teardown 不能恒为 0：boot 从 QmStart 到 QGA 就绪，
+// teardown 从 teardown_started 到销毁证明结束。这里用每秒递增的时钟驱动，
+// 断言两段都被测量（此前两个字段从未赋值）。
+func TestVerdictTimingsMeasureBootAndTeardown(t *testing.T) {
+	fx := newRunFx(t)
+	tick := fx.clk.wall
+	fx.d.Now = func() time.Time { tick = tick.Add(time.Second); return tick }
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 || v.Status != verdict.StatusPassed {
+		t.Fatalf("code=%d status=%s attempts=%+v", code, v.Status, v.Attempts)
+	}
+	if v.Timings.Boot <= 0 {
+		t.Fatalf("boot timing = %d, want > 0", v.Timings.Boot)
+	}
+	if v.Timings.Teardown <= 0 {
+		t.Fatalf("teardown timing = %d, want > 0", v.Timings.Teardown)
+	}
+	if v.Timings.Steps <= 0 {
+		t.Fatalf("steps timing = %d, want > 0", v.Timings.Steps)
+	}
+}
