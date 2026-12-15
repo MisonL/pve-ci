@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.pve-ci.reap</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__REAP_SH__</string>
+  </array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><false/>
+  <!-- launchd 不读登录 shell 的 PATH：PATH 必须含 preflight 依赖（go、go-winres 等），
+       安装时用登录 shell 的 $PATH 渲染本占位符。 -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PVE_CI_BIN</key><string>__PVE_CI_BIN__</string>
+    <key>PATH</key><string>__PATH__</string>
+    <key>PVE_CI_SSH_KEY</key><string>__SSH_KEY__</string>
+    <key>PVE_CI_SSH_PASSPHRASE_FILE</key><string>__SSH_PASSPHRASE_FILE__</string>
+  </dict>
+  <key>StandardOutPath</key><string>__HOME__/.local/state/pve-ci/reap.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/.local/state/pve-ci/reap.err.log</string>
+</dict>
+</plist>
