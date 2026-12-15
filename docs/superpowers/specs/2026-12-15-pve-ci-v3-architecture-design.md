@@ -1,0 +1,1106 @@
+# pve-ci v3 架构设计：团队协作、多 agent、多 CI 实例、多 PVE 资源
+
+日期：2026-12-15
+状态：draft v3.0，待评审。本文只做架构设计，不进入实现。
+前序：`docs/superpowers/specs/2026-12-12-pve-ci-design.md`（v2.3，已实施并合并 main）
+
+---
+
+## 0. 一页结论
+
+v1 是“一台 Mac 上的单进程 CLI”：一个控制器、一个 PVE、单写者、`maxParallel=1`，状态在本地 JSONL 和文件锁里。它把“结论可信”这件事做扎实了，但形态上是单人单机的。
+
+v3 推荐 **控制面 + 集群 worker** 两层：
+
+```
+人 / agent / CI 系统
+        |
+        v
+接入层：HTTP API、CLI、skill、Web 控制台
+        |
+        v
+控制面（无状态副本 + Postgres + 对象存储 + 密钥管理）
+  认证 / 项目 / 配额 / 队列 / 放置 / 调度 / 缓存索引 / 审计 / 通知
+        |
+        +----------------------+----------------------+
+        v                      v                      v
+构建 runner（沙箱）      集群 worker（每 PVE 集群一个主）   集群 worker（另一个 PVE）
+源码 -> 构建 -> 产物      模板 / VMID / ISO / QGA / 销毁      同上
+        |                      |                      |
+        +----------------------+----------------------+
+                               v
+                    PVE 集群 A/B/...（节点、存储、网络）
+```
+
+三条边界：
+
+- 控制面不持有 PVE 凭据，不直接操作 PVE；PVE 操作只发生在对应集群的 worker 上。
+- worker 不接受任意 shell 命令，只接受经过 schema 校验的 run 规格；v1 的命令模板白名单继续有效。
+- 构建沙箱不接触 PVE 凭据；构建产物通过内容寻址的对象存储交给 worker。
+
+单机模式保留：同一个二进制可以在 `server --mode standalone` 下用 SQLite + 本地目录跑控制面、worker 和内嵌调度，给开发和小团队用；接口与团队模式一致，不形成两套语义。
+
+v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期见证、三段哈希对账、销毁证明、所有权标记、写前账本、身份闭合、缓存单调序、分级 reaper，全部保留。v3 只改变“谁在什么地方、以什么并发和权限”执行它们。
+
+---
+
+## 1. 目标、非目标、反目标
+
+### 1.1 目标
+
+1. **团队协作**：多用户、多项目、项目级权限、配额、审计、通知、共享历史与缓存；破坏性操作有角色门槛。
+2. **多 agent**：N 个 agent（Claude/Codex/dsh/自研）通过同一 API 并发提交、查询、取消；幂等重试安全；支持异步、长轮询、SSE、webhook。
+3. **多 CI 实例**：控制面可横向扩副本；worker 可按集群/网络区域部署；同一集群可跑多个 run；worker 故障不重复执行、可收尾回收；调度器可 HA。
+4. **多 PVE 资源**：多集群、多节点、多存储、多模板版本；按能力、容量、故障域、维护窗口做放置；模板与结果缓存有明确兼容边界。
+5. **组合场景**：项目 x 源码版本 x 集群 x 模板版本 x 构建环境 x 参数 x 优先级 x 触发方式；矩阵运行有可聚合的父子语义。
+6. **边界条件明确**：每个失败、并发、分区、配额、升级、恢复场景都有指定行为和证据要求。
+
+### 1.2 非目标
+
+- 完整 Git 平台集成（PR 状态回写、合并门禁）；v3 只做 webhook 触发和结果回传的可选适配。
+- 多地域 active-active、跨组织 SaaS；先做单组织内多集群。
+- 真实 GUI 可见性测试；沿用 v1 的 Session 0 窗口存活探测。
+- 允许用户自带任意 PVE 地址和凭据；只支持注册过的集群。
+- 替代 PVE 自身的备份、HA、监控体系。
+- 强制 Kubernetes；K8s 只是可选部署形态。
+- 模板的自动创建/刷新：v3 只做模板注册、验证、发布、淘汰；装机与 sysprep 仍走 v1 的 runbook。
+- Windows 11 之外的 guest OS 抽象：v3 执行引擎仍是 Windows-only；Linux/Win10/Server 等 guest 是后续独立工程。
+- MCP server 不是 v3 交付物：agent 入口是 CLI、skill 和 HTTP API，MCP 作为后续适配。
+- v1 历史与缓存的强制迁移：v3 可空历史启动；需要连续浏览时另做一次性导入工具。
+
+### 1.3 反目标（出现即判设计失败）
+
+- 为了吞吐放宽 verdict：缺 attestation、缺 teardown 证明、缺哈希对账仍判绿。
+- 测试失败自动重跑洗绿；把 flaky 重试当修复。
+- 控制面直接 `ssh root@PVE` 或持有集群 root 私钥。
+- 没有所有权证据就 destroy；跨 VMID 段、跨集群误删。
+- 缓存跨不兼容环境复用；旧绿覆盖新红。
+- agent 绕过配额、权限或断言校验。
+- 控制面/账本不可写时静默降级为“先跑再说”。
+- 多 worker 同时操作同一集群却没有 leader/fencing。
+
+---
+
+## 2. v1 现状与必须保留的机制
+
+| 维度 | v1 | 对 v3 的含义 |
+|---|---|---|
+| 控制器 | Mac 上单个 `pve-ci` 进程 | 改为控制面 + worker；CLI 保留本地模式 |
+| PVE | 单节点 `pve-node-1`，单模板 899 | 多集群注册、每集群模板版本与能力描述 |
+| 状态 | 本地 `ledger.jsonl`、`cache.jsonl`、文件锁、归档目录 | Postgres 事件日志 + 对象存储；worker 本地 WAL 兜底 |
+| 并发 | `maxParallel=1`，同输入合并 | 每集群多槽位；全局队列 + 公平调度 |
+| 传输 | root SSH + 固定命令模板 | 优先 PVE API token + 受限主机通道；命令模板不放松 |
+| 调度 | launchd/cron + supervisor tick | 控制面内置调度（HA）；单机模式仍可用 launchd |
+| 身份 | preKey/fullKey/identity，含源码、ci.json、模板、构建环境 | 增加环境指纹与配置版本；跨集群缓存有明确边界 |
+| 可信 | 两阶段 verdict、nonce、三段哈希、销毁证明、HMAC 标记、写前账本 | 原样保留，作为 worker 的执行契约 |
+| 复用 | 结果缓存 + warm spare + 请求合并 | 共享缓存索引；每集群 spare 池；合并语义扩展 |
+
+**不可谈判的不变量**（v3 继续作为验收项）：
+
+1. 绿色必须同时满足：步骤退出码与断言、运行期见证、三段哈希、teardown 证明、无禁止信号。
+2. 任何 PVE 写操作前先写意图；意图不可持久化时不得执行破坏性操作。
+3. destroy 只作用于本集群 CI 段内、带有效所有权标记、且账本/分配表能对上的 VM。
+4. 缓存命中只接受“封存完成、产物内容寻址存在、序列不旧于最新失败”的记录。
+5. 测试失败不自动重试；基础设施失败按预算重试；两类永不混判。
+6. 候选绿在 teardown 完成前一律不算数。
+
+---
+
+## 3. 规模假设与术语
+
+设计按以下量级做取舍，超出时按“控制面按组织分片”扩展，不改变单集群语义：
+
+- 用户 10–100，项目 5–50，agent/服务账号 5–50。
+- PVE 集群 2–10，每集群 1–4 节点；模板版本每集群 1–3 个活跃。
+- 每天 200–2000 个 run；每集群并发 2–8；单 run 5–130 分钟。
+- 对象存储 1–50 TB；归档保留 30–90 天。
+
+术语：
+
+- **项目（project）**：权限、配额、缓存、通知、保留策略的边界；对应一个仓库/一组 ci 配置。
+- **集群（cluster）**：一个 PVE 集群（可多节点），有独立的凭据、VMID 段、存储、模板、网络与维护窗口。
+- **worker**：部署在集群旁边、持有该集群凭据的执行进程；每集群一个 active leader，可 standby。
+- **build runner**：只做源码获取、构建、产物上传的沙箱；不持有 PVE 凭据。
+- **run**：一次逻辑请求；**attempt**：run 在一个集群上的一次执行；**variant**：矩阵运行的一个子 run。
+- **lease/epoch**：租约与单调 fencing 号；旧 epoch 的写入一律拒绝。
+- **环境指纹（envFingerprint）**：模板摘要、PVE/QEMU 版本、机器类型、CPU 型号、VM 配置的闭合哈希；构建镜像/工具链另由 buildEnv 表示。两者共同决定缓存兼容边界。
+
+---
+
+## 4. 方案比较
+
+### 方案 A：单机控制器扩展
+
+一个进程直连所有 PVE，SQLite/本地文件做状态，内置队列与调度。
+
+- 优点：组件最少，部署最简单，接近 v1，迁移成本低。
+- 缺点：单点；控制面与 PVE 凭据耦合；跨网络区域 SSH；多集群容量与故障域难隔离；HA 只能靠外部重启；不适合多团队。
+
+适用：≤3 个集群、≤10 个用户、可以接受单点。
+
+### 方案 B：控制面 + 集群 worker（推荐）
+
+控制面负责身份、项目、队列、放置、缓存索引、审计、调度和 UI；worker 负责某个集群的 PVE 操作与本地容量。
+
+- 优点：安全边界清楚（凭据只在 worker）；容量与故障域按集群隔离；控制面可横向扩；worker 可独立升级/排空；天然支持容器化。
+- 缺点：多一层进程和一套 RPC/事件同步；需要处理控制面与 worker 分区、worker 接管、版本偏移。
+- 成本：比 A 多一个 Postgres、对象存储、worker 部署与 mTLS；但这是团队和多集群的必要成本。
+
+### 方案 C：Kubernetes 原生
+
+用 CRD 表示 run/cluster/template，Job 跑 worker，控制器做 reconcile。
+
+- 优点：如果团队已有 K8s，部署与观测统一；滚动升级容易。
+- 缺点：PVE 不是 K8s 资源，仍要写自定义 operator；Windows VM 生命周期与 K8s Job 语义不匹配；引入一整套 K8s 运维面。
+- 结论：作为方案 B 的可选部署形态，不作为架构前提。
+
+### 推荐
+
+**B，保留 A 作为单机退化模式**。同一个二进制、同一套 API 和状态机；单机模式用 SQLite + 本地目录 + 内嵌 worker/调度，团队模式换 Postgres + 对象存储 + 独立 worker。这样开发、演示、小团队和大团队不是三套东西。
+
+---
+
+## 5. 总体架构
+
+```
+                         +-----------------------------+
+  人 / agent / CI 系统 -->| 接入层                       |
+                         | REST API / SSE / Webhook     |
+                         | CLI / skill / Web UI         |
+                         +--------------+--------------+
+                                        |
+                         +--------------v--------------+
+                         | 控制面（2..N 副本，无状态）    |
+                         | 认证与 RBAC / 项目与配额      |
+                         | run API / 队列 / 放置         |
+                         | 调度器（leader 选举）         |
+                         | 缓存索引 / 审计 / 通知        |
+                         +----+-------------+-----------+
+                              |             |
+                   Postgres --+             +-- 对象存储（S3/MinIO）
+                   （run/事件/租约/分配）        （源码快照/产物/归档）
+                              |
+                         +----v------------------------+
+                         | 构建 runner 池（沙箱）        |
+                         | 拉源码 -> 构建 -> 上传产物    |
+                         +-----------------------------+
+                              |
+        +---------------------+---------------------+
+        |                                           |
++-------v--------+                          +-------v--------+
+| 集群 worker A  |                          | 集群 worker B  |
+| leader/standby |                          | leader/standby |
+| PVE API + 主机 |                          | PVE API + 主机 |
+| VMID/模板/ISO  |                          | VMID/模板/ISO  |
+| QGA/销毁/回收  |                          | QGA/销毁/回收  |
++-------+--------+                          +-------+--------+
+        |                                           |
+   PVE 集群 A（节点/存储/网络）                 PVE 集群 B
+```
+
+数据流：
+
+1. 提交：agent 上传/指向源码快照与 ci 配置，控制面做认证、项目权限、配额、schema 校验，计算 preKey，落 `run`。
+2. 构建：控制面把 build job 租给 build runner；runner 拉源码，在项目沙箱里构建，产物按 sha256 上传对象存储；控制面记 fullKey。
+3. 放置：控制面按项目策略、模板兼容、集群容量、维护窗口、缓存局部性选集群与节点；向该集群 worker 发租约。
+4. 执行：worker 领到 run，分配 VMID、准备 ISO、克隆、启动、QGA 见证、跑步骤，事件写本地 WAL 并同步控制面。
+5. 判定：worker 产出候选 verdict；teardown 并证明销毁；归档上传；控制面封存 verdict、更新缓存、发通知。
+6. 回收：worker 本地 reaper 按所有权证据回收；控制面 reconciler 处理失去心跳的 run 和租约。
+
+关键边界：
+
+- 控制面永不接触 PVE 凭据；worker 永不接受自由命令。
+- 构建沙箱永不接触 PVE 凭据；worker 永不执行项目构建脚本（除非显式配置为同机模式）。
+- 控制面不可写时，worker 在本地 WAL 上继续当前 run；下一个破坏性操作前本地 WAL 必须可写并已 fsync，控制面事件同步可以延后，但不能因此跳过意图记录。
+
+---
+
+## 6. 组件职责
+
+### 6.1 接入层
+
+- REST API：提交、查询、取消、日志/事件流、产物下载、项目/集群/模板/容量/审计查询。
+- CLI：`pve-ci login/run/status/logs/cancel/wait/clusters/capacity/reap/template/schedule`；`--local` 保留 v1 行为。
+- skill：把 API 包装成 agent 可用的动作；输出协议沿用 v1 的 `action/errorKind/retryable/nextAction`。MCP server 是后续适配，不是 v3 交付物。
+- Web 控制台：只读为主 + 受控操作；见 §12。
+
+### 6.2 控制面
+
+- 认证：OIDC adapter（人）、企业微信 OAuth adapter（可选）、本地 bootstrap 管理员（无 IdP 时）、PAT/服务账号（agent）、mTLS（worker）。本地账号只用于启动与应急，日常优先 SSO。
+- 授权：项目成员角色 + token scopes；破坏性操作单独权限。
+- 项目与配额：并发、每日 run 数、VM 分钟、构建分钟、存储。
+- 队列与放置：全局队列、每集群队列、优先级、公平份额、预留槽。
+- 调度器：cron 定义、错过策略、时区、抖动、维护窗口。
+- 缓存索引：preKey/fullKey、构建缓存、结果缓存、GC。
+- 事件与审计：append-only 事件、审计日志、通知。
+- 状态机：run/attempt 的 CAS 迁移；租约与 fencing。
+- 不直接操作 PVE；不保存 PVE 凭据明文。
+
+### 6.3 集群 worker
+
+- 集群注册与能力上报：PVE 版本、节点、存储、模板、VMID 空闲、thin 水位、DHCP 池、维护状态。
+- 集群 leader 租约：同一集群只有一个 active worker 执行 PVE 写操作；standby 热备。
+- VMID 分配：从控制面租块，本地记账；销毁证明后归还；保留现场与 spare 继续占号。
+- 模板管理：校验摘要、缓存模板元数据、拒绝漂移；模板发布由单独的受控流程做。
+- 执行引擎：复用 v1 pipeline（clone/start/QGA/steps/verdict/teardown/archive），替换 transport 与 journal。
+- 本地 WAL：每个 PVE 写前落盘意图；批量同步控制面；断网可续。
+- 本地 reaper：按 HMAC 标记、账本、PVE 实况三级证据回收；控制面只发“请对账”，不直接销毁。
+- 容量门禁：thin 水位、VMID、DHCP、备份窗口、维护模式；每次 clone 前复核。
+- 产物/日志上传：对象存储预签名 URL；校验 sha256；失败重试。
+
+### 6.4 构建 runner
+
+- 拉取源码快照（对象存储或受控 git clone），校验快照摘要；仓库读权限按项目隔离，用只读 deploy key 或短期 token，不共享全局凭据。
+- 在项目构建镜像/沙箱里执行 build 命令；无 PVE 凭据；网络出口按项目策略收紧。
+- 产物清单、哈希、manifest 上传；构建环境指纹写入 fullKey。
+- 构建失败与基础设施失败分开：编译/守卫失败不重试；工具链/网络失败可按预算重试。
+- 可按项目配置资源上限与超时；产物大小上限。
+
+### 6.5 数据存储
+
+- Postgres：项目、run、attempt、事件、租约、VMID 分配、缓存索引、调度、配额、审计。
+- 对象存储：源码快照、构建产物、归档（verdict、日志、证据）、模板镜像（可选）。建议布局 `sources/<sha>/`、`products/<sha>/`、`runs/<project>/<date>/<runId>/`，按项目前缀做 ACL。
+- 密钥管理：PVE 凭据、构建密钥、webhook 签名密钥、token 哈希盐；控制面只存引用。
+- 单机模式：SQLite + 本地目录替代 Postgres/对象存储；API 语义一致。
+
+---
+
+## 7. 领域模型与状态机
+
+### 7.1 主要对象
+
+| 对象 | 关键字段 | 说明 |
+|---|---|---|
+| project | id, slug, repo, default_branch, ci_config_version, quotas, retention | 权限与配额边界 |
+| ci_config | project_id, version, raw, sha, schema_version, published_by, published_at, status | 团队模式的权威配置；发布/审批后 run 只能引用它 |
+| project_member | project_id, subject, role | viewer/runner/maintainer/admin |
+| token | id, subject, project_id, scopes, hash, expires_at | agent/CLI 凭据；明文只出现一次 |
+| cluster | id, name, transport, nodes, storage, vmid_range, templates, capacity, state | 一个 PVE 集群 |
+| cluster_credential | cluster_id, kind(api/ssh), secret_ref, fingerprint, rotated_at | 控制面只存引用；明文只在 worker 侧密钥管理 |
+| template_version | cluster_id, vmid, name, digest, os_build, machine_type, status, verified_at | 模板版本与兼容性 |
+| run | id, project_id, actor, idempotency_key, source_digest, config_sha, pre_key, full_key, env_fingerprint, flags, priority, state, placement, deadline, parent_id, variant | 逻辑请求；矩阵子 run 带 parent_id/variant |
+| run_attempt | id, run_id, attempt_no, cluster_id, worker_id, vmid, state, failure_class, timings, attestation | 单次执行 |
+| event | run_id, epoch, seq, ts, type, payload | append-only；审计与恢复 |
+| lease | kind(run/build/vm/cluster), resource_id, owner, epoch, expires_at | 租约与 fencing |
+| vm_allocation | cluster_id, vmid, run_id, kind(run/spare/retained), state, epoch | 唯一约束防重复分配 |
+| artifact | run_id, kind, sha256, size, uri, sealed | 归档与产物 |
+| cache_entry | project_id, full_key, env_fingerprint, run_id, seq, status, products_sha, expires_at | 结果缓存 |
+| schedule | project_id, cluster_selector, cron, timezone, missed_policy, next_fire_at | 调度 |
+| quota | subject/project, limits, used | 并发/每日/分钟/存储 |
+| alert | kind, severity, dedup_key, state, run_id, cluster_id | 告警去重与投递 |
+| audit_log | ts, actor, action, target, request_id, payload_hash | 不可变审计 |
+
+### 7.2 状态机
+
+```
+submitted
+  -> validating
+  -> queued                 （等待构建槽/集群槽）
+  -> building               （可跳过：构建缓存命中）
+  -> staged                 （产物与 ISO 已组装并本地校验，尚未上传集群）
+  -> placed                 （集群/节点/模板已选）
+  -> vm_leased              （VMID 已分配）
+  -> booting                （clone/start/QGA/见证/prechecks）
+  -> running                （步骤链）
+  -> collecting
+  -> verdict_candidate
+  -> tearing_down
+  -> archiving
+  -> done                   （passed | failed | no_change | cancelled | aborted | lost）
+```
+
+- `staged` 在结果缓存命中时可直接进入 `done(no_change)`；构建缓存命中时 `queued` 可直接进入 `staged`。
+
+- `run.state` 是逻辑状态；`attempt.state` 是单集群执行状态。重试产生新 attempt，run 回到 `queued` 或 `placed`。
+- 终态不可逆；终态后到达的事件只进审计，不改状态。
+- 每次迁移 CAS：`UPDATE ... WHERE state = expected AND epoch = current`；失败则重新读状态。
+- 事件按 `(run_id, epoch, seq)` 唯一；worker 重发幂等；缺口触发对账。
+- 任何“已发送、响应丢失、进程死亡、PVE 重启”记为 `unknown`，不判绿、不判失败、不自动缓存；由 reconcile 收敛。
+
+### 7.3 ID 与幂等
+
+- run ID：`<UTC 时间>-<project slug>-<ULID>`，全局唯一、可排序；本地模式可沿用 v1 格式。
+- 提交幂等键：`Idempotency-Key` + actor + project；同键同 body 返回同一 run；同键不同 body 返回 409。
+- 调度触发幂等键：`schedule:<id>:<fire_time_utc>`；HA 下重复触发只产生一个 run。
+- 重试：同一 run 的新 attempt 用 `(run_id, attempt_no)` 唯一；attempt 预算与失败类别绑定。
+
+---
+
+## 8. 请求生命周期
+
+1. **提交**：agent/用户调用 `POST /v1/runs`，带项目、源码引用或快照、已发布的 ci 配置版本、参数、优先级、幂等键。
+2. **认证与授权**：token scope、项目成员、配额、集群 allowlist、参数 schema；失败在创建 run 前返回 401/403/429/422。
+3. **源码快照**：服务端 clone 或客户端上传工作树快照；计算 `source_digest`；排除密钥与大文件；快照存对象存储。团队模式下快照里的 ci.json 不参与执行，执行只认已发布配置。
+4. **preKey**：源码摘要 + 已发布 ci 配置原始字节 + pve-ci 契约版本 + guest 资产摘要 + 模板逻辑选择（名称/版本约束，不含解析后的摘要）+ 构建环境指纹（镜像/工具链）；构建前、放置前可算。
+5. **构建缓存**：按 preKey 查产物束；命中则校验产物哈希，跳过构建。
+6. **排队**：进入项目/优先级队列；等待构建槽和集群槽；`queueDeadline` 到达则 `queue_refused`。
+7. **构建与组装**：build runner 租约；执行 build；产物上传；用控制面固定的 guest 资产组装 staging ISO，校验 manifest/nonce/文件集与哈希；计算 `buildEnv`。
+8. **候选解析与结果缓存**：先按模板约束筛出候选集群并解析出具体模板摘要（不预留槽），计算 `envFingerprint` 与 `fullKey`；命中且记录合法则 `no_change`，不占 VM；否则继续。
+9. **放置**：过滤兼容集群/节点/模板；评分；预留集群槽；写 `placed`，并固化解析后的模板摘要/CPU/VM 配置。
+10. **集群准备**：把已组装的 ISO 上传到目标集群 ISO 存储并做宿主侧哈希；失败不占 VMID。
+11. **VM 租约与克隆**：worker 分配 VMID（DB 唯一 + 本地租块），写 `vm_leased`；clone、解除 protection、挂 CD、start。
+12. **见证与预检**：QGA 就绪、nonce/MachineGuid/bootId、三段哈希、prechecks；任一失败按类别处理。
+13. **步骤**：按 ci.json 依赖图串行/并行执行；每步前写意图；超时走进程树终止协议。
+14. **候选 verdict**：断言、退出码、证据完整；写 `verdict_candidate`，但不对外发布。
+15. **teardown**：停机、销毁、卷回收证明、ISO 三验证；保留现场按项目策略。
+16. **归档与封存**：日志/证据/verdict 上传对象存储；checksums；原子封存；失败则 `archive_pending`，整体不绿。
+17. **收尾**：更新缓存（单调 seq）、通知、审计；释放租约与 VMID（保留现场除外）。
+
+每一步的动工前提：上一步的结果已持久化；PVE 写操作前意图已落本地 WAL 并尝试同步控制面。
+
+---
+
+## 9. 多 PVE 资源与放置
+
+### 9.1 集群注册与能力描述
+
+每个集群注册一份能力描述（示例）：
+
+```json
+{
+  "id": "pve-a",
+  "displayName": "研发 PVE A",
+  "transport": {"api": "https://pve-a:8006", "hostSSH": "pve-a"},
+  "nodes": ["pve-node-1", "pvenode2"],
+  "storage": {"vm": "local-lvm", "iso": "hdd", "shared": false},
+  "vmidRange": {"start": 900, "end": 999},
+  "templates": [{"name": "win11-26h2", "vmid": 899, "digest": "sha256:...", "machineType": "pc-q35-9.0"}],
+  "capacity": {"maxParallel": 4, "maxBuilds": 2, "spareCount": 1, "thinWarn": 70, "thinRefuse": 80, "thinStop": 90},
+  "network": {"bridge": "vmbr0", "dhcpPool": "198.51.100.0/24", "egressPolicy": "restricted"},
+  "windows": {"backup": "Sun 05:00-06:00", "maintenance": null},
+  "state": "active"
+}
+```
+
+能力描述是放置和门禁的唯一来源；worker 心跳持续上报实际值（水位、空闲 VMID、DHCP 租约、模板可用性），控制面缓存并用于准入。
+
+### 9.2 模板版本与兼容性
+
+- 模板是版本化对象：`template_version(cluster, name, digest, os_build, machineType, status, verified_at)`。
+- 模板发布是独立受控流程：`template-build` 作业只在管理员批准、专用 worker 上执行；普通 run 不能修改模板。v3 **不自动创建模板**：装机、WU 补丁、sysprep 仍按 v1 的 runbook 人工执行，平台只负责注册、`template verify`、发布/切换、淘汰；自动刷新是后续独立工程。
+- 模板摘要进入 `envFingerprint`/`fullKey`/`identity`；`preKey` 只含逻辑选择（名称/版本约束），这样构建缓存可跨集群复用，而结果缓存不会跨不同模板。摘要不符时在 clone 前失败，不自动回退到“差不多”的模板。
+- 模板升级采用新旧共存：新版本发布并验证后，项目/调度显式切换；旧版本进入 deprecated，等无引用后删除。
+- 跨集群模板：不假设可复制；每个集群独立发布同一逻辑版本，注册表记录各集群 vmid/digest；放置只选“该逻辑版本在目标集群可用”的组合。
+- 模板淘汰：有排队/运行中的 run 引用时不允许删除；先阻止新引用，等引用清零。
+
+### 9.3 VMID 分配
+
+- 唯一性由 Postgres `vm_allocation(cluster_id, vmid)` 唯一约束保证，不靠“扫一遍空闲”。
+- worker 向控制面租一个块（例如 8 个），本地按块分配；每个 VMID 仍单独登记状态（run/spare/retained/released）。
+- 租块有 TTL；未使用归还；worker 失联后块过期，控制面在确认 PVE 无对应 VM 后回收。
+- destroy 证明（config 消失 + 卷回收核对）后才释放；保留现场和 spare 继续占号。
+- VMID 不足时：先回收过期 spare、再排队、最后拒绝；告警。
+
+### 9.4 容量模型
+
+每集群可用并行槽位取以下最小值的保守估计：
+
+```
+slots = min(
+  内存槽位: (hostMem - reserve - resident) / vmMem,
+  CPU 槽位: (hostCPU - reserve) / vmCPU,
+  thin 槽位: 按 thin 水位与单 VM 最大写入估算,
+  VMID 槽位: 空闲 VMID / 1,
+  DHCP 槽位: 可用租约数 - 安全余量,
+  ISO 槽位: ISO 存储余量 / 单轮 ISO 大小,
+  IO 槽位: 存储时延/带宽的运营上限
+)
+```
+
+- 构建与 worker 同机部署时，构建的 CPU/内存/磁盘也计入该机预算，不能只按 VM 槽位算。
+
+- `maxParallel` 是运营上限，不能超过 slots；`spareCount` 计入资源占用，`maxParallel + spareCount <= slots`。
+- 水位分级：warn 只告警；refuse 停止新建（含重试、spare）；stop 停当前 run 并保留现场；每个 clone 前、每次重试前、spare 预建前、teardown 后都检查。
+- 容量是 worker 的权威事实；控制面的槽位预留在 worker 确认前只是“软预留”，确认失败即释放并重排。
+
+### 9.5 放置算法
+
+1. **过滤**：项目 allowlist、集群 active、模板版本可用且摘要匹配、节点/存储满足、维护/备份窗口未命中、容量未 refuse、网络可达、数据驻留策略。
+2. **评分**：空闲槽位、队列深度、缓存局部性（同环境指纹的产物/模板）、最近成功集群亲和、构建 runner 距离、成本权重、优先级预留。
+3. **预留**：写 `placement` 与槽位租约；worker 确认后生效；确认超时释放。
+4. **复核**：worker 在 clone 前再查一次水位、VMID、模板、维护窗口；任一变化则拒绝并让控制面重排。
+5. **粘性**：同一 run 的重试优先同集群（复用模板/spare/缓存）；基础设施故障导致集群不可用时才换集群，并写清原因。
+
+### 9.6 节点、存储与网络
+
+- 本地存储：VM 固定在克隆目标节点；模板必须在该节点可用；节点维护时先排空。
+- 共享存储：可跨节点迁移；仍以模板可用性和网络为前提。
+- 网络：每集群独立的 DHCP 池与出口策略；并发上限受池大小约束；clone 前探测地址可用性；CI VM 的出站按项目策略收紧。
+- 备份/维护窗口：窗口内拒绝新 run；已在跑的 run 按策略允许完成或停止；窗口变更走配置版本与审计。
+- 集群故障域：集群不可用时，未开始的 run 可重排到兼容集群；已开始的 run 按 attempt 失败处理，不在另一个集群“接着跑”；避免同一 run 两个 VM 同时存在。
+
+---
+
+## 10. 多 CI 实例与并发控制
+
+### 10.1 worker 形态
+
+- 每集群一个 **active leader**，一个 **standby**；leader 通过控制面租约选出。控制面明确拒绝续约时，旧 leader 立即停止所有 PVE 写；仅控制面不可达时，允许继续当前 attempt（见 §10.4），恢复后发现租约已转移则立即停止，由新 leader 收尾，不并行执行测试。
+- standby 只上报能力、预热模板元数据，不碰 PVE 写；leader 失效且证明 owner 已死才接管，接管前先做集群对账（`qm list`、VM 标记、分配表、未收敛任务），接管后只做 teardown/回收，不续跑测试。
+- 同一集群不做多 active：PVE 的 VMID、thin 池、模板、任务锁都是集群级共享资源，多 active 的收益小于一致性成本。
+- 演进余地：如果单 worker 吞吐成为瓶颈，可以改成多 active，但前提是把 VMID 分配、水位门禁、模板校验收进 DB 事务，并保留 run 级 fencing；v3 不默认这样做。
+- worker 版本与控制面有兼容窗口（N-1）；不兼容时拒绝租约并告警。
+- 启动注册：worker 用集群 id + join token 向控制面注册，换取短周期 mTLS 证书；PVE 凭据从本机密钥卷读取，控制面不接收明文。join token 可吊销，注册与续期都记审计。
+
+### 10.2 队列与公平
+
+- 全局队列 + 每集群候选队列；Postgres `SKIP LOCKED` 领取，控制面副本可水平扩。
+- 优先级：`interactive`（agent 等待）> `normal` > `nightly` > `batch`；同级按入队时间，带 aging 防饿死。
+- 公平：每项目权重 + 最大并发；单项目洪峰不能占满集群；预留 interactive 槽位。
+- 配额：项目并发、每日 run 数、VM 分钟、构建分钟、存储；token 另有速率限制。
+- 背压：队列满/配额尽返回 429 或 CLI exit 22，带 `Retry-After`；不允许无限排队。
+
+### 10.3 并发控制点
+
+| 控制点 | 作用域 | 执行者 |
+|---|---|---|
+| `maxParallel` | 集群 | worker（clone 前复核） |
+| `maxBuilds` | 构建池 | 控制面/build runner |
+| `project.maxConcurrent` | 项目 | 控制面准入 |
+| `token.rateLimit` | token/agent | 接入层 |
+| `spareCount` | 集群 | worker |
+| 单 run 一个 VM | run | worker/分配表 |
+| VMID 唯一 | 集群 | Postgres + worker 租块 |
+| 单集群单 leader | 集群 | 控制面租约 |
+
+### 10.4 租约、心跳与接管
+
+- run 租约：worker 持有，TTL 90s，30s 心跳；心跳由独立协程发送，不被长步骤阻塞；控制面在 TTL×3 后判 **unreachable**，不直接判死。
+- **stale 不等于 owner 已死**：只要 owner 的 VM 还存在、销毁未被证明，控制面不得在同一 run 上启动第二个 attempt；DB 用 `(run_id) WHERE state='active'` 的部分唯一约束兜底。
+- worker 在控制面不可达时可以继续当前 attempt：本地 WAL 必须可写并先落盘；停止领取新 run、停止开始新 attempt；终态后把 verdict/证据留在本地，恢复后补传。破坏性操作（destroy/ISO 删除）前本地 WAL 不可写则停住，不凭记忆执行。
+- 自治不是无限：仍受 runDeadline/vmAgeDeadline 约束；到点按超时协议停止并保现场，等控制面恢复后对账。
+- 接管只做收尾：新 worker 证明 owner 进程/主机已死（或管理员确认/到 runDeadline）且 VM 标记 epoch 不匹配（或 VM 已不存在）时，adopt 仅用于 teardown/证据收集，**不续跑测试步骤**；无法证明则 abandon + 保留现场 + 标 `orphaned`，宁可等到 runDeadline/retain 上限再回收，也不并发重跑同一 run。
+- 旧 worker 晚到写入：事件带 epoch，控制面拒绝；PVE 侧用标记与 digest CAS 降低风险；旧 worker 在失去租约后必须在下一个 PVE 写前自检，失败即停。
+- 事件同步：worker 本地 WAL 先落盘，再批量上报；控制面缺口触发 worker 重传；WAL 丢失时以 PVE 实况 + 最后事件对账。
+
+---
+
+## 11. 多 agent 接入
+
+### 11.1 身份
+
+- 人：优先 OIDC（授权码 + PKCE，CLI 用 device code）或企业微信扫码适配；没有可用 IdP 时退到本地 bootstrap 管理员 + 邀请账号，密码哈希、失败锁定、管理员重置，不做自助找回。角色在应用内维护，不依赖 IdP 组映射（后续可加）。
+- agent：项目级 service token/PAT，scope 最小化（`runs:submit`、`runs:read`、`runs:cancel`），默认 90 天过期，支持轮换与吊销。
+- worker：mTLS 客户端证书，集群绑定；证书短周期轮换。
+- 所有写操作记 actor（人或 agent 名称）、token id、request id。
+
+### 11.2 API 草案
+
+```
+POST   /v1/source-snapshots         初始化快照上传（预签名 URL + 期望 sha256）
+POST   /v1/runs                     提交（Idempotency-Key 必填）
+GET    /v1/runs/{id}                状态/verdict/链接
+GET    /v1/runs/{id}/events         SSE 事件流
+GET    /v1/runs/{id}/logs/{step}    日志（脱敏视图）
+GET    /v1/runs/{id}/artifacts/{n}  产物/归档下载（签名 URL）
+POST   /v1/runs/{id}/cancel         取消
+POST   /v1/runs/{id}/retry          新建 attempt（受预算/权限约束）
+GET    /v1/runs/{id}/wait           长轮询（timeout<=runDeadline）
+GET    /v1/projects                项目列表/配额
+GET    /v1/projects/{id}/ci-configs 已发布配置版本/摘要
+POST   /v1/projects/{id}/ci-configs 发布新配置（maintainer，可选审批）
+GET    /v1/clusters                集群/容量/健康
+GET    /v1/templates               模板版本
+POST   /v1/schedules               调度（admin）
+POST   /v1/admin/clusters          注册/更新集群（admin）
+POST   /v1/admin/tokens            签发/吊销 token（admin）
+POST   /v1/admin/reap              回收（admin，默认预览）
+POST   /v1/admin/templates/promote 模板发布（admin，审批）
+GET    /healthz  /readyz           存活/就绪
+```
+
+内部 worker/build 通道（mTLS，不对外）：
+
+```
+POST /internal/v1/workers/register     注册/续约（cluster id + join token -> mTLS）
+POST /internal/v1/workers/{id}/lease   长轮询领取 run/build
+POST /internal/v1/workers/{id}/events  批量事件/心跳
+POST /internal/v1/workers/{id}/complete 结果/归档上传完成
+```
+
+提交 body 要点：
+
+```json
+{
+  "project": "demoapp-uninstaller",
+  "source": {"mode": "snapshot|git", "ref": "main", "snapshotId": "..."},
+  "ciConfigVersion": "sha256:...",
+  "flags": {"keepOnFailure": false, "force": false, "noDestroy": false, "coalesce": true},
+  "placement": {"mode": "auto|pinned", "cluster": null, "template": "win11-26h2"},
+  "priority": "interactive|normal|nightly|batch",
+  "matrix": [{"variant": "amd64", "template": "win11-26h2"}, {"variant": "x86", "template": "win11-26h2"}],
+  "callback": {"url": "https://...", "secretRef": "..."}
+}
+```
+
+响应：`202` + run id + state + links；或 `200`（幂等重放）。错误码：401/403/404/409/422/429/503。
+
+### 11.3 幂等与重试
+
+- 客户端网络超时后用同一 `Idempotency-Key` 重试；服务端返回原 run，不重复建。
+- 同键不同 body → 409；键 TTL 24h；过期后可重用。
+- agent 断线不影响 run；重连用 run id 查状态/订阅事件。
+- 取消是幂等请求：终态后取消返回 200 并说明 no-op；运行中取消置 cancel_requested，worker 在下一个安全点执行。
+
+### 11.4 异步、等待与推送
+
+- 默认异步；`/wait` 或 CLI `--wait` 阻塞到终态或 deadline。
+- SSE 事件：状态迁移、步骤开始/结束、日志片段、容量等待、告警。
+- Webhook：终态/失败/取消事件，HMAC 签名，指数退避重试，事件 id 去重；目标 URL 允许列表，禁止内网地址（防 SSRF）。
+
+### 11.5 agent 安全边界
+
+- agent 不能拿到 PVE 凭据、不能直接 ssh/qm/pvesh、不能改账本/断言。
+- 团队模式的权威 ci 配置在控制面注册表：maintainer 发布版本，run 只引用已发布版本（`config_sha` 固定）；源码快照里的 ci.json 不参与执行，runner 提交的临时配置默认被忽略。这样“agent 在快照里弱化断言”不成立。临时配置只在项目策略显式允许、且提交者有对应角色时启用，仍走同一 schema 校验并记审计。
+- 本地 `--local` 模式保持 v1 语义：工作树里的 ci.json 就是权威，因为使用者本人有机器权限；这不进入团队配额/审计承诺。
+- 结果输出结构化：`status/failureClass/retryable/nextAction/verdict/archive`；沿用 v1 的闭集，便于 agent 决策。
+- 速率与并发配额按 token 执行；异常高频提交触发限流与审计。
+
+---
+
+## 12. 团队协作与控制台
+
+### 12.1 项目与角色
+
+| 角色 | 权限 |
+|---|---|
+| viewer | 看 run、日志、归档、容量 |
+| runner | 提交/取消自己的 run；看项目内全部 |
+| maintainer | 改 ci 配置、调度、项目配额申请、取消他人 run、重跑 |
+| admin | 集群/模板/凭据/配额/回收/审计；破坏性操作 |
+
+- 项目成员可跨团队只读共享；跨项目默认不可见。
+- 破坏性操作（`reap --execute`、`vm destroy`、`no-destroy` 延长保留、模板发布/淘汰、集群排空）要求 maintainer/admin，可选双人审批。
+- 所有操作写审计：谁、什么、目标、请求 id、结果。
+
+### 12.2 控制台
+
+页面：
+
+- **总览**：队列深度、容量与水位、集群健康、spare、最近失败、告警。
+- **运行**：筛选（项目/集群/状态/actor/时间）、实时状态、耗时、缓存命中。
+- **运行详情**：时间线、步骤、日志尾随、verdict、attestation、归档、重试/取消。
+- **项目**：成员、配额、ci 配置版本、调度、通知、保留。
+- **集群/模板**：能力、节点、存储、VMID、模板版本、维护窗口。
+- **调度**：下次触发、错过策略、最近触发。
+- **审计**：不可变查询与导出。
+
+控制台只通过 API 操作；不直连 PVE；默认只读，写操作按角色显示。SSE 推送；移动端可用。
+
+---
+
+## 13. 缓存、合并与矩阵
+
+### 13.1 身份与环境指纹
+
+沿用 v1 的长度前缀哈希，v3 增加：
+
+```
+source_digest = sha256(HEAD + tracked diff + 工作树快照 + 快照内文件清单)
+config_sha    = sha256(ci.json 原始字节 + schema 版本)
+buildEnv      = sha256(构建镜像 digest + 工具链版本 + 关键环境变量)
+envFingerprint= sha256(template digest + PVE 版本 + qemu machine type +
+                       CPU 型号/关键 flags + VM 配置)
+preKey        = sha256(source_digest + config_sha + pve-ci 契约版本 +
+                       guest 资产摘要 + template 选择(逻辑名称/版本约束) + buildEnv)
+fullKey       = sha256(preKey + products_sha + envFingerprint)
+identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
+```
+
+- `preKey` 在提交时、构建前、放置前就能算：模板只放逻辑名称/版本约束，不放解析后的摘要；构建缓存按它复用，可跨集群。
+- `envFingerprint` 在放置解析出具体模板摘要后才完整；`fullKey`/`identity` 因此绑定真实执行环境，结果缓存不会跨不兼容模板/CPU/QEMU 复用。
+- 工作树快照必须包含所有脏 tracked 文件与 stage 集合内 untracked 文件；不包含它们会导致“同 HEAD 不同工作树”被错误合并。
+- 构建镜像 digest 与工具链版本进入 `buildEnv`；换镜像/换工具链必须失效构建缓存。
+- guest 脚本与执行契约由控制面按版本发布为不可变 artifact，run 身份用契约版本 + artifact 摘要；worker 领取时校验摘要，不匹配就拒绝。这样 N-1 worker 不会因为各自内置脚本不同而产生不同身份。
+
+### 13.2 构建缓存与结果缓存
+
+- 构建缓存：preKey（已含 buildEnv）→ 产物束（manifest + 文件 + 哈希）；命中后校验每个产物，缺一即 miss。
+- 结果缓存：fullKey（含 envFingerprint）→ 最近一条封存 verdict；只接受 `passed + this-run + 产物存在`；单调 seq，旧绿不得覆盖新红；默认 72h，项目可调。
+- 缓存作用域：默认项目级；跨集群复用仅当 `envFingerprint` 完全一致且项目显式开启；不按集群 ID 复用。
+- 缓存条目只引用对象存储内容；GC 与归档保留策略联动，不删除仍被 run 引用的产物。
+
+### 13.3 合并（coalescing）
+
+- 同一项目、同一 preKey、同一 flags、同一 placement 约束（自动放置时还要同一解析后的 `envFingerprint`）的并发请求，选一个 leader，其余 attach；follower 得到 leader run id、阶段和最终 verdict。
+- flags 不一致（如 `no-destroy`、`force`）不合并；placement 不一致（pinned 不同集群/模板）不合并。
+- leader 取消/失败：followers 不自动继承绿色；按各自策略重新排队或返回 leader 结论。
+- attach 有等待上限；超时返回 leader id，agent 可自行轮询。
+- 合并只减少重复 VM，不改变任何 run 的审计记录；每个 follower 仍有自己的 request 记录和 actor。
+- 自动放置的合并组由控制面统一解析一次环境（集群/模板摘要），组内共享；解析后环境不一致的请求退出合并、各自排队。
+- 请求可显式 `coalesce:false` 关闭合并（例如需要独立的开跑时间/隔离证据）；关闭后按普通 run 排队。
+
+### 13.4 矩阵运行
+
+- 父 run 带 `matrix` 变体列表（模板版本、架构、ci 覆盖、集群约束）；每个变体是一个子 run，独立 attempt/VMID/verdict。
+- 父 run 聚合：全部 passed → passed；任一 test_failed → failed；任一 infra_failed → 按重试预算处理；取消向下级联。
+- 子 run 结果可复用缓存；父 run 的 `no_change` 仅当所有子 run 都是缓存命中。
+- 配额按子 run 计数；UI 分组展示；告警按父 run 聚合，避免变体风暴。
+- 矩阵是“组合场景”的正式表达，不用脚本在外部拼多次提交。
+
+---
+
+## 14. 调度器
+
+- 控制面内置调度，leader 副本执行；Postgres advisory lock 或租约表选主；副本故障后秒级接管。
+- 每个 schedule：项目、cron、时区、集群选择器、模板选择、flags、优先级、错过策略、blackout 日历。
+- 触发幂等键 `schedule:<id>:<fire_time_utc>`；HA 重复触发不产生重复 run。
+- 错过策略：`skip` / `once`（合并为一次）/ `catch_up`（上限 N 次）；默认 `once`，与 v1 的 launchd 语义一致；项目可改。
+- 时区：存储 UTC，按 schedule 时区计算 next fire；DST 通用处理；中国无 DST 但设计不假设。
+- 抖动：同一时刻的夜间任务按项目哈希错开 0–15 分钟，避免 thundering herd。
+- 维护/备份窗口：窗口内不触发；已排队 run 延迟到窗口后；已在跑 run 按集群策略完成或停止。
+- 外部调度兼容：cron/launchd/CI 系统仍可调用 `POST /v1/runs`；单机模式保留 `deploy/scheduler/` 脚本。
+
+---
+
+## 15. 可靠性与恢复
+
+### 15.1 故障矩阵
+
+| 故障 | 行为 | 证据/恢复 |
+|---|---|---|
+| 控制面副本崩溃 | LB 切到其他副本；worker 心跳重连 | 无状态，会话/租约在 DB |
+| Postgres 主故障 | 短暂 503；worker 暂停新 run，继续当前 run（本地 WAL） |  failover 后按事件对账 |
+| worker 崩溃 | run 租约过期 → unreachable；standby 不重派；证明 owner 死或到 runDeadline/人工确认后接管收尾 | PVE `qm list`、VM 标记、分配表、本地 WAL |
+| 集群 leader 租约丢失 | 控制面明确拒绝续约 → 旧 leader 立即停止 PVE 写；新 leader 对账后收尾 | 事件 epoch；VM 标记；单 attempt 唯一约束 |
+| PVE 节点故障 | 本地存储 VM 丢失/不可达；run 按 attempt 失败；共享存储可迁移 | 任务日志、VM 状态、节点健康 |
+| 整个集群不可用 | 未开始 run 重排兼容集群；已开始 run 失败并保留证据；不跨集群续跑 | 集群健康、模板可用性 |
+| 控制面与 worker 网络分区 | worker 继续当前 attempt（本地 WAL），不接新 run；控制面不重派旧 attempt；恢复后补事件 | 恢复后批量补传；缺口对账；owner 证明死亡才 teardown |
+| 对象存储不可用 | run 可完成测试与 teardown，但归档 pending；整体不绿；缓存不写 | 重试上传；告警；存储恢复后补传 |
+| PVE 任务卡住/锁 | 先等任务收敛；证明 stale 才允许 unlock/skiplock；超时告警 | `tasks/<upid>` 状态与日志 |
+| QGA 中途死亡 | 先判真死因：guest 崩溃/无收尾 marker → test_failed；仅传输故障 → infra_failed；证据不足 → aborted | qm status、bootId、QGA 服务状态、日志 |
+| 时钟偏差 | prechecks fail-closed；deadline 用单调时钟 | NTP、bootId、时间戳 |
+| 账本/事件写不进去 | 在下一个破坏性 PVE 写前停止；不静默降级 | 本地 WAL、控制面事件、告警 |
+| 重复调度触发 | 幂等键去重 | 调度触发记录 |
+| 缓存内容损坏 | 取用时校验 sha256；失败隔离并回退真跑 | 对象存储校验、缓存条目状态 |
+| 归档完整性损坏 | reader 校验 checksums；历史绿降级显示 | 归档封存清单 |
+
+### 15.2 写前账本与恢复协议
+
+- worker 本地 WAL：每个 PVE 写前 fsync 意图（op id、run、epoch、参数摘要）；操作结果再写一条。
+- 同步：批量上报控制面事件表；控制面按 `(run, epoch, seq)` 去重；缺口要求重传。
+- 恢复：任意 worker 启动/接管先对账：
+  1. 读集群 VM 列表、标记、config digest、任务列表；
+  2. 与分配表、run 事件、WAL 比对；
+  3. 非终态且 owner 失联 → 标 `unreachable`，不自动判死；
+  4. 证明 owner 已死且标记有效 → adopt（只做 teardown/证据收集）；无法证明 → abandon + 告警；
+  5. 终态且超过保留 → destroy（带证明）；
+  6. 无主 ISO/探针 → 按引用计数回收。
+- 候选绿不继承：进程死在 candidate 与 teardown 之间，一律 aborted；接管者只做 teardown 和证据收集，不把候选绿补成最终绿。需要重跑就是新 run/attempt。
+
+### 15.3 reaper 分层
+
+- worker 本地 reaper：最高频，拥有 PVE 实况；按 HMAC 标记、账本、任务收敛三级证据回收。
+- 控制面 reconciler：处理跨集群的 stale run/租约/配额泄漏；只发指令，不直接 destroy。
+- 外部定时兜底：单机模式 launchd/cron；团队模式可由控制面调度器兼任。
+- 任何 destroy 前必须：本集群 CI 段内、标记 HMAC 有效、分配表/账本对得上、相关 PVE 任务收敛；否则只告警。
+
+### 15.4 灾难恢复
+
+- Postgres：完整 profile 用 WAL 归档 + PITR（RPO ≤5 分钟）；最低 profile 用每日全量备份（RPO ≤24 小时，明确接受）；两者都每季度做恢复演练。
+- 对象存储：版本化/不可变桶；跨桶复制可选；归档校验清单。
+- 控制面恢复：先恢复 DB/对象存储，再启动副本；worker 重注册；in-flight run 标 lost/aborted，不自动重跑测试。
+- worker 恢复：重新注册、对账、清理孤儿；保留现场按原 TTL。
+- 审计：恢复后审计日志与事件连续性校验；缺口记录。
+
+---
+
+## 16. 安全
+
+### 16.1 信任边界
+
+```
+用户/agent --(OIDC/PAT)--> 控制面 --(mTLS)--> worker --(PVE API/受限 SSH)--> PVE
+   |                          |                  |
+   +-- 只见自己项目            +-- 不持 PVE 凭据   +-- 只执行 schema 化操作
+```
+
+### 16.2 PVE 凭据
+
+- 首选 PVE API token：专用用户/池/角色，权限限定到 CI 池与模板路径（VM.Clone、VM.Allocate、VM.Config.*、VM.PowerMgmt、VM.Audit、Datastore.AllocateSpace、Datastore.Audit，作用域到 CI 池与模板）；token 存 worker 侧密钥管理，控制面只存引用。
+- QGA 操作走 PVE API agent 端点；ISO 上传走 storage upload API；VM 生命周期走 qemu API。
+- 仍需主机通道的少数操作（thin 水位 `lvs`、ISO 哈希/清理、任务日志）用受限 SSH 用户 + sudo 白名单，或专用 host agent；不使用 root 全权。
+- 若客户环境不允许 API token/专用用户，回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
+- 凭据轮换：双凭据窗口；worker 热加载；旧凭据到期前告警。
+
+### 16.3 构建与供应链
+
+- 构建镜像按项目固定 digest；基础镜像与工具链锁定版本；SBOM 可选。
+- 沙箱：非 root、只读根、无 PVE 凭据、无宿主 docker socket、CPU/内存/时间/产物大小限制；网络出口按项目 allowlist（包镜像/依赖源）。
+- 构建密钥只注入沙箱环境/临时文件，任务结束销毁；日志脱敏。
+- 源码快照可能含敏感文件：项目配置排除规则；上传前扫描已知密钥模式；命中则拒绝或要求确认。
+- 依赖与镜像签名校验；不在 worker 宿主上执行项目脚本（除非项目显式选择同机构建并接受风险）。
+
+### 16.4 多租户与产物
+
+- 项目级 token、缓存、产物前缀、归档 ACL；跨项目默认拒绝。
+- 产物下载用短时效签名 URL；审计下载。
+- 日志脱敏在 worker 读回层做（v1 规则沿用），对象存储中的归档保持脱敏后内容；原始证据是否保留由项目策略决定。
+- 审计不可变；管理员操作与 break-glass 单独记录。
+
+### 16.5 接入面
+
+- OIDC + PKCE；企业微信 OAuth 适配；无 IdP 时本地 bootstrap 管理员（强口令、失败锁定、仅管理员重置、审计）；CSRF；CORS 白名单；请求体大小上限；速率限制。
+- Webhook 目标 allowlist，禁止内网/元数据地址；HMAC 签名；重试上限。
+- SQL 参数化；输出转义；管理端点单独鉴权。
+- 控制台默认只读；破坏性按钮二次确认 + 角色校验 + 审计。
+
+---
+
+## 17. 可观测性与运维
+
+### 17.1 指标
+
+- 队列：深度、等待时长 p50/p95、按项目/优先级。
+- 运行：状态计数、阶段耗时、成功率、失败类别、缓存命中率、合并率。
+- 集群：心跳年龄、槽位使用、thin data/meta、VMID 空闲、DHCP 余量、模板可用性、spare 状态。
+- 构建：排队、时长、失败类别、产物大小、缓存命中。
+- 存储/归档：上传失败、积压、完整性错误。
+- API：QPS、延迟、4xx/5xx、限流。
+- 审计/安全：认证失败、越权尝试、token 轮换。
+
+### 17.2 日志与追踪
+
+- 结构化日志，字段含 `run_id/attempt_id/project/cluster/worker/actor/request_id`。
+- OpenTelemetry 链路：API → 控制面 → worker → PVE 调用；构建单独链路。
+- 事件流与日志分离：事件是状态真相，日志是大文本证据。
+
+### 17.3 告警
+
+- 集群不健康、worker 心跳丢失、队列超过 SLO、thin 超阈值、VMID 不足、DHCP 不足、归档积压、缓存/对象存储错误、认证异常。
+- 告警去重（dedup_key）、分组、静默窗口；项目级通知渠道；infra 告警走 on-call。
+- 告警恢复也要通知；避免“只报红不报绿”。
+
+### 17.4 SLO 与容量
+
+- 建议 SLO：API 可用性 99.9%；有容量时 interactive 排队 p95 < 10 分钟；nightly 在 07:00 前完成率 >95%；归档封存成功率 >99.5%。
+- 容量规划按历史 VM 分钟、并发峰值、存储增长；每季度复核 `maxParallel` 与 spare 数。
+- 压测：控制面 API、队列吞吐、worker 并发 clone、对象存储上传；不在生产集群压测。
+
+### 17.5 升级与运维
+
+- 控制面：滚动升级，API 版本兼容 N-1；DB 迁移 expand/contract；调度器 leader 切换。
+- worker：排空（drain）→ 升级 → 取消排空；排空期间不领新 run，当前 run 完成。
+- 模板：发布/验证/切换/淘汰四步；升级窗口避开夜间高峰。
+- 备份/恢复演练；密钥轮换演练；集群故障演练（模拟节点下线、worker 被杀）。
+- Runbook：队列堵塞、集群不可用、归档故障、DB failover、token 泄露、误删告警。
+
+---
+
+## 18. 部署形态
+
+### 18.1 单机模式（开发/小团队）
+
+- 一个容器/二进制：`pve-ci server --mode standalone`，内嵌 API、UI、调度、worker；SQLite + 本地目录。
+- 适合 ≤3 集群、≤10 用户；仍保留 v1 `--local` CLI。
+- 备份：SQLite 文件 + 归档目录；不支持 HA。
+
+### 18.2 团队模式（推荐）
+
+- 最低可用：1 个控制面实例 + 1 个 Postgres（单实例 + 每日备份/PITR 可选）+ 1 个对象存储 + 每集群 1 个 worker；HA 是可选 profile，不是首版硬门槛。
+- 完整形态：2+ 副本无状态容器，前置 LB；Postgres（主备/PITR）；对象存储（S3/MinIO）；密钥管理。
+- worker：每集群一个 active + 一个 standby；容器部署在能访问该 PVE 的 Linux 主机/LXC/VM；挂载集群凭据与 scratch 盘。
+- build runner：独立容器池；按项目镜像；无 PVE 网络。团队模式默认 Linux；首个项目需要把构建脚本从 macOS 迁到 Linux 镜像（见 §18.4）。
+- 控制台：静态资源由控制面提供，或独立前端；OIDC/企微扫码/本地 bootstrap 管理员（见 §11.1）。
+- 网络：worker 出站到 PVE API/SSH 与控制面；不接受入站；mTLS；控制面不暴露 PVE 网段。
+- 对象存储默认放内网（MinIO/LXC/VM）；源码与测试产物是否允许出云由项目的数据驻留策略决定，默认留在内网。
+
+### 18.3 Kubernetes（可选）
+
+- 控制面 Deployment + HPA；Postgres Operator 或托管；对象存储托管。
+- worker 每集群一个 Deployment（replicas=1 active + 可选 standby），用 lease 选主；节点亲和到能访问 PVE 的节点。
+- build runner 用 Job/JobSet 按项目镜像；资源配额。
+- 不把 PVE 操作放进 K8s Job，避免 VM 生命周期与 Job 语义冲突。
+
+### 18.4 容器镜像
+
+- `pve-ci-server`：API/UI/调度；无 PVE 凭据；只读根 + 配置卷。
+- `pve-ci-worker`：执行引擎 + PVE 客户端；挂载凭据/scratch；非 root；健康检查 `/healthz`。
+- `pve-ci-build-<project>`：项目工具链；构建时挂源码只读、产物输出卷；无网络或 allowlist。
+- ISO 组装在 worker/构建侧完成：Linux 镜像带 `xorriso`/`genisoimage`（UDF + Joliet），macOS 单机模式继续用 `hdiutil`；构建镜像或 worker 镜像至少一个带该工具，由部署配置决定。两种实现共用同一套 manifest/文件集/nonce 校验，验收以“同一输入产出可被 Windows 读取且哈希一致”为准。preflight 的 build-chain 按平台区分：macOS 查 `hdiutil`，Linux 查 `xorriso`/`genisoimage`，不要求两边都装。
+- 团队模式默认 Linux 构建；首个项目（demoapp）需要把 `build.sh` 迁进 Linux 镜像（Go 交叉编译 + go-winres + bash + shasum，不依赖 hdiutil）。若某项目确实依赖 macOS 签名/打包，则该项目显式声明 macOS build runner，不能假设 Linux 可替代。
+- 镜像固定 digest；启动时校验版本兼容；健康检查区分“进程活”和“能连 PVE/控制面”。
+
+### 18.5 部署位置
+
+- 不要把 Docker 装在 PVE 宿主上；用 PVE 里的 LXC/VM，或同网段的独立 Linux 主机。
+- worker 与 PVE 同网段/低延迟；控制面可在办公网或内网服务区；跨网段用 mTLS。
+- 单机模式可以跑在 Mac 上，继续用 launchd 调度；团队模式建议 Linux 常开主机。
+
+---
+
+## 19. 组合场景矩阵
+
+| 场景 | 行为 |
+|---|---|
+| 同一项目同一源码，两个 agent 同时提交 | 同 preKey + 同 flags/placement → 合并；一个 leader，另一个 attach |
+| 同一项目同一源码，flags 不同 | 不合并；各自排队/执行；缓存仍可共享结果 |
+| 同一项目不同分支/脏工作树 | 不同 source_digest；独立 run；缓存不串 |
+| 项目固定集群，集群不可用 | 不静默换集群；排队到 deadline 或失败，提示改 placement |
+| 项目自动放置，集群 A 满/维护 | 过滤后选 B；模板不可用则不选 |
+| 同一逻辑模板在 A/B 两个集群 | 各自 template_version；放置选可用者；摘要进入身份 |
+| 模板版本升级中 | 新旧共存；run 固定摘要；旧版本无引用后淘汰 |
+| 矩阵：两个架构/两个模板 | 父 run + 子 run；独立 VM；父聚合；配额按子计 |
+| interactive 与 nightly 同时到 | interactive 优先；夜间可用预留槽；不中途中止已在跑的 run |
+| 集群进入维护/备份窗口 | 不接新 run；已排队延后；在跑按策略完成或停止 |
+| 结果缓存命中，但产物缺失/损坏 | 缓存 miss；真跑；隔离损坏条目并告警 |
+| 同 fullKey 在环境指纹相同的另一集群 | 项目允许则可复用；否则本集群真跑 |
+| worker 崩溃，run 在跑 | 租约过期 → unreachable；standby 对账；证明 owner 死才 adopt（只收尾），否则 abandon + 保留现场 |
+| PVE 节点故障，VM 在本地存储 | run 失败/aborted；证据保留；重试按 placement 换节点/集群 |
+| 控制面与 worker 断网 | worker 继续当前 attempt，不接新 run；控制面不重派；恢复后补事件 |
+| 对象存储故障 | 测试与 teardown 继续；归档 pending；整体不绿；恢复后补传 |
+| 取消请求与 teardown 同时发生 | 取消置 cancel_requested；teardown 必须完成；verdict cancelled；清理证据保留 |
+| 测试失败后 agent 重试 | 同 run 不自动重跑；新提交是新 run；缓存不会把失败洗绿 |
+| 基础设施失败 | 按预算重试（可换集群）；attempt 记录逐轮证据 |
+| 配额耗尽/队列满 | 429 或 exit 22；`Retry-After`；不无限排队 |
+| token 过期/被吊销 | 401；agent 重新认证；运行中的 run 不受影响 |
+| 重复调度触发 | 幂等键去重；只产生一个 run |
+| 长队列 + deadline | queue_refused；不启动 VM；告警 |
+| 脏工作树含敏感文件 | 上传前扫描；命中拒绝或要求确认；快照仍计入身份 |
+| 多租户共享集群 | 项目公平份额 + 最大并发；产物/缓存/审计隔离 |
+| 模板构建作业与普通 run | 模板构建走管理员专用流程/worker；普通 run 不能改模板 |
+| pve-ci 自己测 pve-ci | 独立项目/集群/配额；预留槽防自锁 |
+| 集群凭据轮换 | 双凭据窗口；worker 热加载；旧凭据到期告警 |
+| 控制面升级，worker 旧版本 | N-1 兼容；不兼容则 drain；拒绝新租约并告警 |
+
+---
+
+## 20. 边界条件清单
+
+### 20.1 请求与权限
+
+- 未认证/过期 token/吊销 token：401，不建 run。
+- 无项目权限/跨项目读取：403；不泄露对象是否存在。
+- 同幂等键不同 body：409；同 body 重放：200 + 原 run。
+- 请求体超限/非法 schema/未知字段：422；不落 run。
+- 配额/速率超限：429 + `Retry-After`；审计。
+- 取消无权限：403；取消终态：200 no-op。
+- webhook 指向内网/元数据地址：拒绝；重试有上限。
+
+### 20.2 队列与容量
+
+- 队列满/等待超 deadline：queue_refused，不占 VM。
+- 集群 thin 达 refuse：不 clone；排队或失败；spare 不预建。
+- thin 达 stop：停止当前 run，保留现场；告警。
+- VMID 不足：回收过期 spare；仍不足则拒绝/排队；告警。
+- DHCP 池不足：拒绝新 clone；提示运维扩容。
+- 维护/备份窗口：不接新 run；已排队延后。
+- 项目并发/每日配额：准入拒绝；已在跑不中断。
+- 优先级洪峰：公平份额 + aging；interactive 预留槽。
+
+### 20.3 构建
+
+- 源码快照缺失/摘要不符：构建前失败，不占 VM。
+- 构建镜像/工具链缺失：preflight/build 失败；不重试测试。
+- 构建命令超时：build_timeout；终止进程树；不判测试失败。
+- 构建产物缺失/哈希不符：build_failed；不进入 VM。
+- 构建缓存损坏：校验失败即 miss；真构建；隔离条目。
+- 产物超过大小上限：拒绝/截断非断言证据；明确错误。
+- 构建密钥泄漏模式命中日志：脱敏/截断；告警；不写对象存储原文。
+
+### 20.4 VM 与 PVE
+
+- 模板摘要不符/模板缺失：clone 前失败；不自动换模板。
+- VMID 已被占用/重复分配：分配失败；重试新号；唯一约束兜底。
+- clone 超时/PVE 锁：等任务收敛；超时按 infra；不 skiplock。
+- protection 未解除：拒绝 destroy；先解除再销毁；记录。
+- 启动失败/QGA 不就绪：早期分诊；按 infra 或 aborted；保留证据。
+- 三段哈希不符：infra/test 失败；不判绿；证据归档。
+- guest 时钟偏差 >120s：fail-closed。
+- QGA 中途死亡：按证据分类；不盲目重试。
+- 步骤超时：taskkill /T 并证明终止；无法证明则 poisoned，停止后继步骤。
+- 销毁失败/卷残留：cleanupOutcome=residue；不释放 VMID；不判绿；告警。
+- ISO 删除三验证失败：不释放引用；重试；告警。
+- PVE 任务卡住：等收敛；stale 证明后才 unlock；记录。
+- 集群故障/节点下线：未开始重排；已开始失败；不跨集群续跑。
+- 非 CI 段 VM/标记无效：永不 destroy；只告警。
+
+### 20.5 判定与证据
+
+- 日志 0 字节/读不到/mtime 不在窗口：infra_failed；不判绿。
+- 日志首行 nonce/指纹不匹配：旧日志/串味；不判绿。
+- 断言引用文件被截断：infra_failed{evidence_overflow}；不产出残缺绿。
+- 候选绿后进程死亡：aborted；候选绿作废。
+- teardown 未完成：不判绿；cleanup 失败不触发测试重跑。
+- 归档未封存/校验失败：整体不绿；缓存不写。
+- 归档 checksums 损坏：历史绿降级显示；告警。
+- 缓存旧绿晚到：单调 seq 拒绝；以新红为准。
+
+### 20.6 控制面/worker/存储
+
+- 控制面副本故障：LB 切换；无状态。
+- Postgres failover：短暂 503；worker 暂停新 run；恢复后对账。
+- worker 心跳丢失：租约过期 → unreachable；standby 先对账，证明 owner 死或到 runDeadline/人工确认后才接管收尾，不续跑测试。
+- 双 leader：租约 + epoch；旧 leader 自 fencing；PVE 标记/digest 降风险。
+- 控制面与 worker 分区：worker 本地 WAL；超租约停止新写；恢复补传。
+- 事件缺口/重复：按 `(run,epoch,seq)` 去重/补传；缺口告警。
+- 本地 WAL 损坏：以 PVE 实况 + 最后事件对账；不确定则 abandon。
+- 对象存储不可用/满：归档 pending；整体不绿；拒绝新 run 或降级只读。
+- 数据库迁移失败：expand/contract；回滚；不丢事件。
+- 版本偏移：N-1 兼容；不兼容拒绝租约；drain。
+
+### 20.7 调度与时间
+
+- 重复触发：幂等键。
+- 错过触发：skip/once/catch_up；默认 once。
+- 时区/DST：UTC 存储，按 schedule 时区计算。
+- 系统时钟跳变：单调 deadline；UTC 记录；prechecks 校验。
+- 维护/备份窗口变更：配置版本 + 审计；不中断已在跑 run（除非 stop）。
+- 手动触发与调度冲突：同幂等键合并；不同键各自排队。
+
+### 20.8 安全与多租户
+
+- PVE 凭据泄漏：worker 隔离、轮换、审计；控制面无凭据。
+- token 泄漏：吊销、短 TTL、审计、限流。
+- 构建沙箱逃逸：非 root/只读/无凭据/网络限制；镜像签名。
+- 产物越权下载：签名 URL + 项目 ACL + 审计。
+- 日志含敏感信息：脱敏；原始证据按策略。
+- 审计日志被篡改：不可变存储/哈希链；导出校验。
+- 供应链投毒：固定 digest、SBOM、依赖审计。
+
+---
+
+## 21. 从 v1 迁移
+
+### 21.1 阶段
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
+| P1 控制面骨架 | `pve-ci server`：API、项目/令牌、本地 bootstrap 管理员、ci 配置注册表（发布/摘要）、Postgres schema、事件表、run 状态机；CLI `--server`；UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
+| P2 单集群 worker | worker 注册/心跳/leader；VMID 分配；模板注册；build runner；Linux 构建镜像迁移；xorriso ISO 组装与校验；对象存储归档；单集群并发 2 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载 |
+| P3 多集群与团队 | 放置、容量、维护窗口、多集群模板；配额/角色/审计/通知；OIDC/企微认证；调度器内置；UI 操作 | 3 集群放置；配额/权限负向测试；调度 HA；SSO 登录 |
+| P4 矩阵与运维 | 矩阵 run；容器镜像/Helm；升级/排空/备份恢复演练；开源整理 | 矩阵聚合；N-1 升级；恢复演练通过 |
+
+### 21.2 兼容
+
+- CLI 本地模式 `--local` 保留 v1 语义与退出码；`pve-ci run` 默认仍可本地跑。
+- verdict schema 向后兼容：新增字段可选；旧 reader 忽略未知字段。
+- ci.json v2 继续有效；v3 只加可选字段（placement/matrix/priority）。
+- skill 输出协议不变；新增 API 字段不破坏旧 agent。
+- 历史与缓存：默认不导入，v3 空历史启动；v1 归档留在 Mac，由 v1 CLI 只读。需要连续浏览时另做一次性导入工具（ledger → events、归档 → 对象存储、缓存条目校验产物后导入），作为可选工作流单独验收，不计入首版。
+
+### 21.3 回滚
+
+- 控制面/worker 用 feature flag 分阶段启用；出问题可回到本地 CLI + launchd。
+- DB 迁移 expand/contract；不删旧列；回滚脚本保留。
+- 对象存储只增不删；归档保留原目录副本直到验证。
+- worker 版本可回退；控制面 API 兼容 N-1。
+
+---
+
+## 22. 裁决与开放项
+
+以下是本设计主动做的裁决（不是用户已确认的决定），以及仍需用户拍板的点。
+
+### 22.1 已做裁决
+
+1. **B + 单机退化模式**：控制面 + 集群 worker；单机模式同 API。理由：安全边界与多集群；代价是多一层部署。
+2. **Postgres + 对象存储，不引入消息队列**：队列用 DB `SKIP LOCKED`，事件用表；规模再大再加 broker。代价：DB 压力，需分区/归档。
+3. **PVE 凭据优先 API token + 受限主机通道**：比 root SSH 更小权限；代价是需要在 PVE 建用户/池/角色（偏离 v1 的零改动）。回退路径保留。
+4. **每集群 active/standby worker，不做多 active**：一致性与 VMID/水位简单；代价是单 worker 吞吐上限，靠集群拆分解决。
+5. **缓存按项目 + 环境指纹**：跨集群仅同指纹且项目显式允许；代价是部分可复用结果不共享。
+6. **绿色要求归档封存**：归档失败整体不绿，但不重跑测试；代价是存储故障会阻塞“绿”的发布。
+7. **默认 missed-run=once**：与 launchd 语义一致；项目可改。
+8. **不做运行中抢占**：优先级只影响排队与 spare；代价是 interactive 可能等夜间 run 结束。
+9. **矩阵是父/子 run**：独立 VM、独立 verdict；代价是配额与时间增加。
+10. **控制台属于控制面，默认只读**：写操作按角色；不直连 PVE。
+11. **K8s 可选**：不把 K8s 作为前提；容器化优先 Docker/Compose/LXC。
+12. **构建失败单独分类**：`build_failed` 不重试；工具链/网络类 `build_infra_failed` 可按预算重试。
+13. **worker 自治边界**：控制面不可达时，worker 可继续当前 attempt（本地 WAL），但不接新 run、不开始新 attempt；控制面在 owner 未证明死亡前不重派；接管只做 teardown/回收，不续跑测试。
+14. **团队模式 ci 配置以注册表为准**：源码快照里的 ci.json 不参与执行；本地 `--local` 仍以工作树为准。这样 agent 无法通过提交弱化断言。
+15. **staged 包含 ISO 组装**：ISO 在构建/暂存阶段组装并本地校验，放置后才上传到集群；Linux 用 xorriso/genisoimage，macOS 用 hdiutil，首个项目需把构建迁到 Linux 镜像。
+16. **认证可退化**：优先 OIDC/企微扫码；没有 IdP 时用本地 bootstrap 管理员，角色在应用内维护。
+17. **v3 不做模板自动创建、非 Windows guest、MCP server、v1 历史强制导入**：这四项列为非目标，避免把独立工程塞进首版。
+
+### 22.2 需要用户确认的点
+
+1. 规模：用户/项目/集群/每日 run 的实际量级；是否超过单组织单控制面。
+2. 现有基础设施：控制面/Postgres/对象存储/worker 主机放在哪里（PVE 内 LXC、独立 Linux、云）；首版是否要求 2 副本 HA，还是单实例+每日备份即可；是否有多台真实 PVE 做多集群验收。
+3. PVE 是否允许建 API token/专用用户/池（偏离零改动）；若不允许，接受 root SSH 回退的安全等级。
+4. 身份源：用公司 OIDC/企微扫码，还是先用本地 bootstrap 管理员；角色是否要跟 IdP 组同步。
+5. 是否允许跨集群缓存（同环境指纹）；是否允许矩阵跨集群。
+6. 团队通知渠道（企微/邮件/Slack）与 on-call 归属。
+7. 是否需要 Git 平台触发/回写（PR 状态、合并门禁）；v3 先做 webhook 可选。
+8. 归档保留期限与存储预算；是否要求 WORM/不可变桶；源码/产物是否允许出内网。
+9. 是否要求双人审批的破坏性操作；哪些集群属于生产敏感集群。
+10. v1 历史与归档是否需要在新控制台连续浏览；若需要，一次性导入工具纳入范围。
+
+---
+
+## 23. 验收标准
+
+### 23.1 功能
+
+- 两个 agent 并发提交同一源码：合并为一个 leader，另一个 attach，两者都拿到同一 verdict。
+- 两个 agent 并发提交不同源码：并行执行，互不污染；事件/日志/产物按 run 隔离。
+- 幂等：同键重试返回同一 run；同键不同 body 409。
+- 多集群：有 ≥2 个真实集群时做真机放置；不足时用 fake transport 覆盖过滤/评分/故障逻辑，至少 1 个真实集群做 e2e；pinned 集群不可用时不静默换。验收报告必须写明哪些项是真机、哪些是 fake。
+- 并发：单集群 `maxParallel=2` 真机通过；thin/VMID/DHCP 门禁在 clone 前生效。
+- worker 故障：kill active worker 后，standby 标 unreachable、不重派、不产生第二个 VM；证明 owner 死（或到 runDeadline/人工确认）后只做 teardown 回收，run 记 lost/aborted。
+- 控制面故障：kill 一个副本，API 不中断；kill 全部，worker 完成当前 run 并在恢复后补事件。
+- 取消：运行中取消在安全点生效；teardown 完成；verdict cancelled；无残留 VM。
+- 调度：HA 下重复触发只产生一个 run；错过策略按配置执行。
+- 矩阵：两个变体并行/串行按配额；父聚合正确；取消级联。
+- UI：只读页面完整；角色权限负向测试；SSE 日志可用。
+- 审计：提交/取消/回收/模板发布/权限变更可查、可导出。
+
+### 23.2 可信（负向测试，必须红）
+
+- 日志含 success 但退出码非 0 → 不绿。
+- 退出码 0 但日志缺 nonce/指纹 → 不绿。
+- 空日志/旧日志/哈希篡改 → 不绿。
+- protection 未解除的 destroy → 拒绝。
+- 候选绿后进程被杀 → aborted，不继承绿。
+- teardown 失败/卷残留 → 不绿，不重跑测试。
+- 归档未封存/校验失败 → 不绿，缓存不写。
+- 缓存旧绿晚到 → 不覆盖新红。
+- 无效标记/非 CI 段 VM → reaper 不动，只告警。
+- 配额/权限/幂等冲突 → 正确拒绝，不产生 run。
+- agent 在源码快照里放弱化版 ci.json → 被忽略，执行已发布配置；临时配置未授权 → 拒绝。
+- 同一 run 在 owner 未证明死亡时被重派 → 唯一约束/状态机拒绝，不产生第二个 VM。
+
+### 23.3 运维
+
+- 单机模式一键启动；团队模式 Compose/Helm 起控制面 + 2 worker。
+- Postgres PITR 恢复演练；对象存储归档恢复；worker 重注册对账。
+- 控制面/worker N-1 升级；worker drain 不影响在跑 run。
+- 容量告警、队列 SLO、归档积压告警可触发并可恢复。
+- 密钥轮换演练；token 吊销生效。
+
+### 23.4 性能
+
+- API 提交 p95 < 300ms（不含排队）；状态查询 p95 < 100ms。
+- 控制面 2 副本支撑 50 req/s 提交与 20 并发 SSE（压测口径）。
+- worker 并发 clone 不超过集群 slots；事件上报延迟 < 5s（正常网络）。
+- 归档上传吞吐满足单 run 500MiB 在 5 分钟内完成（内网对象存储）。
+
+---
+
+## 附录 A：状态与事件命名
+
+- run 状态：`submitted/validating/queued/building/staged/placed/vm_leased/booting/running/collecting/verdict_candidate/tearing_down/archiving/done`。
+- 终态：`passed/failed/no_change/cancelled/aborted/lost`。
+- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/vm_stopped/destroy_issued/destroyed/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
+- 失败分类闭集：`test_failed/test_timeout/infra_failed/infra_timeout/build_failed/build_infra_failed/cancelled/aborted/queue_refused/config_invalid/internal`。
+- 退出码映射沿用 v1 D7；新增 `build_failed` 映射到 10（不重试）、`build_infra_failed` 映射到 20（可重试）、`queue_refused` 映射到 22。
+
+## 附录 B：关键表约束
+
+- `vm_allocation`：`UNIQUE(cluster_id, vmid) WHERE state <> 'released'`。
+- `lease`：`UNIQUE(kind, resource_id) WHERE active`；epoch 单调。
+- `event`：`UNIQUE(run_id, epoch, seq)`；按 `created_at` 月分区。
+- `idempotency_key`：`UNIQUE(actor, project_id, key)`；存 request_hash。
+- `cache_entry`：`UNIQUE(project_id, full_key, seq)`；查询取 seq 最大；`env_fingerprint` 只作索引/诊断，不重复参与唯一性。
+- `schedule_fire`：`UNIQUE(schedule_id, fire_time_utc)`。
+- `audit_log`：只插入；禁止更新/删除（权限层面）。
+
+## 附录 C：控制面 API 版本与兼容
+
+- `/v1` 稳定；新增字段向后兼容；删除/改语义走 `/v2`。
+- worker 与控制面握手带 `api_version/worker_version/capabilities`；不兼容拒绝租约。
+- CLI/skill 通过 `/v1`；本地模式不经过网络。
+
+---
+
+本文是架构草案，不包含实现计划和代码改动。评审通过后再进入 `writing-plans`，按阶段拆分实施。
