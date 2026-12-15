@@ -8,8 +8,15 @@
     <string>/bin/sh</string>
     <string>__NIGHTLY_SH__</string>
   </array>
+  <!-- 周日-周四 02:30（launchd Weekday：0=周日 … 4=周四），对应 cron 的 30 2 * * 0-4 -->
   <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+  <array>
+    <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>2</integer><key>Minute</key><integer>30</integer></dict>
+  </array>
   <!-- launchd 不读登录 shell 的 PATH：二进制、项目路径与工具链必须显式给出。
        PATH 必须含 go、go-winres（$GOPATH/bin）等 preflight 依赖；安装时用登录 shell 的
        $PATH 渲染本占位符，不要写最小默认值。 -->
