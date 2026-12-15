@@ -1,7 +1,7 @@
 # pve-ci v3 架构设计：团队协作、多 agent、多 CI 实例、多 PVE 资源
 
 日期：2026-12-15
-状态：draft v3.1（2026-12-15 用户拍板后修订），待评审。本文只做架构设计，不进入实现。
+状态：draft v3.2（2026-12-15 轻量默认部署修订），待评审。本文只做架构设计，不进入实现。
 前序：`docs/superpowers/specs/2026-12-12-pve-ci-design.md`（v2.3，已实施并合并 main）
 
 2026-12-15 用户拍板（本版据此修订）：
@@ -10,6 +10,8 @@
 - 身份源一期用本地账号（bootstrap 管理员 + 邀请账号），后续再接 OIDC/企业微信等外部源；认证做成可插拔 provider，角色与权限不绑死在本地实现上。
 - 多集群、多用户、多 agent、多权限、角色管理在本文完整设计，但实施排到二期/三期；一期不为了“先跑起来”把接口或数据模型做窄。
 - 当前没有多余 PVE 做多集群真机测试；多集群逻辑先用 fake transport/集群模拟器覆盖，后续有 PVE 时补真机验收。
+- 用户再次拍板（2026-12-15）：不要为了“团队/多集群”一上来就上重组件；默认形态要轻，能直接部署在 PVE 里的 LXC、Linux VM 或 PVE 裸机；复杂能力（独立 worker、Postgres/对象存储/HA、审批、通知等）做扩展预留，后续有需要再开。各种规模都要能支持：轻量默认与纵向扩展 profile 用同一套 API/数据模型。
+- 审批、通知、敏感集群双人审批等“暂时不做”，默认关闭/可选；不阻塞一期。
 
 ---
 
@@ -17,7 +19,7 @@
 
 v1 是“一台 Mac 上的单进程 CLI”：一个控制器、一个 PVE、单写者、`maxParallel=1`，状态在本地 JSONL 和文件锁里。它把“结论可信”这件事做扎实了，但形态上是单人单机的。
 
-v3 推荐 **控制面 + 集群 worker** 两层：
+v3 逻辑上分接入层、控制面、执行面、资源面，但**默认部署是一个二进制、单进程**：内嵌 HTTP/UI、SQLite、本地目录、调度器、构建和 worker，不需要 Postgres、对象存储、Kubernetes 或独立 worker 主机。规模或隔离要求上来后，再把 worker、状态库、对象存储、认证拆成独立组件；API 和数据模型不变。
 
 ```
 人 / agent / CI 系统
@@ -26,26 +28,25 @@ v3 推荐 **控制面 + 集群 worker** 两层：
 接入层：HTTP API、CLI、skill、Web 控制台
         |
         v
-控制面（无状态副本 + Postgres + 对象存储 + 密钥管理）
-  认证 / 项目 / 配额 / 队列 / 放置 / 调度 / 缓存索引 / 审计 / 通知
+pve-ci server（默认单进程，可跑在 PVE LXC / Linux VM / PVE 裸机）
+  认证 / 项目 / 队列 / 放置 / 调度 / 缓存 / 审计 / 构建编排
         |
-        +----------------------+----------------------+
-        v                      v                      v
-构建 runner（沙箱）      集群 worker（每 PVE 集群一个主）   集群 worker（另一个 PVE）
-源码 -> 构建 -> 产物      模板 / VMID / ISO / QGA / 销毁      同上
-        |                      |                      |
-        +----------------------+----------------------+
-                               v
-                    PVE 集群 A/B/...（节点、存储、网络）
+        +-- 内嵌 worker（默认，直接管理一个或多个 PVE 集群）
+        +-- 远程 worker（扩展：每集群一个，active/standby）
+        |
+        +-- SQLite + 本地归档目录（默认）
+        +-- Postgres + 对象存储（扩展：大规模/多副本）
+        |
+        +--> PVE 集群 A / B / ...（API token + 受限主机通道）
 ```
 
-三条边界：
+三条边界在单进程里也成立：
 
-- 控制面不持有 PVE 凭据，不直接操作 PVE；PVE 操作只发生在对应集群的 worker 上。
+- 默认由同一进程里的 worker 模块持有 PVE 凭据；控制面 API 不暴露凭据，拆分后凭据只留在独立 worker。
 - worker 不接受任意 shell 命令，只接受经过 schema 校验的 run 规格；v1 的命令模板白名单继续有效。
-- 构建沙箱不接触 PVE 凭据；构建产物通过内容寻址的对象存储交给 worker。
+- 构建默认在控制器主机/容器内执行，不接触 PVE 凭据；拆分后构建 runner 单独部署，隔离更强。
 
-单机模式保留：同一个二进制可以在 `server --mode standalone` 下用 SQLite + 本地目录跑控制面、worker 和内嵌调度，给开发和小团队用；接口与团队模式一致，不形成两套语义。
+默认单机模式就是同一个二进制：`pve-ci server` 用 SQLite + 本地目录跑控制面、worker 和内嵌调度；接口与扩展 profile 一致，不形成两套语义。v1 的 `--local` CLI 继续保留。
 
 v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期见证、三段哈希对账、销毁证明、所有权标记、写前账本、身份闭合、缓存单调序、分级 reaper，全部保留。v3 只改变“谁在什么地方、以什么并发和权限”执行它们。
 
@@ -94,10 +95,10 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 |---|---|---|
 | 控制器 | Mac 上单个 `pve-ci` 进程 | 改为控制面 + worker；CLI 保留本地模式 |
 | PVE | 单节点 `pve-node-1`，单模板 899 | 多集群注册、每集群模板版本与能力描述 |
-| 状态 | 本地 `ledger.jsonl`、`cache.jsonl`、文件锁、归档目录 | Postgres 事件日志 + 对象存储；worker 本地 WAL 兜底 |
+| 状态 | 本地 `ledger.jsonl`、`cache.jsonl`、文件锁、归档目录 | 默认 SQLite + 本地事件日志 + 本地 WAL；扩展 profile 用 Postgres/对象存储 |
 | 并发 | `maxParallel=1`，同输入合并 | 每集群多槽位；全局队列 + 公平调度 |
 | 传输 | root SSH + 固定命令模板 | 默认 PVE API token + 受限主机通道；命令模板不放松 |
-| 调度 | launchd/cron + supervisor tick | 控制面内置调度（HA）；单机模式仍可用 launchd |
+| 调度 | launchd/cron + supervisor tick | 默认进程内调度；扩展 profile 支持多副本/HA；cron/launchd 仍可调用 |
 | 身份 | preKey/fullKey/identity，含源码、ci.json、模板、构建环境 | 增加环境指纹与配置版本；跨集群缓存有明确边界 |
 | 可信 | 两阶段 verdict、nonce、三段哈希、销毁证明、HMAC 标记、写前账本 | 原样保留，作为 worker 的执行契约 |
 | 复用 | 结果缓存 + warm spare + 请求合并 | 共享缓存索引；每集群 spare 池；合并语义扩展 |
@@ -120,7 +121,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 - 一期：1 个集群、少量用户/项目、单控制面；二期起：2–10 个集群、10–100 用户、5–50 项目、5–50 个 agent/服务账号。
 - PVE 集群 2–10，每集群 1–4 节点；模板版本每集群 1–3 个活跃。
 - 每天 200–2000 个 run；每集群并发 2–8；单 run 5–130 分钟。
-- 对象存储 1–50 TB；归档保留 30–90 天。
+- 归档 1–50 TB（默认本地盘/共享卷，扩展对象存储）；归档保留 30–90 天。
 
 术语：
 
@@ -145,13 +146,13 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 适用：≤3 个集群、≤10 个用户、可以接受单点。
 
-### 方案 B：控制面 + 集群 worker（推荐）
+### 方案 B：控制面 + 集群 worker（逻辑分层，默认可单进程）
 
 控制面负责身份、项目、队列、放置、缓存索引、审计、调度和 UI；worker 负责某个集群的 PVE 操作与本地容量。
 
-- 优点：安全边界清楚（凭据只在 worker）；容量与故障域按集群隔离；控制面可横向扩；worker 可独立升级/排空；天然支持容器化。
-- 缺点：多一层进程和一套 RPC/事件同步；需要处理控制面与 worker 分区、worker 接管、版本偏移。
-- 成本：比 A 多一个 Postgres、对象存储、worker 部署与 mTLS；但这是团队和多集群的必要成本。
+- 优点：边界清楚，后续可以拆成独立进程；容量与故障域按集群隔离；控制面可横向扩；worker 可独立升级/排空。
+- 缺点：若一开始就拆开部署，会多出 Postgres、对象存储、worker 主机与 mTLS 的运维成本。
+- 方案 B 的默认形态是 **单进程内嵌 worker**：先用最轻的方式获得同样的模块边界；只有需要多副本、跨主机隔离或独立扩容时，才拆成独立 worker。拆分是部署选择，不是重写。
 
 ### 方案 C：Kubernetes 原生
 
@@ -163,62 +164,43 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 ### 推荐
 
-**B，保留 A 作为单机退化模式**。同一个二进制、同一套 API 和状态机；单机模式用 SQLite + 本地目录 + 内嵌 worker/调度，团队模式换 Postgres + 对象存储 + 独立 worker。这样开发、演示、小团队和大团队不是三套东西。
+**采用 B 的模块边界，默认按单进程部署**。一个二进制 + SQLite + 本地归档目录就能跑在 PVE 的 LXC/Linux VM/裸机上；Postgres、对象存储、远程 worker、HA 都是同一 API 下的纵向扩展 profile。这样小团队不被重组件拖累，规模上来也不用换架构。
 
 ---
 
 ## 5. 总体架构
 
 ```
-                         +-----------------------------+
-  人 / agent / CI 系统 -->| 接入层                       |
-                         | REST API / SSE / Webhook     |
-                         | CLI / skill / Web UI         |
-                         +--------------+--------------+
-                                        |
-                         +--------------v--------------+
-                         | 控制面（2..N 副本，无状态）    |
-                         | 认证与 RBAC / 项目与配额      |
-                         | run API / 队列 / 放置         |
-                         | 调度器（leader 选举）         |
-                         | 缓存索引 / 审计 / 通知        |
-                         +----+-------------+-----------+
-                              |             |
-                   Postgres --+             +-- 对象存储（S3/MinIO）
-                   （run/事件/租约/分配）        （源码快照/产物/归档）
-                              |
-                         +----v------------------------+
-                         | 构建 runner 池（沙箱）        |
-                         | 拉源码 -> 构建 -> 上传产物    |
-                         +-----------------------------+
-                              |
-        +---------------------+---------------------+
-        |                                           |
-+-------v--------+                          +-------v--------+
-| 集群 worker A  |                          | 集群 worker B  |
-| leader/standby |                          | leader/standby |
-| PVE API + 主机 |                          | PVE API + 主机 |
-| VMID/模板/ISO  |                          | VMID/模板/ISO  |
-| QGA/销毁/回收  |                          | QGA/销毁/回收  |
-+-------+--------+                          +-------+--------+
-        |                                           |
-   PVE 集群 A（节点/存储/网络）                 PVE 集群 B
+                  +--------------------------------------+
+ 人 / agent / CI ->| 接入层：API / SSE / Webhook / UI     |
+                  |        CLI / skill                   |
+                  +------------------+-------------------+
+                                     |
+     +-------------------------------v-------------------------------+
+     | pve-ci server（默认单进程；LXC / Linux VM / PVE 裸机）          |
+     | 认证与角色 / 项目 / 队列 / 放置 / 调度 / 缓存 / 审计            |
+     | 构建编排（默认本机/容器；可拆 build runner）                    |
+     | worker（默认内嵌；可拆远程 worker，每集群 active/standby）      |
+     +----------------+--------------------------+-------------------+
+                      |                          |
+        SQLite + 本地归档（默认）          Postgres + 对象存储（扩展）
+                      |
+                      +--> PVE 集群 A / B / ...（API token + 受限主机通道）
 ```
 
 数据流：
 
-1. 提交：agent 上传/指向源码快照与 ci 配置，控制面做认证、项目权限、配额、schema 校验，计算 preKey，落 `run`。
-2. 构建：控制面把 build job 租给 build runner；runner 拉源码，在项目沙箱里构建，产物按 sha256 上传对象存储；控制面记 fullKey。
-3. 放置：控制面按项目策略、模板兼容、集群容量、维护窗口、缓存局部性选集群与节点；向该集群 worker 发租约。
-4. 执行：worker 领到 run，分配 VMID、准备 ISO、克隆、启动、QGA 见证、跑步骤，事件写本地 WAL 并同步控制面。
-5. 判定：worker 产出候选 verdict；teardown 并证明销毁；归档上传；控制面封存 verdict、更新缓存、发通知。
-6. 回收：worker 本地 reaper 按所有权证据回收；控制面 reconciler 处理失去心跳的 run 和租约。
+1. 提交：agent 上传/指向源码快照与 ci 配置，服务做认证、项目权限、配额、schema 校验，计算 preKey，落 `run`。
+2. 构建：默认在本机沙箱构建；扩展模式把 build job 租给 build runner；产物按 sha256 存本地/对象存储；记 fullKey。
+3. 放置：按项目策略、模板兼容、集群容量、维护窗口、缓存局部性选集群与节点；默认由内嵌 worker 直接执行，扩展模式向远程 worker 发租约。
+4. 执行：worker 分配 VMID、准备 ISO、克隆、启动、QGA 见证、跑步骤；事件写本地 WAL + SQLite/控制面。
+5. 判定：worker 产出候选 verdict；teardown 并证明销毁；归档封存；更新缓存。
+6. 回收：worker 本地 reaper 按所有权证据回收；扩展模式由控制面 reconciler 处理失去心跳的 run 和租约。
 
 关键边界：
 
-- 控制面永不接触 PVE 凭据；worker 永不接受自由命令。
-- 构建沙箱永不接触 PVE 凭据；worker 永不执行项目构建脚本（除非显式配置为同机模式）。
-- 控制面不可写时，worker 在本地 WAL 上继续当前 run；下一个破坏性操作前本地 WAL 必须可写并已 fsync，控制面事件同步可以延后，但不能因此跳过意图记录。
+- 控制面 API 永不接触 PVE 凭据；默认由同进程的 worker 模块持有，拆分后只留在独立 worker。
+- worker 永不接受自由命令；构建默认在控制器主机/容器内执行，不接触 PVE 凭据。
 
 ---
 
@@ -245,30 +227,32 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 ### 6.3 集群 worker
 
+- 默认是 `pve-ci server` 进程内的模块；需要独立主机/独立扩容时再拆成远程 worker。默认单 worker 可管理多个集群，按集群隔离容量、VMID、模板和锁。
 - 集群注册与能力上报：PVE 版本、节点、存储、模板、VMID 空闲、thin 水位、DHCP 池、维护状态。
-- 集群 leader 租约：同一集群只有一个 active worker 执行 PVE 写操作；standby 热备。
-- VMID 分配：从控制面租块，本地记账；销毁证明后归还；保留现场与 spare 继续占号。
+- 集群 leader 租约：默认单进程内就是本地互斥；拆成远程 worker 后，同一集群只有一个 active worker 执行 PVE 写操作，standby 热备。
+- VMID 分配：默认本地分配表 + 唯一约束；远程/多进程模式从控制面租块，本地记账；销毁证明后归还；保留现场与 spare 继续占号。
 - 模板管理：校验摘要、缓存模板元数据、拒绝漂移；模板发布由单独的受控流程做。
 - 执行引擎：复用 v1 pipeline（clone/start/QGA/steps/verdict/teardown/archive），替换 transport 与 journal。
-- 本地 WAL：每个 PVE 写前落盘意图；批量同步控制面；断网可续。
+- 本地 WAL：每个 PVE 写前落盘意图；默认直接写 SQLite/本地事件日志；远程模式批量同步控制面；断网可续。
 - 本地 reaper：按 HMAC 标记、账本、PVE 实况三级证据回收；控制面只发“请对账”，不直接销毁。
 - 容量门禁：thin 水位、VMID、DHCP、备份窗口、维护模式；每次 clone 前复核。
-- 产物/日志上传：对象存储预签名 URL；校验 sha256；失败重试。
+- 产物/日志上传：默认写本地归档目录；扩展模式用对象存储预签名 URL；校验 sha256；失败重试。
 
 ### 6.4 构建 runner
 
-- 拉取源码快照（对象存储或受控 git clone），校验快照摘要；仓库读权限按项目隔离，用只读 deploy key 或短期 token，不共享全局凭据。
+- 默认在控制器主机执行构建（或按项目用本机容器）；需要隔离/扩容时再拆独立 build runner 池。
+- 拉取源码快照（本地目录/对象存储或受控 git clone），校验快照摘要；仓库读权限按项目隔离，用只读 deploy key 或短期 token，不共享全局凭据。
 - 在项目构建镜像/沙箱里执行 build 命令；无 PVE 凭据；网络出口按项目策略收紧。
-- 产物清单、哈希、manifest 上传；构建环境指纹写入 fullKey。
+- 产物清单、哈希、manifest 写入本地/对象存储；构建环境指纹写入 fullKey。
 - 构建失败与基础设施失败分开：编译/守卫失败不重试；工具链/网络失败可按预算重试。
 - 可按项目配置资源上限与超时；产物大小上限。
 
 ### 6.5 数据存储
 
-- Postgres：项目、run、attempt、事件、租约、VMID 分配、缓存索引、调度、配额、审计。
-- 对象存储：源码快照、构建产物、归档（verdict、日志、证据）、模板镜像（可选）。建议布局 `sources/<sha>/`、`products/<sha>/`、`runs/<project>/<date>/<runId>/`，按项目前缀做 ACL。
-- 密钥管理：PVE 凭据、构建密钥、webhook 签名密钥、token 哈希盐；控制面只存引用。
-- 单机模式：SQLite + 本地目录替代 Postgres/对象存储；API 语义一致。
+- 默认 SQLite（WAL 模式）+ 本地目录：项目、run、attempt、事件、租约、VMID 分配、缓存索引、调度、配额、审计、源码快照、产物、归档都在一个状态目录里；备份就是停服/热备复制 DB + 归档目录。
+- 扩展 profile：Postgres 替换元数据/事件/租约/分配；对象存储替换本地归档与产物，布局 `sources/<sha>/`、`products/<sha>/`、`runs/<project>/<date>/<runId>/`。
+- 密钥管理：默认用本机 0600 文件/系统 keyring 保存 PVE API token、构建密钥、webhook 签名密钥；扩展接外部 KMS/Vault。控制面 API 不返回凭据明文。
+- 存储/队列/认证都走接口：`StateStore`、`BlobStore`、`AuthProvider`、`Worker`；SQLite→Postgres、本地目录→对象存储、内嵌 worker→远程 worker 是配置切换，不是重写。
 
 ---
 
@@ -279,7 +263,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 | 对象 | 关键字段 | 说明 |
 |---|---|---|
 | project | id, slug, repo, default_branch, ci_config_version, quotas, retention | 权限与配额边界 |
-| ci_config | project_id, version, raw, sha, schema_version, published_by, published_at, status | 团队模式的权威配置；发布/审批后 run 只能引用它 |
+| ci_config | project_id, version, raw, sha, schema_version, published_by, published_at, status | 服务模式的权威配置；发布后 run 只能引用它 |
 | user | id, subject, display_name, auth_provider, status | 本地/外部身份统一主体 |
 | role | id, name, actions[], custom | 固定角色或自定义角色（三期） |
 | project_member | project_id, subject, role | viewer/runner/maintainer/project admin/auditor |
@@ -340,7 +324,7 @@ submitted
 
 1. **提交**：agent/用户调用 `POST /v1/runs`，带项目、源码引用或快照、已发布的 ci 配置版本、参数、优先级、幂等键。
 2. **认证与授权**：token scope、项目成员、配额、集群 allowlist、参数 schema；失败在创建 run 前返回 401/403/429/422。
-3. **源码快照**：服务端 clone 或客户端上传工作树快照；计算 `source_digest`；排除密钥与大文件；快照存对象存储。团队模式下快照里的 ci.json 不参与执行，执行只认已发布配置。
+3. **源码快照**：服务端 clone 或客户端上传工作树快照；计算 `source_digest`；排除密钥与大文件；快照存本地目录（默认）/对象存储（扩展）。服务模式下快照里的 ci.json 不参与执行，执行只认已发布配置。
 4. **preKey**：源码摘要 + 已发布 ci 配置原始字节 + pve-ci 契约版本 + guest 资产摘要 + 模板逻辑选择（名称/版本约束，不含解析后的摘要）+ 构建环境指纹（镜像/工具链）；构建前、放置前可算。
 5. **构建缓存**：按 preKey 查产物束；命中则校验产物哈希，跳过构建。
 6. **排队**：进入项目/优先级队列；等待构建槽和集群槽；`queueDeadline` 到达则 `queue_refused`。
@@ -353,7 +337,7 @@ submitted
 13. **步骤**：按 ci.json 依赖图串行/并行执行；每步前写意图；超时走进程树终止协议。
 14. **候选 verdict**：断言、退出码、证据完整；写 `verdict_candidate`，但不对外发布。
 15. **teardown**：停机、销毁、卷回收证明、ISO 三验证；保留现场按项目策略。
-16. **归档与封存**：日志/证据/verdict 上传对象存储；checksums；原子封存；失败则 `archive_pending`，整体不绿。
+16. **归档与封存**：日志/证据/verdict 写本地归档目录（默认）或对象存储（扩展）；checksums；原子封存；失败则 `archive_pending`，整体不绿。
 17. **收尾**：更新缓存（单调 seq）、通知、审计；释放租约与 VMID（保留现场除外）。
 
 每一步的动工前提：上一步的结果已持久化；PVE 写操作前意图已落本地 WAL 并尝试同步控制面。
@@ -395,7 +379,7 @@ submitted
 
 ### 9.3 VMID 分配
 
-- 唯一性由 Postgres `vm_allocation(cluster_id, vmid)` 唯一约束保证，不靠“扫一遍空闲”。
+- 唯一性由本地分配表/SQLite 唯一约束（默认）或 Postgres `vm_allocation(cluster_id, vmid)`（扩展）保证，不靠“扫一遍空闲”。
 - worker 向控制面租一个块（例如 8 个），本地按块分配；每个 VMID 仍单独登记状态（run/spare/retained/released）。
 - 租块有 TTL；未使用归还；worker 失联后块过期，控制面在确认 PVE 无对应 VM 后回收。
 - destroy 证明（config 消失 + 卷回收核对）后才释放；保留现场和 spare 继续占号。
@@ -459,16 +443,17 @@ slots = min(
 
 ### 10.1 worker 形态
 
-- 每集群一个 **active leader**，一个 **standby**；leader 通过控制面租约选出。控制面明确拒绝续约时，旧 leader 立即停止所有 PVE 写；仅控制面不可达时，允许继续当前 attempt（见 §10.4），恢复后发现租约已转移则立即停止，由新 leader 收尾，不并行执行测试。
-- standby 只上报能力、预热模板元数据，不碰 PVE 写；leader 失效且证明 owner 已死才接管，接管前先做集群对账（`qm list`、VM 标记、分配表、未收敛任务），接管后只做 teardown/回收，不续跑测试。
+- 默认：**一个 `pve-ci server` 进程内嵌一个 worker**，管理配置里的全部 PVE 集群；每个集群有独立的并发上限、VMID 分配、模板、watermark 与互斥，互不串。
+- 扩展 profile：把 worker 拆成独立进程/主机；每集群一个 active leader + 一个 standby。leader 通过控制面租约选出；控制面明确拒绝续约时立即停止所有 PVE 写；仅控制面不可达时允许继续当前 attempt（见 §10.4），恢复后发现租约已转移则立即停止，由新 leader 收尾，不并行执行测试。
+- 远程 standby 只上报能力、预热模板元数据，不碰 PVE 写；leader 失效且证明 owner 已死才接管，接管前先做集群对账（`qm list`、VM 标记、分配表、未收敛任务），接管后只做 teardown/回收，不续跑测试。
 - 同一集群不做多 active：PVE 的 VMID、thin 池、模板、任务锁都是集群级共享资源，多 active 的收益小于一致性成本。
-- 演进余地：如果单 worker 吞吐成为瓶颈，可以改成多 active，但前提是把 VMID 分配、水位门禁、模板校验收进 DB 事务，并保留 run 级 fencing；v3 不默认这样做。
-- worker 版本与控制面有兼容窗口（N-1）；不兼容时拒绝租约并告警。
-- 启动注册：worker 用集群 id + join token 向控制面注册，换取短周期 mTLS 证书；PVE 凭据从本机密钥卷读取，控制面不接收明文。join token 可吊销，注册与续期都记审计。
+- 演进余地：如果单 worker 吞吐成为瓶颈，可以按集群拆分远程 worker，或把 VMID/水位/模板校验收进 DB 事务；默认单进程不需要这些。
+- 远程 worker 版本与控制面有兼容窗口（N-1）；不兼容时拒绝租约并告警。
+- 远程 worker 启动注册：用集群 id + join token 向控制面注册，换取短周期 mTLS 证书；PVE 凭据从本机密钥卷读取，控制面不接收明文。join token 可吊销，注册与续期都记审计。默认同进程不需要注册/mTLS。
 
 ### 10.2 队列与公平
 
-- 全局队列 + 每集群候选队列；Postgres `SKIP LOCKED` 领取，控制面副本可水平扩。
+- 全局队列 + 每集群候选队列；默认 SQLite 事务 + 进程内调度领取，扩展 profile 用 Postgres `SKIP LOCKED` 支持多副本。
 - 优先级：`interactive`（agent 等待）> `normal` > `nightly` > `batch`；同级按入队时间，带 aging 防饿死。
 - 公平：每项目权重 + 最大并发；单项目洪峰不能占满集群；预留 interactive 槽位。
 - 配额：项目并发、每日 run 数、VM 分钟、构建分钟、存储；token 另有速率限制。
@@ -484,11 +469,12 @@ slots = min(
 | `token.rateLimit` | token/agent | 接入层 |
 | `spareCount` | 集群 | worker |
 | 单 run 一个 VM | run | worker/分配表 |
-| VMID 唯一 | 集群 | Postgres + worker 租块 |
-| 单集群单 leader | 集群 | 控制面租约 |
+| VMID 唯一 | 集群 | 本地分配表（默认）/ Postgres + worker 租块（扩展） |
+| 单集群单 leader | 集群 | 进程内互斥（默认）/ 控制面租约（扩展） |
 
 ### 10.4 租约、心跳与接管
 
+- 默认单进程：run 由进程内 worker 直接执行，互斥用本地锁/事务；下面几条针对“拆出远程 worker”的扩展模式。
 - run 租约：worker 持有，TTL 90s，30s 心跳；心跳由独立协程发送，不被长步骤阻塞；控制面在 TTL×3 后判 **unreachable**，不直接判死。
 - **stale 不等于 owner 已死**：只要 owner 的 VM 还存在、销毁未被证明，控制面不得在同一 run 上启动第二个 attempt；DB 用 `(run_id) WHERE state='active'` 的部分唯一约束兜底。
 - worker 在控制面不可达时可以继续当前 attempt：本地 WAL 必须可写并先落盘；停止领取新 run、停止开始新 attempt；终态后把 verdict/证据留在本地，恢复后补传。破坏性操作（destroy/ISO 删除）前本地 WAL 不可写则停住，不凭记忆执行。
@@ -582,7 +568,7 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 ### 11.5 agent 安全边界
 
 - agent 不能拿到 PVE 凭据、不能直接 ssh/qm/pvesh、不能改账本/断言。
-- 团队模式的权威 ci 配置在控制面注册表：maintainer 发布版本，run 只引用已发布版本（`config_sha` 固定）；源码快照里的 ci.json 不参与执行，runner 提交的临时配置默认被忽略。这样“agent 在快照里弱化断言”不成立。临时配置只在项目策略显式允许、且提交者有对应角色时启用，仍走同一 schema 校验并记审计。
+- 服务模式（非 `--local`）的权威 ci 配置在控制面注册表：maintainer 发布版本，run 只引用已发布版本（`config_sha` 固定）；源码快照里的 ci.json 不参与执行，runner 提交的临时配置默认被忽略。这样“agent 在快照里弱化断言”不成立。临时配置只在项目策略显式允许、且提交者有对应角色时启用，仍走同一 schema 校验并记审计。
 - 本地 `--local` 模式保持 v1 语义：工作树里的 ci.json 就是权威，因为使用者本人有机器权限；这不进入团队配额/审计承诺。
 - 结果输出结构化：`status/failureClass/retryable/nextAction/verdict/archive`；沿用 v1 的闭集，便于 agent 决策。
 - 速率与并发配额按 token 执行；异常高频提交触发限流与审计。
@@ -617,7 +603,7 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 | reap / vm destroy | 否 | 否 | 否 | 需审批 | 是 | 否 |
 | 看/导出审计 | 否 | 否 | 项目内 | 项目内 | 是 | 是 |
 
-- 破坏性操作（`reap --execute`、`vm destroy`、`no-destroy` 延长保留、模板发布/淘汰、集群排空、凭据轮换）要求 project admin 或 org admin；生产敏感集群可配置双人审批。
+- 破坏性操作（`reap --execute`、`vm destroy`、`no-destroy` 延长保留、模板发布/淘汰、集群排空、凭据轮换）要求 project admin 或 org admin；生产敏感集群的双人审批接口预留，但**暂不实现，默认关闭**，当前直接按角色校验。
 - 审批是一个独立对象：请求人、动作、目标、TTL、批准人；未批准前动作不执行；过期作废；全程审计。
 - 权限检查在 API 层做一次，worker 只持有本次 job 的能力令牌，不信任客户端传入的角色。
 
@@ -683,7 +669,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 - 构建缓存：preKey（已含 buildEnv）→ 产物束（manifest + 文件 + 哈希）；命中后校验每个产物，缺一即 miss。
 - 结果缓存：fullKey（含 envFingerprint）→ 最近一条封存 verdict；只接受 `passed + this-run + 产物存在`；单调 seq，旧绿不得覆盖新红；默认 72h，项目可调。
 - 缓存作用域：默认项目级；跨集群复用仅当 `envFingerprint` 完全一致且项目显式开启；不按集群 ID 复用。
-- 缓存条目只引用对象存储内容；GC 与归档保留策略联动，不删除仍被 run 引用的产物。
+- 缓存条目只引用本地内容寻址目录（默认）或对象存储（扩展）；GC 与归档保留策略联动，不删除仍被 run 引用的产物。
 
 ### 13.3 合并（coalescing）
 
@@ -707,7 +693,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ## 14. 调度器
 
-- 控制面内置调度，leader 副本执行；Postgres advisory lock 或租约表选主；副本故障后秒级接管。
+- 默认单进程内置调度，无需 leader 选举；扩展 profile 用控制面副本 + Postgres advisory lock/租约表选主，副本故障后秒级接管。
 - 每个 schedule：项目、cron、时区、集群选择器、模板选择、flags、优先级、错过策略、blackout 日历。
 - 触发幂等键 `schedule:<id>:<fire_time_utc>`；HA 重复触发不产生重复 run。
 - 错过策略：`skip` / `once`（合并为一次）/ `catch_up`（上限 N 次）；默认 `once`，与 v1 的 launchd 语义一致；项目可改。
@@ -725,13 +711,14 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 | 故障 | 行为 | 证据/恢复 |
 |---|---|---|
 | 控制面副本崩溃 | LB 切到其他副本；worker 心跳重连 | 无状态，会话/租约在 DB |
-| Postgres 主故障 | 短暂 503；worker 暂停新 run，继续当前 run（本地 WAL） |  failover 后按事件对账 |
+| Postgres 主故障（扩展） | 短暂 503；worker 暂停新 run，继续当前 run（本地 WAL） | failover 后按事件对账 |
+| SQLite 损坏/磁盘满（默认） | 拒绝新写入，当前 PVE 操作不凭记忆继续；只读页面/日志 | 从备份恢复；校验事件；丢的 run 标 lost/aborted |
 | worker 崩溃 | run 租约过期 → unreachable；standby 不重派；证明 owner 死或到 runDeadline/人工确认后接管收尾 | PVE `qm list`、VM 标记、分配表、本地 WAL |
 | 集群 leader 租约丢失 | 控制面明确拒绝续约 → 旧 leader 立即停止 PVE 写；新 leader 对账后收尾 | 事件 epoch；VM 标记；单 attempt 唯一约束 |
 | PVE 节点故障 | 本地存储 VM 丢失/不可达；run 按 attempt 失败；共享存储可迁移 | 任务日志、VM 状态、节点健康 |
 | 整个集群不可用 | 未开始 run 重排兼容集群；已开始 run 失败并保留证据；不跨集群续跑 | 集群健康、模板可用性 |
 | 控制面与 worker 网络分区 | worker 继续当前 attempt（本地 WAL），不接新 run；控制面不重派旧 attempt；恢复后补事件 | 恢复后批量补传；缺口对账；owner 证明死亡才 teardown |
-| 对象存储不可用 | run 可完成测试与 teardown，但归档 pending；整体不绿；缓存不写 | 重试上传；告警；存储恢复后补传 |
+| 归档存储不可用/满（本地盘或对象存储） | run 可完成测试与 teardown，但归档 pending；整体不绿；缓存不写 | 重试写入；告警；恢复后补传 |
 | PVE 任务卡住/锁 | 先等任务收敛；证明 stale 才允许 unlock/skiplock；超时告警 | `tasks/<upid>` 状态与日志 |
 | QGA 中途死亡 | 先判真死因：guest 崩溃/无收尾 marker → test_failed；仅传输故障 → infra_failed；证据不足 → aborted | qm status、bootId、QGA 服务状态、日志 |
 | 时钟偏差 | prechecks fail-closed；deadline 用单调时钟 | NTP、bootId、时间戳 |
@@ -757,14 +744,14 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 - worker 本地 reaper：最高频，拥有 PVE 实况；按 HMAC 标记、账本、任务收敛三级证据回收。
 - 控制面 reconciler：处理跨集群的 stale run/租约/配额泄漏；只发指令，不直接 destroy。
-- 外部定时兜底：单机模式 launchd/cron；团队模式可由控制面调度器兼任。
+- 外部定时兜底：默认用进程内调度；也可以关掉内置调度，用 launchd/cron 调 API；扩展 profile 由多副本控制面 HA 调度。
 - 任何 destroy 前必须：本集群 CI 段内、标记 HMAC 有效、分配表/账本对得上、相关 PVE 任务收敛；否则只告警。
 
 ### 15.4 灾难恢复
 
-- Postgres：完整 profile 用 WAL 归档 + PITR（RPO ≤5 分钟）；最低 profile 用每日全量备份（RPO ≤24 小时，明确接受）；两者都每季度做恢复演练。
-- 对象存储：版本化/不可变桶；跨桶复制可选；归档校验清单。
-- 控制面恢复：先恢复 DB/对象存储，再启动副本；worker 重注册；in-flight run 标 lost/aborted，不自动重跑测试。
+- 默认：SQLite 每日/定期备份 + 归档目录；每季度恢复演练（RPO ≤24 小时，明确接受）。
+- 扩展：Postgres WAL 归档 + PITR（RPO ≤5 分钟）；对象存储版本化/不可变桶；跨桶复制可选。
+- 控制面恢复：先恢复 DB/归档，再启动；远程 worker 重新注册；in-flight run 标 lost/aborted，不自动重跑测试。
 - worker 恢复：重新注册、对账、清理孤儿；保留现场按原 TTL。
 - 审计：恢复后审计日志与事件连续性校验；缺口记录。
 
@@ -775,14 +762,14 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 ### 16.1 信任边界
 
 ```
-用户/agent --(本地账号/外部 IdP/PAT)--> 控制面 --(mTLS)--> worker --(PVE API/受限 SSH)--> PVE
+用户/agent --(本地账号/外部 IdP/PAT)--> 控制面 --(同进程/扩展 mTLS)--> worker --(PVE API/受限 SSH)--> PVE
    |                          |                  |
    +-- 只见自己项目            +-- 不持 PVE 凭据   +-- 只执行 schema 化操作
 ```
 
 ### 16.2 PVE 凭据
 
-- 默认走 PVE API token（用户已确认允许建专用用户/池/角色）：权限限定到 CI 池与模板路径（VM.Clone、VM.Allocate、VM.Config.*、VM.PowerMgmt、VM.Audit、Datastore.AllocateSpace、Datastore.Audit，作用域到 CI 池与模板）；token 存 worker 侧密钥管理，控制面只存引用。
+- 默认走 PVE API token（用户已确认允许建专用用户/池/角色）：权限限定到 CI 池与模板路径（VM.Clone、VM.Allocate、VM.Config.*、VM.PowerMgmt、VM.Audit、Datastore.AllocateSpace、Datastore.Audit，作用域到 CI 池与模板）；默认 token 存本机 0600 文件/systemd credentials，扩展放外部密钥管理；控制面 API 不返回明文。
 - QGA 操作走 PVE API agent 端点；ISO 上传走 storage upload API；VM 生命周期走 qemu API。
 - 仍需主机通道的少数操作（thin 水位 `lvs`、ISO 哈希/清理、任务日志）用受限 SSH 用户 + sudo 白名单，或专用 host agent；不使用 root 全权。
 - 只有特殊集群（旧版本、ACL 受限、无法建 token）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
@@ -800,7 +787,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 - 项目级 token、缓存、产物前缀、归档 ACL；跨项目默认拒绝。
 - 产物下载用短时效签名 URL；审计下载。
-- 日志脱敏在 worker 读回层做（v1 规则沿用），对象存储中的归档保持脱敏后内容；原始证据是否保留由项目策略决定。
+- 日志脱敏在 worker 读回层做（v1 规则沿用），归档内容保持脱敏后内容；原始证据是否保留由项目策略决定。
 - 审计不可变；管理员操作与 break-glass 单独记录。
 
 ### 16.5 接入面
@@ -855,43 +842,63 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ## 18. 部署形态
 
-### 18.1 单机模式（开发/小团队）
+### 18.1 默认：单二进制（推荐）
 
-- 一个容器/二进制：`pve-ci server --mode standalone`，内嵌 API、UI、调度、worker；SQLite + 本地目录。
-- 适合 ≤3 集群、≤10 用户；仍保留 v1 `--local` CLI。
-- 备份：SQLite 文件 + 归档目录；不支持 HA。
+- 一个 `pve-ci server` 二进制，内嵌 API、Web 控制台、调度、worker、构建编排；状态在 SQLite + 本地目录（`/var/lib/pve-ci` 或 `~/.local/state/pve-ci`）。
+- 用 systemd 托管，监听内网地址；不需要 Docker、Postgres、对象存储、Kubernetes。
+- 适合从单人开发到中小团队、单集群到少量多集群；`maxParallel` 按主机资源调。
+- 备份：停服复制或在线 SQLite backup + 归档目录；LXC/VM 直接打 PVE 快照。
+- 限制：单机单点、SQLite 写入串行；需要 HA、多主机隔离或大规模并发时切扩展 profile（§18.3），API 和数据模型不变。
 
-### 18.2 团队模式（推荐）
+### 18.2 部署位置对比
 
-- 最低可用：1 个控制面实例 + 1 个 Postgres（单实例 + 每日备份/PITR 可选）+ 1 个对象存储 + 每集群 1 个 worker；HA 是可选 profile，不是首版硬门槛。
-- 完整形态：2+ 副本无状态容器，前置 LB；Postgres（主备/PITR）；对象存储（S3/MinIO）；密钥管理。
-- worker：每集群一个 active + 一个 standby；容器部署在能访问该 PVE 的 Linux 主机/LXC/VM；挂载集群凭据与 scratch 盘。
-- build runner：独立容器池；按项目镜像；无 PVE 网络。团队模式默认 Linux；首个项目需要把构建脚本从 macOS 迁到 Linux 镜像（见 §18.4）。
-- 控制台：静态资源由控制面提供，或独立前端；一期本地账号，二期接 OIDC/企微（见 §11.1）。
-- 网络：worker 出站到 PVE API/SSH 与控制面；不接受入站；mTLS；控制面不暴露 PVE 网段。
-- 对象存储默认放内网（MinIO/LXC/VM）；源码与测试产物是否允许出云由项目的数据驻留策略决定，默认留在内网。
+| 位置 | 判断 | 说明 |
+|---|---|---|
+| **PVE 里的 LXC（推荐）** | 首选 | 轻量（1–2 vCPU / 1–2 GiB 起步）、PVE 快照/备份/迁移现成、和 PVE 同网段访问 API/SSH 方便；unprivileged 即可；不需要在容器里再跑 Docker |
+| Linux VM（PVE 里或同网段） | 需要 Docker/构建隔离时选 | 可跑 Docker/Compose、多项目构建镜像、更强隔离；建议 2–4 vCPU / 4–8 GiB / 50–100 GiB |
+| PVE 裸机 | 仅试点/应急 | 二进制 + systemd 能跑、开销最低；但把 CI 控制器和 hypervisor 耦在一起，资源争用、PVE 升级/重启会影响 CI，安全面也混在一起；不建议长期形态 |
+| Docker 容器 | 可选 | 单二进制镜像；跑在 VM 或支持嵌套的 LXC 里；不要把 Docker 装在 PVE 宿主上 |
 
-### 18.3 Kubernetes（可选）
+LXC 注意事项：
 
-- 控制面 Deployment + HPA；Postgres Operator 或托管；对象存储托管。
-- worker 每集群一个 Deployment（replicas=1 active + 可选 standby），用 lease 选主；节点亲和到能访问 PVE 的节点。
-- build runner 用 Job/JobSet 按项目镜像；资源配额。
-- 不把 PVE 操作放进 K8s Job，避免 VM 生命周期与 Job 语义冲突。
+- 网络：给 LXC 配 vmbr0 的静态地址或 DHCP；控制器要能访问各 PVE 的 API（默认 8006）和受限主机 SSH；UI 只对内网开放。
+- 权限：unprivileged LXC 够用；不要为了省事给特权容器；PVE API token 用最小权限，每集群独立。
+- 存储：状态目录放在 LXC 卷上；需要大归档时挂 NFS/大盘，或把归档放 PVE 的共享存储。
+- 构建：Go/Go-winres 等工具链装在 LXC 里即可；需要 Docker 构建镜像时改用 VM。
+- 备份：PVE 快照 + 定期导出 SQLite/归档；恢复后重新渲染配置/证书（如有）。
 
-### 18.4 容器镜像
+### 18.3 扩展 profile（同一 API）
 
-- `pve-ci-server`：API/UI/调度；无 PVE 凭据；只读根 + 配置卷。
-- `pve-ci-worker`：执行引擎 + PVE 客户端；挂载凭据/scratch；非 root；健康检查 `/healthz`。
-- `pve-ci-build-<project>`：项目工具链；构建时挂源码只读、产物输出卷；无网络或 allowlist。
-- ISO 组装在 worker/构建侧完成：Linux 镜像带 `xorriso`/`genisoimage`（UDF + Joliet），macOS 单机模式继续用 `hdiutil`；构建镜像或 worker 镜像至少一个带该工具，由部署配置决定。两种实现共用同一套 manifest/文件集/nonce 校验，验收以“同一输入产出可被 Windows 读取且哈希一致”为准。preflight 的 build-chain 按平台区分：macOS 查 `hdiutil`，Linux 查 `xorriso`/`genisoimage`，不要求两边都装。
-- 团队模式默认 Linux 构建；首个项目（demoapp）需要把 `build.sh` 迁进 Linux 镜像（Go 交叉编译 + go-winres + bash + python3 + shasum，不依赖 hdiutil）。若某项目确实依赖 macOS 签名/打包，则该项目显式声明 macOS build runner，不能假设 Linux 可替代。
+需要多主机隔离、HA、跨站点或大并发时，按组件逐步拆：
+
+| 档位 | 形态 | 适用 |
+|---|---|---|
+| 轻量（默认） | 1 个 `pve-ci server`（LXC/VM），SQLite + 本地归档，内嵌 worker/调度/构建 | 1–3 集群、≤10 用户、单机并发 ≤4 |
+| 中等 | 控制面 + Postgres + 本地/共享卷归档；worker 可仍内嵌或按集群拆远程 | 3–10 集群、10–50 用户、需要更长历史和并发 |
+| 大规模 | 2+ 控制面副本 + Postgres HA + 对象存储 + 每集群远程 worker（active/standby） | 10+ 集群、50+ 用户、HA/多站点 |
+
+- `pve-ci server` 控制面 2+ 副本 + Postgres（主备/PITR）+ 对象存储（S3/MinIO）；调度器 leader 选举。
+- 每集群一个远程 worker（active/standby），mTLS 接入；控制面不持 PVE 凭据。
+- 构建 runner 独立池；按项目镜像。
+- 可选 Kubernetes：控制面 Deployment，worker 每集群 Deployment（lease 选主）；PVE 操作不放进 K8s Job。
+- 迁移：SQLite 导出到 Postgres；本地归档搬到对象存储；worker 从内嵌切远程；客户端/任务/审计模型不变。单机模式可继续保留给开发与应急。
+
+### 18.4 容器镜像与构建
+
+- `pve-ci-server`：单二进制镜像；无 PVE 凭据（默认内嵌 worker 的例外见下）；只读根 + 状态卷 + 配置/密钥卷；健康检查 `/healthz`。
+- `pve-ci-worker`（扩展）：执行引擎 + PVE 客户端；挂载凭据/scratch；非 root；健康检查。
+- `pve-ci-build-<project>`（可选）：项目工具链；构建时挂源码只读、产物输出卷；无网络或 allowlist。
+- ISO 组装默认在控制器/构建侧完成：Linux 带 `xorriso`/`genisoimage`（UDF + Joliet），macOS 单机模式继续用 `hdiutil`；两种实现共用同一套 manifest/文件集/nonce 校验。preflight 的 build-chain 按平台区分：macOS 查 `hdiutil`，Linux 查 `xorriso`/`genisoimage`。
+- 默认 Linux 构建；首个项目（demoapp）需要把 `build.sh` 迁进 Linux 镜像（Go 交叉编译 + go-winres + bash + python3 + shasum，不依赖 hdiutil）。依赖 macOS 签名/打包的项目显式声明 macOS build runner。
 - 镜像固定 digest；启动时校验版本兼容；健康检查区分“进程活”和“能连 PVE/控制面”。
 
-### 18.5 部署位置
+### 18.5 网络、备份与升级
 
-- 不要把 Docker 装在 PVE 宿主上；用 PVE 里的 LXC/VM，或同网段的独立 Linux 主机。
-- worker 与 PVE 同网段/低延迟；控制面可在办公网或内网服务区；跨网段用 mTLS。
-- 单机模式可以跑在 Mac 上，继续用 launchd 调度；团队模式建议 Linux 常开主机。
+- 默认单机：控制器出站访问 PVE API/SSH；UI 监听内网或 `127.0.0.1` 由反代；不要求入站到 PVE。
+- 备份：SQLite 热备/停服复制 + 归档目录；LXC/VM 快照；每季度恢复演练。最小 profile 接受 RPO ≤24 小时；扩展 profile 用 PITR。
+- 升级：替换二进制 → 重启 systemd → 自动 DB 迁移（expand/contract）；归档格式向后兼容；升级前打快照。
+- 监控：默认看 `/healthz`、状态页、日志告警；扩展接 Prometheus/OpenTelemetry。
+- 凭据：默认本机 0600 文件/systemd credentials；不要写进命令行参数、日志、Web 页面。密钥轮换后重启或热加载。
 
 ---
 
@@ -913,7 +920,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 | 维护/备份窗口 | 集群窗口配置 | 不接新 run；已排队延后；在跑按策略完成/停止 | 二期 |
 | 新项目接入 | 创建项目、发布 ci 配置、授权集群 | 首次 run 走完整 preflight；模板/构建镜像校验 | 一期/二期 |
 | 权限与审计 | 角色变更、审批、导出 | 最小权限；破坏性操作审批；审计不可变 | 二期 |
-| 离线/内网部署 | 无外网对象存储/IdP | 本地账号；MinIO/内网对象存储；构建镜像内网仓库 | 一期/二期 |
+| 离线/内网部署 | 无外网对象存储/IdP | 本地账号；SQLite + 本地归档（默认）或内网 MinIO；构建镜像内网仓库 | 一期/二期 |
 | 应急销毁/回收 | 管理员 `reap`/`vm destroy` | 预览 → 证明 → 执行；审计；不碰非 CI 段 | 一期 |
 | 成本/配额压力 | batch 任务、配额紧张 | 低优先级排队；配额拒绝；不抢占在跑测试 | 三期 |
 | agent 断线重连 | 网络中断/超时重试 | 幂等键返回原 run；SSE/长轮询恢复 | 一期 |
@@ -1021,13 +1028,14 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 ### 20.6 控制面/worker/存储
 
 - 控制面副本故障：LB 切换；无状态。
-- Postgres failover：短暂 503；worker 暂停新 run；恢复后对账。
+- Postgres failover（扩展）：短暂 503；worker 暂停新 run；恢复后对账。
+- SQLite 损坏/磁盘满（默认）：停止新写入与破坏性操作；从备份恢复；确认事件缺口。
 - worker 心跳丢失：租约过期 → unreachable；standby 先对账，证明 owner 死或到 runDeadline/人工确认后才接管收尾，不续跑测试。
 - 双 leader：租约 + epoch；旧 leader 自 fencing；PVE 标记/digest 降风险。
 - 控制面与 worker 分区：worker 本地 WAL；超租约停止新写；恢复补传。
 - 事件缺口/重复：按 `(run,epoch,seq)` 去重/补传；缺口告警。
 - 本地 WAL 损坏：以 PVE 实况 + 最后事件对账；不确定则 abandon。
-- 对象存储不可用/满：归档 pending；整体不绿；拒绝新 run 或降级只读。
+- 归档存储不可用/满（本地盘或对象存储）：归档 pending；整体不绿；拒绝新 run 或降级只读。
 - 数据库迁移失败：expand/contract；回滚；不丢事件。
 - 版本偏移：N-1 兼容；不兼容拒绝租约；drain。
 
@@ -1059,9 +1067,9 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | 一期 P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
-| 一期 P1 控制面骨架 | `pve-ci server`：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、ci 配置注册表（发布/摘要）、Postgres schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
-| 一期 P2 单集群 worker | worker 注册/心跳/leader；VMID 分配；模板注册；build runner；Linux 构建镜像迁移；xorriso ISO 组装与校验；对象存储归档；单集群并发 2；本地保留与回收 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载 |
-| 二期 P3 多集群与团队 | 集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计、通知；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹） | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
+| 一期 P1 控制面骨架 | `pve-ci server` 单进程：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、ci 配置注册表（发布/摘要）、SQLite schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；内嵌 UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
+| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配；模板注册；本机构建；Linux 构建镜像迁移；xorriso ISO 组装与校验；本地归档；单集群并发 2；本地保留与回收 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
+| 二期 P3 多集群与团队 | 单进程内多集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹）；按需启用 Postgres/S3/远程 worker 扩展 profile | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
 | 三期 P4 外部身份与高级能力 | OIDC/企业微信等外部身份 provider、自定义角色/组映射；矩阵 run；PR/CI 系统集成；跨集群真机扩容；HA/DR、升级/排空/备份恢复演练；容器镜像/Helm；开源整理 | 外部 IdP 登录；自定义角色；矩阵聚合；N-1 升级；恢复演练通过；新增 PVE 后多集群真机验收 |
 
 一期只开放固定角色与单集群操作，但数据库/API/身份模型按多用户、多项目、多集群设计，不埋“以后再拆”的窄字段；二期开多集群/多用户/完整角色，三期接外部身份与高级能力。当前没有多余 PVE，二期验收用 fake transport 模拟 3 个集群，真机部分等新 PVE 到位后补。
@@ -1102,21 +1110,24 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 11. **K8s 可选**：不把 K8s 作为前提；容器化优先 Docker/Compose/LXC。
 12. **构建失败单独分类**：`build_failed` 不重试；工具链/网络类 `build_infra_failed` 可按预算重试。
 13. **worker 自治边界**：控制面不可达时，worker 可继续当前 attempt（本地 WAL），但不接新 run、不开始新 attempt；控制面在 owner 未证明死亡前不重派；接管只做 teardown/回收，不续跑测试。
-14. **团队模式 ci 配置以注册表为准**：源码快照里的 ci.json 不参与执行；本地 `--local` 仍以工作树为准。这样 agent 无法通过提交弱化断言。
+14. **服务模式 ci 配置以注册表为准**：源码快照里的 ci.json 不参与执行；本地 `--local` 仍以工作树为准。这样 agent 无法通过提交弱化断言。
 15. **staged 包含 ISO 组装**：ISO 在构建/暂存阶段组装并本地校验，放置后才上传到集群；Linux 用 xorriso/genisoimage，macOS 用 hdiutil，首个项目需把构建迁到 Linux 镜像。
 16. **身份一期本地、二期外部**：一期本地账号 + `AuthProvider` 接口；二期接 OIDC/企微，不改用户/角色模型。
 17. **v3 不做模板自动创建、非 Windows guest、MCP server、v1 历史强制导入**：这四项列为非目标，避免把独立工程塞进首版。
 18. **多集群/多用户/多 agent/多权限/角色管理：设计完整、实施分期**。一期只开单集群、固定角色（viewer/runner/admin）和基础配额；二期开多集群、完整固定角色与权限矩阵、多用户/多 agent 服务账号；三期开外部身份、自定义角色、矩阵与高级集成。数据模型/API 一期就按多租户写，不做窄化。
 19. **当前无多余 PVE**：多集群行为先用 fake transport/集群模拟器验收；新增 PVE 后补真机矩阵，不因为暂时没有硬件而砍掉多集群设计。
+20. **默认轻量单二进制**：SQLite + 本地目录 + 内嵌 worker/调度/UI；默认部署在 PVE LXC（推荐）或 Linux VM；裸机仅试点/应急，不作为长期形态；Docker 容器可选，不装在 PVE 宿主上。Postgres/S3/远程 worker/HA 是同一 API 下的扩展 profile。
+21. **审批、通知暂不做**：接口/数据模型预留（`approval`、通知适配），默认关闭；需要时二期/三期再开，不影响一期权限模型。
 
 ### 22.2 仍需你确认的点
 
-1. 规模：用户/项目/集群/每日 run 的实际量级；是否超过单组织单控制面。
-2. 现有基础设施：控制面/Postgres/对象存储/worker 主机放在哪里（PVE 内 LXC、独立 Linux、云）；一期用单实例 + 每日备份，还是直接上 2 副本 HA；新增 PVE 的大致时间，便于安排二期真机验收。
-3. 归档保留期限与存储预算；是否要求 WORM/不可变桶；源码/产物是否允许出内网。
-4. 哪些集群属于生产敏感集群、破坏性操作是否要求双人审批；通知渠道（企微/邮件）默认用哪个。
+目前没有阻塞设计的点，只留几个后续落点：
 
-其余之前挂起的点已按“实际使用场景”默认决定：跨集群缓存仅同环境指纹且项目显式开启；矩阵与 PR 集成放三期；v1 历史默认不导入；多集群测试先用模拟器。
+1. 一期实际部署位置：优先 PVE LXC；若 LXC 资源不方便或要跑 Docker 构建，改 Linux VM；裸机只做试点。给一个落点即可。
+2. 归档保留与磁盘预算：默认本地目录、按磁盘余量设置保留天数；不够时再扩 NFS/对象存储。
+3. 后续是否开启审批/通知：当前按“暂不做”处理，接口预留。
+
+其余之前挂起的点已按“实际使用场景”默认决定：PVE API token 默认可用；身份一期本地；跨集群缓存仅同环境指纹且项目显式开启；矩阵/PR 集成放三期；v1 历史默认不导入；多集群测试先用模拟器。
 
 ---
 
@@ -1128,7 +1139,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 | 阶段 | 必过门槛 |
 |---|---|
-| 一期（单集群） | 本地账号登录；viewer/runner/admin 固定角色；两个 agent 并发/合并；单集群并发 2；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载 |
+| 一期（单集群） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号登录；viewer/runner/admin 固定角色；两个 agent 并发/合并；单集群并发 2；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载 |
 | 二期（多集群/团队） | 3 个模拟集群放置/重排；多用户/多项目/完整角色与配额/审计；调度 HA；跨集群缓存（同环境指纹）；UI 操作 |
 | 三期（外部身份/高级） | OIDC/企微登录；自定义角色/组映射；矩阵聚合；PR/CI 集成；HA/DR 与升级演练；新增 PVE 后真机多集群 |
 
@@ -1164,7 +1175,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 23.3 运维
 
-- 单机模式一键启动；团队模式 Compose/Helm 起控制面 + 2 worker。
+- 默认单机一键启动（LXC/VM）；扩展 profile 可用 Compose/Helm 起控制面 + 远程 worker。
 - 完整 profile 做 Postgres PITR 恢复演练；最低 profile 做每日备份恢复；对象存储归档恢复；worker 重注册对账。
 - 控制面/worker N-1 升级；worker drain 不影响在跑 run。
 - 容量告警、队列 SLO、归档积压告警可触发并可恢复。
