@@ -12,7 +12,7 @@
 - 当前没有多余 PVE 做多集群真机测试；多集群逻辑先用 fake transport/集群模拟器覆盖，后续有 PVE 时补真机验收。
 - 用户再次拍板（2026-12-15）：不要为了“团队/多集群”一上来就上重组件；默认形态要轻，能直接部署在 PVE 里的 LXC、Linux VM 或 PVE 裸机；复杂能力（独立 worker、Postgres/对象存储/HA、审批、通知等）做扩展预留，后续有需要再开。各种规模都要能支持：轻量默认与纵向扩展 profile 用同一套 API/数据模型。
 - 审批、通知、敏感集群双人审批等“暂时不做”，默认关闭/可选；不阻塞一期。
-- 2026-12-16 用户确认：一期部署落点用 **PVE LXC**；一期用 Windows 专属示例项目 hello-win 走 **Windows CI 构建实例**验证构建后端，实例未就绪则暂缓全链路验收；PVE API token 由本设计负责规划并在开工时创建；日志抓重点并自动轮转；一期只接 hello-win 一个项目验证全链路。
+- 2026-12-16 用户确认：一期部署落点用 **PVE LXC**；一期用 Windows 专属示例项目 hello-win 走 **Windows CI 构建实例**验证构建后端，实例未就绪则暂缓全链路验收；一期 PVE 访问用受限主机通道（见 §16.2），API token 排二期；日志抓重点并自动轮转；一期只接 hello-win 一个项目验证全链路。
 - 2026-12-16 实际环境复核：Windows CI 实例是现有共享开发机 **windows-build-host（192.0.2.19:8165，6 vCPU/10 GiB）**。构建机支持两种模式：`lan`（默认，共享开发机/局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）和 `nat`（专用 build runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式的防火墙默认都关闭；一期 hello-win 用 `lan` + 防火墙关闭；构建用专用 SSH key、每轮独立目录、无 PVE 凭据、串行执行。测试 VM 单独走隔离 NAT（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；一期单集群并发按 hello-win 实际 `maxParallel=1`，两个 agent 并发提交时合并/排队；一期补 TLS、bootstrap 管理员/PAT、客户端源码快照上传。Windows 构建冷启动约 7 分钟、热构建约 1 分钟，构建超时按 20 分钟配置。
 
 ---
@@ -39,7 +39,7 @@ pve-ci server（默认单进程，可跑在 PVE LXC / Linux VM / PVE 裸机）
         +-- SQLite + 本地归档目录（默认）
         +-- Postgres + 对象存储（扩展：大规模/多副本）
         |
-        +--> PVE 集群 A / B / ...（API token + 受限主机通道）
+        +--> PVE 集群 A / B / ...（一期受限主机通道；二期 API token）
 ```
 
 三条边界在单进程里也成立：
@@ -100,7 +100,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 | PVE | 单节点 `pve-node-1`，单模板 899 | 多集群注册、每集群模板版本与能力描述 |
 | 状态 | 本地 `ledger.jsonl`、`cache.jsonl`、文件锁、归档目录 | 默认 SQLite + 本地事件日志 + 本地 WAL；扩展 profile 用 Postgres/对象存储 |
 | 并发 | `maxParallel=1`，同输入合并 | 每集群多槽位；全局队列 + 公平调度 |
-| 传输 | root SSH + 固定命令模板 | 默认 PVE API token + 受限主机通道；命令模板不放松 |
+| 传输 | root SSH + 固定命令模板 | 一期受限主机通道（root wrapper + 命令模板）；二期 PVE API token |
 | 调度 | launchd/cron + supervisor tick | 默认进程内调度；扩展 profile 支持多副本/HA；cron/launchd 仍可调用 |
 | 身份 | preKey/fullKey/identity，含源码、ci.json、模板、构建环境 | 增加环境指纹与配置版本；跨集群缓存有明确边界 |
 | 可信 | 两阶段 verdict、nonce、三段哈希、销毁证明、HMAC 标记、写前账本 | 原样保留，作为 worker 的执行契约 |
@@ -188,7 +188,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
                       |                          |
         SQLite + 本地归档（默认）          Postgres + 对象存储（扩展）
                       |
-                      +--> PVE 集群 A / B / ...（API token + 受限主机通道）
+                      +--> PVE 集群 A / B / ...（一期受限主机通道；二期 API token）
 ```
 
 数据流：
@@ -782,7 +782,9 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 16.2 PVE 凭据
 
-- 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 用户登录，`authorized_keys` 里固定 `command="/usr/local/sbin/pve-ci-host"`；wrapper 是 root:root 0755，只接受固定动词（`qm` 子集、`pvesm`、`lvs`、`sha256`、`iso-alloc/put/delete`、`mirror-put/get`、`task-status/log`、`ssh-audit`、`exposure-probe`、`thin-water`），每个动词自己校验参数（`..`、绝对路径、VMID 900–999、volid 前缀），变量走 stdin，不执行任意 shell。
+- 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 登录；`authorized_keys` 用 `command="sudo /usr/local/sbin/pve-ci-host"`，sudoers 里只放一条 `pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host`。wrapper 从 `SSH_ORIGINAL_COMMAND` 取动词（客户端命令被 `command=` 吞掉后只留在这里），按固定表校验，参数一律走 stdin。
+- wrapper 动词表：`qm-clone|qm-start|qm-stop|qm-shutdown|qm-destroy|qm-set|qm-config|qm-list|qm-agent`、`pvesm-list|pvesm-path|pvesm-alloc|pvesm-free`、`lvs|vgs`、`sha256 <受控路径>`、`iso-put`/`iso-delete`/`iso-path`（volid 必须解析到 `<iso-storage>/template/iso/ci-*.iso`）、`mirror-put|mirror-get`（根是 host 侧常量，不接受调用方传根）、`task-status|task-log`、`ssh-audit`、`exposure-probe`（IP 必须在 host 侧配置的 CI 网段内）、`thin-water`。
+- wrapper 自己校验：`..`、绝对路径、VMID 900–999（含只读 `qm config/status`）、volid 前缀、镜像路径前缀；不执行任意 shell。控制器不能传镜像根或校验基准。
 - 一期不用 PVE API：QGA 仍走 `qm agent`，ISO 经 wrapper 的 `iso-alloc/iso-put` 写入，VM 生命周期走 wrapper 的 `qm` 动词。API token + API transport 排到二期。
 - **不要把 PVE ACL 当作宿主命令的兜底**：`qm`/`pvesh` 在宿主本地以 root 执行，不经过 PVE ACL；真正的边界是 wrapper 动词白名单、参数校验与 VMID 段限制。ACL/池是二期的 API 方案才生效。
 - 特殊集群（旧版本、无法装 wrapper）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
@@ -891,7 +893,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 LXC 注意事项：
 
 - 网络：LXC 管理口接 vmbr0 静态地址或 DHCP，控制器要能访问各 PVE 的 API（默认 8006）和受限主机 SSH；UI/API 走 TLS，只对内网开放。CI 测试 VM 不桥到办公网：放独立 NAT 内网段，由双网卡网关 CT（管理 + 测试）做 DHCP/DNS/NAT 和默认拒绝的转发规则（§18.5）。Windows CI 构建机支持 `lan`（默认，局域网可达，远程 SSH/RDP 登录，防火墙默认关闭/可选 allowlist）和 `nat`（专用 runner）两种模式；一期用共享开发机 `lan`。
-- 权限：unprivileged LXC 够用；不要为了省事给特权容器；PVE API token 用最小权限，每集群独立。
+- 权限：unprivileged LXC 够用；不要为了省事给特权容器；二期 PVE API token 用最小权限，每集群独立。
 - 存储：状态目录放在 LXC 卷上；需要大归档时挂 NFS/大盘，或把归档放 PVE 的共享存储。
 - 构建：Go/Go-winres 等工具链装在 LXC 里即可；需要 Docker 构建镜像时改用 VM。
 - 备份：PVE 快照 + 定期导出 SQLite/归档；恢复后重新渲染配置/证书（如有）。
@@ -1132,7 +1134,7 @@ LXC 注意事项：
 
 1. **B + 单机退化模式**：控制面 + 集群 worker；单机模式同 API。理由：安全边界与多集群；代价是多一层部署。
 2. **Postgres + 对象存储，不引入消息队列**：队列用 DB `SKIP LOCKED`，事件用表；规模再大再加 broker。代价：DB 压力，需分区/归档。
-3. **PVE 凭据用 API token + 受限主机通道**：用户已确认允许建专用用户/池/角色；比 root SSH 更小权限。少数需要宿主命令的检查仍走受限 SSH/host agent，root SSH 只作为例外回退。
+3. **一期 PVE 访问用受限主机通道**：`pve-ci` 用户 + 专用 key + root 侧白名单 wrapper（§16.2），不用 root 登录、不建闲置 token；二期接 PVE API token + API transport。
 4. **每集群 active/standby worker，不做多 active**：一致性与 VMID/水位简单；代价是单 worker 吞吐上限，靠集群拆分解决。
 5. **缓存按项目 + 环境指纹**：跨集群仅同指纹且项目显式允许；代价是部分可复用结果不共享。
 6. **绿色要求归档封存**：归档失败整体不绿，但不重跑测试；代价是存储故障会阻塞“绿”的发布。
@@ -1278,10 +1280,12 @@ LXC 注意事项：
 
 - 上传：`POST /v1/source-snapshots` 只接受 `application/x-tar`，流式计算 `tar_sha`，超过 `MaxSourceBytes`（默认 256 MiB）返回 413；**上传时即用同一套校验规则检查结构**（路径、条目类型、体积、条目数），不通过返回 400 `path_escape`/`unsupported_entry`/`archive_too_large`，不落 `sources/`、不建 run。
 - 两个摘要：`tar_sha` = tar 字节流的 sha256（寻址与去重）；`content_sha` = 解包后文件清单规范化序列化的 sha256（身份与缓存键）。二者不可混用。
-- 解包（`internal/source/Unpack`）：逐条目校验，任何一条不满足即整体失败且不落盘到工作树——
-  - 只接受普通文件与目录；拒绝 symlink、hardlink、char/block/FIFO、setuid 位。
+- 解包（`internal/source/Unpack`）：**运行时重新执行与上传期完全相同的结构校验**（不信任上传期结论），任何一条不满足即整体失败且不落盘到工作树——
+  - 只接受普通文件与目录，放行 PAX/GNU 长名扩展头；拒绝 symlink、hardlink、char/block/FIFO、setuid 位。
+  - 因解包发生在 Windows 构建机：拒绝 `\`、盘符冒号、控制字符、Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）与大小写碰撞。
   - 拒绝绝对路径与含 `..` 段的路径；清洗后必须以目标根为前缀（`filepath.Rel` 不以 `..` 开头）。
   - 单条目 ≤ 64 MiB、解包总量 ≤ 512 MiB、条目数 ≤ 20000；超限返回 `ErrArchiveTooLarge`。
+  - 归属按 `(project, tar_sha)` 唯一；同一 tar 被两个项目上传时各自独立一行。
   - 运行时 `Unpack` 只校验 `tar_sha`（字节摘要），返回文件清单 `Manifest`；caller 用清单算 `content_sha` 放进身份与缓存键。
 - 归属：`source_snapshots` 记 `project_id/actor/size/tar_sha/content_sha/created_at`；提交时校验快照属于该项目（或提交者对该项目有 runner 权限），跨项目引用直接 403。
 - 快照里的 `ci.json` **永不执行**：执行配置只来自 `ci_configs` 注册表（`config_sha`），runner 只读注册表物化出的配置；快照内同名文件被忽略并有单测钉死。
@@ -1311,7 +1315,7 @@ LXC 注意事项：
 ### 25.5 构建失败分类
 
 - verdict 闭集在一期补齐：`build_failed`（编译/守卫失败，不重试，退出码 10）、`build_infra_failed`（构建机离线/超时/传输失败，可重试，退出码 20）、`queue_refused`、`config_invalid`、`internal`。
-- 退出码映射与 `internal/cliexit` 同源并有表驱动测试；`build_failed` 与 `build_infra_failed` 不得互相冒充。
+- 退出码映射由 `cliexit.CodeForClass(class string) int` 表驱动并有测试；`build_failed` 与 `build_infra_failed` 不得互相冒充；`internal` 用 50，避免与既有 `PreflightNotReady=40` 冲突，`skill/references/errors.md` 同步。
 - 重试预算：只有 `build_infra_failed` 可重试（最多 2 次，退避 30s/2m，仅限 SSH/传输/超时类错误）；`build_failed`/`test_failed` 永不重试。预算耗尽即终态。
 - `buildEnv` 由构建后端采集（`Backend.EnvFingerprint`），不再由控制器探测本地工具链；Windows 后端至少纳入远端 `go version` 与 Git Bash 版本。
 
@@ -1320,7 +1324,8 @@ LXC 注意事项：
 - 一期只有一个状态目录：`--state-dir` 同时喂给 SQLite、`pipeline.Deps.StateDir`、cache、归档、HMAC key（`<stateDir>/reap-hmac.key`，0600，创建用 `O_CREAT|O_EXCL` 并校验已有文件权限/属主）；systemd 里用 `Environment=PVE_CI_STATE_DIR=...` 固定。
 - `pve-ci server` 启动即持有单写者锁（`internal/lock`）；CLI 的 `status/reap/logs` 只读，`reap --execute` 由 admin 角色或 scheduler 调用。
 - 账本/事件写入失败时，**不得执行破坏性操作**（clone/destroy/ISO 删除）：`Append` 出错即终止该阶段并判 `internal`；`teardown` 先 destroy 并证明、再删 ISO，两段各自记录，任一失败都不跳过另一段。
-- 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM""PVE 有 VM、DB 无 run""ISO 残留"三类；周期 reaper 复用 v1 的三级证据（HMAC 标记 + 分配表 + PVE 任务收敛）。
+- 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM"（标 `aborted`）"PVE 有 VM、DB 无 run"（仅 HMAC 有效且超期才回收）"ISO 残留"（按 runID 正则清理）三类；周期 reaper 复用 v1 的三级证据。
+- `doTeardown` 顺序固定为 shutdown → destroy → 销毁证明 → ISO 删除；两段各自记事件，任一失败都不跳过另一段。
 
 ### 25.7 迁移割接与升级
 
