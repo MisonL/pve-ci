@@ -21,7 +21,11 @@ func TestSignVerifyRoundtrip(t *testing.T) {
 	if k.Verify("run=other:1765600000", tok) {
 		t.Fatal("tampered purpose must fail")
 	}
-	if k.Verify("run=20261213T023000-demoapp-e5f6:1765600000", tok[:63]+"0") {
+	flip := byte('0')
+	if tok[0] == flip {
+		flip = '1'
+	}
+	if k.Verify("run=20261213T023000-demoapp-e5f6:1765600000", string(flip)+tok[1:]) {
 		t.Fatal("tampered tok must fail")
 	}
 }
