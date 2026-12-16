@@ -115,6 +115,7 @@ func runServer(args []string) int {
 		return 20
 	}
 	defer func() { _ = logW.Close() }()
+	go logging.ReportRotateErrors(ctx, logW, os.Stderr, time.Minute)
 	r := runner.New(runner.Deps{
 		T: tr, Store: st, Cache: cache, StateDir: dir, Cfg: cfg, Backend: backend,
 		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: logW,

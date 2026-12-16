@@ -229,8 +229,10 @@ func clientIP(r *http.Request) string {
 	// 只有本机反代（回环对端）才信 X-Forwarded-For，外部直连不能靠它换限流桶。
 	// 取最右一项（反代自己追加的对端地址）：客户端可控的最左项不可采信；不是合法 IP 就回退。
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
+		// Header.Values 拿全部 XFF 行：反代可能用单独一行追加，最后一行最后一项才是反代看到的对端。
+		vals := r.Header.Values("X-Forwarded-For")
+		if len(vals) > 0 {
+			parts := strings.Split(vals[len(vals)-1], ",")
 			last := strings.TrimSpace(parts[len(parts)-1])
 			if net.ParseIP(last) != nil {
 				return last
@@ -269,10 +271,25 @@ func (s *Server) rateAllowed(ip string) bool {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.rates) > 4096 {
-		s.rates = map[string][]time.Time{} // 防止伪造键无限撑大内存
-	}
 	cut := now.Add(-time.Minute)
+	if len(s.rates) > 4096 {
+		// 先淘汰已过期的桶；仍超限再淘汰最旧的，不能一把清空把活跃客户端的窗口也抹掉。
+		for k, ts := range s.rates {
+			if len(ts) == 0 || !ts[len(ts)-1].After(cut) {
+				delete(s.rates, k)
+			}
+		}
+		for len(s.rates) > 4096 {
+			oldestKey, oldest := "", time.Time{}
+			for k, ts := range s.rates {
+				last := ts[len(ts)-1]
+				if oldestKey == "" || last.Before(oldest) {
+					oldestKey, oldest = k, last
+				}
+			}
+			delete(s.rates, oldestKey)
+		}
+	}
 	kept := s.rates[ip][:0]
 	for _, t := range s.rates[ip] {
 		if t.After(cut) {

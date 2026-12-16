@@ -2,10 +2,12 @@ package logging
 
 import (
 	"compress/gzip"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -156,5 +158,59 @@ func TestRotateFailureKeepsWriterUsable(t *testing.T) {
 	}
 	if !strings.Contains(all.String(), "boom") || !strings.Contains(all.String(), "after") {
 		t.Fatalf("log lines lost across failed rotate: %q", all.String())
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// 轮转失败要有生产侧可见性：ReportRotateErrors 周期上报，同一错误不重复刷屏。
+func TestReportRotateErrorsPrintsOnce(t *testing.T) {
+	dir := t.TempDir()
+	clk := &testClock{t: time.Unix(1781000000, 0)}
+	w, err := Open(filepath.Join(dir, "server.log"), 64, 5, 14, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(strings.Repeat("a", 64))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := w.Write([]byte("boom\n")); err != nil {
+		t.Fatal(err)
+	}
+	var buf syncBuf
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		ReportRotateErrors(ctx, w, &buf, 5*time.Millisecond)
+		close(done)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), "rotate failed") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	<-done
+	if got := strings.Count(buf.String(), "rotate failed"); got != 1 {
+		t.Fatalf("rotate failure reported %d times, want 1: %q", got, buf.String())
 	}
 }

@@ -128,3 +128,74 @@ func TestRedactIdempotentAndExact(t *testing.T) {
 		t.Errorf("exact output = %q", got)
 	}
 }
+
+// 文本日志里的引号值：反斜杠、转义引号、逗号开头的值都要脱敏。
+func TestRedactTextQuotedWithBackslashes(t *testing.T) {
+	cases := map[string]string{
+		`password="C:\temp\pw"`: `password=[REDACTED]`,
+		`password="a\"b"`:       `password=[REDACTED]`,
+		`password=",secret"`:    `password=[REDACTED]`,
+		`token='a"b'`:           `token=[REDACTED]`,
+	}
+	for in, want := range cases {
+		if got := string(Redact([]byte(in))); got != want {
+			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// JSON 键里的 IP 等也要脱敏；敏感键下的数组/嵌套对象整段替换；access_token/apiToken 也命中。
+func TestRedactJSONKeysAndNestedSensitiveValues(t *testing.T) {
+	in := `{"203.0.113.7":"ok","token":["abc","def"],"password":{"v":"x"},"access_token":"zzz","apiToken":"qqq","nested":[{"secret":"s1","keep":"k"}]}`
+	out := Redact([]byte(in))
+	if !json.Valid(out) {
+		t.Fatalf("invalid JSON: %s", out)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := v["[REDACTED-IP]"]; !ok {
+		t.Fatalf("IP key not redacted: %s", out)
+	}
+	for _, k := range []string{"token", "password", "access_token", "apiToken"} {
+		if v[k] != "[REDACTED]" {
+			t.Errorf("key %s = %v, want [REDACTED] (whole value replaced): %s", k, v[k], out)
+		}
+	}
+	nested := v["nested"].([]any)[0].(map[string]any)
+	if nested["secret"] != "[REDACTED]" || nested["keep"] != "k" {
+		t.Fatalf("nested redaction wrong: %s", out)
+	}
+	for _, leak := range []string{"abc", "def", "zzz", "qqq", "s1"} {
+		if strings.Contains(string(out), leak) {
+			t.Fatalf("leak %q: %s", leak, out)
+		}
+	}
+}
+
+// JSONL（每行一个 JSON）与顶层 JSON 字符串也要保持合法。
+func TestRedactJSONLAndTopLevelString(t *testing.T) {
+	jsonl := "{\"msg\":\"secret: a\\\"b\"}\n{\"token\":\"t1\"}\nplain line password=abc\n"
+	out := Redact([]byte(jsonl))
+	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("line count = %d: %q", len(lines), out)
+	}
+	for _, ln := range lines[:2] {
+		if !json.Valid([]byte(ln)) {
+			t.Fatalf("jsonl line invalid: %s", ln)
+		}
+	}
+	if strings.Contains(string(out), "t1") || strings.Contains(string(out), "abc") {
+		t.Fatalf("secret leaked: %s", out)
+	}
+	top := `"a \"token: x\" b"`
+	out2 := Redact([]byte(top))
+	if !json.Valid(out2) {
+		t.Fatalf("top-level string invalid: %s", out2)
+	}
+	if strings.Contains(string(out2), "x") {
+		t.Fatalf("top-level secret leaked: %s", out2)
+	}
+}

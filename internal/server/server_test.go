@@ -663,6 +663,34 @@ func TestClientIPTrustsForwardedOnlyFromLoopback(t *testing.T) {
 	if got := clientIP(r3); got != "127.0.0.1" {
 		t.Fatalf("invalid rightmost XFF must fall back to peer, got %q", got)
 	}
+	// 反代用第二行 header 追加时，取最后一行 header 的最后一项（Header.Get 只看第一行）。
+	r4 := httptest.NewRequest("GET", "/", nil)
+	r4.RemoteAddr = "127.0.0.1:1234"
+	r4.Header.Add("X-Forwarded-For", "198.51.100.7")
+	r4.Header.Add("X-Forwarded-For", "203.0.113.20")
+	if got := clientIP(r4); got != "203.0.113.20" {
+		t.Fatalf("must use last XFF header's last entry, got %q", got)
+	}
+}
+
+// 限流表超限时只淘汰过期/最旧桶，不能把活跃客户端的窗口一起清空。
+func TestRateLimiterEvictionKeepsActiveBuckets(t *testing.T) {
+	fx := newServerFx(t)
+	now := time.Now()
+	fx.s.mu.Lock()
+	fx.s.rates = map[string][]time.Time{}
+	for i := 0; i < 4097; i++ {
+		fx.s.rates[fmt.Sprintf("198.51.%d.%d", i/256, i%256)] = []time.Time{now.Add(-2 * time.Minute)}
+	}
+	active := []time.Time{}
+	for i := 0; i < ratePerMinute; i++ {
+		active = append(active, now)
+	}
+	fx.s.rates["203.0.113.9"] = active
+	fx.s.mu.Unlock()
+	if fx.s.rateAllowed("203.0.113.9") {
+		t.Fatal("active client's window was wiped by eviction")
+	}
 }
 
 // 发布 ci.json 必须校验内容：schemaVersion 不合法、项目不存在都要明确拒绝。

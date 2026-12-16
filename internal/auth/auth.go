@@ -190,6 +190,25 @@ func (a *Authenticator) ChangePassword(ctx context.Context, id, pw string) error
 func (a *Authenticator) rateOK(ip string) bool {
 	now := a.now()
 	cut := now.Add(-rateWindow)
+	// 清理过期桶，防止换 IP 无限撑大内存。
+	for k, ts := range a.rates {
+		if len(ts) == 0 || !ts[len(ts)-1].After(cut) {
+			delete(a.rates, k)
+		}
+	}
+	if _, exists := a.rates[ip]; !exists {
+		// 仍有大量活跃桶时按最后活动时间淘汰最旧的，保留活跃客户端的窗口（插入后不超过 4096）。
+		for len(a.rates) >= 4096 {
+			oldestKey, oldest := "", time.Time{}
+			for k, ts := range a.rates {
+				last := ts[len(ts)-1]
+				if oldestKey == "" || last.Before(oldest) {
+					oldestKey, oldest = k, last
+				}
+			}
+			delete(a.rates, oldestKey)
+		}
+	}
 	list := a.rates[ip]
 	kept := list[:0]
 	for _, at := range list {
@@ -210,8 +229,11 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	if until, ok := a.lockedAt[name]; ok && now.Before(until) {
-		return "", "", ErrLocked
+	if until, ok := a.lockedAt[name]; ok {
+		if now.Before(until) {
+			return "", "", ErrLocked
+		}
+		delete(a.lockedAt, name) // 过期锁顺手清掉
 	}
 	if !a.rateOK(ip) {
 		a.auditLogin(ctx, ip, name, "login_rate_limited")
@@ -256,6 +278,18 @@ func mustRandom(n int) string {
 }
 
 func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
+	// 失败计数/锁定表按攻击者可控用户名增长：超限先清过期锁，再不行重置计数。
+	if len(a.fails)+len(a.lockedAt) > 4096 {
+		now := a.now()
+		for k, until := range a.lockedAt {
+			if !now.Before(until) {
+				delete(a.lockedAt, k)
+			}
+		}
+		if len(a.fails)+len(a.lockedAt) > 4096 {
+			a.fails = map[string]int{}
+		}
+	}
 	a.fails[name]++
 	if a.fails[name] >= maxFailures {
 		a.lockedAt[name] = a.now().Add(lockWindow)

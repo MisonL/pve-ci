@@ -823,3 +823,30 @@ func TestReconcileReleasesAllocationForAbsentVM(t *testing.T) {
 		t.Fatalf("absent terminal allocation must be released: %+v %v", allocs, err)
 	}
 }
+
+// 崩溃遗留在 unreachable 的 run（adoptOrAbort 中途退出）：VM 已不在场时分配也要释放。
+func TestReconcileReleasesUnreachableAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("ku")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil || len(allocs) != 0 {
+		t.Fatalf("unreachable run's absent-VM allocation must be released: %+v %v", allocs, err)
+	}
+}

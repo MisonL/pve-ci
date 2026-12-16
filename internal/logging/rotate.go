@@ -3,6 +3,7 @@ package logging
 
 import (
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -213,4 +214,30 @@ func (w *Writer) Close() error {
 		return nil
 	}
 	return w.f.Close()
+}
+
+// ReportRotateErrors 周期检查轮转失败并写到 out（由调用方起 goroutine，ctx 取消即返回）。
+// 同一个错误只报一次，轮转恢复后再失败会重新上报。
+func ReportRotateErrors(ctx context.Context, w *Writer, out io.Writer, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	last := ""
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cur := ""
+			if err := w.RotateError(); err != nil {
+				cur = err.Error()
+			}
+			if cur != "" && cur != last {
+				fmt.Fprintf(out, "logging: rotate failed: %s\n", cur)
+			}
+			last = cur
+		}
+	}
 }

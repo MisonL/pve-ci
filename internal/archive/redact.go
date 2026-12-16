@@ -18,11 +18,10 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\bbearer\s+[^\s]+`), `Bearer [REDACTED]`},          // Authorization: bearer ...
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`},    // user:pass@host
 	{regexp.MustCompile(`(?i)\b(LTAI[0-9A-Za-z]{8,}|AKIA[0-9A-Z]{12,})\b`), `[REDACTED-AK]`},
-	// JSON 字符串里的转义引号值（\"..."）：整段替换成裸占位符（JSON 字符串内合法）。
+	// 转义引号值（\"..."，文本里出现 JSON 字符串片段时）：整段替换成裸占位符。
 	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
-	// = / : 后的引号值（单引号或双引号）：整个值替换；首字符排除结构性标点，
-	// 避免在 JSON 片段里把相邻字段的引号当成值的引号。
-	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)(?:"(?:[^"\\\n,}\]:]|\\.)[^"\\\n]*"|'(?:[^'\\"\n,}\]:]|\\.)[^'\\"\n]*')`), `${1}${2}[REDACTED]`},
+	// = / : 后的引号值（单引号或双引号）：整个值替换，值里的转义与标点都算值的一部分。
+	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
 	// 裸值：止于空白和 CSV/JSON 分隔符；] 不算分隔符，重复脱敏才幂等。
 	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)[^\s"',}]+`), `${1}${2}[REDACTED]`},
 	// 文本里出现的 JSON 键值形态（键带引号）：只替换值，保留引号结构；转义引号不算结束。
@@ -34,20 +33,33 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\b[A-Z]:\\Users\\[^\\\s]+`), `[REDACTED-USERDIR]`},
 }
 
-// sensitiveKeyRe 命中 JSON 键名里的敏感词（token/password/passwd/secret）。
-var sensitiveKeyRe = regexp.MustCompile(`(?i)\b(token|password|passwd|secret)\b`)
+// sensitiveKeyRe 命中 JSON 键名里的敏感词（token/password/passwd/secret，含 access_token、apiToken 等）。
+var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret)`)
 
 // Redact 返回脱敏后的内容（不修改输入）。
-// 合法 JSON 走结构化路径：只改字符串值（敏感键整段替换，其余值解码后按文本规则处理再编码），
-// 原始排版与 JSON 结构不受影响；其他内容走文本规则。
+//   - 整份是合法 JSON（对象/数组/字符串）：结构化重写，只改字符串值/键，原始排版保留；
+//   - 多行内容：逐行处理，单行是合法 JSON 就结构化重写，其余行走文本规则（JSONL 不会跨行误伤）；
+//   - 其余：文本规则。
 func Redact(b []byte) []byte {
-	trim := bytes.TrimSpace(b)
-	if len(trim) > 0 && (trim[0] == '{' || trim[0] == '[') && json.Valid(trim) {
-		if out := redactJSON(b); out != nil {
-			return out
-		}
+	if out, ok := redactWholeJSON(b); ok {
+		return out
+	}
+	if bytes.IndexByte(b, '\n') >= 0 && hasJSONLine(b) {
+		return redactLines(b)
 	}
 	return redactText(b)
+}
+
+// hasJSONLine 判断多行内容里是否有单行就是合法 JSON（JSONL/混合日志）。
+// 没有的话（普通文本、多行 PEM 等）整段走文本规则，跨行规则才能生效。
+func hasJSONLine(b []byte) bool {
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		trim := bytes.TrimSpace(line)
+		if len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"') && json.Valid(trim) {
+			return true
+		}
+	}
+	return false
 }
 
 func redactText(b []byte) []byte {
@@ -58,65 +70,339 @@ func redactText(b []byte) []byte {
 	return out
 }
 
-// redactJSON 逐字符串 token 重写 JSON：键不动；敏感键的值整段替换；其他字符串值解码后
-// 过文本规则，有变化再重新编码。JSON 不合法时返回 nil，由调用方回退文本规则。
-func redactJSON(b []byte) []byte {
-	if !json.Valid(b) {
-		return nil
+func isJSONSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+// redactWholeJSON 整份是合法 JSON 时结构化脱敏，保留外层空白。
+func redactWholeJSON(b []byte) ([]byte, bool) {
+	lead := 0
+	for lead < len(b) && isJSONSpace(b[lead]) {
+		lead++
 	}
+	trail := len(b)
+	for trail > lead && isJSONSpace(b[trail-1]) {
+		trail--
+	}
+	trim := b[lead:trail]
+	if len(trim) == 0 || (trim[0] != '{' && trim[0] != '[' && trim[0] != '"') || !json.Valid(trim) {
+		return nil, false
+	}
+	out := redactJSONValue(trim)
+	if out == nil {
+		return nil, false
+	}
+	if lead == 0 && trail == len(b) {
+		return out, true
+	}
+	res := make([]byte, 0, lead+len(out)+len(b)-trail)
+	res = append(res, b[:lead]...)
+	res = append(res, out...)
+	res = append(res, b[trail:]...)
+	return res, true
+}
+
+// redactLines 逐行脱敏：单行是合法 JSON 就结构化重写，其余行走文本规则。
+func redactLines(b []byte) []byte {
 	var out bytes.Buffer
-	lastKey := ""
-	i := 0
-	for i < len(b) {
-		if b[i] != '"' {
-			out.WriteByte(b[i])
-			i++
-			continue
+	start := 0
+	for start < len(b) {
+		nl := bytes.IndexByte(b[start:], '\n')
+		end := len(b)
+		if nl >= 0 {
+			end = start + nl
 		}
-		// 找字符串 token 的结尾（跳过转义字符）。
-		j := i + 1
-		for j < len(b) {
-			if b[j] == '\\' {
-				j += 2
-				continue
-			}
-			if b[j] == '"' {
-				break
-			}
-			j++
+		out.Write(redactLine(b[start:end]))
+		if nl >= 0 {
+			out.WriteByte('\n')
 		}
-		if j >= len(b) {
-			return nil
-		}
-		raw := b[i : j+1]
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
-			return nil
-		}
-		k := j + 1
-		for k < len(b) && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
-			k++
-		}
-		if k < len(b) && b[k] == ':' {
-			lastKey = s
-			out.Write(raw)
-		} else if lastKey != "" && sensitiveKeyRe.MatchString(lastKey) {
-			out.WriteString(`"[REDACTED]"`)
-			lastKey = ""
-		} else {
-			lastKey = ""
-			red := redactText([]byte(s))
-			if bytes.Equal(red, []byte(s)) {
-				out.Write(raw)
-			} else {
-				enc, err := json.Marshal(string(red))
-				if err != nil {
-					return nil
-				}
-				out.Write(enc)
-			}
-		}
-		i = j + 1
+		start = end + 1
 	}
 	return out.Bytes()
+}
+
+func redactLine(line []byte) []byte {
+	lead := 0
+	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t' || line[lead] == '\r') {
+		lead++
+	}
+	trail := len(line)
+	for trail > lead && (line[trail-1] == ' ' || line[trail-1] == '\t' || line[trail-1] == '\r') {
+		trail--
+	}
+	trim := line[lead:trail]
+	if len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"') && json.Valid(trim) {
+		if out := redactJSONValue(trim); out != nil {
+			res := make([]byte, 0, len(line))
+			res = append(res, line[:lead]...)
+			res = append(res, out...)
+			res = append(res, line[trail:]...)
+			return res
+		}
+	}
+	return redactText(line)
+}
+
+// ---------- 结构化 JSON 重写 ----------
+
+type jsonRewriter struct {
+	b   []byte
+	i   int
+	out bytes.Buffer
+}
+
+// redactJSONValue 对一段合法 JSON 值做结构化脱敏；失败返回 nil。
+func redactJSONValue(b []byte) []byte {
+	r := &jsonRewriter{b: b}
+	r.copyWS()
+	if !r.value(false) {
+		return nil
+	}
+	r.copyWS()
+	if r.i != len(r.b) {
+		return nil
+	}
+	return r.out.Bytes()
+}
+
+func (r *jsonRewriter) copyWS() {
+	for r.i < len(r.b) && isJSONSpace(r.b[r.i]) {
+		r.out.WriteByte(r.b[r.i])
+		r.i++
+	}
+}
+
+func (r *jsonRewriter) skipWS() {
+	for r.i < len(r.b) && isJSONSpace(r.b[r.i]) {
+		r.i++
+	}
+}
+
+// stringToken 读取一个 JSON 字符串 token（含引号），返回原始字节；失败返回 nil。
+func (r *jsonRewriter) stringToken() []byte {
+	if r.i >= len(r.b) || r.b[r.i] != '"' {
+		return nil
+	}
+	start := r.i
+	r.i++
+	for r.i < len(r.b) {
+		switch r.b[r.i] {
+		case '\\':
+			r.i += 2
+		case '"':
+			r.i++
+			return r.b[start:r.i]
+		default:
+			r.i++
+		}
+	}
+	return nil
+}
+
+// skipValue 跳过一个 JSON 值（不输出），用于敏感键整段替换。
+func (r *jsonRewriter) skipValue() bool {
+	r.skipWS()
+	if r.i >= len(r.b) {
+		return false
+	}
+	switch r.b[r.i] {
+	case '"':
+		return r.stringToken() != nil
+	case '{':
+		r.i++
+		r.skipWS()
+		if r.i < len(r.b) && r.b[r.i] == '}' {
+			r.i++
+			return true
+		}
+		for {
+			r.skipWS()
+			if r.stringToken() == nil {
+				return false
+			}
+			r.skipWS()
+			if r.i >= len(r.b) || r.b[r.i] != ':' {
+				return false
+			}
+			r.i++
+			if !r.skipValue() {
+				return false
+			}
+			r.skipWS()
+			if r.i >= len(r.b) {
+				return false
+			}
+			if r.b[r.i] == ',' {
+				r.i++
+				continue
+			}
+			if r.b[r.i] == '}' {
+				r.i++
+				return true
+			}
+			return false
+		}
+	case '[':
+		r.i++
+		r.skipWS()
+		if r.i < len(r.b) && r.b[r.i] == ']' {
+			r.i++
+			return true
+		}
+		for {
+			if !r.skipValue() {
+				return false
+			}
+			r.skipWS()
+			if r.i >= len(r.b) {
+				return false
+			}
+			if r.b[r.i] == ',' {
+				r.i++
+				continue
+			}
+			if r.b[r.i] == ']' {
+				r.i++
+				return true
+			}
+			return false
+		}
+	default:
+		start := r.i
+		for r.i < len(r.b) {
+			c := r.b[r.i]
+			if c == ',' || c == '}' || c == ']' || isJSONSpace(c) {
+				break
+			}
+			r.i++
+		}
+		return r.i > start
+	}
+}
+
+// value 解析并输出一个 JSON 值；sensitive 为 true 时整个值（字符串/数组/对象）替换为 "[REDACTED]"。
+func (r *jsonRewriter) value(sensitive bool) bool {
+	r.copyWS()
+	if r.i >= len(r.b) {
+		return false
+	}
+	if sensitive {
+		if !r.skipValue() {
+			return false
+		}
+		r.out.WriteString(`"[REDACTED]"`)
+		return true
+	}
+	switch r.b[r.i] {
+	case '{':
+		r.i++
+		r.out.WriteByte('{')
+		r.copyWS()
+		if r.i < len(r.b) && r.b[r.i] == '}' {
+			r.i++
+			r.out.WriteByte('}')
+			return true
+		}
+		for {
+			r.copyWS()
+			raw := r.stringToken()
+			if raw == nil {
+				return false
+			}
+			var key string
+			if err := json.Unmarshal(raw, &key); err != nil {
+				return false
+			}
+			// 键本身也走文本规则（IP/MAC/SID/用户目录等）。
+			redKey := redactText([]byte(key))
+			if !bytes.Equal(redKey, []byte(key)) {
+				enc, _ := json.Marshal(string(redKey))
+				r.out.Write(enc)
+			} else {
+				r.out.Write(raw)
+			}
+			r.copyWS()
+			if r.i >= len(r.b) || r.b[r.i] != ':' {
+				return false
+			}
+			r.out.WriteByte(':')
+			r.i++
+			if !r.value(sensitiveKeyRe.MatchString(key)) {
+				return false
+			}
+			r.copyWS()
+			if r.i >= len(r.b) {
+				return false
+			}
+			if r.b[r.i] == ',' {
+				r.out.WriteByte(',')
+				r.i++
+				continue
+			}
+			if r.b[r.i] == '}' {
+				r.i++
+				r.out.WriteByte('}')
+				return true
+			}
+			return false
+		}
+	case '[':
+		r.i++
+		r.out.WriteByte('[')
+		r.copyWS()
+		if r.i < len(r.b) && r.b[r.i] == ']' {
+			r.i++
+			r.out.WriteByte(']')
+			return true
+		}
+		for {
+			if !r.value(false) {
+				return false
+			}
+			r.copyWS()
+			if r.i >= len(r.b) {
+				return false
+			}
+			if r.b[r.i] == ',' {
+				r.out.WriteByte(',')
+				r.i++
+				continue
+			}
+			if r.b[r.i] == ']' {
+				r.i++
+				r.out.WriteByte(']')
+				return true
+			}
+			return false
+		}
+	case '"':
+		raw := r.stringToken()
+		if raw == nil {
+			return false
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return false
+		}
+		red := redactText([]byte(s))
+		if bytes.Equal(red, []byte(s)) {
+			r.out.Write(raw)
+		} else {
+			enc, _ := json.Marshal(string(red))
+			r.out.Write(enc)
+		}
+		return true
+	default:
+		start := r.i
+		for r.i < len(r.b) {
+			c := r.b[r.i]
+			if c == ',' || c == '}' || c == ']' || isJSONSpace(c) {
+				break
+			}
+			r.i++
+		}
+		if r.i == start {
+			return false
+		}
+		r.out.Write(r.b[start:r.i])
+		return true
+	}
 }

@@ -86,8 +86,12 @@ func (w *Worker) Reconcile(ctx context.Context) (Report, error) {
 		if _, ok := present[al.VMID]; ok {
 			continue
 		}
-		if run, rerr := w.d.Store.GetRun(ctx, al.RunID); rerr == nil && run.State != "done" {
-			continue
+		run, rerr := w.d.Store.GetRun(ctx, al.RunID)
+		if rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
+			continue // 读失败不下结论，等下一轮
+		}
+		if rerr == nil && run.State != "done" && run.State != "unreachable" {
+			continue // 活跃 run 的分配留给它自己
 		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, al.VMID, al.RunID)
 	}
