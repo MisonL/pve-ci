@@ -1,0 +1,103 @@
+# pve-ci
+
+在 Proxmox VE 上跑一次性 Windows 虚拟机的机器级回归：一条命令完成"构建 -> 克隆模板 VM -> guest 内跑步骤 -> 出 verdict -> 销毁 -> 归档"，失败时保留现场取证，成功时证明环境已被销毁。
+
+目标是替代"手动开一台测试机、装好、跑一遍、再手工清理"的流程，让每次回归都有可核对的证据，而不是一句"我这边试过了"。
+
+## 工作方式
+
+```
+ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest 步骤
+                                                        │
+   archive (日志/证据/verdict) <── teardown 证明 <── 两阶段裁决 <──┘
+```
+
+- **模板 VM**：一台已 sysprep 的 Windows 模板（示例配置用 VMID 899），克隆出来的临时 VM 补 virtio 驱动、无人工配置。
+- **guest 步骤**：所有步骤通过 QEMU Guest Agent 执行，主机不依赖 guest 内 SSH/RDP。
+- **两阶段裁决**：断言类失败与基础设施类失败分开计，`test_failed` 不会被自动重跑掩盖。
+- **销毁证明**：成功路径断言 VM 与临时 ISO 都已被删除并留痕；`--keep-on-failure` 才保留现场。
+- **结果缓存与 spare**：同源同配置命中缓存直接出结论；空闲时预热 spare VM 缩短冷启动。
+
+## 快速开始
+
+前置：
+
+- Go 1.27+
+- 一台 Proxmox VE 节点，已建好 Windows 模板 VM，并授权一个 API token（或受限 SSH 通道）
+- 控制机（macOS 或 Linux）能访问 PVE 的 8006 端口的 API
+
+```bash
+git clone https://github.com/MisonL/pve-ci.git
+cd pve-ci
+make build                     # 产出 dist/pve-ci
+dist/pve-ci --version
+```
+
+配置与凭据只落在本机，不进仓库：
+
+```bash
+mkdir -p ~/.config/pve-ci && chmod 700 ~/.config/pve-ci
+$EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等；权限 0600
+```
+
+拿一个示例项目试跑：
+
+```bash
+dist/pve-ci preflight --json --ci-file examples/demoapp-uninstaller/ci.json
+dist/pve-ci run --json --ci-file examples/demoapp-uninstaller/ci.json
+```
+
+`run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），退出码与 `failureClass` 一一对应。
+
+## 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `run` | 跑一轮完整回归，输出 verdict JSON |
+| `status` | 查看当前 run/租约；`--reconcile` 收敛账本 |
+| `logs --run-id <id>` | 读归档日志（默认脱敏视图） |
+| `reap` | 回收泄漏的 VM/锁；`--execute` 只给调度角色用 |
+| `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议 |
+| `precheck-wrapper` | 调度链前置：只有退出码 0 才触发真正的 run |
+| `template verify` | 核对模板 VM 的驱动/防火墙/无人值守状态 |
+| `spare status\|provision` | 预热 spare VM |
+| `supervisor tick\|install\|uninstall` | 定时清理与告警的看护进程 |
+| `audit` | 账本与归档的一致性核对 |
+| `skill install\|where\|check` | 安装随仓库分发的 agent skill |
+
+## 项目配置
+
+一个项目一份 `ci.json`，描述构建步骤、guest 步骤、VM 规格与断言。示例见 [`examples/demoapp-uninstaller/ci.json`](examples/demoapp-uninstaller/ci.json)。
+
+核心不绑定任何具体项目：`ci.json` 从目标仓库或 `examples/` 传入，`run` 的 ID 由项目名派生。仓库里没有真实项目名、内网地址或凭据。
+
+## 仓库结构
+
+```
+cmd/pve-ci/          CLI 入口与各子命令
+internal/pipeline/   流水线编排、裁决、租约、reap
+internal/pvetransport/ PVE API 与受限主机通道（含参数白名单）
+internal/guestassets/ guest 侧脚本与素材
+internal/verdict/    verdict schema
+internal/archive/    归档与脱敏
+scripts/guest/       guest 内执行的 PowerShell 步骤
+scripts/guestbuild/  模板构建期脚本
+deploy/              systemd/launchd/cron 与调度脚本
+skill/               随仓库分发的 agent skill
+examples/            示例项目配置
+docs/superpowers/   设计与实施计划
+```
+
+## 状态
+
+- v1（CLI + 单机账本 + 调度链）已实现并合并 `main`，在真实 PVE + Windows 模板上跑通端到端。
+- v3（`pve-ci server` 单进程、SQLite、本地账号、多项目/多 agent）只有设计与一期计划，尚未实现：
+  - 设计：`docs/superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md`
+  - 计划：`docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`
+
+## 约定
+
+- 不提供绕过 CLI 直接 `ssh`/`qm`/`pvesh` 的路径：所有 PVE 调用都经过参数白名单校验。
+- 不提供"改断言/改账本/跳步"的旗标。失败就是失败。
+- 归档默认脱敏：主机地址、MAC、SID、token、口令不会原样落盘或回显。
+- 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
