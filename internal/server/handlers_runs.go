@@ -111,10 +111,15 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func runSummary(run *store.Run) map[string]any {
+	var verdict any
+	if len(run.VerdictJSON) > 0 {
+		// verdict 也是出口：build 错误文本可能带凭据，与 events/logs 一样先脱敏。
+		verdict = json.RawMessage(archive.Redact(run.VerdictJSON))
+	}
 	return map[string]any{
 		"runId": run.ID, "project": run.Project, "actor": run.Actor, "state": run.State,
 		"cluster": run.Cluster, "attachedTo": run.AttachedTo, "createdAt": run.CreatedAt,
-		"startedAt": run.StartedAt, "finishedAt": run.FinishedAt, "verdict": json.RawMessage(run.VerdictJSON),
+		"startedAt": run.StartedAt, "finishedAt": run.FinishedAt, "verdict": verdict,
 	}
 }
 

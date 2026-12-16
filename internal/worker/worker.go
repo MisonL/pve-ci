@@ -246,8 +246,8 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 	if err != nil {
 		return out, err
 	}
-	// 保留现场的 run：VM 还在，vmid 预留必须一起保留，直到 Reap 真正销毁。
-	if until, keep := retainedUntil(outcomeRaw); keep && until.After(w.d.Now()) {
+	// VM 还在（保留现场或 teardown 失败）：vmid 预留必须一起保留，直到 Reap 真正销毁。
+	if vmLeftBehind(outcomeRaw) {
 		keepAllocation = true
 		return out, nil
 	}
@@ -352,6 +352,23 @@ func (w *Worker) copyToFollowers(ctx context.Context, leaderID string, raw []byt
 		_ = w.d.Store.SetVerdict(ctx, f.ID, raw)
 		_, _ = w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch)
 	}
+}
+
+// vmLeftBehind 判断 verdict 是否表明 VM 仍存在：分配过 vmid 且未证实销毁。
+// 覆盖保留现场（retainUntil）和 teardown 失败（destroyed=false）两种情况。
+func vmLeftBehind(raw []byte) bool {
+	var v struct {
+		VM struct {
+			VMID int `json:"vmid"`
+		} `json:"vm"`
+		Cleanup struct {
+			Destroyed bool `json:"destroyed"`
+		} `json:"cleanup"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false
+	}
+	return v.VM.VMID != 0 && !v.Cleanup.Destroyed
 }
 
 // retainedUntil 读取 verdict.cleanup.retainUntil；返回是否仍在保留期内。

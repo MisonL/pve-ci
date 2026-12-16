@@ -17,15 +17,16 @@ const tsLayout = "20060102T150405"
 
 // Writer 是带轮转的追加写器；并发安全。
 type Writer struct {
-	mu     sync.Mutex
-	path   string
-	max    int64
-	files  int
-	age    int
-	now    func() time.Time
-	f      *os.File
-	size   int64
-	closed bool
+	mu      sync.Mutex
+	path    string
+	max     int64
+	files   int
+	age     int
+	now     func() time.Time
+	f       *os.File
+	size    int64
+	closed  bool
+	retryAt time.Time // 轮转失败后的退避截止时间
 }
 
 // Open 打开（或创建）日志文件并做一次清理。
@@ -85,14 +86,26 @@ func (w *Writer) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if w.max > 0 && w.size+int64(len(p)) > w.max && w.size > 0 {
+	var rerr error
+	if w.max > 0 && w.size+int64(len(p)) > w.max && w.size > 0 &&
+		(w.retryAt.IsZero() || !w.now().Before(w.retryAt)) {
 		if err := w.rotateLocked(); err != nil {
-			return 0, err
+			// 轮转失败（磁盘满/目录只读等）：退避一分钟，期间照常追加，当前这行不丢。
+			w.retryAt = w.now().Add(time.Minute)
+			rerr = err
+		} else {
+			w.retryAt = time.Time{}
 		}
+	}
+	if w.f == nil {
+		return 0, rerr
 	}
 	n, err := w.f.Write(p)
 	w.size += int64(n)
-	return n, err
+	if err != nil {
+		return n, err
+	}
+	return n, rerr
 }
 
 func (w *Writer) rotateLocked() error {

@@ -603,16 +603,57 @@ func TestUIPrerenderScopedToMembership(t *testing.T) {
 	}
 }
 
-// 匿名请求不能往审计表里写行：未认证流量不该有能力撑大数据库。
-func TestUnauthenticatedRequestsWriteNoAudit(t *testing.T) {
-	fx := newServerFx(t)
-	for i := 0; i < 5; i++ {
-		if rec := fx.do("GET", "/v1/runs?project=p1", "", "", "", ""); rec.Code != http.StatusUnauthorized {
+// 匿名认证失败要留痕，但不能被匿名流量无限写库：每个 IP 每分钟至多一行。
+func TestAnonymousAuthFailuresAuditRateLimited(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "a.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1781000000, 0)
+	s, err := New(Config{Addr: "127.0.0.1:8080", Store: st, Auth: auth.NewLocal(st, nil), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := func(remote string) {
+		req := httptest.NewRequest("GET", "/v1/runs?project=p1", nil)
+		req.RemoteAddr = remote
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("want 401, got %d", rec.Code)
 		}
 	}
-	if n, err := fx.st.CountAudit(context.Background(), "authenticate"); err != nil || n != 0 {
-		t.Fatalf("audit rows for anonymous traffic: %d %v", n, err)
+	for i := 0; i < 5; i++ {
+		hit("203.0.113.9:1111")
+	}
+	if n, _ := st.CountAudit(ctx, "authenticate"); n != 1 {
+		t.Fatalf("5 anonymous hits in one minute must write 1 audit row, got %d", n)
+	}
+	now = now.Add(2 * time.Minute)
+	hit("203.0.113.10:2222")
+	if n, _ := st.CountAudit(ctx, "authenticate"); n != 2 {
+		t.Fatalf("another IP after the window must add a row, got %d", n)
+	}
+}
+
+// 只有回环对端（本机反代）才信 X-Forwarded-For，外部直连不能用它换桶。
+func TestClientIPTrustsForwardedOnlyFromLoopback(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "203.0.113.5:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7")
+	if got := clientIP(r); got != "203.0.113.5" {
+		t.Fatalf("external peer must ignore XFF, got %q", got)
+	}
+	r2 := httptest.NewRequest("GET", "/", nil)
+	r2.RemoteAddr = "127.0.0.1:1234"
+	r2.Header.Set("X-Forwarded-For", "198.51.100.7, 203.0.113.20")
+	if got := clientIP(r2); got != "198.51.100.7" {
+		t.Fatalf("loopback peer should use first XFF entry, got %q", got)
 	}
 }
 
@@ -649,7 +690,7 @@ func TestCapacityRequiresOrgAdmin(t *testing.T) {
 
 func TestHTTPServerTimeoutsAndHeaders(t *testing.T) {
 	srv := NewHTTPServer("127.0.0.1:0", http.NotFoundHandler())
-	if srv.ReadHeaderTimeout <= 0 || srv.IdleTimeout <= 0 {
+	if srv.ReadHeaderTimeout <= 0 || srv.IdleTimeout <= 0 || srv.ReadTimeout <= 0 {
 		t.Fatalf("timeouts unset: %+v", srv)
 	}
 	fx := newServerFx(t)
@@ -711,5 +752,50 @@ func TestEventsStayValidJSONAfterRedaction(t *testing.T) {
 	body := rec.Body.String()
 	if strings.Contains(body, "x y") || strings.Contains(body, "t0k") {
 		t.Fatalf("secret leaked: %s", body)
+	}
+}
+
+// run 摘要里的 verdict 也是出口：错误文本里带的凭据必须同样脱敏。
+func TestRunVerdictRedactedAtEgress(t *testing.T) {
+	fx := newServerFx(t)
+	run := fx.seedRun("p1", "20261216T010101-p1-vvvv", "queued")
+	raw := []byte(`{"status":"failed","failureClass":"build_failed","errorKind":"build: PVEAPIToken=root@pam!x=topsecret password=\"hunter2\""}`)
+	if err := fx.st.SetVerdict(context.Background(), run.ID, raw); err != nil {
+		t.Fatal(err)
+	}
+	rec := fx.do("GET", "/v1/runs/"+run.ID, "", fx.adminPAT(), "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get run: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "topsecret") || strings.Contains(rec.Body.String(), "hunter2") {
+		t.Fatalf("verdict leaked secret: %s", rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("verdict response invalid JSON: %v\n%s", err, rec.Body.String())
+	}
+}
+
+// 组织级 PAT 的角色以用户当前组织角色为上限：runner 用户签出的 admin PAT 不能当管理员用。
+func TestOrgPATRoleCappedByCurrentOrgRole(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	if err := fx.st.CreateUserRow(ctx, "ua", "UA", "h", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	sub := &auth.Subject{ID: "ua", Name: "UA", OrgRole: "admin"}
+	_, plain, err := fx.auth.CreateToken(ctx, sub, "", "admin", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/audit", "", plain, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("admin org PAT must pass admin gate, got %d", rec.Code)
+	}
+	// 用户被降为 runner 后，旧的组织级 admin PAT 立即降权。
+	if err := fx.st.SetUserOrgRole(ctx, "ua", "runner"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/audit", "", plain, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("demoted user's org PAT must not pass admin gate, got %d", rec.Code)
 	}
 }

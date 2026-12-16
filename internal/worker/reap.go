@@ -71,10 +71,12 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		cfg, cerr := w.d.Transport.QmConfig(ctx, a.VMID)
 		if cerr != nil {
 			a.Err = "pre-destroy config check: " + cerr.Error()
+			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
 		if kind, id, ok := pipeline.VerifyMarker(w.d.Key, descOf(cfg), a.VMID); !ok || kind != "run" || id != a.RunID {
 			a.Err = "marker changed before destroy"
+			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
 		// intent 先落证据：写不下去就不销毁。孤儿 run 没有事件流，记审计。

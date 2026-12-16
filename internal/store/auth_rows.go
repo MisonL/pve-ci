@@ -63,6 +63,18 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
 	return u, err
 }
 
+// SetUserOrgRole 修改用户组织角色（授权判定每次按当前角色重算）。
+func (s *Store) SetUserOrgRole(ctx context.Context, id, orgRole string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET org_role=? WHERE id=?`, orgRole, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) SetUserStatus(ctx context.Context, id, status string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE users SET status=? WHERE id=?`, status, id)
 	if err != nil {

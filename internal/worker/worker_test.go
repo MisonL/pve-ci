@@ -35,6 +35,8 @@ type fastTransport struct {
 	destroyErr              error
 	destroyCalls, stopCalls int
 	listCalls               int
+	configCalls             int
+	configErrAfter          int
 }
 
 func newFastTransport() *fastTransport {
@@ -47,6 +49,10 @@ func (f *fastTransport) QmList(context.Context) ([]pvetransport.VMRow, error) {
 }
 
 func (f *fastTransport) QmConfig(_ context.Context, vmid int) ([]byte, error) {
+	f.configCalls++
+	if f.configErrAfter > 0 && f.configCalls > f.configErrAfter {
+		return nil, errors.New("config read failed")
+	}
 	if f.destroyed[vmid] {
 		return nil, errors.New("configuration file does not exist")
 	}
@@ -490,11 +496,11 @@ func TestRetainedRunKeepsVMAndAllocation(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
 	until := fx.now.Add(time.Hour)
-	fx.fr.fn = func(context.Context, runner.Request) (runner.Result, error) {
+	fx.fr.fn = func(_ context.Context, req runner.Request) (runner.Result, error) {
 		fail := verdict.StatusFailed
 		class := verdict.FCTestFailed
 		return runner.Result{RunID: "x", Verdict: &verdict.Verdict{
-			Status: fail, FailureClass: &class,
+			Status: fail, FailureClass: &class, VM: verdict.VMInfo{VMID: req.VMID},
 			Cleanup: verdict.Cleanup{RetainUntil: &until},
 		}}, nil
 	}
@@ -717,5 +723,71 @@ func TestTicksThrottleReconcile(t *testing.T) {
 	}
 	if fx.tr.listCalls != 2 {
 		t.Fatalf("after interval QmList calls = %d, want 2", fx.tr.listCalls)
+	}
+}
+
+// teardown 失败（VM 还在，但没有 retainUntil）：vmid 预留不能释放，
+// 否则下一轮会复用同一 vmid，把上一轮的 VM 当成自己的销毁。
+func TestFailedTeardownKeepsAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.fr.fn = func(_ context.Context, req runner.Request) (runner.Result, error) {
+		v := classVerdictResult(verdict.FCInfraFailed).Verdict
+		v.VM = verdict.VMInfo{VMID: req.VMID}
+		v.Cleanup = verdict.Cleanup{Destroyed: false}
+		return runner.Result{Verdict: v}, nil
+	}
+	fx.submitSameSource("k1")
+	out, err := fx.w.RunOnce(ctx)
+	if err != nil || out.State != "done" {
+		t.Fatalf("%v %s", err, out.State)
+	}
+	v1 := fx.fr.lastVMID()
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil || len(allocs) != 1 {
+		t.Fatalf("allocation must be kept while VM exists: %+v %v", allocs, err)
+	}
+	fx.fr.fn = nil
+	fx.submitOtherSource("k2")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v2 := fx.fr.lastVMID(); v2 == v1 {
+		t.Fatalf("vmid %d reused while previous VM still exists", v1)
+	}
+}
+
+// 销毁前复核失败也要留下 destroy_failed 证据，不能只设 Action.Err。
+func TestReapRecordsPreDestroyFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kpre")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: 950, Status: "stopped"}}
+	fx.tr.configs[950] = "description: " + pipeline.RunMarker(fx.key, run.ID, 950, fx.now) + "\n"
+	// 列 VM 时读 config 成功，执行前复核时失败。
+	fx.tr.configErrAfter = fx.tr.configCalls + 1
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil || len(acts) != 1 || acts[0].Err == "" {
+		t.Fatalf("acts=%+v err=%v", acts, err)
+	}
+	evs, _ := fx.st.Events(ctx, run.ID, 0)
+	found := false
+	for _, e := range evs {
+		if e.Type == "destroy_failed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("pre-destroy failure must write destroy_failed: %+v", evs)
 	}
 }

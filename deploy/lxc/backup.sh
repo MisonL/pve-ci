@@ -37,12 +37,23 @@ if [ -n "${PVE_CI_BACKUP_AGE_RECIPIENT:-}" ] && command -v age >/dev/null 2>&1; 
   tar -czf - -C "$DEST" "$(basename "$DB_OUT")" state.tmp \
     | age -r "$PVE_CI_BACKUP_AGE_RECIPIENT" -o "$DEST/pve-ci-$STAMP.tar.gz.age"
   rm -rf -- "$DB_OUT" "$RSYNC_TMP"
+  # 加密备份落地后不留明文镜像（包括切到 age 之前留下的旧镜像）。
+  rm -rf -- "$DEST/state"
   chmod 600 "$DEST/pve-ci-$STAMP.tar.gz.age"
   echo "backup: $DEST/pve-ci-$STAMP.tar.gz.age"
 else
-  # 先清掉上一份镜像：目标已存在时 mv 会把 state.tmp 塞进去，套成 state/state.tmp。
-  rm -rf -- "$DEST/state"
-  mv "$RSYNC_TMP" "$DEST/state"
+  # 先把旧镜像挪开，新镜像就位后再删；mv 失败则把旧镜像放回，不丢上一份。
+  if [ -e "$DEST/state" ]; then
+    rm -rf -- "$DEST/state.old"
+    mv "$DEST/state" "$DEST/state.old"
+  fi
+  if mv "$RSYNC_TMP" "$DEST/state"; then
+    rm -rf -- "$DEST/state.old"
+  else
+    if [ -e "$DEST/state.old" ]; then mv "$DEST/state.old" "$DEST/state"; fi
+    echo "backup: failed to install $DEST/state" >&2
+    exit 1
+  fi
   chmod 700 "$DEST/state"
   echo "backup: $DB_OUT + $DEST/state"
 fi

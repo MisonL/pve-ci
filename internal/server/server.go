@@ -53,8 +53,9 @@ type Server struct {
 	mux *http.ServeMux
 	now func() time.Time
 
-	mu    sync.Mutex
-	rates map[string][]time.Time
+	mu         sync.Mutex
+	rates      map[string][]time.Time
+	authFailAt map[string]time.Time
 }
 
 // New 构造服务器；非回环地址必须配 TLS 证书（spec §17.1）。
@@ -92,12 +93,13 @@ func checkTLS(addr, cert, key string) error {
 func (s *Server) Handler() http.Handler { return securityHeaders(http.HandlerFunc(s.serve)) }
 
 // NewHTTPServer 返回配置了超时的监听器；不设 WriteTimeout（wait/events 是长连接）。
-// 上传走流式读取，也不设整体 ReadTimeout，只挡慢速请求头。
+// ReadTimeout 覆盖整个请求体读取（含 256MiB 快照上传），挡慢速/挂起连接。
 func NewHTTPServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -142,7 +144,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	sub, err := s.cfg.Auth.Authenticate(ctx, tok, bearer)
 	if err != nil {
-		// 未认证请求不写审计行：匿名流量不该能无限写库，暴力尝试由 rate limit 挡。
+		s.auditAuthFailure(r)
 		writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
 		return
 	}
@@ -222,9 +224,39 @@ func isUnsafe(method string) bool {
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	// 只有本机反代（回环对端）才信 X-Forwarded-For，外部直连不能靠它换限流桶。
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if first != "" {
+				return first
+			}
+		}
 	}
 	return host
+}
+
+// auditAuthFailure 给认证失败留痕，但按 IP 限频（每分钟至多一行）：
+// 匿名流量不能无限撑大审计表，同时失败尝试仍可追溯。
+func (s *Server) auditAuthFailure(r *http.Request) {
+	ip := clientIP(r)
+	now := s.now()
+	s.mu.Lock()
+	if s.authFailAt == nil {
+		s.authFailAt = map[string]time.Time{}
+	}
+	if last, ok := s.authFailAt[ip]; ok && now.Sub(last) < time.Minute {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.authFailAt) > 4096 {
+		s.authFailAt = map[string]time.Time{}
+	}
+	s.authFailAt[ip] = now
+	s.mu.Unlock()
+	_ = s.cfg.Store.AppendAudit(r.Context(), "", "authenticate", ip, "denied", nil)
 }
 
 func (s *Server) rateAllowed(ip string) bool {
@@ -290,6 +322,10 @@ func effectiveOrgRole(sub *auth.Subject) string {
 		return ""
 	}
 	if sub.TokenProject == "" && sub.TokenRole != "" {
+		// 组织级 PAT：以用户当前组织角色为上限（降级后旧 PAT 立即降权）。
+		if auth.RoleRank(sub.OrgRole) < auth.RoleRank(sub.TokenRole) {
+			return sub.OrgRole
+		}
 		return sub.TokenRole
 	}
 	return sub.OrgRole

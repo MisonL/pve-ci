@@ -41,3 +41,28 @@ func TestRedactKeepsJSONValid(t *testing.T) {
 		t.Fatalf("token tail survived: %s", out)
 	}
 }
+
+// 引号值（= 或 : 后面带引号）也要脱敏，JSON 里的转义引号不能把结构截断。
+func TestRedactQuotedValuesAndEscapes(t *testing.T) {
+	cases := map[string]string{
+		`password="hunter2"`:    "hunter2",
+		`password: "hunter2"`:   "hunter2",
+		`token='abc'`:           "abc",
+		`export SECRET="a b c"`: "a b c",
+	}
+	for in, leak := range cases {
+		out := string(Redact([]byte(in)))
+		if strings.Contains(out, leak) {
+			t.Errorf("leak %q in %q -> %q", leak, in, out)
+		}
+	}
+	esc := `{"password":"a\"b","user":"bob"}`
+	out := Redact([]byte(esc))
+	var v map[string]string
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatalf("escaped JSON invalid after redact: %v\n%s", err, out)
+	}
+	if v["user"] != "bob" || v["password"] != "[REDACTED]" {
+		t.Fatalf("fields wrong: %s", out)
+	}
+}

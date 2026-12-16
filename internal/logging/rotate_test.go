@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,8 +124,30 @@ func TestRotateFailureKeepsWriterUsable(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("close after failed rotate: %v", err)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "server.log"))
-	if err != nil || !strings.Contains(string(b), "after") {
-		t.Fatalf("log=%q err=%v", b, err)
+	// 失败的轮转那一行不能丢：在活动日志或后续归档里都要能找回。
+	var all strings.Builder
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		p := filepath.Join(dir, e.Name())
+		if strings.HasSuffix(e.Name(), ".log.gz") {
+			f, oerr := os.Open(p)
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			zr, zerr := gzip.NewReader(f)
+			if zerr != nil {
+				t.Fatal(zerr)
+			}
+			bb, _ := io.ReadAll(zr)
+			_ = zr.Close()
+			_ = f.Close()
+			all.Write(bb)
+		} else if strings.HasSuffix(e.Name(), ".log") {
+			bb, _ := os.ReadFile(p)
+			all.Write(bb)
+		}
+	}
+	if !strings.Contains(all.String(), "boom") || !strings.Contains(all.String(), "after") {
+		t.Fatalf("log lines lost across failed rotate: %q", all.String())
 	}
 }

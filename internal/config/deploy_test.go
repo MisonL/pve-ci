@@ -76,4 +76,57 @@ func TestBackupScriptIsRepeatable(t *testing.T) {
 			t.Fatalf("second run nested %q inside state/", e.Name())
 		}
 	}
+	if _, err := os.Stat(filepath.Join(dest, "state.old")); !os.IsNotExist(err) {
+		t.Fatalf("state.old must be cleaned up after a successful swap: %v", err)
+	}
+}
+
+// age 分支落地加密备份后不能留明文 state 镜像（包括切到 age 之前的旧镜像）。
+func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
+	for _, bin := range []string{"sh", "sqlite3", "rsync"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not available", bin)
+		}
+	}
+	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "config.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3: %v %s", err, out)
+	}
+	// 切到 age 之前留下的明文镜像。
+	if err := os.MkdirAll(filepath.Join(dest, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "state", "old.txt"), []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 假 age：把 stdin 原样写到 -o 指定的文件。
+	shim := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2;; -r) shift 2;; *) shift;; esac\ndone\ncat > \"$out\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "age"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	cmd := exec.Command("sh", script, state, dest)
+	cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_AGE_RECIPIENT=age1test", "PATH="+binDir+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("backup age: %v %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "state")); !os.IsNotExist(err) {
+		t.Fatalf("plaintext state mirror must be removed in age mode: %v", err)
+	}
+	ents, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".tar.gz.age") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no age archive produced: %v", ents)
+	}
 }

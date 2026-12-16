@@ -14,8 +14,12 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\bbearer\s+[^\s]+`), `Bearer [REDACTED]`},          // Authorization: bearer ...
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`},    // user:pass@host
 	{regexp.MustCompile(`(?i)\b(LTAI[0-9A-Za-z]{8,}|AKIA[0-9A-Z]{12,})\b`), `[REDACTED-AK]`},
-	// 引号值（JSON/CSV）：只替换引号内的内容，结构保持完整。
-	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)("\s*[=:]\s*)"[^"\n]*"`), `$1$2"[REDACTED]"`},
+	// JSON 键值形态（键带引号）：只替换值，保留引号结构；值里的转义引号不算结束。
+	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)("\s*[=:]\s*)"(?:\\.|[^"\\\n])*"`), `$1$2"[REDACTED]"`},
+	// JSON 字符串里的转义引号值（\"..."）：整段替换成裸占位符（JSON 字符串内合法）。
+	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
+	// = / : 后的引号值（单引号或双引号）：整个值替换。
+	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
 	// 裸值：止于空白和 JSON/CSV 分隔符，避免吃掉后面的字段。
 	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)[^\s"',}\]]+`), `${1}${2}[REDACTED]`},
 	{regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`), `[REDACTED-IP]`},
