@@ -12,6 +12,7 @@
 - 当前没有多余 PVE 做多集群真机测试；多集群逻辑先用 fake transport/集群模拟器覆盖，后续有 PVE 时补真机验收。
 - 用户再次拍板（2026-12-15）：不要为了“团队/多集群”一上来就上重组件；默认形态要轻，能直接部署在 PVE 里的 LXC、Linux VM 或 PVE 裸机；复杂能力（独立 worker、Postgres/对象存储/HA、审批、通知等）做扩展预留，后续有需要再开。各种规模都要能支持：轻量默认与纵向扩展 profile 用同一套 API/数据模型。
 - 审批、通知、敏感集群双人审批等“暂时不做”，默认关闭/可选；不阻塞一期。
+- 2026-12-16 用户确认：一期部署落点用 **PVE LXC**；demoapp 构建改用已搭建好的 **Windows CI 实例**，不把 build.sh 迁到 Linux，实例未就绪则暂缓该项目的全链路验收；PVE API token 由本设计负责规划并在开工时创建；日志抓重点并自动轮转；一期只接 demoapp 一个项目验证全链路。
 
 ---
 
@@ -74,6 +75,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 - 模板的自动创建/刷新：v3 只做模板注册、验证、发布、淘汰；装机与 sysprep 仍走 v1 的 runbook。
 - Windows 11 之外的 guest OS 抽象：v3 执行引擎仍是 Windows-only；Linux/Win10/Server 等 guest 是后续独立工程。
 - MCP server 不是 v3 交付物：agent 入口是 CLI、skill 和 HTTP API，MCP 作为后续适配。
+- 一期不把 demoapp 的构建迁到 Linux：使用已搭建的 Windows CI 实例；实例未就绪则暂缓该项目的全链路验收。
 - v1 历史与缓存的强制迁移：v3 可空历史启动；需要连续浏览时另做一次性导入工具。
 
 ### 1.3 反目标（出现即判设计失败）
@@ -240,12 +242,15 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 ### 6.4 构建 runner
 
+- 构建后端做成 `BuildBackend` 接口，一期支持三种：`local`（控制器主机）、`windows-ci`（已搭建的 Windows CI 实例）、`linux-container`（后续可选）。一期 demoapp 用 `windows-ci`，不改它的 `build.sh` 到 Linux。
+- `windows-ci` 形态：一台已装好 Go、go-winres、bash/Git Bash、python3、shasum 的 Windows 实例；控制器把源码快照和构建参数送进去，实例在**每轮独立工作目录**里构建，产物回传后做哈希校验。工作目录用完清理，不跨轮复用；实例不持有 PVE 凭据。
+- 实例未就绪时：demoapp 的构建接入和全链路验收暂缓，不为了赶进度把构建强行改到 Linux；控制面/队列/权限等用 fake transport 和离线测试验证，不临时接入第二个项目，也不算 demoapp 全链路通过。
 - 默认在控制器主机执行构建（或按项目用本机容器）；需要隔离/扩容时再拆独立 build runner 池。
 - 拉取源码快照（本地目录/对象存储或受控 git clone），校验快照摘要；仓库读权限按项目隔离，用只读 deploy key 或短期 token，不共享全局凭据。
 - 在项目构建镜像/沙箱里执行 build 命令；无 PVE 凭据；网络出口按项目策略收紧。
 - 产物清单、哈希、manifest 写入本地/对象存储；构建环境指纹写入 fullKey。
 - 构建失败与基础设施失败分开：编译/守卫失败不重试；工具链/网络失败可按预算重试。
-- 可按项目配置资源上限与超时；产物大小上限。
+- 可按项目配置资源上限与超时；产物大小上限。Windows CI 实例的清理/重启策略单独记录，构建前后各校验一次工作目录为空。
 
 ### 6.5 数据存储
 
@@ -775,6 +780,15 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 - 只有特殊集群（旧版本、ACL 受限、无法建 token）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
 - 凭据轮换：双凭据窗口；worker 热加载；旧凭据到期前告警。
 
+API token 创建计划（一期前置，已获用户授权，开工时执行）：
+
+- 对象：PVE 用户 `pve-ci@pve`（只用于 token，不设登录密码）、池 `pve-ci`（模板 899 与 CI VM）、角色 `PVECI`、token `pve-ci@pve!ci`（privsep=0，权限继承受限用户）。名称可按 PVE 现有命名调整，但对象类型不变。
+- 权限（最小集）：`VM.Clone`、`VM.Allocate`、`VM.Config.CDROM`、`VM.Config.Disk`、`VM.Config.Options`、`VM.PowerMgmt`、`VM.Audit`、`VM.GuestAgent.Audit`、`VM.GuestAgent.FileRead`、`VM.GuestAgent.Unrestricted`、`Datastore.AllocateSpace`、`Datastore.Audit`、`Sys.Audit`。ACL 作用域：`/pool/pve-ci`、`/storage/<vm-storage>`、`/storage/<iso-storage>`、`/nodes/<node>`。不给 `Datastore.Allocate`、不给 root、不给 datacenter 写。
+- 验证：只读调用 `/version`、`/cluster/resources`、`/nodes/<node>/storage/<id>/status`；再在 900–999 段用一次性 VM 做 clone/start/stop/destroy 的隔离验证；显式验证 token 不能写 100/899、不能改 `/etc/pve`/datacenter。
+- 存储：token secret 只写本机 0600 文件或 systemd credential；不进 git、日志、聊天、Web 页面；记录 token fingerprint/创建时间/权限清单，便于轮换。
+- 回滚：先禁用/删除 token，再撤 ACL、user、pool；模板与 VM 不动。创建前先只读盘点现有 user/pool/token/ACL，避免与现有对象重名或覆盖。
+- 执行时机：一期 LXC 就绪后、第一次真机 run 前；不在设计阶段提前创建，避免长期闲置的凭据。
+
 ### 16.3 构建与供应链
 
 - 构建镜像按项目固定 digest；基础镜像与工具链锁定版本；SBOM 可选。
@@ -816,6 +830,11 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 - 结构化日志，字段含 `run_id/attempt_id/project/cluster/worker/actor/request_id`。
 - OpenTelemetry 链路：API → 控制面 → worker → PVE 调用；构建单独链路。
 - 事件流与日志分离：事件是状态真相，日志是大文本证据。
+- 服务日志抓重点：只记状态迁移、错误/告警、关键决策（放置、缓存命中/失效、容量拒绝、权限拒绝）和慢操作；不逐条记录步骤 stdout，步骤证据单独存 `steps/*.log`。
+- 级别：默认 info；高频轮询/心跳降 debug 或采样；失败带上下文和 request id；日志中不写 token、密码、完整命令载荷、guest 敏感路径。
+- 自动轮转：服务日志按大小 + 天数滚动（如单文件 50 MiB、保留 5 份、按天压缩、最长 14–30 天），或交给 systemd/journald 的 `SystemMaxUse`/`MaxRetentionSec`；run 归档按项目保留策略单独清理，不和服务日志混在一起。
+- 磁盘保护：状态目录设置水位；日志/归档超过配额先告警、再按“成功归档最旧优先”清理；断言引用的 `steps/*.log` 永不截断，非断言的大日志可截断并标注。
+- UI 默认只显示摘要和尾部，完整日志按需下载；下载走脱敏视图。
 
 ### 17.3 告警
 
@@ -844,6 +863,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 18.1 默认：单二进制（推荐）
 
+- 一期落点：PVE 上的 **LXC（unprivileged）**，1–2 vCPU / 1–2 GiB / 20–40 GiB，vmbr0 静态或 DHCP；systemd 托管，状态目录在 LXC 卷上。
 - 一个 `pve-ci server` 二进制，内嵌 API、Web 控制台、调度、worker、构建编排；状态在 SQLite + 本地目录（`/var/lib/pve-ci` 或 `~/.local/state/pve-ci`）。
 - 用 systemd 托管，监听内网地址；不需要 Docker、Postgres、对象存储、Kubernetes。
 - 适合从单人开发到中小团队、单集群到少量多集群；`maxParallel` 按主机资源调。
@@ -889,7 +909,9 @@ LXC 注意事项：
 - `pve-ci-worker`（扩展）：执行引擎 + PVE 客户端；挂载凭据/scratch；非 root；健康检查。
 - `pve-ci-build-<project>`（可选）：项目工具链；构建时挂源码只读、产物输出卷；无网络或 allowlist。
 - ISO 组装默认在控制器/构建侧完成：Linux 带 `xorriso`/`genisoimage`（UDF + Joliet），macOS 单机模式继续用 `hdiutil`；两种实现共用同一套 manifest/文件集/nonce 校验。preflight 的 build-chain 按平台区分：macOS 查 `hdiutil`，Linux 查 `xorriso`/`genisoimage`。
-- 默认 Linux 构建；首个项目（demoapp）需要把 `build.sh` 迁进 Linux 镜像（Go 交叉编译 + go-winres + bash + python3 + shasum，不依赖 hdiutil）。依赖 macOS 签名/打包的项目显式声明 macOS build runner。
+- 一期 demoapp 用已搭建的 Windows CI 实例构建，不把 `build.sh` 迁到 Linux；实例未就绪时该项目的构建接入/全链路验收暂缓。Windows CI 实例需装 Go、go-winres、bash/Git Bash、python3、shasum，并保证每轮独立工作目录、产物哈希回传、实例无 PVE 凭据。
+- Linux 容器构建作为后续可选后端，不阻塞一期；等有跨项目需求或 Windows 实例成为瓶颈再迁。
+- 若某项目确实依赖 macOS 签名/打包，则该项目显式声明 macOS build runner；构建平台是项目配置，不是全局假设。
 - 镜像固定 digest；启动时校验版本兼容；健康检查区分“进程活”和“能连 PVE/控制面”。
 
 ### 18.5 网络、备份与升级
@@ -1068,11 +1090,11 @@ LXC 注意事项：
 |---|---|---|
 | 一期 P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
 | 一期 P1 控制面骨架 | `pve-ci server` 单进程：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、ci 配置注册表（发布/摘要）、SQLite schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；内嵌 UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
-| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配；模板注册；本机构建；Linux 构建镜像迁移；xorriso ISO 组装与校验；本地归档；单集群并发 2；本地保留与回收 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
+| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配；模板注册；Windows CI 构建后端接入（实例未就绪则暂缓）；xorriso ISO 组装与校验；本地归档；单集群并发 2；本地保留与回收 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
 | 二期 P3 多集群与团队 | 单进程内多集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹）；按需启用 Postgres/S3/远程 worker 扩展 profile | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
 | 三期 P4 外部身份与高级能力 | OIDC/企业微信等外部身份 provider、自定义角色/组映射；矩阵 run；PR/CI 系统集成；跨集群真机扩容；HA/DR、升级/排空/备份恢复演练；容器镜像/Helm；开源整理 | 外部 IdP 登录；自定义角色；矩阵聚合；N-1 升级；恢复演练通过；新增 PVE 后多集群真机验收 |
 
-一期只开放固定角色与单集群操作，但数据库/API/身份模型按多用户、多项目、多集群设计，不埋“以后再拆”的窄字段；二期开多集群/多用户/完整角色，三期接外部身份与高级能力。当前没有多余 PVE，二期验收用 fake transport 模拟 3 个集群，真机部分等新 PVE 到位后补。
+一期只接 demoapp 一个项目做全链路验证，只开放固定角色与单集群操作，但数据库/API/身份模型按多用户、多项目、多集群设计，不埋“以后再拆”的窄字段；通用性靠“核心不绑定项目”的护栏测试，不靠第二个项目。二期开多集群/多用户/完整角色，三期接外部身份与高级能力。当前没有多余 PVE，二期验收用 fake transport 模拟 3 个集群，真机部分等新 PVE 到位后补。demoapp 构建走 Windows CI 实例；实例未就绪则其全链路验收暂缓。
 
 ### 21.2 兼容
 
@@ -1111,23 +1133,23 @@ LXC 注意事项：
 12. **构建失败单独分类**：`build_failed` 不重试；工具链/网络类 `build_infra_failed` 可按预算重试。
 13. **worker 自治边界**：控制面不可达时，worker 可继续当前 attempt（本地 WAL），但不接新 run、不开始新 attempt；控制面在 owner 未证明死亡前不重派；接管只做 teardown/回收，不续跑测试。
 14. **服务模式 ci 配置以注册表为准**：源码快照里的 ci.json 不参与执行；本地 `--local` 仍以工作树为准。这样 agent 无法通过提交弱化断言。
-15. **staged 包含 ISO 组装**：ISO 在构建/暂存阶段组装并本地校验，放置后才上传到集群；Linux 用 xorriso/genisoimage，macOS 用 hdiutil，首个项目需把构建迁到 Linux 镜像。
+15. **staged 包含 ISO 组装**：ISO 在构建/暂存阶段组装并本地校验，放置后才上传到集群；Linux 用 xorriso/genisoimage，macOS 用 hdiutil；一期 demoapp 的构建走已搭建的 Windows CI 实例，不迁移到 Linux。
 16. **身份一期本地、二期外部**：一期本地账号 + `AuthProvider` 接口；二期接 OIDC/企微，不改用户/角色模型。
 17. **v3 不做模板自动创建、非 Windows guest、MCP server、v1 历史强制导入**：这四项列为非目标，避免把独立工程塞进首版。
 18. **多集群/多用户/多 agent/多权限/角色管理：设计完整、实施分期**。一期只开单集群、固定角色（viewer/runner/admin）和基础配额；二期开多集群、完整固定角色与权限矩阵、多用户/多 agent 服务账号；三期开外部身份、自定义角色、矩阵与高级集成。数据模型/API 一期就按多租户写，不做窄化。
 19. **当前无多余 PVE**：多集群行为先用 fake transport/集群模拟器验收；新增 PVE 后补真机矩阵，不因为暂时没有硬件而砍掉多集群设计。
-20. **默认轻量单二进制**：SQLite + 本地目录 + 内嵌 worker/调度/UI；默认部署在 PVE LXC（推荐）或 Linux VM；裸机仅试点/应急，不作为长期形态；Docker 容器可选，不装在 PVE 宿主上。Postgres/S3/远程 worker/HA 是同一 API 下的扩展 profile。
+20. **默认轻量单二进制**：SQLite + 本地目录 + 内嵌 worker/调度/UI；一期部署在 PVE LXC，需要 Docker/构建隔离时再换 Linux VM；裸机仅试点/应急，不作为长期形态；Docker 容器可选，不装在 PVE 宿主上。Postgres/S3/远程 worker/HA 是同一 API 下的扩展 profile。
 21. **审批、通知暂不做**：接口/数据模型预留（`approval`、通知适配），默认关闭；需要时二期/三期再开，不影响一期权限模型。
 
 ### 22.2 仍需你确认的点
 
-目前没有阻塞设计的点，只留几个后续落点：
+1. LXC 落点资源：哪台 PVE、给多少 vCPU/内存/系统盘、用哪个网桥/地址段。默认 1–2 vCPU / 1–2 GiB / 20–40 GiB、vmbr0 DHCP 或静态地址。
+2. Windows CI 实例：哪台、地址/访问方式、是否已装 Go/go-winres/bash(Git Bash)/python3/shasum、是否允许控制器远程送源码/取产物。实例未就绪则 demoapp 全链路验收暂缓，不强行迁 Linux。
+3. 归档保留与磁盘预算：默认本地目录、按磁盘余量保留 30 天；不够时再扩 NFS/对象存储。
+4. PVE API token：按本设计的权限清单创建，开工时先只读盘点现有用户/池/ACL，再建用户/池/角色/token，验证后把 secret 放 0600 文件；你已授权。
+5. 审批/通知：当前按“暂不做”处理，接口预留。
 
-1. 一期实际部署位置：优先 PVE LXC；若 LXC 资源不方便或要跑 Docker 构建，改 Linux VM；裸机只做试点。给一个落点即可。
-2. 归档保留与磁盘预算：默认本地目录、按磁盘余量设置保留天数；不够时再扩 NFS/对象存储。
-3. 后续是否开启审批/通知：当前按“暂不做”处理，接口预留。
-
-其余之前挂起的点已按“实际使用场景”默认决定：PVE API token 默认可用；身份一期本地；跨集群缓存仅同环境指纹且项目显式开启；矩阵/PR 集成放三期；v1 历史默认不导入；多集群测试先用模拟器。
+其余之前挂起的点已按“实际使用场景”默认决定：PVE API token 默认可用；身份一期本地；跨集群缓存仅同环境指纹且项目显式开启；矩阵/PR 集成放三期；v1 历史默认不导入；多集群测试先用模拟器；一期只接 demoapp 一个项目。
 
 ---
 
@@ -1139,7 +1161,7 @@ LXC 注意事项：
 
 | 阶段 | 必过门槛 |
 |---|---|
-| 一期（单集群） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号登录；viewer/runner/admin 固定角色；两个 agent 并发/合并；单集群并发 2；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载 |
+| 一期（单集群、单项目） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号登录；viewer/runner/admin 固定角色；只接 demoapp；两个 agent 并发/合并；单集群并发 2；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载；日志重点化 + 自动轮转 |
 | 二期（多集群/团队） | 3 个模拟集群放置/重排；多用户/多项目/完整角色与配额/审计；调度 HA；跨集群缓存（同环境指纹）；UI 操作 |
 | 三期（外部身份/高级） | OIDC/企微登录；自定义角色/组映射；矩阵聚合；PR/CI 集成；HA/DR 与升级演练；新增 PVE 后真机多集群 |
 
@@ -1179,6 +1201,7 @@ LXC 注意事项：
 - 完整 profile 做 Postgres PITR 恢复演练；最低 profile 做每日备份恢复；对象存储归档恢复；worker 重注册对账。
 - 控制面/worker N-1 升级；worker drain 不影响在跑 run。
 - 容量告警、队列 SLO、归档积压告警可触发并可恢复。
+- 服务日志按大小/天数自动轮转、压缩、保留上限；归档按项目策略清理；磁盘水位告警可触发。
 - 密钥轮换演练；token 吊销生效。
 
 ### 23.4 性能
