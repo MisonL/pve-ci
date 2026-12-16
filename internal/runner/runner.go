@@ -1,0 +1,261 @@
+// Runner 把 v1 pipeline 接到 v3 的注入面：源码快照、windows-ci 构建后端、
+// store 事件视界与产物内容寻址。控制器不执行项目构建。
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/buildbackend"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/guestassets"
+	"github.com/MisonL/pve-ci/internal/journal"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pipeline"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/verdict"
+	"github.com/MisonL/pve-ci/internal/version"
+)
+
+type Request struct {
+	RunID       string
+	Project     string
+	SourceDir   string
+	SourceTar   string
+	CIConfig    []byte
+	VMID, Epoch int
+	Flags       pipeline.RunOptions
+}
+
+type Result struct {
+	RunID       string
+	Verdict     *verdict.Verdict
+	ArchivePath string
+}
+
+type Deps struct {
+	T             pvetransport.Transport
+	J             journal.View
+	Cache         *pipeline.Cache
+	StateDir      string
+	Cfg           *config.Config
+	Backend       buildbackend.Backend
+	ISOBuild      func(staging.BuildRequest) (staging.ISOInfo, error)
+	HMACKey       *secrets.Key
+	AllocVM       func(ctx context.Context) (int, error)
+	ProductsExist func(sha string) bool
+	ProductsRoot  string
+	Now           func() time.Time
+	Loc           *time.Location
+	Emit          io.Writer
+}
+
+type Runner struct{ d Deps }
+
+func New(d Deps) *Runner { return &Runner{d: d} }
+
+func strp(s string) *string { return &s }
+
+// Run 执行一次构建+VM 回归。ci.json 解析失败直接产出 config_invalid，不占 VM。
+func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
+	ci, err := ciproj.Parse(req.CIConfig, "upload")
+	if err != nil {
+		v := &verdict.Verdict{Status: verdict.StatusFailed, FailureClass: strp(verdict.FCConfigInvalid),
+			ErrorKind: strp("ci.json: " + err.Error())}
+		return Result{RunID: req.RunID, Verdict: v}, nil
+	}
+	// 一期不做 warm spare：v3 每个 run 自己冷启动。
+	ci.Policy.Reuse.WarmSpare = 0
+
+	now := r.d.Now
+	if now == nil {
+		now = time.Now
+	}
+	stateDir := r.d.StateDir
+
+	// 账本只用于 pipeline 的回读投影（reconcile/mirror）；事件真相写 store 视界 J。
+	ledgerPath := filepath.Join(stateDir, "runner-"+req.RunID+".jsonl")
+	tempL, err := ledger.Open(ledgerPath, runnerEpoch{}, clockFn(now))
+	if err != nil {
+		return Result{}, fmt.Errorf("runner ledger: %w", err)
+	}
+	defer tempL.Close()
+	j := newDualJournal(r.d.J, journal.NewLedger(tempL))
+
+	var idIn pipeline.IdentityInputs
+	deps := pipeline.Deps{
+		T: r.d.T, L: tempL, J: j, Cache: r.d.Cache,
+		Emit: verdict.NewEmitter(r.d.Emit, r.d.Emit),
+		Cfg:  r.d.Cfg, Now: now, Loc: r.d.Loc, StateDir: stateDir,
+		RunID: req.RunID, HMACKey: r.d.HMACKey, ISOBuild: r.d.ISOBuild,
+		StepRunner: func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
+			return RunGuestStep(ctx, r.d.T, vmid, st, w)
+		},
+	}
+	deps.IdentityFn = func(ctx context.Context) (pipeline.IdentityResult, error) {
+		in, err := r.identityInputs(ctx, ci, req)
+		if err != nil {
+			return pipeline.IdentityResult{}, err
+		}
+		idIn = in
+		pre, full, id := pipeline.Compute(in)
+		return pipeline.IdentityResult{PreKey: pre, FullKey: full, Identity: id,
+			SourceSHA: in.WorktreeSnapshot, TemplateDigest: in.TemplateDigest}, nil
+	}
+	deps.FullKeyFn = func(productsSHA string) string {
+		in := idIn
+		in.ProductsSHA = productsSHA
+		_, full, _ := pipeline.Compute(in)
+		return full
+	}
+	deps.BuildFn = func(ctx context.Context) (string, error) {
+		if r.d.Backend == nil {
+			return "", fmt.Errorf("%w: no build backend", buildbackend.ErrBuildInfra)
+		}
+		res, err := r.d.Backend.Build(ctx, buildbackend.Request{
+			RunID: req.RunID, Project: req.Project, SourceTar: req.SourceTar, CIJSON: req.CIConfig,
+		})
+		if err != nil {
+			return "", err
+		}
+		return pipeline.StoreProducts(r.d.ProductsRoot, ci, res.ProductsDir)
+	}
+	if r.d.ProductsExist != nil {
+		deps.ProductsExist = r.d.ProductsExist
+	}
+
+	v, _ := pipeline.Run(ctx, deps, ci, req.Flags)
+	res := Result{RunID: req.RunID, Verdict: v}
+	if v != nil && v.Archive != "" {
+		res.ArchivePath = filepath.Join(stateDir, "archive", filepath.FromSlash(v.Archive))
+	}
+	return res, nil
+}
+
+func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Request) (pipeline.IdentityInputs, error) {
+	srcSHA, err := fileSHA(req.SourceTar)
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("source sha: %w", err)
+	}
+	tplCfg, err := r.d.T.QmConfig(ctx, r.d.Cfg.VMID.Template)
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("template digest: %w", err)
+	}
+	tplSum := sha256.Sum256(tplCfg)
+	nodeOut, err := r.d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PNodeStatus})
+	if err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("node status: %w", err)
+	}
+	var st struct {
+		PVEVersion string `json:"pveversion"`
+	}
+	_ = json.Unmarshal(nodeOut, &st)
+	buildEnv := ""
+	if r.d.Backend != nil {
+		if fp, ferr := r.d.Backend.EnvFingerprint(ctx); ferr == nil {
+			buildEnv = fp
+		}
+	}
+	guestSHA, err := guestAssetsSHA()
+	if err != nil {
+		return pipeline.IdentityInputs{}, err
+	}
+	_ = ci
+	return pipeline.IdentityInputs{
+		GitHead: "", TrackedDiff: "", WorktreeSnapshot: srcSHA,
+		CIJSONRaw: req.CIConfig, CLIVersion: version.Version, GuestScriptsSHA: guestSHA,
+		TemplateDigest: hex.EncodeToString(tplSum[:]), PVEVersion: st.PVEVersion,
+		MachineType: "q35", BuildEnvSHA: buildEnv,
+	}, nil
+}
+
+// guestAssetsSHA 对内置 guest 脚本集合做稳定摘要。
+func guestAssetsSHA() (string, error) {
+	var names []string
+	fsys := guestassets.FS()
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			names = append(names, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(names)
+	h := sha256.New()
+	for _, name := range names {
+		b, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%d:%s%d:", len(name), path.Base(name), len(b))
+		h.Write(b)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileSHA(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type nowClock struct{ now func() time.Time }
+
+func (c nowClock) Now() time.Time { return c.now() }
+func (c nowClock) MonoNS() int64  { return c.now().UnixNano() }
+
+func clockFn(f func() time.Time) nowClock { return nowClock{now: f} }
+
+type runnerEpoch struct{}
+
+func (runnerEpoch) Epoch() uint64 { return 1 }
+
+// dualJournal 把事件同时写 store（真相）与临时账本（pipeline 的读投影）。
+type dualJournal struct {
+	primary journal.View
+	shadow  journal.View
+}
+
+func newDualJournal(primary, shadow journal.View) journal.View {
+	if primary == nil {
+		return shadow
+	}
+	return &dualJournal{primary: primary, shadow: shadow}
+}
+
+func (d *dualJournal) Append(ctx context.Context, typ string, data any) error {
+	if err := d.primary.Append(ctx, typ, data); err != nil {
+		return err
+	}
+	return d.shadow.Append(ctx, typ, data)
+}
+
+func (d *dualJournal) Events() ([]ledger.Event, error) { return d.shadow.Events() }
+func (d *dualJournal) CurrentEpoch() int               { return d.shadow.CurrentEpoch() }
+func (d *dualJournal) RetainUntil() time.Time          { return d.shadow.RetainUntil() }

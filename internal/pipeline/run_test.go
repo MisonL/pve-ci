@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/buildbackend"
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/ledger"
@@ -1098,5 +1099,24 @@ func TestTeardownOrderAndNoSkip(t *testing.T) {
 	_, _ = fx2.run(t, RunOptions{})
 	if fx2.w.index("iso-delete") < 0 {
 		t.Fatalf("ISO delete must still run when destroy fails: %v", fx2.w.Calls)
+	}
+}
+
+// 构建失败分类：编译失败 → build_failed（不重试）；构建机离线 → build_infra_failed（可重试）；都不进 VM。
+func TestBuildErrorMappingAndNoSpare(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.BuildFn = func(context.Context) (string, error) { return "", buildbackend.ErrBuildFailed }
+	v, _ := fx.run(t, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCBuildFailed || v.Retryable {
+		t.Fatalf("build_failed: %+v retryable=%v", v.FailureClass, v.Retryable)
+	}
+	if fx.w.index("clone") >= 0 {
+		t.Fatal("build_failed must not reach any VM")
+	}
+	fx2 := newRunFx(t)
+	fx2.d.BuildFn = func(context.Context) (string, error) { return "", buildbackend.ErrBuildInfra }
+	v2, _ := fx2.run(t, RunOptions{})
+	if v2.FailureClass == nil || *v2.FailureClass != verdict.FCBuildInfraFailed || !v2.Retryable {
+		t.Fatalf("build_infra_failed: %+v retryable=%v", v2.FailureClass, v2.Retryable)
 	}
 }

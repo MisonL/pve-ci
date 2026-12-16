@@ -16,11 +16,11 @@ func testTime() time.Time { return time.Date(2026, 12, 13, 2, 30, 0, 0, time.UTC
 // 核心不绑定任何项目：runID 的项目段必须从 ci.Project 派生且符合传输层 schema。
 func TestRunIDFromArbitraryProject(t *testing.T) {
 	cases := map[string]string{
-		"acme-widgets":     "acme",
-		"DemoApp_Uninst":  "demoapp",
-		"项目甲":              "proj",
-		"":                 "proj",
-		"a":                "a",
+		"acme-widgets":      "acme",
+		"DemoApp_Uninst":    "demoapp",
+		"项目甲":               "proj",
+		"":                  "proj",
+		"a":                 "a",
 		"very-long-project": "very",
 	}
 	for project, wantSlug := range cases {

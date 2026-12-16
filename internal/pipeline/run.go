@@ -22,6 +22,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/buildbackend"
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/config"
@@ -189,7 +190,7 @@ func retainWindow(fr ciproj.FailureRetain, now time.Time, loc *time.Location) ti
 	return fr.IdleRetainDuration()
 }
 
-func isInfraClass(c string) bool { return c == verdict.FCInfraFailed || c == verdict.FCInfraTimeout }
+func isInfraClass(c string) bool { return verdict.IsInfraClass(c) }
 
 func strp(s string) *string { return &s }
 
@@ -370,7 +371,14 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	productsSHA, err := d.BuildFn(ctx)
 	v.Timings.Build = int64(d.now().Sub(buildStart).Seconds())
 	if err != nil {
-		class = verdict.FCInfraFailed
+		switch {
+		case errors.Is(err, buildbackend.ErrBuildFailed):
+			class = verdict.FCBuildFailed
+		case errors.Is(err, buildbackend.ErrBuildInfra):
+			class = verdict.FCBuildInfraFailed
+		default:
+			class = verdict.FCInfraFailed
+		}
 		v.ErrorKind = strp("build: " + err.Error())
 		return finalize()
 	}

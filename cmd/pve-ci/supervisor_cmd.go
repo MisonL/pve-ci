@@ -110,7 +110,7 @@ func runAudit(args []string) int {
 		return 40
 	}
 	tr := pvetransport.New(cfg)
-	out, err := tr.HostSh(context.Background(), pvetransport.SSHSessionAudit, map[string]string{"since": *since})
+	out, err := tr.SSHAudit(context.Background(), *since)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "audit: read journal:", err)
 		return 20

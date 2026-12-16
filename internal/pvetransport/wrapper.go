@@ -634,7 +634,12 @@ func (t *SSHTransport) GuestCmd(ctx context.Context, vmid int, cmd string) ([]by
 	return t.hostVerb(ctx, "GuestCmd", "qm-guest-cmd", strings.NewReader(stdinOf(strconv.Itoa(vmid), cmd)))
 }
 
-const fileReadChunkMax = 1 << 20 // 1 MiB（spec §2：file-read 单次上限 16MiB，但按 1MiB 分段解码）
+const (
+	// file-read 单次上限 16MiB，按 1MiB 分段解码（spec §2）。
+	fileReadChunkMax = 1 << 20
+	// 单文件证据上限 64MiB，超出即拒绝并报错。
+	fileReadMaxBytes = 64 << 20
+)
 
 func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string, offset, count int64) (FileReadResult, error) {
 	if err := t.checkCI(vmid); err != nil {
@@ -663,6 +668,9 @@ func (t *SSHTransport) FileReadAll(ctx context.Context, vmid int, guestPath stri
 		res, err := t.FileRead(ctx, vmid, guestPath, offset, fileReadChunkMax)
 		if err != nil {
 			return nil, err
+		}
+		if int64(len(all))+int64(len(res.Data)) > fileReadMaxBytes {
+			return nil, fmt.Errorf("FileReadAll: file exceeds 64MiB evidence cap")
 		}
 		all = append(all, res.Data...)
 		if !res.Truncated {

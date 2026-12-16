@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -32,7 +31,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/preflight"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
-	"github.com/MisonL/pve-ci/internal/qga"
+	"github.com/MisonL/pve-ci/internal/runner"
 	"github.com/MisonL/pve-ci/internal/secrets"
 	"github.com/MisonL/pve-ci/internal/verdict"
 	"github.com/MisonL/pve-ci/internal/version"
@@ -89,7 +88,7 @@ func runMain(args []string) int {
 
 	var idInputs pipeline.IdentityInputs
 	stepRunner := func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
-		return runGuestStep(ctx, tr, vmid, st, w)
+		return runner.RunGuestStep(ctx, tr, vmid, st, w)
 	}
 
 	d := pipeline.Deps{
@@ -197,26 +196,8 @@ func makeRunID(now time.Time, project, nonce string) string {
 }
 
 // readGuestLog：日志读回的唯一入口（错误必须上浮，绝不静默；可单测注入故障）。
-func readGuestLog(ctx context.Context, tr pvetransport.Transport, vmid int, path string) ([]byte, error) {
-	return tr.FileReadAll(ctx, vmid, path)
-}
 
 // probeFileExists：guest 侧 Test-Path；路径来自受信 ci.json，单引号字符串内嵌前校验。
-func probeFileExists(ctx context.Context, tr pvetransport.Transport, vmid int, path string) (error, bool) {
-	if strings.Contains(path, "'") {
-		return fmt.Errorf("fileExists path %q contains single quote", path), false
-	}
-	script := "if (Test-Path '" + path + "') { exit 0 } else { exit 1 }"
-	res, err := tr.GuestExecSync(ctx, vmid, 30, []string{"powershell", "-NoProfile", "-EncodedCommand",
-		base64.StdEncoding.EncodeToString(utf16LEBytes(script))})
-	if err != nil {
-		return err, false
-	}
-	if res.Exited && res.ExitCode == 0 {
-		return nil, true
-	}
-	return nil, false
-}
 
 func utf16LEBytes(s string) []byte {
 	u := utf16.Encode([]rune(s))
@@ -402,66 +383,3 @@ func runBuild(ctx context.Context, ci *ciproj.Project) (string, error) {
 }
 
 // runGuestStep：经 run-step.ps1 异步执行；读回 stdout/appLog；fileExists 探测。
-func runGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
-	var cmdLine string
-	if st.Run.Shell == "ps1" {
-		cmdLine = st.Run.Script
-	} else {
-		cmdLine = st.Run.Command
-	}
-	b64 := base64.StdEncoding.EncodeToString([]byte(cmdLine))
-	args := []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-		"-File", `C:\ci\run-step.ps1`,
-		"-Id", st.ID, "-Shell", st.Run.Shell, "-CommandB64", b64,
-		"-LogDir", `C:\ci\logs`, "-Nonce", w.Nonce}
-	if st.LogPath != "" {
-		args = append(args, "-AppLog", st.LogPath)
-	}
-	r := &qga.Runner{T: tr, PollInterval: 2 * time.Second}
-	res, err := r.RunStep(ctx, vmid, qga.StepExec{ID: st.ID, Args: args, Timeout: st.TimeoutDuration()})
-	if err != nil {
-		if strings.Contains(err.Error(), "timeout") {
-			return pipeline.StepOutcome{}, fmt.Errorf("%w: %v", pipeline.ErrStepTimeout, err)
-		}
-		return pipeline.StepOutcome{}, err
-	}
-	out := pipeline.StepOutcome{ExitCode: res.ExitCode, Files: map[string][]byte{}}
-	stdout, err := readGuestLog(ctx, tr, vmid, `C:\ci\logs\`+st.ID+`.out.log`)
-	if err != nil {
-		return pipeline.StepOutcome{}, fmt.Errorf("read stdout log (infra): %w", err)
-	}
-	out.Stdout = stdout
-	if st.LogPath != "" {
-		appLog, err := readGuestLog(ctx, tr, vmid, st.LogPath)
-		if err != nil {
-			return pipeline.StepOutcome{}, fmt.Errorf("read app log %s (infra): %w", st.LogPath, err)
-		}
-		out.AppLog = appLog
-	}
-	if st.Assert != nil {
-		for _, f := range append(append([]string{}, st.Assert.FileExists...), st.Assert.FileAbsent...) {
-			if err, found := probeFileExists(ctx, tr, vmid, f); err != nil {
-				out.Files["probe-error:"+f] = []byte(err.Error())
-			} else if found {
-				out.Files[f] = []byte("exists")
-			}
-		}
-		if st.Assert.RecordProbe != "" {
-			b, rerr := tr.FileReadAll(ctx, vmid, `C:\ci\evidence\`+st.Assert.RecordProbe)
-			if rerr != nil {
-				out.Files["probe-error:"+st.Assert.RecordProbe] = []byte(rerr.Error())
-			} else {
-				out.Files["probe:"+st.Assert.RecordProbe] = b
-			}
-		}
-		if st.Assert.Powershell != nil {
-			res, err := tr.GuestExecSync(ctx, vmid, 60, []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `C:\ci\` + st.Assert.Powershell.Script})
-			if err != nil {
-				out.Files["ps-error:"+st.Assert.Powershell.Script] = []byte(err.Error())
-			} else {
-				out.Files["psresult:"+st.Assert.Powershell.Script] = []byte(fmt.Sprintf("%d", res.ExitCode))
-			}
-		}
-	}
-	return out, nil
-}

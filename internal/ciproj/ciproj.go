@@ -198,16 +198,20 @@ func hasDotDotSegment(p string) bool {
 }
 
 func Load(path string) (*Project, error) {
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open ci.json: %w", err)
 	}
-	defer f.Close()
-	dec := json.NewDecoder(f)
+	return Parse(b, path)
+}
+
+// Parse 校验 ci.json 原始字节；source 仅用于错误信息。
+func Parse(raw []byte, source string) (*Project, error) {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	var p Project
 	if err := dec.Decode(&p); err != nil {
-		return nil, fmt.Errorf("parse ci.json %s: %w", path, err)
+		return nil, fmt.Errorf("parse ci.json %s: %w", source, err)
 	}
 	if p.SchemaVersion != 2 {
 		return nil, fmt.Errorf("ci.json schemaVersion = %d, want 2", p.SchemaVersion)

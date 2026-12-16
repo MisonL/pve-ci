@@ -9,6 +9,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/runner"
 	"github.com/MisonL/pve-ci/internal/staging"
 )
 
@@ -53,7 +54,7 @@ func TestProductStoreRoundtrip(t *testing.T) {
 // m4：日志读回错误必须上浮（infra），不得静默。
 func TestReadGuestLogErrorSurfaces(t *testing.T) {
 	f := pvetransport.NewFake().On("FileReadAll", nil, fmt.Errorf("qga timeout"))
-	_, err := readGuestLog(context.Background(), f, 912, `C:\ci\logs\x.out.log`)
+	_, err := runner.ReadGuestLog(context.Background(), f, 912, `C:\ci\logs\x.out.log`)
 	if err == nil {
 		t.Fatal("read error must surface")
 	}
