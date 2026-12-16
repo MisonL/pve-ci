@@ -301,6 +301,21 @@ func (a *Authenticator) Authenticate(ctx context.Context, token, bearer string) 
 	return nil, ErrUnauthenticated
 }
 
+// CheckCSRF 校验 cookie 会话的 CSRF 令牌（常量时间比较）。
+func (a *Authenticator) CheckCSRF(ctx context.Context, token, csrf string) error {
+	if token == "" || csrf == "" {
+		return ErrUnauthenticated
+	}
+	sess, err := a.st.SessionByHash(ctx, sha256Hex(token))
+	if err != nil {
+		return ErrUnauthenticated
+	}
+	if subtle.ConstantTimeCompare([]byte(sess.CSRFHash), []byte(sha256Hex(csrf))) != 1 {
+		return ErrForbidden
+	}
+	return nil
+}
+
 // Logout deletes the current cookie session.
 func (a *Authenticator) Logout(ctx context.Context, token string) error {
 	return a.st.DeleteSessionByHash(ctx, sha256Hex(token))

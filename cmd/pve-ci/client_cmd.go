@@ -1,0 +1,477 @@
+// pve-ci 远程客户端命令：login/user/project/cluster/config/snapshot/token，
+// 以及 run submit|wait|logs|artifacts|cancel 子命令。
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/auth"
+	"github.com/MisonL/pve-ci/internal/client"
+	"github.com/MisonL/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/store"
+)
+
+type sessionFile struct {
+	Server string `json:"server"`
+	Token  string `json:"token"`
+	CSRF   string `json:"csrf"`
+	CACert string `json:"cacert,omitempty"`
+}
+
+func sessionPath() string { return filepath.Join(paths.ConfigDir(), "client.json") }
+
+func loadSession() sessionFile {
+	var s sessionFile
+	b, err := os.ReadFile(sessionPath())
+	if err == nil {
+		_ = json.Unmarshal(b, &s)
+	}
+	if v := os.Getenv("PVE_CI_SERVER"); v != "" {
+		s.Server = v
+	}
+	if v := os.Getenv("PVE_CI_TOKEN"); v != "" {
+		s.Token = ""
+	}
+	return s
+}
+
+func saveSession(s sessionFile) error {
+	if err := os.MkdirAll(paths.ConfigDir(), 0o700); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(s, "", "  ")
+	return os.WriteFile(sessionPath(), b, 0o600)
+}
+
+func newClient(serverFlag, caFlag, patFlag *string) (*client.Client, sessionFile, error) {
+	sess := loadSession()
+	base := sess.Server
+	if *serverFlag != "" {
+		base = *serverFlag
+	}
+	if base == "" {
+		return nil, sess, fmt.Errorf("--server or `pve-ci login` required")
+	}
+	ca := sess.CACert
+	if *caFlag != "" {
+		ca = *caFlag
+	}
+	cfg := client.Config{BaseURL: base, CACert: ca, Token: sess.Token, CSRF: sess.CSRF, Bearer: *patFlag}
+	c, err := client.New(cfg)
+	return c, sess, err
+}
+
+func randomIdem() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("idem-%d", time.Now().UnixNano())
+	}
+	return "idem-" + hex.EncodeToString(b)
+}
+
+func printJSON(b []byte) int {
+	var buf any
+	if err := json.Unmarshal(b, &buf); err != nil {
+		fmt.Print(string(b))
+		return 0
+	}
+	out, _ := json.MarshalIndent(buf, "", "  ")
+	fmt.Println(string(out))
+	return 0
+}
+
+func runLogin(args []string) int {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	server := fs.String("server", "", "server base URL (https://host:port)")
+	cacert := fs.String("cacert", "", "CA certificate (PEM) for the server")
+	name := fs.String("name", "", "account name")
+	fs.Parse(args)
+	if *server == "" || *name == "" {
+		fmt.Fprintln(os.Stderr, "login: --server and --name required")
+		return 30
+	}
+	c, err := client.New(client.Config{BaseURL: *server, CACert: *cacert})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "login:", err)
+		return 30
+	}
+	pw, err := readPassword("password: ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "login:", err)
+		return 30
+	}
+	tok, csrf, err := c.Login(context.Background(), *name, pw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "login:", err)
+		return 20
+	}
+	if err := saveSession(sessionFile{Server: *server, Token: tok, CSRF: csrf, CACert: *cacert}); err != nil {
+		fmt.Fprintln(os.Stderr, "login: save session:", err)
+		return 30
+	}
+	fmt.Println("logged in")
+	return 0
+}
+
+// readPassword 从 stdin 读一行口令（管道或交互终端均可）。
+func readPassword(prompt string) (string, error) {
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		fmt.Fprint(os.Stderr, prompt)
+	}
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimRight(string(b), "\r\n")
+	if s == "" {
+		return "", fmt.Errorf("empty password")
+	}
+	return s, nil
+}
+
+func runUser(args []string) int {
+	if len(args) == 0 || args[0] != "add" {
+		fmt.Fprintln(os.Stderr, "usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline --state-dir <dir> | --server <url>]")
+		return 30
+	}
+	fs := flag.NewFlagSet("user add", flag.ExitOnError)
+	name := fs.String("name", "", "account name")
+	role := fs.String("org", "runner", "org role")
+	offline := fs.Bool("offline", false, "write directly to the local state DB (server must be stopped)")
+	stateDir := fs.String("state-dir", "", "state directory for --offline")
+	server := fs.String("server", "", "server base URL")
+	pat := fs.String("token", "", "admin PAT")
+	cacert := fs.String("cacert", "", "CA certificate")
+	fs.Parse(args[1:])
+	if *name == "" {
+		fmt.Fprintln(os.Stderr, "user add: --name required")
+		return 30
+	}
+	pw, err := readPassword("password: ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "user add:", err)
+		return 30
+	}
+	if *offline {
+		if *stateDir == "" {
+			fmt.Fprintln(os.Stderr, "user add --offline: --state-dir required")
+			return 30
+		}
+		tok, lerr := lock.Acquire(*stateDir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
+		if lerr != nil {
+			fmt.Fprintln(os.Stderr, "user add --offline: server or another writer holds the lock:", lerr)
+			return 22
+		}
+		defer func() { _ = tok.Release() }()
+		st, err := store.Open(filepath.Join(*stateDir, "ci.db"), store.Options{})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 20
+		}
+		defer func() { _ = st.Close() }()
+		a := auth.NewLocal(st, nil)
+		id, err := a.CreateUser(context.Background(), *name, pw, *role)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "user add:", err)
+			return 20
+		}
+		fmt.Println(id)
+		return 0
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "user add:", err)
+		return 30
+	}
+	id, err := c.AdminCreateUser(context.Background(), *name, pw, *role)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "user add:", err)
+		return 20
+	}
+	fmt.Println(id)
+	return 0
+}
+
+func runProject(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: pve-ci project create|delete")
+		return 30
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("project create", flag.ExitOnError)
+		id := fs.String("id", "", "project id")
+		name := fs.String("name", "", "display name")
+		server := fs.String("server", "", "")
+		pat := fs.String("token", "", "")
+		cacert := fs.String("cacert", "", "")
+		fs.Parse(args[1:])
+		c, _, err := newClient(server, cacert, pat)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 30
+		}
+		out, err := c.CreateProject(context.Background(), *id, *name)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "project create:", err)
+			return 20
+		}
+		return printJSON(out)
+	case "delete":
+		fs := flag.NewFlagSet("project delete", flag.ExitOnError)
+		id := fs.String("id", "", "project id")
+		server := fs.String("server", "", "")
+		pat := fs.String("token", "", "")
+		cacert := fs.String("cacert", "", "")
+		fs.Parse(args[1:])
+		c, _, err := newClient(server, cacert, pat)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 30
+		}
+		if err := c.DeleteProject(context.Background(), *id); err != nil {
+			fmt.Fprintln(os.Stderr, "project delete:", err)
+			return 20
+		}
+		fmt.Println("deleted")
+		return 0
+	default:
+		fmt.Fprintln(os.Stderr, "unknown project subcommand", args[0])
+		return 30
+	}
+}
+
+func runCluster(args []string) int {
+	if len(args) == 0 || args[0] != "add" {
+		fmt.Fprintln(os.Stderr, "usage: pve-ci cluster add --id <c> --node <n>")
+		return 30
+	}
+	fs := flag.NewFlagSet("cluster add", flag.ExitOnError)
+	id := fs.String("id", "", "cluster id")
+	node := fs.String("node", "", "PVE node")
+	server := fs.String("server", "", "")
+	pat := fs.String("token", "", "")
+	cacert := fs.String("cacert", "", "")
+	fs.Parse(args[1:])
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 30
+	}
+	out, err := c.AddCluster(context.Background(), *id, *node)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cluster add:", err)
+		return 20
+	}
+	return printJSON(out)
+}
+
+func runConfigPublish(args []string) int {
+	fs := flag.NewFlagSet("config publish", flag.ExitOnError)
+	project := fs.String("project", "", "project id")
+	file := fs.String("file", "ci.json", "ci.json path")
+	server := fs.String("server", "", "")
+	pat := fs.String("token", "", "")
+	cacert := fs.String("cacert", "", "")
+	fs.Parse(args)
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config publish:", err)
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 30
+	}
+	sha, err := c.PublishConfig(context.Background(), *project, raw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config publish:", err)
+		return 20
+	}
+	sum := sha256.Sum256(raw)
+	fmt.Printf("%s (local %s)\n", sha, hex.EncodeToString(sum[:]))
+	return 0
+}
+
+func runSnapshotUpload(args []string) int {
+	fs := flag.NewFlagSet("snapshot upload", flag.ExitOnError)
+	project := fs.String("project", "", "project id")
+	file := fs.String("file", "-", "tar path or - for stdin")
+	server := fs.String("server", "", "")
+	pat := fs.String("token", "", "")
+	cacert := fs.String("cacert", "", "")
+	fs.Parse(args)
+	var r io.Reader = os.Stdin
+	if *file != "-" {
+		f, err := os.Open(*file)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "snapshot upload:", err)
+			return 30
+		}
+		defer f.Close()
+		r = f
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 30
+	}
+	tarSHA, contentSHA, err := c.UploadSnapshot(context.Background(), *project, r)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "snapshot upload:", err)
+		return 20
+	}
+	fmt.Printf("tarSha=%s contentSha=%s\n", tarSHA, contentSHA)
+	return 0
+}
+
+func runRemoteRun(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: pve-ci run submit|wait|logs|artifacts|cancel")
+		return 30
+	}
+	verb, rest := args[0], args[1:]
+	fs := flag.NewFlagSet("run "+verb, flag.ExitOnError)
+	server := fs.String("server", "", "")
+	pat := fs.String("token", "", "")
+	cacert := fs.String("cacert", "", "")
+	runID := fs.String("run-id", "", "run id")
+	project := fs.String("project", "", "project id")
+	tarSHA := fs.String("tar-sha", "", "snapshot tar sha")
+	configSHA := fs.String("config-sha", "", "ci config sha")
+	force := fs.Bool("force", false, "bypass result cache")
+	idem := fs.String("idempotency-key", "", "idempotency key (default random)")
+	step := fs.String("step", "", "step id for logs")
+	outFile := fs.String("out", "-", "artifact output path")
+	timeout := fs.Duration("timeout", 30*time.Second, "wait timeout")
+	fs.Parse(rest)
+
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 30
+	}
+	ctx := context.Background()
+	switch verb {
+	case "submit":
+		key := *idem
+		if key == "" {
+			key = randomIdem()
+		}
+		ref, err := c.SubmitRun(ctx, *project, *tarSHA, *configSHA, map[string]any{"force": *force}, key)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run submit:", err)
+			return 20
+		}
+		b, _ := json.Marshal(ref)
+		return printJSON(b)
+	case "wait":
+		b, err := c.WaitRun(ctx, *runID, *timeout)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run wait:", err)
+			return 20
+		}
+		return printJSON(b)
+	case "logs":
+		b, err := c.Logs(ctx, *runID, *step)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run logs:", err)
+			return 20
+		}
+		fmt.Print(string(b))
+		return 0
+	case "artifacts":
+		b, sha, err := c.Artifact(ctx, *runID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run artifacts:", err)
+			return 20
+		}
+		if *outFile == "-" {
+			_, _ = os.Stdout.Write(b)
+		} else if err := os.WriteFile(*outFile, b, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "run artifacts:", err)
+			return 30
+		}
+		fmt.Fprintf(os.Stderr, "archive %s (sha %s)\n", *outFile, sha)
+		return 0
+	case "cancel":
+		b, err := c.Cancel(ctx, *runID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run cancel:", err)
+			return 20
+		}
+		return printJSON(b)
+	default:
+		fmt.Fprintln(os.Stderr, "unknown run subcommand", verb)
+		return 30
+	}
+}
+
+func runToken(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: pve-ci token create|revoke|list --project <p>")
+		return 30
+	}
+	verb, rest := args[0], args[1:]
+	fs := flag.NewFlagSet("token "+verb, flag.ExitOnError)
+	project := fs.String("project", "", "project id")
+	role := fs.String("role", "runner", "token role")
+	id := fs.String("id", "", "token id (revoke)")
+	server := fs.String("server", "", "")
+	pat := fs.String("token", "", "")
+	cacert := fs.String("cacert", "", "")
+	fs.Parse(rest)
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 30
+	}
+	ctx := context.Background()
+	switch verb {
+	case "create":
+		tid, plain, err := c.CreateToken(ctx, *project, *role)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "token create:", err)
+			return 20
+		}
+		fmt.Printf("id=%s token=%s\n", tid, plain)
+		return 0
+	case "revoke":
+		if err := c.RevokeToken(ctx, *project, *id); err != nil {
+			fmt.Fprintln(os.Stderr, "token revoke:", err)
+			return 20
+		}
+		fmt.Println("revoked")
+		return 0
+	case "list":
+		b, err := c.ListTokens(ctx, *project)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "token list:", err)
+			return 20
+		}
+		return printJSON(b)
+	default:
+		fmt.Fprintln(os.Stderr, "unknown token subcommand", verb)
+		return 30
+	}
+}
+func remoteRunVerb(v string) bool {
+	switch v {
+	case "submit", "wait", "logs", "artifacts", "cancel":
+		return true
+	}
+	return false
+}

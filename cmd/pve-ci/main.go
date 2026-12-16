@@ -29,7 +29,7 @@ import (
 func main() {
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check\n")
+		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|artifacts|cancel] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
 	}
 	flag.Parse()
 
@@ -53,8 +53,26 @@ func main() {
 		os.Exit(runLogs(args[1:]))
 	case len(args) >= 1 && args[0] == "status":
 		os.Exit(runStatus(args[1:]))
+	case len(args) >= 2 && args[0] == "run" && remoteRunVerb(args[1]):
+		os.Exit(runRemoteRun(args[1:]))
 	case len(args) >= 1 && args[0] == "run":
 		os.Exit(runMain(args[1:]))
+	case len(args) >= 1 && args[0] == "server":
+		os.Exit(runServer(args[1:]))
+	case len(args) >= 1 && args[0] == "login":
+		os.Exit(runLogin(args[1:]))
+	case len(args) >= 1 && args[0] == "user":
+		os.Exit(runUser(args[1:]))
+	case len(args) >= 1 && args[0] == "project":
+		os.Exit(runProject(args[1:]))
+	case len(args) >= 1 && args[0] == "cluster":
+		os.Exit(runCluster(args[1:]))
+	case len(args) >= 2 && args[0] == "config" && args[1] == "publish":
+		os.Exit(runConfigPublish(args[2:]))
+	case len(args) >= 2 && args[0] == "snapshot" && args[1] == "upload":
+		os.Exit(runSnapshotUpload(args[2:]))
+	case len(args) >= 1 && args[0] == "token":
+		os.Exit(runToken(args[1:]))
 	case len(args) >= 1 && args[0] == "precheck-wrapper":
 		os.Exit(runPrecheckWrapper(args[1:]))
 	case len(args) >= 1 && args[0] == "preflight":

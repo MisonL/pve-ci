@@ -1,0 +1,337 @@
+// Package client 是 pve-ci server 的 HTTP 客户端（CLI 与测试共用）。
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	BaseURL string
+	CACert  string
+	Token   string // cookie 会话 token
+	CSRF    string
+	Bearer  string // PAT
+}
+
+type Client struct {
+	base   string
+	hc     *http.Client
+	token  string
+	csrf   string
+	bearer string
+}
+
+// Error 是服务端错误体 {"code","message"}。
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s: %s (HTTP %d)", e.Code, e.Message, e.Status)
+}
+
+func New(cfg Config) (*Client, error) {
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("client: bad server URL %q", cfg.BaseURL)
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.CACert != "" {
+		pem, rerr := os.ReadFile(cfg.CACert)
+		if rerr != nil {
+			return nil, fmt.Errorf("client: read CA: %w", rerr)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("client: no certificates in CA file")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	tr := &http.Transport{TLSClientConfig: tlsCfg}
+	return &Client{
+		base:  strings.TrimSuffix(cfg.BaseURL, "/"),
+		hc:    &http.Client{Transport: tr},
+		token: cfg.Token, csrf: cfg.CSRF, bearer: cfg.Bearer,
+	}, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string, extra map[string]string) (*http.Response, []byte, error) {
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	if err != nil {
+		return nil, nil, err
+	}
+	if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if c.token != "" {
+		req.AddCookie(&http.Cookie{Name: "pve_ci_session", Value: c.token})
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	default:
+		if c.csrf != "" {
+			req.Header.Set("X-CSRF-Token", c.csrf)
+		}
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	}
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode >= 400 {
+		ce := &Error{Status: resp.StatusCode}
+		var e struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(data, &e) == nil && e.Code != "" {
+			ce.Code, ce.Message = e.Code, e.Message
+		} else {
+			ce.Code, ce.Message = "http_error", strings.TrimSpace(string(data))
+		}
+		return resp, data, ce
+	}
+	return resp, data, nil
+}
+
+func (c *Client) json(ctx context.Context, method, path string, v any, extra map[string]string) ([]byte, error) {
+	var body []byte
+	if v != nil {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		body = b
+	}
+	_, data, err := c.do(ctx, method, path, body, "application/json", extra)
+	return data, err
+}
+
+// Login 建立 cookie 会话并更新客户端凭据。
+func (c *Client) Login(ctx context.Context, name, password string) (string, string, error) {
+	data, err := c.json(ctx, http.MethodPost, "/v1/login", map[string]string{"name": name, "password": password}, nil)
+	if err != nil {
+		return "", "", err
+	}
+	var out struct {
+		Token string `json:"token"`
+		CSRF  string `json:"csrf"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", "", err
+	}
+	c.token, c.csrf = out.Token, out.CSRF
+	return out.Token, out.CSRF, nil
+}
+
+func (c *Client) Logout(ctx context.Context) error {
+	_, _, err := c.do(ctx, http.MethodPost, "/v1/logout", nil, "", nil)
+	return err
+}
+
+// UploadSnapshot 流式上传 tar；返回 (tarSha, contentSha)。
+func (c *Client) UploadSnapshot(ctx context.Context, project string, r io.Reader) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/source-snapshots", r)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+	req.Header.Set("X-Project", project)
+	if c.token != "" {
+		req.AddCookie(&http.Cookie{Name: "pve_ci_session", Value: c.token})
+	}
+	if c.csrf != "" {
+		req.Header.Set("X-CSRF-Token", c.csrf)
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return "", "", &Error{Status: resp.StatusCode, Code: "snapshot_upload", Message: strings.TrimSpace(string(data))}
+	}
+	var out struct {
+		TarSHA     string `json:"tarSha"`
+		ContentSHA string `json:"contentSha"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", "", err
+	}
+	return out.TarSHA, out.ContentSHA, nil
+}
+
+type RunRef struct {
+	RunID      string `json:"runId"`
+	State      string `json:"state"`
+	AttachedTo string `json:"attachedTo"`
+	Created    bool
+}
+
+// SubmitRun 提交 run；Idempotency-Key 必填，202=首次、200=幂等重放。
+func (c *Client) SubmitRun(ctx context.Context, project, tarSHA, configSHA string, flags any, idem string) (*RunRef, error) {
+	body := map[string]any{"project": project, "tarSha": tarSHA, "configSha": configSHA}
+	if flags != nil {
+		body["flags"] = flags
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	resp, data, err := c.do(ctx, http.MethodPost, "/v1/runs", raw, "application/json", map[string]string{"Idempotency-Key": idem})
+	if err != nil {
+		return nil, err
+	}
+	var out RunRef
+	if jerr := json.Unmarshal(data, &out); jerr != nil {
+		return nil, jerr
+	}
+	out.Created = resp.StatusCode == http.StatusAccepted
+	return &out, nil
+}
+
+func (c *Client) ListRuns(ctx context.Context, project string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/runs?project="+url.QueryEscape(project), nil, nil)
+}
+
+func (c *Client) GetRun(ctx context.Context, id string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/runs/"+id, nil, nil)
+}
+
+func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) ([]byte, error) {
+	secs := int(timeout.Seconds())
+	return c.json(ctx, http.MethodGet, fmt.Sprintf("/v1/runs/%s/wait?timeout=%d", id, secs), nil, nil)
+}
+
+func (c *Client) Events(ctx context.Context, id string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/runs/"+id+"/events", nil, nil)
+}
+
+func (c *Client) Logs(ctx context.Context, id, step string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/runs/"+id+"/logs/"+url.PathEscape(step), nil, nil)
+}
+
+// Artifact 返回归档 tar 与原始（脱敏前）归档摘要。
+func (c *Client) Artifact(ctx context.Context, id string) ([]byte, string, error) {
+	resp, data, err := c.do(ctx, http.MethodGet, "/v1/runs/"+id+"/artifacts/1", nil, "", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, resp.Header.Get("X-Archive-SHA256"), nil
+}
+
+func (c *Client) Cancel(ctx context.Context, id string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, "/v1/runs/"+id+"/cancel", nil, nil)
+}
+
+func (c *Client) CreateProject(ctx context.Context, id, name string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, "/v1/projects", map[string]string{"id": id, "name": name}, nil)
+}
+
+func (c *Client) DeleteProject(ctx context.Context, id string) error {
+	_, _, err := c.do(ctx, http.MethodDelete, "/v1/projects/"+id, nil, "", nil)
+	return err
+}
+
+func (c *Client) AddCluster(ctx context.Context, id, node string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, "/v1/admin/clusters", map[string]string{"id": id, "node": node}, nil)
+}
+
+func (c *Client) PublishConfig(ctx context.Context, project string, raw []byte) (string, error) {
+	data, err := c.json(ctx, http.MethodPost, "/v1/projects/"+project+"/ci-configs", json.RawMessage(raw), nil)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		SHA string `json:"sha"`
+	}
+	_ = json.Unmarshal(data, &out)
+	return out.SHA, nil
+}
+
+func (c *Client) CreateToken(ctx context.Context, project, role string) (id, token string, err error) {
+	data, err := c.json(ctx, http.MethodPost, "/v1/projects/"+project+"/tokens", map[string]string{"role": role}, nil)
+	if err != nil {
+		return "", "", err
+	}
+	var out struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(data, &out)
+	return out.ID, out.Token, nil
+}
+
+func (c *Client) ListTokens(ctx context.Context, project string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/projects/"+project+"/tokens", nil, nil)
+}
+
+func (c *Client) RevokeToken(ctx context.Context, project, id string) error {
+	_, _, err := c.do(ctx, http.MethodDelete, "/v1/projects/"+project+"/tokens/"+id, nil, "", nil)
+	return err
+}
+
+func (c *Client) AdminCreateUser(ctx context.Context, name, password, role string) (string, error) {
+	data, err := c.json(ctx, http.MethodPost, "/v1/admin/users",
+		map[string]string{"name": name, "password": password, "orgRole": role}, nil)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &out)
+	return out.ID, nil
+}
+
+func (c *Client) Reap(ctx context.Context, execute bool) ([]byte, error) {
+	path := "/v1/admin/reap"
+	if execute {
+		path += "?execute=true"
+	}
+	return c.json(ctx, http.MethodPost, path, nil, nil)
+}
+
+func (c *Client) Capacity(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/capacity", nil, nil)
+}
+
+func (c *Client) Audit(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/audit", nil, nil)
+}
+
+func (c *Client) Clusters(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/clusters", nil, nil)
+}

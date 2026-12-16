@@ -27,6 +27,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/secrets"
 	"github.com/MisonL/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/verdict"
 	"github.com/MisonL/pve-ci/internal/version"
 )
@@ -56,6 +57,7 @@ type Result struct {
 type Deps struct {
 	T             pvetransport.Transport
 	J             journal.View
+	Store         *store.Store
 	Cache         *pipeline.Cache
 	StateDir      string
 	Cfg           *config.Config
@@ -104,7 +106,11 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("runner ledger: %w", err)
 	}
 	defer tempL.Close()
-	j := newDualJournal(r.d.J, journal.NewLedger(tempL))
+	primary := r.d.J
+	if r.d.Store != nil {
+		primary = journal.NewStore(r.d.Store, req.RunID, req.Epoch, now)
+	}
+	j := newDualJournal(primary, journal.NewLedger(tempL))
 
 	// 单 run 取证读取预算：pipeline 与 guest step 共享同一个累计额度。
 	tr := pvetransport.NewReadBudget(r.d.T, pvetransport.RunReadBudget)

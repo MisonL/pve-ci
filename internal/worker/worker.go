@@ -245,7 +245,7 @@ func (w *Worker) attempt(ctx context.Context, run *store.Run, vmid int, srcDir, 
 	defer stop()
 	return w.d.Runner.Run(rctx, runner.Request{
 		RunID: run.ID, Project: run.Project, SourceDir: srcDir, SourceTar: srcTar,
-		CIConfig: cfgRaw, VMID: vmid, Flags: flags,
+		CIConfig: cfgRaw, VMID: vmid, Epoch: run.Epoch, Flags: flags,
 	})
 }
 

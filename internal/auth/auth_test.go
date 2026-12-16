@@ -125,3 +125,21 @@ func TestPATCeilingDisableAndDualCreds(t *testing.T) {
 		t.Fatal("disabled owner's PAT must fail")
 	}
 }
+
+func TestCheckCSRFMatchesSession(t *testing.T) {
+	a, _ := newAuth(t)
+	ctx := context.Background()
+	tok, csrf, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CheckCSRF(ctx, tok, csrf); err != nil {
+		t.Fatalf("valid csrf: %v", err)
+	}
+	if err := a.CheckCSRF(ctx, tok, "wrong"); err == nil {
+		t.Fatal("wrong csrf must fail")
+	}
+	if err := a.CheckCSRF(ctx, "", csrf); err == nil {
+		t.Fatal("missing session must fail")
+	}
+}
