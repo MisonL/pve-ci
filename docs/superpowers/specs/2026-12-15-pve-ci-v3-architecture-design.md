@@ -666,7 +666,8 @@ buildEnv      = sha256(构建镜像 digest + 工具链版本 + 关键环境变�
 envFingerprint= sha256(template digest + PVE 版本 + qemu machine type +
                        CPU 型号/关键 flags + VM 配置)
 preKey        = sha256(source_digest + config_sha + pve-ci 契约版本 +
-                       guest 资产摘要 + template 选择(逻辑名称/版本约束) + buildEnv)
+                       guest 资产摘要 + template 选择(逻辑名称/版本约束))
+# 一期单构建环境：buildEnv 为常量，不进 preKey（只进 fullKey/identity）；二期多构建环境时加入。
 fullKey       = sha256(preKey + products_sha + envFingerprint + buildEnv)   # envFingerprint=模板/PVE/QEMU 摘要；buildEnv=构建机工具链
 identity      = sha256(preKey + products_sha + envFingerprint + buildEnv + stage manifest)
 ```
@@ -679,7 +680,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + buildEnv + stage
 
 ### 13.2 构建缓存与结果缓存
 
-- 构建缓存：preKey（已含 buildEnv）→ 产物束（manifest + 文件 + 哈希）；命中后校验每个产物，缺一即 miss。
+- 构建缓存：preKey（一期不含 buildEnv，见 §13.1；二期加入）→ 产物束（manifest + 文件 + 哈希）；命中后校验每个产物，缺一即 miss。
 - 结果缓存：fullKey（含 envFingerprint）→ 最近一条封存 verdict；只接受 `passed + this-run + 产物存在`；单调 seq，旧绿不得覆盖新红；默认 72h，项目可调。
 - 缓存作用域：默认项目级；跨集群复用仅当 `envFingerprint` 完全一致且项目显式开启；不按集群 ID 复用。
 - 缓存条目只引用本地内容寻址目录（默认）或对象存储（扩展）；GC 与归档保留策略联动，不删除仍被 run 引用的产物。
@@ -751,7 +752,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + buildEnv + stage
   4. 证明 owner 已死且标记有效 → adopt（只做 teardown/证据收集）；无法证明 → abandon + 告警；
   5. 终态且超过保留 → destroy（带证明）；
   6. 无主 ISO/探针 → 按引用计数回收。
-- 候选绿不继承：进程死在 candidate 与 teardown 之间，一律 aborted；接管者只做 teardown 和证据收集，不把候选绿补成最终绿。需要重跑就是新 run/attempt。
+- 候选绿不继承：进程死在 candidate 与 teardown 之间，VM 已不存在则记 `aborted`；VM 仍在则先标 `unreachable`，接管者只做 teardown 和证据收集后记 `lost`，不把候选绿补成最终绿。需要重跑就是新 run/attempt。
 
 ### 15.3 reaper 分层
 
