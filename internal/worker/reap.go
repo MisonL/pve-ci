@@ -1,0 +1,82 @@
+// Reap 是宿主侧兜底回收：只动 900–999 且标记 HMAC 有效、绑定本 vmid 的 VM。
+package worker
+
+import (
+	"context"
+	"errors"
+
+	"github.com/MisonL/pve-ci/internal/pipeline"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/store"
+)
+
+type Action struct {
+	VMID   int
+	RunID  string
+	Kind   string
+	Reason string
+}
+
+// Reap 列出可回收的 VM；dryRun 只判定不执行（零 PVE 写）。
+// 三期证据：HMAC 有效 → 标记绑定本 vmid → 重读 config 复核（执行前）。
+func (w *Worker) Reap(ctx context.Context, dryRun bool) ([]Action, error) {
+	rows, err := w.d.Transport.QmList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var acts []Action
+	for _, vm := range rows {
+		if vm.VMID < 900 || vm.VMID > 999 {
+			continue // 模板 899 与日常 VM 永不触碰
+		}
+		cfg, cerr := w.d.Transport.QmConfig(ctx, vm.VMID)
+		if cerr != nil {
+			continue
+		}
+		kind, id, ok := pipeline.VerifyMarker(w.d.Key, descOf(cfg), vm.VMID)
+		if !ok || kind != "run" {
+			continue // 标记缺失/伪造/挪号：只记警告，不动
+		}
+		run, rerr := w.d.Store.GetRun(ctx, id)
+		if rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
+			continue
+		}
+		if rerr == nil && run.State != "done" {
+			continue // 活跃 run 的 VM 留给 Reconcile/RunOnce
+		}
+		reason := "terminal-run"
+		if errors.Is(rerr, store.ErrNotFound) {
+			reason = "orphan-run"
+		}
+		acts = append(acts, Action{VMID: vm.VMID, RunID: id, Kind: "destroy", Reason: reason})
+	}
+	if dryRun || len(acts) == 0 {
+		return acts, nil
+	}
+	for _, a := range acts {
+		// 执行前复核：config 仍带同一有效标记，才允许销毁。
+		cfg, cerr := w.d.Transport.QmConfig(ctx, a.VMID)
+		if cerr != nil {
+			continue
+		}
+		if kind, id, ok := pipeline.VerifyMarker(w.d.Key, descOf(cfg), a.VMID); !ok || kind != "run" || id != a.RunID {
+			continue
+		}
+		if _, serr := w.d.Transport.QmStop(ctx, a.VMID); serr != nil {
+			// 已停机时 stop 也会报错；销毁尝试继续，由 destroy 结果定论。
+			_ = serr
+		}
+		if _, derr := w.d.Transport.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: a.VMID}); derr != nil {
+			continue
+		}
+		if _, cerr := w.d.Transport.QmConfig(ctx, a.VMID); cerr == nil {
+			continue // 销毁未证实，保留分配
+		}
+		if _, rerr := w.d.Store.GetRun(ctx, a.RunID); rerr == nil {
+			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Type: "destroyed",
+				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})})
+		}
+		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, a.VMID, a.RunID)
+	}
+	return acts, nil
+}

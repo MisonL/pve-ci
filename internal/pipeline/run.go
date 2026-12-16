@@ -26,6 +26,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/faults"
 	"github.com/MisonL/pve-ci/internal/guestassets"
 	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
@@ -53,9 +54,9 @@ type stepEvidence struct {
 	appLog []byte
 }
 
-// runMarker 构造可被 reaper 验证的 run 标记：pve-ci run=<id> tok=<hmac> ts=<unix>。
+// RunMarker 构造可被 reaper 验证的 run 标记：pve-ci run=<id> tok=<hmac> ts=<unix>。
 // HMAC 覆盖 vmid，标记挪到别的 VM 上即失效。
-func runMarker(key *secrets.Key, runID string, vmid int, now time.Time) string {
+func RunMarker(key *secrets.Key, runID string, vmid int, now time.Time) string {
 	ts := strconv.FormatInt(now.Unix(), 10)
 	purpose := "run=" + runID + ":" + strconv.Itoa(vmid) + ":" + ts
 	tok := strings.Repeat("0", 64)
@@ -121,6 +122,8 @@ type Deps struct {
 	HMACKey       *secrets.Key
 	Sleep         func(ctx context.Context, d time.Duration)
 	ProductsExist func(productsSHA string) bool
+	// AllocVM 只透传外部（store）预留的 vmid；nil 时走内部 spare/空号扫描（v1）。
+	AllocVM func(ctx context.Context) (int, error)
 	// J 是事件写入视界（v3 走 store，v1 走账本）；nil 时回退到 L。
 	J journal.View
 }
@@ -605,6 +608,10 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 
 	// 8. 候选 verdict 只进账本
 	ev(ledger.TypeVerdictCandidate, map[string]any{"status": v.Status})
+	// 故障注入：模拟 owner 在 candidate 之后崩溃；重启后由 Reconcile 收敛现场。
+	if faults.Enabled("after_candidate") {
+		os.Exit(137)
+	}
 
 	return finalize()
 }
@@ -638,9 +645,20 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	for _, r := range rows {
 		used[r.VMID] = true
 	}
-	spareVMID, spareOK := tryConsumeReadySpare(ctx, d, v, ci)
+	spareVMID, spareOK := 0, false
+	if d.AllocVM == nil {
+		spareVMID, spareOK = tryConsumeReadySpare(ctx, d, v, ci)
+	}
 	vmid = spareVMID
-	if !spareOK {
+	if !spareOK && d.AllocVM != nil {
+		// v3：worker 是唯一分配层，这里只透传已预留的号。
+		id, aerr := d.AllocVM(ctx)
+		if aerr != nil {
+			return fail(fmt.Errorf("alloc vmid: %w", aerr))
+		}
+		vmid = id
+	}
+	if !spareOK && d.AllocVM == nil {
 		vmid = 0
 		for vm := d.Cfg.VMID.CIStart; vm <= d.Cfg.VMID.CIEnd; vm++ {
 			if _, alloc := view.VMIDsAllocated[vm]; !alloc && !used[vm] {
@@ -686,7 +704,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 		}
 		if _, err := d.T.QmClone(ctx, pvetransport.CloneParams{
 			TemplateID: ci.VM.Template, VMID: vmid, Name: "ci-" + strings.ToLower(v.RunID),
-			Description: runMarker(d.HMACKey, v.RunID, vmid, d.now()),
+			Description: RunMarker(d.HMACKey, v.RunID, vmid, d.now()),
 		}); err != nil {
 			return fail(fmt.Errorf("clone: %w", err))
 		}
@@ -956,6 +974,15 @@ func mirrorEvidence(ctx context.Context, d Deps, runID string) {
 	}
 }
 
+// VerifyMarker 校验一段 VM description 标记：HMAC 有效且绑定本 vmid 时返回 kind/id。
+func VerifyMarker(key *secrets.Key, desc string, vmid int) (kind, id string, ok bool) {
+	m, parsed := parseMarker(desc)
+	if !parsed || key == nil || !key.Verify(m.purpose(vmid), m.tok) {
+		return "", "", false
+	}
+	return m.kind, m.id, true
+}
+
 func isConfigGone(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "does not exist") || strings.Contains(s, "no such")
@@ -1091,7 +1118,7 @@ func tryConsumeReadySpare(ctx context.Context, d Deps, v *verdict.Verdict, ci *c
 		if gerr != nil || cur == "" || cur != ready[vmid] {
 			continue
 		}
-		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, cur, runMarker(d.HMACKey, v.RunID, vmid, d.now()))
+		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, cur, RunMarker(d.HMACKey, v.RunID, vmid, d.now()))
 		if err == nil && ok {
 			return vmid, true
 		}

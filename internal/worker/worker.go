@@ -1,0 +1,378 @@
+// Package worker 是服务端唯一执行层：队列、vmid 预留、合并、运行预算、
+// 崩溃恢复（Reconcile）与宿主回收（Reap）。一期单实例、单构建环境、maxParallel=1。
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/pipeline"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/runner"
+	"github.com/MisonL/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/source"
+	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/verdict"
+)
+
+// Config 是 worker 的节奏与预算。
+type Config struct {
+	Cluster           string
+	InstanceID        string
+	Interval          time.Duration
+	ReconcileInterval time.Duration
+	RunDeadline       time.Duration
+	QueueDeadline     time.Duration
+	StopGrace         time.Duration
+}
+
+// Runner 是执行缝：生产注入 *runner.Runner，测试注入桩。
+type Runner interface {
+	Run(ctx context.Context, req runner.Request) (runner.Result, error)
+}
+
+// Hooks 是测试/演练用的注入点（生产默认为空）。
+type Hooks struct {
+	AfterCandidate func(runID string)
+}
+
+type Deps struct {
+	Store     *store.Store
+	Source    *source.Store
+	Runner    Runner
+	Transport pvetransport.Transport
+	Key       *secrets.Key
+	Cfg       *config.Config
+	StateDir  string
+	Now       func() time.Time
+	Sleep     func(ctx context.Context, d time.Duration) error
+	Hooks     Hooks
+}
+
+type Outcome struct {
+	RunID   string
+	State   string
+	Verdict []byte
+}
+
+type Worker struct {
+	d   Deps
+	cfg Config
+}
+
+func New(d Deps, cfg Config) *Worker {
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Sleep == nil {
+		d.Sleep = sleepCtx
+	}
+	return &Worker{d: d, cfg: cfg}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// Run 是常驻循环：处理队列 + 周期收敛；ctx 取消即返回。
+func (w *Worker) Run(ctx context.Context) error {
+	if w.cfg.Interval <= 0 {
+		w.cfg.Interval = 5 * time.Second
+	}
+	if w.cfg.ReconcileInterval <= 0 {
+		w.cfg.ReconcileInterval = time.Minute
+	}
+	nextReconcile := time.Time{}
+	for {
+		// 每一轮先收敛一次（ReconcileInterval 到点才做，避免空转）。
+		if !w.d.Now().Before(nextReconcile) {
+			if _, err := w.Reconcile(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				return fmt.Errorf("worker reconcile: %w", err)
+			}
+			nextReconcile = w.d.Now().Add(w.cfg.ReconcileInterval)
+		}
+		if _, err := w.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+		if err := w.d.Sleep(ctx, w.cfg.Interval); err != nil {
+			return nil
+		}
+	}
+}
+
+// RunOnce 处理一个排队 run（含每次 tick 的收敛）。没有可跑的 run 时返回空 Outcome。
+func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
+	if _, err := w.Reconcile(ctx); err != nil {
+		return Outcome{}, err
+	}
+	now := w.d.Now()
+	run, err := w.d.Store.NextQueued(ctx, w.cfg.Cluster, now)
+	if errors.Is(err, store.ErrNoSlot) {
+		return Outcome{}, nil
+	}
+	if err != nil {
+		return Outcome{}, err
+	}
+	if !run.Deadline.IsZero() && !now.Before(run.Deadline) {
+		return w.finalizeQueued(ctx, run, classVerdict(verdict.FCQueueRefused, "queue deadline passed before start"))
+	}
+	if _, err := w.d.Store.ClaimLease(ctx, "run", run.ID, w.cfg.InstanceID, w.leaseTTL(), now); err != nil {
+		if errors.Is(err, store.ErrLeaseBusy) {
+			return Outcome{}, nil
+		}
+		return Outcome{}, err
+	}
+	defer func() {
+		_ = w.d.Store.ReleaseLease(context.WithoutCancel(ctx), "run", run.ID, w.cfg.InstanceID)
+	}()
+	running, err := w.d.Store.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch)
+	if errors.Is(err, store.ErrStateConflict) {
+		return Outcome{}, nil
+	}
+	if err != nil {
+		return Outcome{}, err
+	}
+	return w.execute(ctx, running)
+}
+
+// leaseTTL：租约要覆盖整个运行预算，owner 死后 Reconcile 才能接管。
+func (w *Worker) leaseTTL() time.Duration {
+	ttl := w.cfg.RunDeadline + w.cfg.StopGrace
+	if ttl < 2*time.Minute {
+		ttl = 2 * time.Minute
+	}
+	return ttl
+}
+
+func (w *Worker) execute(ctx context.Context, run *store.Run) (Outcome, error) {
+	if !w.cancelRequested(ctx, run.ID) {
+		return w.runAttempts(ctx, run)
+	}
+	// 构建前安全点：已经要求取消 → 直接终态，不占 VM。
+	return w.finalizeRunning(ctx, run, classVerdict(verdict.FCCancelled, "cancel requested before start"))
+}
+
+func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, error) {
+	vmid, err := w.allocVMID(ctx, run.ID)
+	if err != nil {
+		return w.finalizeRunning(ctx, run, classVerdict(verdict.FCInfraFailed, "alloc vmid: "+err.Error()))
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = w.d.Store.ReleaseVMID(context.WithoutCancel(ctx), w.cfg.Cluster, vmid, run.ID)
+		}
+	}()
+	srcTar, srcDir, err := w.prepareSource(ctx, run)
+	if err != nil {
+		return w.finalizeRunning(ctx, run, classVerdict(verdict.FCInfraFailed, "source: "+err.Error()))
+	}
+	cfgRow, err := w.d.Store.GetCIConfig(ctx, run.Project, run.ConfigSHA)
+	if err != nil {
+		return w.finalizeRunning(ctx, run, classVerdict(verdict.FCConfigInvalid, "config: "+err.Error()))
+	}
+	flags := decodeFlags(run.FlagsJSON)
+
+	var (
+		outcomeRaw []byte
+		class      string
+		fullKey    string
+		envFP      string
+		buildEnv   string
+	)
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		res, runErr := w.attempt(ctx, run, vmid, srcDir, srcTar, cfgRow.Raw, flags)
+		if runErr != nil {
+			class = verdict.FCInfraFailed
+			outcomeRaw = classVerdict(class, runErr.Error())
+		} else if res.Verdict == nil {
+			class = verdict.FCInternal
+			outcomeRaw = classVerdict(class, "runner returned no verdict")
+		} else {
+			class = classOf(res.Verdict)
+			outcomeRaw, _ = json.Marshal(res.Verdict)
+			fullKey, envFP, buildEnv = res.FullKey, res.EnvFingerprint, res.BuildEnv
+		}
+		errText := ""
+		if class != "" {
+			errText = class
+		}
+		if _, rerr := w.d.Store.RecordAttempt(context.WithoutCancel(ctx), run.ID, stateOfClass(class), errText); rerr != nil {
+			return Outcome{}, rerr
+		}
+		// 只有构建基础设施失败按预算重试（复用同一 vmid，不重建 VM）。
+		if class != verdict.FCBuildInfraFailed || attempt == maxAttempts {
+			break
+		}
+		if serr := w.d.Sleep(ctx, time.Duration(attempt)*2*time.Second); serr != nil {
+			// 运行中被取消：按取消收口，不再重试。
+			class = verdict.FCCancelled
+			outcomeRaw = classVerdict(class, "cancel during build retry backoff")
+			break
+		}
+	}
+	if fullKey == "" {
+		fullKey = run.PreKey
+	}
+	if err := w.d.Store.SealRun(context.WithoutCancel(ctx), run.ID, run.PreKey, fullKey, envFP, buildEnv); err != nil {
+		return Outcome{}, err
+	}
+	out, err := w.finalizeRunning(context.WithoutCancel(ctx), run, outcomeRaw)
+	if err != nil {
+		return out, err
+	}
+	released = w.releaseVMID(ctx, run.ID, vmid) || released
+	return out, nil
+}
+
+func (w *Worker) attempt(ctx context.Context, run *store.Run, vmid int, srcDir, srcTar string, cfgRaw []byte, flags pipeline.RunOptions) (res runner.Result, err error) {
+	rctx, cancel := context.WithTimeout(ctx, w.runDeadline())
+	defer cancel()
+	stop := w.watchCancel(rctx, run.ID, cancel)
+	defer stop()
+	return w.d.Runner.Run(rctx, runner.Request{
+		RunID: run.ID, Project: run.Project, SourceDir: srcDir, SourceTar: srcTar,
+		CIConfig: cfgRaw, VMID: vmid, Flags: flags,
+	})
+}
+
+func (w *Worker) runDeadline() time.Duration {
+	if w.cfg.RunDeadline <= 0 {
+		return 2 * time.Hour
+	}
+	return w.cfg.RunDeadline
+}
+
+// watchCancel：把 store 的 RequestCancel 桥接成 ctx 取消，pipeline 已保证取消后仍完成 teardown。
+func (w *Worker) watchCancel(ctx context.Context, runID string, cancel context.CancelFunc) func() {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(300 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-t.C:
+				if w.cancelRequested(ctx, runID) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+func (w *Worker) cancelRequested(ctx context.Context, runID string) bool {
+	req, err := w.d.Store.CancelRequested(ctx, runID)
+	return err == nil && req
+}
+
+// prepareSource 返回构建用 tar 路径与解包目录（无 source store 时为空，便于纯 worker 单测）。
+func (w *Worker) prepareSource(ctx context.Context, run *store.Run) (tarPath, dir string, err error) {
+	if w.d.Source == nil || run.TarSHA == "" {
+		return "", "", nil
+	}
+	tarPath, err = w.d.Source.Path(run.TarSHA)
+	if err != nil {
+		return "", "", err
+	}
+	if w.d.StateDir == "" {
+		return "", "", fmt.Errorf("state dir unset")
+	}
+	dir = filepath.Join(w.d.StateDir, "work", run.ID)
+	if _, uerr := source.Unpack(tarPath, dir, run.TarSHA, source.DefaultLimits()); uerr != nil {
+		return "", "", uerr
+	}
+	return tarPath, dir, nil
+}
+
+func (w *Worker) finalizeRunning(ctx context.Context, run *store.Run, raw []byte) (Outcome, error) {
+	if err := w.d.Store.SetVerdict(ctx, run.ID, raw); err != nil {
+		return Outcome{}, err
+	}
+	if _, err := w.d.Store.TransitionRun(ctx, run.ID, "running", "done", run.Epoch); err != nil && !errors.Is(err, store.ErrStateConflict) {
+		return Outcome{}, err
+	}
+	w.copyToFollowers(ctx, run.ID, raw)
+	return Outcome{RunID: run.ID, State: "done", Verdict: raw}, nil
+}
+
+func (w *Worker) finalizeQueued(ctx context.Context, run *store.Run, raw []byte) (Outcome, error) {
+	if err := w.d.Store.SetVerdict(ctx, run.ID, raw); err != nil {
+		return Outcome{}, err
+	}
+	if _, err := w.d.Store.TransitionRun(ctx, run.ID, "queued", "done", run.Epoch); err != nil && !errors.Is(err, store.ErrStateConflict) {
+		return Outcome{}, err
+	}
+	w.copyToFollowers(ctx, run.ID, raw)
+	return Outcome{RunID: run.ID, State: "done", Verdict: raw}, nil
+}
+
+// copyToFollowers：leader 终态复制给挂靠的 follower（state=done，不再执行）。
+func (w *Worker) copyToFollowers(ctx context.Context, leaderID string, raw []byte) {
+	followers, err := w.d.Store.FollowersOf(ctx, leaderID)
+	if err != nil {
+		return
+	}
+	for _, f := range followers {
+		_ = w.d.Store.SetVerdict(ctx, f.ID, raw)
+		_, _ = w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch)
+	}
+}
+
+func classOf(v *verdict.Verdict) string {
+	if v == nil || v.FailureClass == nil {
+		return ""
+	}
+	return *v.FailureClass
+}
+
+func stateOfClass(class string) string {
+	if class == "" {
+		return "passed"
+	}
+	return class
+}
+
+func classVerdict(class, msg string) []byte {
+	v := verdict.Verdict{Status: verdict.StatusFailed, FailureClass: &class}
+	if msg != "" {
+		v.ErrorKind = &msg
+	}
+	raw, _ := json.Marshal(v)
+	return raw
+}
+
+type flagsJSON struct {
+	KeepOnFailure bool `json:"keepOnFailure"`
+	NoDestroy     bool `json:"noDestroy"`
+	Force         bool `json:"force"`
+}
+
+func decodeFlags(raw string) pipeline.RunOptions {
+	var f flagsJSON
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &f)
+	}
+	return pipeline.RunOptions{KeepOnFailure: f.KeepOnFailure, NoDestroy: f.NoDestroy, Force: f.Force}
+}
+
+// ErrSnapshotForbidden：提交者既不是快照所有者也不是组织管理员。
+var ErrSnapshotForbidden = errors.New("worker: snapshot owned by another actor")

@@ -45,6 +45,12 @@ type Result struct {
 	RunID       string
 	Verdict     *verdict.Verdict
 	ArchivePath string
+
+	// 身份与构建环境（worker 用它们 SealRun；preKey 已由 Submit 预先算好）。
+	PreKey         string
+	FullKey        string
+	EnvFingerprint string
+	BuildEnv       string
 }
 
 type Deps struct {
@@ -102,7 +108,12 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 
 	// 单 run 取证读取预算：pipeline 与 guest step 共享同一个累计额度。
 	tr := pvetransport.NewReadBudget(r.d.T, pvetransport.RunReadBudget)
-	var idIn pipeline.IdentityInputs
+	var (
+		idIn             pipeline.IdentityInputs
+		idPre, idFull    string
+		idEnvFP, idBuild string
+		productsDir      string
+	)
 	deps := pipeline.Deps{
 		T: tr, L: tempL, J: j, Cache: r.d.Cache,
 		Emit: verdict.NewEmitter(r.d.Emit, r.d.Emit),
@@ -119,6 +130,9 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		}
 		idIn = in
 		pre, full, id := pipeline.Compute(in)
+		idPre, idFull = pre, full
+		idEnvFP = in.TemplateDigest + ":" + in.PVEVersion
+		idBuild = in.BuildEnvSHA
 		return pipeline.IdentityResult{PreKey: pre, FullKey: full, Identity: id,
 			SourceSHA: in.WorktreeSnapshot, TemplateDigest: in.TemplateDigest}, nil
 	}
@@ -138,14 +152,29 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return "", err
 		}
+		productsDir = res.ProductsDir
 		return pipeline.StoreProducts(r.d.ProductsRoot, ci, res.ProductsDir)
 	}
 	if r.d.ProductsExist != nil {
 		deps.ProductsExist = r.d.ProductsExist
 	}
+	// v3 的 ISO stage 文件来自构建产物目录（构建发生在 VM 之前，目录此时已就绪）。
+	if r.d.ISOBuild == nil {
+		deps.ISOBuild = func(br staging.BuildRequest) (staging.ISOInfo, error) {
+			if productsDir != "" && len(br.StageEntries) > 0 {
+				br.RepoDir = productsDir
+			}
+			return staging.Build(br, nil)
+		}
+	}
+	if req.VMID > 0 {
+		id := req.VMID
+		deps.AllocVM = func(context.Context) (int, error) { return id, nil }
+	}
 
 	v, _ := pipeline.Run(ctx, deps, ci, req.Flags)
-	res := Result{RunID: req.RunID, Verdict: v}
+	res := Result{RunID: req.RunID, Verdict: v,
+		PreKey: idPre, FullKey: idFull, EnvFingerprint: idEnvFP, BuildEnv: idBuild}
 	if v != nil && v.Archive != "" {
 		res.ArchivePath = filepath.Join(stateDir, "archive", filepath.FromSlash(v.Archive))
 	}
@@ -176,7 +205,7 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 			buildEnv = fp
 		}
 	}
-	guestSHA, err := guestAssetsSHA()
+	guestSHA, err := GuestAssetsSHA()
 	if err != nil {
 		return pipeline.IdentityInputs{}, err
 	}
@@ -190,7 +219,7 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 }
 
 // guestAssetsSHA 对内置 guest 脚本集合做稳定摘要。
-func guestAssetsSHA() (string, error) {
+func GuestAssetsSHA() (string, error) {
 	var names []string
 	fsys := guestassets.FS()
 	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {

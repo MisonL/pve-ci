@@ -1169,3 +1169,20 @@ func TestMirrorPayloadRedacted(t *testing.T) {
 		t.Fatalf("mirror payload must show redaction: %s", fx.w.MirrorPayload)
 	}
 }
+
+// v3：AllocVM 注入后 pipeline 不再自己扫空号（worker 是唯一分配层）。
+func TestAllocVMInjectionSkipsScan(t *testing.T) {
+	fx := newRunFx(t)
+	calls := 0
+	fx.d.AllocVM = func(context.Context) (int, error) { calls++; return 950, nil }
+	v, code := fx.run(t, RunOptions{})
+	if code != 0 {
+		t.Fatalf("code=%d status=%s class=%v", code, v.Status, v.FailureClass)
+	}
+	if calls != 1 {
+		t.Fatalf("AllocVM calls = %d, want 1", calls)
+	}
+	if fx.w.LastCloneVMID != 950 {
+		t.Fatalf("clone vmid = %d, want injected 950", fx.w.LastCloneVMID)
+	}
+}
