@@ -111,7 +111,7 @@ func (s *Store) PruneIdempotency(ctx, before time.Time) (int, error)
 ```go
 // internal/testutil/testutil.go
 package testutil
-func Hex64(seed string) string { return strings.Repeat(fmt.Sprintf("%x", sha256.Sum256([]byte(seed))), 1)[:64] }
+func Hex64(seed string) string { sum := sha256.Sum256([]byte(seed)); return hex.EncodeToString(sum[:]) }
 
 // internal/store/store_test.go
 func TestCreateRunIdempotencyTTLAndVMIDReuse(t *testing.T) {
@@ -322,11 +322,14 @@ func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
 	}
 }
 func TestWindowsBuildClassification(t *testing.T) {
-	b := func(err error) Backend { return newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, &fakeExec{err: err}).fn2() }
-	_, err := b(&exec.ExitError{Code: 1}).Build(ctx, req())
-	if !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) { t.Fatalf("exit1: %v", err) }
-	_, err = b(context.DeadlineExceeded).Build(ctx, req())
-	if !errors.Is(err, ErrBuildInfra) || errors.Is(err, ErrBuildFailed) { t.Fatalf("timeout: %v", err) }
+	exit1 := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, (&fakeExec{err: &exec.ExitError{Code: 1}}).fn)
+	if _, err := exit1.Build(ctx, req()); !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) {
+		t.Fatalf("exit1: %v", err)
+	}
+	to := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, (&fakeExec{err: context.DeadlineExceeded}).fn)
+	if _, err := to.Build(ctx, req()); !errors.Is(err, ErrBuildInfra) || errors.Is(err, ErrBuildFailed) {
+		t.Fatalf("timeout: %v", err)
+	}
 }
 func TestWindowsBuildRejectsInjectionAndSerializes(t *testing.T) {
 	for _, rid := range []string{"a;b", "a&&b", "a`b", "../a"} {
@@ -458,9 +461,9 @@ func TestRedactTokensNotEvidence(t *testing.T) {
 }
 func TestJournalFailureStopsCloneAndDestroy(t *testing.T) {
 	fx := newRunnerFx(t, failingJournal{})
-	fx.QmCloneCalls = 0
 	if _, err := fx.r.Run(ctx, fx.request()); err == nil { t.Fatal("must fail") }
-	if fx.QmCloneCalls != 0 || fx.QmDestroyCalls != 0 || fx.IsoDeleteCalls != 0 { t.Fatalf("destructive ops ran: %+v", fx.calls())
+	if fx.QmCloneCalls != 0 || fx.QmDestroyCalls != 0 || fx.IsoDeleteCalls != 0 {
+		t.Fatalf("destructive ops ran: %s", fx.calls())
 	}
 }
 func TestTeardownDestroysBeforeISODelete(t *testing.T) {
@@ -531,9 +534,11 @@ func TestRestartAbortsWithoutDuplicateVM(t *testing.T) {
 func TestCoalesceKeyAndAttach(t *testing.T) {
 	fx := newWorkerFx(t)
 	a, _ := fx.w.Submit(ctx, SubmitParams{Project: "demo", TarSHA: testutil.Hex64("t"), ConfigSHA: testutil.Hex64("g"), PreKey: "pk", FlagsJSON: "{}", IdempotencyKey: "k1"})
-	b, _, _ := fx.w.Submit(ctx, SubmitParams{Project: "demo", TarSHA: testutil.Hex64("t2"), ConfigSHA: testutil.Hex64("g"), PreKey: "pk", FlagsJSON: "{\"force\":true}", IdempotencyKey: "k2"})
-	if b.AttachedTo != a.ID { t.Fatalf("coalesce: %q", b.AttachedTo) }
-	c, _, _ := fx.w.Submit(ctx, SubmitParams{Project: "demo", TarSHA: testutil.Hex64("t3"), ConfigSHA: testutil.Hex64("g2"), PreKey: "pk2", FlagsJSON: "{}", IdempotencyKey: "k3"})
+	b, _, _ := fx.w.Submit(ctx, SubmitParams{Project: "demo", TarSHA: testutil.Hex64("t2"), ConfigSHA: testutil.Hex64("g"), PreKey: "pk", FlagsJSON: "{}", IdempotencyKey: "k2"})
+	if b.AttachedTo != a.ID { t.Fatalf("same pre_key+flags must attach: %q", b.AttachedTo) }
+	f, _, _ := fx.w.Submit(ctx, SubmitParams{Project: "demo", TarSHA: testutil.Hex64("t3"), ConfigSHA: testutil.Hex64("g"), PreKey: "pk", FlagsJSON: `{"force":true}`, IdempotencyKey: "k3"})
+	if f.AttachedTo != "" { t.Fatal("different flags must not merge") }
+	c, _, _ := fx.w.Submit(ctx, SubmitParams{Project: "demo", TarSHA: testutil.Hex64("t4"), ConfigSHA: testutil.Hex64("g2"), PreKey: "pk2", FlagsJSON: "{}", IdempotencyKey: "k4"})
 	if c.AttachedTo != "" { t.Fatal("different pre_key must not merge") }
 }
 func TestRetryBudgetOnlyForBuildInfra(t *testing.T) {
