@@ -17,16 +17,17 @@ const tsLayout = "20060102T150405"
 
 // Writer 是带轮转的追加写器；并发安全。
 type Writer struct {
-	mu      sync.Mutex
-	path    string
-	max     int64
-	files   int
-	age     int
-	now     func() time.Time
-	f       *os.File
-	size    int64
-	closed  bool
-	retryAt time.Time // 轮转失败后的退避截止时间
+	mu        sync.Mutex
+	path      string
+	max       int64
+	files     int
+	age       int
+	now       func() time.Time
+	f         *os.File
+	size      int64
+	closed    bool
+	retryAt   time.Time // 轮转失败后的退避截止时间
+	rotateErr error     // 最近一次轮转失败（成功轮转后清空）
 }
 
 // Open 打开（或创建）日志文件并做一次清理。
@@ -86,26 +87,31 @@ func (w *Writer) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	var rerr error
 	if w.max > 0 && w.size+int64(len(p)) > w.max && w.size > 0 &&
 		(w.retryAt.IsZero() || !w.now().Before(w.retryAt)) {
 		if err := w.rotateLocked(); err != nil {
 			// 轮转失败（磁盘满/目录只读等）：退避一分钟，期间照常追加，当前这行不丢。
+			// 失败经 RotateError 暴露；这一行写成功了，Write 就返回成功。
 			w.retryAt = w.now().Add(time.Minute)
-			rerr = err
+			w.rotateErr = err
 		} else {
 			w.retryAt = time.Time{}
+			w.rotateErr = nil
 		}
 	}
 	if w.f == nil {
-		return 0, rerr
+		return 0, w.rotateErr
 	}
 	n, err := w.f.Write(p)
 	w.size += int64(n)
-	if err != nil {
-		return n, err
-	}
-	return n, rerr
+	return n, err
+}
+
+// RotateError 返回最近一次轮转失败（成功轮转或尚无失败时为 nil）。
+func (w *Writer) RotateError() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.rotateErr
 }
 
 func (w *Writer) rotateLocked() error {

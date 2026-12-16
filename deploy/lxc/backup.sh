@@ -34,13 +34,31 @@ rsync -a \
 chmod -R go-rwx "$RSYNC_TMP"
 
 if [ -n "${PVE_CI_BACKUP_AGE_RECIPIENT:-}" ] && command -v age >/dev/null 2>&1; then
-  tar -czf - -C "$DEST" "$(basename "$DB_OUT")" state.tmp \
-    | age -r "$PVE_CI_BACKUP_AGE_RECIPIENT" -o "$DEST/pve-ci-$STAMP.tar.gz.age"
+  AGE_TAR="$DEST/pve-ci-$STAMP.tar.gz.tmp"
+  AGE_OUT="$DEST/pve-ci-$STAMP.tar.gz.age"
+  # 先落 tar 再单独加密：/bin/sh 没有 pipefail，管道会吞掉 tar 的失败。
+  rm -f -- "$AGE_TAR" "$AGE_OUT"
+  if ! tar -czf "$AGE_TAR" -C "$DEST" "$(basename "$DB_OUT")" state.tmp; then
+    rm -f -- "$AGE_TAR"
+    echo "backup: tar failed" >&2
+    exit 1
+  fi
+  if ! age -r "$PVE_CI_BACKUP_AGE_RECIPIENT" -o "$AGE_OUT" < "$AGE_TAR"; then
+    rm -f -- "$AGE_TAR" "$AGE_OUT"
+    echo "backup: age failed" >&2
+    exit 1
+  fi
+  rm -f -- "$AGE_TAR"
+  if [ ! -s "$AGE_OUT" ]; then
+    rm -f -- "$AGE_OUT"
+    echo "backup: empty age archive" >&2
+    exit 1
+  fi
   rm -rf -- "$DB_OUT" "$RSYNC_TMP"
   # 加密备份落地后不留明文镜像（包括切到 age 之前留下的旧镜像）。
-  rm -rf -- "$DEST/state"
-  chmod 600 "$DEST/pve-ci-$STAMP.tar.gz.age"
-  echo "backup: $DEST/pve-ci-$STAMP.tar.gz.age"
+  rm -rf -- "$DEST/state" "$DEST/state.old"
+  chmod 600 "$AGE_OUT"
+  echo "backup: $AGE_OUT"
 else
   # 先把旧镜像挪开，新镜像就位后再删；mv 失败则把旧镜像放回，不丢上一份。
   if [ -e "$DEST/state" ]; then

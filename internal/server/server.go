@@ -227,11 +227,13 @@ func clientIP(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	// 只有本机反代（回环对端）才信 X-Forwarded-For，外部直连不能靠它换限流桶。
+	// 取最右一项（反代自己追加的对端地址）：客户端可控的最左项不可采信；不是合法 IP 就回退。
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				return first
+			parts := strings.Split(xff, ",")
+			last := strings.TrimSpace(parts[len(parts)-1])
+			if net.ParseIP(last) != nil {
+				return last
 			}
 		}
 	}
@@ -267,6 +269,9 @@ func (s *Server) rateAllowed(ip string) bool {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.rates) > 4096 {
+		s.rates = map[string][]time.Time{} // 防止伪造键无限撑大内存
+	}
 	cut := now.Add(-time.Minute)
 	kept := s.rates[ip][:0]
 	for _, t := range s.rates[ip] {
@@ -307,7 +312,7 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 		return role, true
 	}
 	if sub.TokenRole != "" && sub.TokenProject == "" {
-		return sub.TokenRole, true // 组织级 PAT
+		return effectiveOrgRole(sub), true // 组织级 PAT（已按当前组织角色封顶）
 	}
 	role, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
 	if err != nil {

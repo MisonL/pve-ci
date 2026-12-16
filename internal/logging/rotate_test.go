@@ -110,8 +110,12 @@ func TestRotateFailureKeepsWriterUsable(t *testing.T) {
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Write([]byte("boom\n")); err == nil {
-		t.Fatal("rotate failure must be reported")
+	// 轮转失败但日志照写成功：Write 不返回错误（调用方不会误判写入失败），失败经 RotateError 暴露。
+	if _, err := w.Write([]byte("boom\n")); err != nil {
+		t.Fatalf("write after failed rotate must still succeed: %v", err)
+	}
+	if w.RotateError() == nil {
+		t.Fatal("rotate failure must be observable via RotateError")
 	}
 	// 失败后写器仍可用：不能 panic，也不能丢后续日志。
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -120,6 +124,9 @@ func TestRotateFailureKeepsWriterUsable(t *testing.T) {
 	clk.t = clk.t.Add(time.Hour)
 	if _, err := w.Write([]byte("after\n")); err != nil {
 		t.Fatalf("writer unusable after failed rotate: %v", err)
+	}
+	if w.RotateError() != nil {
+		t.Fatalf("rotate error must clear after a successful rotate: %v", w.RotateError())
 	}
 	if err := w.Close(); err != nil {
 		t.Fatalf("close after failed rotate: %v", err)

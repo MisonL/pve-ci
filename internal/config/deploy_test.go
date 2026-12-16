@@ -95,12 +95,14 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v %s", err, out)
 	}
-	// 切到 age 之前留下的明文镜像。
-	if err := os.MkdirAll(filepath.Join(dest, "state"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dest, "state", "old.txt"), []byte("old\n"), 0o600); err != nil {
-		t.Fatal(err)
+	// 切到 age 之前留下的明文镜像（包括 swap 中途崩溃遗留的 state.old）。
+	for _, d := range []string{"state", "state.old"} {
+		if err := os.MkdirAll(filepath.Join(dest, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dest, d, "old.txt"), []byte("old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// 假 age：把 stdin 原样写到 -o 指定的文件。
 	shim := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2;; -r) shift 2;; *) shift;; esac\ndone\ncat > \"$out\"\n"
@@ -113,8 +115,10 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("backup age: %v %s", err, out)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "state")); !os.IsNotExist(err) {
-		t.Fatalf("plaintext state mirror must be removed in age mode: %v", err)
+	for _, d := range []string{"state", "state.old"} {
+		if _, err := os.Stat(filepath.Join(dest, d)); !os.IsNotExist(err) {
+			t.Fatalf("plaintext %s mirror must be removed in age mode: %v", d, err)
+		}
 	}
 	ents, err := os.ReadDir(dest)
 	if err != nil {
@@ -128,5 +132,47 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no age archive produced: %v", ents)
+	}
+}
+
+// age 模式下 tar 失败不能被 age 的退出码盖掉：必须报错，且保留明文镜像和数据库副本。
+func TestBackupScriptAgeFailsWhenTarFails(t *testing.T) {
+	for _, bin := range []string{"sh", "sqlite3", "rsync"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not available", bin)
+		}
+	}
+	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "config.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3: %v %s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Join(dest, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "state", "old.txt"), []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shimAge := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2;; -r) shift 2;; *) shift;; esac\ndone\ncat > \"$out\"\n"
+	shimTar := "#!/bin/sh\nexit 2\n"
+	if err := os.WriteFile(filepath.Join(binDir, "age"), []byte(shimAge), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "tar"), []byte(shimTar), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	cmd := exec.Command("sh", script, state, dest)
+	cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_AGE_RECIPIENT=age1test", "PATH="+binDir+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("tar failure must fail the backup, output: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "state")); err != nil {
+		t.Fatalf("plaintext mirror must survive a failed age backup: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "state", "old.txt")); err != nil {
+		t.Fatalf("mirror content lost: %v", err)
 	}
 }

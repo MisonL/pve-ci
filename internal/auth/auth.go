@@ -56,6 +56,7 @@ type Authenticator struct {
 	fails    map[string]int
 	lockedAt map[string]time.Time
 	rates    map[string][]time.Time
+	auditAt  map[string]time.Time // 登录失败/限流审计按 IP 节流
 }
 
 // NewLocal builds an Authenticator over st.
@@ -213,16 +214,16 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 		return "", "", ErrLocked
 	}
 	if !a.rateOK(ip) {
-		_ = a.st.AppendAudit(ctx, name, "login_rate_limited", ip, "denied", nil)
+		a.auditLogin(ctx, ip, name, "login_rate_limited")
 		return "", "", ErrLocked
 	}
 	u, err := a.st.GetUserByName(ctx, name)
 	if err != nil || u.Status != "active" {
-		a.recordFailure(ctx, name)
+		a.recordFailure(ctx, name, ip)
 		return "", "", ErrBadCredentials
 	}
 	if err := VerifyPassword(u.PasswordHash, pw); err != nil {
-		a.recordFailure(ctx, name)
+		a.recordFailure(ctx, name, ip)
 		return "", "", ErrBadCredentials
 	}
 	delete(a.fails, name)
@@ -254,13 +255,29 @@ func mustRandom(n int) string {
 	return s
 }
 
-func (a *Authenticator) recordFailure(ctx context.Context, name string) {
+func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 	a.fails[name]++
 	if a.fails[name] >= maxFailures {
 		a.lockedAt[name] = a.now().Add(lockWindow)
 		a.fails[name] = 0
 	}
-	_ = a.st.AppendAudit(ctx, name, "login_failed", name, "denied", nil)
+	a.auditLogin(ctx, ip, name, "login_failed")
+}
+
+// auditLogin 给登录失败/限流留痕，但按 IP 每分钟至多一行（调用方持有 a.mu）。
+func (a *Authenticator) auditLogin(ctx context.Context, ip, actor, action string) {
+	now := a.now()
+	if a.auditAt == nil {
+		a.auditAt = map[string]time.Time{}
+	}
+	if last, ok := a.auditAt[ip]; ok && now.Sub(last) < time.Minute {
+		return
+	}
+	if len(a.auditAt) > 4096 {
+		a.auditAt = map[string]time.Time{}
+	}
+	a.auditAt[ip] = now
+	_ = a.st.AppendAudit(ctx, actor, action, ip, "denied", nil)
 }
 
 // Authenticate resolves either a cookie session token or a bearer PAT.

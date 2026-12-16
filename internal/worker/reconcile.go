@@ -80,6 +80,17 @@ func (w *Worker) Reconcile(ctx context.Context) (Report, error) {
 	for _, a := range acts {
 		rep.Reaped = append(rep.Reaped, a.RunID)
 	}
+	// 终态（或 run 行已不存在）的分配如果 VM 不在场，直接释放：
+	// clone/ISO 早失败的 run 会带着 vm.vmid 但从未建出 VM，不释放就会耗尽号段。
+	for _, al := range allocs {
+		if _, ok := present[al.VMID]; ok {
+			continue
+		}
+		if run, rerr := w.d.Store.GetRun(ctx, al.RunID); rerr == nil && run.State != "done" {
+			continue
+		}
+		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, al.VMID, al.RunID)
+	}
 	return rep, nil
 }
 

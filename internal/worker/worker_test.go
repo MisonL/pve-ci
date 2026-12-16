@@ -224,8 +224,11 @@ func classVerdictResult(class string) runner.Result {
 func TestVMIDReleaseOnCloneFailure(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
-	fx.fr.fn = func(context.Context, runner.Request) (runner.Result, error) {
-		return classVerdictResult(verdict.FCInfraFailed), nil
+	// 真实 pipeline 在 clone 早失败时也会带 vm.vmid 且 cleanup.destroyed=false。
+	fx.fr.fn = func(_ context.Context, req runner.Request) (runner.Result, error) {
+		v := classVerdictResult(verdict.FCInfraFailed).Verdict
+		v.VM = verdict.VMInfo{VMID: req.VMID}
+		return runner.Result{Verdict: v}, nil
 	}
 	fx.submitSameSource("k1")
 	out, err := fx.w.RunOnce(ctx)
@@ -235,6 +238,8 @@ func TestVMIDReleaseOnCloneFailure(t *testing.T) {
 	v1 := fx.fr.lastVMID()
 	fx.fr.fn = nil
 	fx.submitSameSource("k2")
+	// 分配由下一轮 Reconcile 在确认 VM 不在场后释放（按收敛间隔节流）。
+	fx.advance(2 * time.Minute)
 	if _, err := fx.w.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -789,5 +794,32 @@ func TestReapRecordsPreDestroyFailure(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("pre-destroy failure must write destroy_failed: %+v", evs)
+	}
+}
+
+// 终态 run 的 vmid 分配在 VM 实际不存在时要由 Reconcile 释放，否则早失败会耗光号段。
+func TestReconcileReleasesAllocationForAbsentVM(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("ka")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil || len(allocs) != 0 {
+		t.Fatalf("absent terminal allocation must be released: %+v %v", allocs, err)
 	}
 }

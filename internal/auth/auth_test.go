@@ -16,6 +16,11 @@ func (c *testClock) now() time.Time          { return c.t }
 func (c *testClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func newAuth(t *testing.T) (*auth.Authenticator, *testClock) {
+	a, _, clk := newAuthStore(t)
+	return a, clk
+}
+
+func newAuthStore(t *testing.T) (*auth.Authenticator, *store.Store, *testClock) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir()+"/state.db", store.Options{})
@@ -31,7 +36,7 @@ func newAuth(t *testing.T) (*auth.Authenticator, *testClock) {
 	if _, err := a.CreateUser(ctx, "admin", "pw", "admin"); err != nil {
 		t.Fatal(err)
 	}
-	return a, clk
+	return a, st, clk
 }
 
 func TestSessionRevocationPaths(t *testing.T) {
@@ -141,5 +146,32 @@ func TestCheckCSRFMatchesSession(t *testing.T) {
 	}
 	if err := a.CheckCSRF(ctx, "", csrf); err == nil {
 		t.Fatal("missing session must fail")
+	}
+}
+
+// 登录失败审计按 IP 每分钟至多一行：不能靠反复登录失败刷爆审计表。
+func TestLoginFailureAuditRateLimited(t *testing.T) {
+	a, st, clk := newAuthStore(t)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if _, _, err := a.Login(ctx, "admin", "wrong", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrBadCredentials) {
+			t.Fatalf("want bad credentials, got %v", err)
+		}
+	}
+	if n, _ := st.CountAudit(ctx, "login_failed"); n != 1 {
+		t.Fatalf("login_failed rows = %d, want 1 per IP per minute", n)
+	}
+	clk.Advance(2 * time.Minute)
+	if _, _, err := a.Login(ctx, "admin", "wrong", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrBadCredentials) {
+		t.Fatalf("want bad credentials, got %v", err)
+	}
+	if n, _ := st.CountAudit(ctx, "login_failed"); n != 2 {
+		t.Fatalf("after window rows = %d, want 2", n)
+	}
+	if _, _, err := a.Login(ctx, "admin", "wrong", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrBadCredentials) {
+		t.Fatalf("want bad credentials, got %v", err)
+	}
+	if n, _ := st.CountAudit(ctx, "login_failed"); n != 2 {
+		t.Fatalf("same-minute failure must not add a row: %d", n)
 	}
 }

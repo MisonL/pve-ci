@@ -85,6 +85,7 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			if _, err := w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroy_issued",
 				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})}); err != nil {
 				a.Err = "destroy_issued event: " + err.Error()
+				w.reapFailed(ctx, a, a.Err)
 				continue
 			}
 		} else {

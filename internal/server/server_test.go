@@ -649,11 +649,19 @@ func TestClientIPTrustsForwardedOnlyFromLoopback(t *testing.T) {
 	if got := clientIP(r); got != "203.0.113.5" {
 		t.Fatalf("external peer must ignore XFF, got %q", got)
 	}
+	// 反代追加模式下最右一项才是反代看到的对端；客户端可控的最左项不能采信。
 	r2 := httptest.NewRequest("GET", "/", nil)
 	r2.RemoteAddr = "127.0.0.1:1234"
 	r2.Header.Set("X-Forwarded-For", "198.51.100.7, 203.0.113.20")
-	if got := clientIP(r2); got != "198.51.100.7" {
-		t.Fatalf("loopback peer should use first XFF entry, got %q", got)
+	if got := clientIP(r2); got != "203.0.113.20" {
+		t.Fatalf("loopback peer should use the rightmost XFF entry, got %q", got)
+	}
+	// 最右项不是合法 IP 时不采信 XFF，回退到对端地址。
+	r3 := httptest.NewRequest("GET", "/", nil)
+	r3.RemoteAddr = "127.0.0.1:1234"
+	r3.Header.Set("X-Forwarded-For", "198.51.100.7, not-an-ip")
+	if got := clientIP(r3); got != "127.0.0.1" {
+		t.Fatalf("invalid rightmost XFF must fall back to peer, got %q", got)
 	}
 }
 
@@ -797,5 +805,12 @@ func TestOrgPATRoleCappedByCurrentOrgRole(t *testing.T) {
 	}
 	if rec := fx.do("GET", "/v1/audit", "", plain, "", ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("demoted user's org PAT must not pass admin gate, got %d", rec.Code)
+	}
+	// 项目级动作同样受限：降级后不能发布配置、管理成员。
+	if rec := fx.do("POST", "/v1/projects/p1/ci-configs", "", plain, "", `{"schemaVersion":2}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("demoted org PAT must not publish config, got %d", rec.Code)
+	}
+	if rec := fx.do("POST", "/v1/projects/p1/members", "", plain, "", `{"userId":"x","role":"admin"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("demoted org PAT must not manage members, got %d", rec.Code)
 	}
 }

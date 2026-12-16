@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -64,5 +65,66 @@ func TestRedactQuotedValuesAndEscapes(t *testing.T) {
 	}
 	if v["user"] != "bob" || v["password"] != "[REDACTED]" {
 		t.Fatalf("fields wrong: %s", out)
+	}
+}
+
+// 脱敏不能跨 JSON 字符串边界：字符串值里的 "Password: " 后面跟着别的字段时结构不能被破坏。
+func TestRedactNeverBreaksJSON(t *testing.T) {
+	cases := []string{
+		`{"stdout":"Password: ","exitCode":1}`,
+		`{"msg":"secret: ","user":"bob"}`,
+		`{"err":"401 token: ","vmid":912}`,
+		`{"msg":"password=","ok":true}`,
+		`{"a":"token='x","b":"y'z"}`,
+		`{"msg":"password=\"x\\\\","code":1}`,
+		`{"password":"a\"b","user":"bob"}`,
+		`{"nested":{"password":"p w"},"arr":[{"token":"t"}],"keep":"ok"}`,
+	}
+	for _, in := range cases {
+		out := Redact([]byte(in))
+		if !json.Valid(out) {
+			t.Errorf("redacted invalid JSON:\n in: %s\nout: %s", in, out)
+			continue
+		}
+		if !bytes.Equal(Redact(out), out) {
+			t.Errorf("redaction not idempotent:\n in: %s\n 1x: %s\n 2x: %s", in, out, Redact(out))
+		}
+	}
+	// 敏感键的值整段替换，其他字段原样保留。
+	in := `{"nested":{"password":"p w"},"arr":[{"token":"t"}],"keep":"ok"}`
+	out := Redact([]byte(in))
+	var v struct {
+		Nested struct{ Password string } `json:"nested"`
+		Arr    []struct{ Token string }  `json:"arr"`
+		Keep   string                    `json:"keep"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Nested.Password != "[REDACTED]" || v.Arr[0].Token != "[REDACTED]" || v.Keep != "ok" {
+		t.Fatalf("json redaction wrong: %s", out)
+	}
+}
+
+// 文本日志脱敏要幂等：重复脱敏不能多长出 ] 之类的字符。
+func TestRedactIdempotentAndExact(t *testing.T) {
+	texts := []string{
+		`password="hunter2"`,
+		`password: "hunter2"`,
+		`token='abc'`,
+		`password=abc`,
+		`password=\"x\"`,
+		`"password":"x"`,
+		`PVEAPIToken=root@pam!x=abc`,
+	}
+	for _, in := range texts {
+		once := string(Redact([]byte(in)))
+		twice := string(Redact([]byte(once)))
+		if once != twice {
+			t.Errorf("not idempotent %q: %q -> %q", in, once, twice)
+		}
+	}
+	if got := string(Redact([]byte(`password="hunter2"`))); got != "password=[REDACTED]" {
+		t.Errorf("exact output = %q", got)
 	}
 }
