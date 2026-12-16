@@ -48,6 +48,13 @@ func Open(path string, maxBytes int64, maxFiles, maxAgeDays int, now func() time
 	if err := w.reopen(); err != nil {
 		return nil, err
 	}
+	// 上次退出时已越过上限（或外部补写过）：启动即轮转一次。
+	if w.max > 0 && w.size >= w.max {
+		if err := w.rotateLocked(); err != nil {
+			_ = w.f.Close()
+			return nil, err
+		}
+	}
 	w.prune()
 	return w, nil
 }

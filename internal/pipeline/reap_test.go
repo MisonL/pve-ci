@@ -248,7 +248,7 @@ func TestReapISOIntentGate(t *testing.T) {
 	content := []byte(`[{"volid":"hdd:iso/ci-20261214T000000-proj-efgh.iso"}]`)
 	f := pvetransport.NewFake().
 		On("PveshGet", content, nil).
-		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-20261214T000000-proj-efgh.iso\n"), nil)
+		On("ISOPath", []byte("/srv/pve-data/template/iso/ci-20261214T000000-proj-efgh.iso\n"), nil)
 	_, err := ReapOrphanISOs(context.Background(), f, l, "hdd", failingJournal{typ: "iso_delete_issued"})
 	if err == nil {
 		t.Fatal("failed ISO delete intent must surface an error")

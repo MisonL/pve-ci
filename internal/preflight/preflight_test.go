@@ -168,7 +168,7 @@ func TestRunHappyBootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.Local)
-	nodeJSON := fmt.Sprintf(`{"pveversion":"pve-manager/9.3.1/abc","time":%d}`, now.Unix())
+	nodeJSON := fmt.Sprintf(`{"pveversion":"pve-manager/9.3.1/abc","time":%d}`, now.Unix()) // audit:allow
 	f := pvetransport.NewFake().
 		On("PveshGet", []byte(nodeJSON), nil).       // PNodeStatus
 		On("PveshGet", []byte(`{"active":1}`), nil). // PStorageStatus

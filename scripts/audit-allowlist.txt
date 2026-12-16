@@ -1,0 +1,4 @@
+# 整体豁免的文件（逐行审阅过：只含测试夹具或通用样本）
+cmd/pve-ci/run_cmd_test.go
+internal/paths/paths_test.go
+internal/testutil/testutil.go

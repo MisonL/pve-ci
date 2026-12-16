@@ -107,7 +107,7 @@ func TestReapOrphanISOs(t *testing.T) {
 	content := []byte(`[{"volid":"hdd:iso/ci-20261214T000000-proj-abcd.iso"},{"volid":"hdd:iso/ci-20261214T000000-proj-efgh.iso"},{"volid":"hdd:iso/Win11_26H2.iso"}]`)
 	f := pvetransport.NewFake().
 		On("PveshGet", content, nil).
-		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-20261214T000000-proj-efgh.iso\n"), nil).
+		On("ISOPath", []byte("/srv/pve-data/template/iso/ci-20261214T000000-proj-efgh.iso\n"), nil).
 		On("ISODelete", []byte("GONE\n"), nil)
 	deleted, err := ReapOrphanISOs(context.Background(), f, l, "hdd")
 	if err != nil {

@@ -146,17 +146,17 @@ func TestGuestScriptsLayout(t *testing.T) {
 func TestUploadAndVerifyHostSHA(t *testing.T) {
 	iso := ISOInfo{Path: "/tmp/ci-x.iso", SHA256: strings.Repeat("ab", 32)}
 	f := pvetransport.NewFake().
-		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-x.iso\n"), nil).
+		On("ISOPath", []byte("/srv/pve-data/template/iso/ci-x.iso\n"), nil).
 		On("IsoPut", nil, nil).
-		On("Sha256", []byte(strings.Repeat("ab", 32)+"  /mnt/pve-data/template/iso/ci-x.iso\n"), nil)
+		On("Sha256", []byte(strings.Repeat("ab", 32)+"  /srv/pve-data/template/iso/ci-x.iso\n"), nil)
 	if err := UploadAndVerify(context.Background(), f, "hdd", iso); err != nil {
 		t.Fatalf("UploadAndVerify: %v", err)
 	}
 	// 宿主哈希不符 → 拒收（三向第一环）
 	f2 := pvetransport.NewFake().
-		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-x.iso\n"), nil).
+		On("ISOPath", []byte("/srv/pve-data/template/iso/ci-x.iso\n"), nil).
 		On("IsoPut", nil, nil).
-		On("Sha256", []byte(strings.Repeat("cd", 32)+"  /mnt/pve-data/template/iso/ci-x.iso\n"), nil)
+		On("Sha256", []byte(strings.Repeat("cd", 32)+"  /srv/pve-data/template/iso/ci-x.iso\n"), nil)
 	if err := UploadAndVerify(context.Background(), f2, "hdd", iso); err == nil {
 		t.Fatal("host sha mismatch must be rejected")
 	}

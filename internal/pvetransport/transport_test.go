@@ -365,7 +365,7 @@ func TestIsoPutFramedUpload(t *testing.T) {
 	if err := os.WriteFile(isoPath, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rec := &recorder{scripts: []script{{stdout: "/mnt/pve-data/template/iso/ci-x.iso\n"}}}
+	rec := &recorder{scripts: []script{{stdout: "/srv/pve-data/template/iso/ci-x.iso\n"}}}
 	tr := newWithExec(testConfig(), rec.exec)
 	if err := tr.IsoPut(context.Background(), isoPath, "hdd:iso/ci-x.iso"); err != nil {
 		t.Fatalf("IsoPut: %v", err)

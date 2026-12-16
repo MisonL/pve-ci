@@ -121,7 +121,7 @@ func TestRedactSensitive(t *testing.T) {
 		`proxy http://user:pass@203.0.113.20:7890 ok
 普通文本 校验通过 结果：失败 0 项`)
 	out := string(Redact(in))
-	for _, leaked := range []string{"192.0.2.19", "52:54:00:aa:bb:cc", "S-1-5-21", "LTAI", "hunter2", "C:\\Users\\demo", "pass@"} {
+	for _, leaked := range []string{"192.0.2.19", "52:54:00:aa:bb:cc", "S-1-5-21", "LTAI", "hunter2", "C:\\Users\\demo", "pass@"} { // audit:allow：脱敏样本，故意包含敏感形态
 		if strings.Contains(out, leaked) {
 			t.Errorf("redact leaked %q in %q", leaked, out)
 		}

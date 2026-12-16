@@ -318,7 +318,7 @@ func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byt
 	case pvetransport.PTasksList:
 		return []byte("[]"), nil
 	case pvetransport.PNodeStatus:
-		return []byte(`{"pveversion":"pve-manager/9.3.1/x","time":1765600000}`), nil
+		return []byte(`{"pveversion":"pve-manager/9.3.1/x","time":1765600000}`), nil // audit:allow
 	case pvetransport.PQemuStatusCurrent:
 		// PVE 9 真机：status/current 不含 digest（digest 只在 /config）
 		return []byte(`{"status":"stopped","vmid":` + fmt.Sprintf("%d", p.VMID) + `}`), nil
@@ -356,7 +356,7 @@ func (w *FakeWorld) ISOPath(_ context.Context, volid string) ([]byte, error) {
 		base = volid[i+1:]
 	}
 	name := base[strings.LastIndex(base, "/")+1:]
-	return []byte("/mnt/pve-data/template/iso/" + name + "\n"), nil
+	return []byte("/srv/pve-data/template/iso/" + name + "\n"), nil
 }
 
 func (w *FakeWorld) Sha256(_ context.Context, _ string) ([]byte, error) {

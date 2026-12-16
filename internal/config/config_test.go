@@ -129,7 +129,7 @@ func TestLoadOptionalTransportFields(t *testing.T) {
 }`,
 		`"spareMaxAgeHours": 24 },
   "identityFile": "/etc/pve-ci/id", "knownHosts": "/etc/pve-ci/kh",
-  "mirrorRoot": "/mnt/pve-data", "minPVEVersion": "9.3",
+  "mirrorRoot": "/srv/pve-data", "minPVEVersion": "9.3",
   "backupWindow": "Sun 04:30-05:30", "addr": "127.0.0.1:8443",
   "tlsCert": "/etc/pve-ci/tls.crt", "tlsKey": "/etc/pve-ci/tls.key"
 }`, 1)
@@ -138,7 +138,7 @@ func TestLoadOptionalTransportFields(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if cfg.IdentityFile != "/etc/pve-ci/id" || cfg.KnownHosts != "/etc/pve-ci/kh" ||
-		cfg.MirrorRoot != "/mnt/pve-data" || cfg.MinPVEVersion != "9.3" ||
+		cfg.MirrorRoot != "/srv/pve-data" || cfg.MinPVEVersion != "9.3" ||
 		cfg.BackupWindow != "Sun 04:30-05:30" || cfg.Addr != "127.0.0.1:8443" ||
 		cfg.TLSCert != "/etc/pve-ci/tls.crt" || cfg.TLSKey != "/etc/pve-ci/tls.key" {
 		t.Fatalf("optional fields = %+v", cfg)

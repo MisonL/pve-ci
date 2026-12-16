@@ -72,3 +72,24 @@ func TestReopenAppends(t *testing.T) {
 		t.Fatalf("log = %q", b)
 	}
 }
+
+func TestRotateOnOpenWhenOversized(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "server.log")
+	if err := os.WriteFile(p, []byte(strings.Repeat("y", 2048)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := Open(p, 1024, 5, 14, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	ents, _ := os.ReadDir(dir)
+	if !hasGz(ents) {
+		t.Fatalf("oversized log must rotate on open: %v", ents)
+	}
+	fi, err := os.Stat(p)
+	if err != nil || fi.Size() != 0 {
+		t.Fatalf("active log must restart empty: %v size=%d", err, fi.Size())
+	}
+}
