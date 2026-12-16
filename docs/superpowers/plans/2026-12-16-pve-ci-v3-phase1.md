@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 在 PVE 的 LXC 里跑一个 `pve-ci server` 单进程，用 SQLite + 本地目录提供 API/UI/调度/内嵌 worker，只接 demoapp 一个项目，构建走已搭建的 Windows CI 实例，跑通“提交 → 构建 → 克隆 VM → 测试 → verdict → 销毁 → 归档”全链路。
+**Goal:** 在 PVE 的 LXC 里跑一个 `pve-ci server` 单进程，用 SQLite + 本地目录提供 API/UI/调度/内嵌 worker，只接 hello-win 一个项目，构建走已搭建的 Windows CI 实例，跑通“提交 → 构建 → 克隆 VM → 测试 → verdict → 销毁 → 归档”全链路。
 
 **Architecture:** 默认单进程：`server` 提供 HTTP API/UI 与本地账号；`store` 用 SQLite 保存 run/事件/租约/VMID/用户；`runner` 包装现有 v1 pipeline；`worker` 在进程内领取 run、分配 VMID、复用 `pvetransport` 与 guest 步骤；`buildbackend` 先实现 `local` 与 `windows-ci`；`scheduler` 进程内 cron；日志按大小/天数轮转。Postgres/对象存储/远程 worker/审批/通知/外部 IdP 不在本期。
 
@@ -12,19 +12,19 @@
 
 ## Global Constraints
 
-- 一期只接 demoapp 一个项目、一个 PVE 集群；部署在 PVE LXC（unprivileged）；状态目录在 LXC 卷。
-- 网络：LXC 管理口 `192.0.2.10` 接 `vmbr0`；CI 测试 VM 放隔离 NAT `vmbr-ci` + `198.51.100.0/24`（双网卡网关 CT `192.0.2.11`/`198.51.100.1`，默认无出站）。Windows CI 构建机支持两种模式：`lan`（默认，共享开发机/局域网可达，允许远程 SSH/RDP 登录，Windows 防火墙默认关闭，可切 allowlist）和 `nat`（专用 runner，独立网段；远程登录可经管理口/端口映射按需开放，Windows 防火墙仍默认关闭）；一期 demoapp 用 `lan` + 防火墙关闭、专用 SSH key、每轮独立目录、无 PVE 凭据、串行构建。
-- 一期单集群 `maxParallel=1`（demoapp 实际 ci.json）；两个 agent 同源码合并/attach，不同源码排队；并发 2 留到二期容量验收。
-- 一期补 TLS（内置自签证书 + CLI `--cacert`）、bootstrap 管理员/PAT、UI session；源码用客户端上传快照（demoapp 无远端）。
+- 一期只接 hello-win 一个项目、一个 PVE 集群；部署在 PVE LXC（unprivileged）；状态目录在 LXC 卷。
+- 网络：LXC 管理口 `192.0.2.10` 接 `vmbr0`；CI 测试 VM 放隔离 NAT `vmbr-ci` + `198.51.100.0/24`（双网卡网关 CT `192.0.2.11`/`198.51.100.1`，默认无出站）。Windows CI 构建机支持两种模式：`lan`（默认，共享开发机/局域网可达，允许远程 SSH/RDP 登录，Windows 防火墙默认关闭，可切 allowlist）和 `nat`（专用 runner，独立网段；远程登录可经管理口/端口映射按需开放，Windows 防火墙仍默认关闭）；一期 hello-win 用 `lan` + 防火墙关闭、专用 SSH key、每轮独立目录、无 PVE 凭据、串行构建。
+- 一期单集群 `maxParallel=1`（hello-win 实际 ci.json）；两个 agent 同源码合并/attach，不同源码排队；并发 2 留到二期容量验收。
+- 一期补 TLS（内置自签证书 + CLI `--cacert`）、bootstrap 管理员/PAT、UI session；源码用客户端上传快照（hello-win 无远端）。
 - 默认二进制 `pve-ci server`，SQLite + 本地目录；不引入 Postgres、对象存储、Redis、K8s、远程 worker、mTLS。
 - 保留 v1 可信机制：两阶段 verdict、nonce/机器指纹、三段哈希、销毁证明、HMAC 所有权标记、写前账本、缓存单调序；测试失败永不自动重跑。
 - PVE 凭据走专用 API token，最小权限（见 spec §16.2）；token 只放 0600 文件/systemd credential，不进 git/日志/聊天/Web。
-- Windows CI 构建后端：不改 demoapp 的 `build.sh` 到 Linux；实例未就绪时 demoapp 全链路验收暂缓。
+- Windows CI 构建后端：一期用 hello-win（Windows 专属示例）验证，构建必须经构建后端执行、不搬回控制器；实例未就绪时全链路验收暂缓。
 - 服务日志只记状态迁移/错误/关键决策/慢操作；单文件 50 MiB、保留 5 份、按天压缩、最长 14–30 天；`steps/*.log` 断言证据永不截断。
 - 所有 HTTP 写操作要认证与角色校验；默认只监听内网/`127.0.0.1`；破坏性操作只允许 admin。
 - 每个任务先写失败测试、看它失败、再实现；`go test ./...` 必须全绿。禁止为了让测试绿改断言/跳步/改账本。
 - 提交信息用 `feat:`/`fix:`/`docs:`/`test:`/`chore:`；提交前看 `git status` 与 `git diff --cached`。
-- 通用化/开源：核心（`internal/`、`cmd/`）不硬编码 demoapp、`windows-build-host`、内网 IP、绝对本地路径、用户名、盘符、凭据；这些都放配置/示例。模块路径一期改为 `github.com/MisonL/pve-ci`；示例用占位符，本地覆盖文件进 `.gitignore`；`go test ./...` 不依赖真实 PVE/Windows/网络。
+- 通用化/开源：核心（`internal/`、`cmd/`）不硬编码 hello-win、`windows-build-host`、内网 IP、绝对本地路径、用户名、盘符、凭据；这些都放配置/示例。模块路径一期改为 `github.com/MisonL/pve-ci`；示例用占位符，本地覆盖文件进 `.gitignore`；`go test ./...` 不依赖真实 PVE/Windows/网络。
 
 ## Review Focus
 
@@ -71,10 +71,10 @@ deploy/lxc/                          # systemd unit、安装/备份脚本、配�
   记录：PVE `192.0.2.251`、LXC VMID（待选）、2 vCPU/2 GiB/30 GiB、管理地址 `192.0.2.10/23`、到 PVE 8006 与受限 SSH 的连通。LXC 加持久化静态路由 `198.51.100.0/24 via 192.0.2.11`（测试内网网关 CT）。
 
 - [ ] **Step 2: 建隔离测试 NAT 网络**
-  在 PVE 建一座无上行网桥 `vmbr-ci`（`198.51.100.0/24`）。部署双网卡网关 CT：管理口 `192.0.2.11` 接 `vmbr0`，测试口 `198.51.100.1` 接 `vmbr-ci`；配 DHCP/DNS 和默认拒绝的转发规则。PVE 不会因为新建网桥就自动 NAT；必须显式配 `ip_forward`/nftables。一期 demoapp 测试 VM **默认无出站**：只允许到网关的 DNS/DHCP，拒绝到办公网和互联网；需要 CP/依赖源的项目再按目的地址 allowlist 放行。验证测试 VM 能拿 DHCP、网关可达、访问办公网被拒。
+  在 PVE 建一座无上行网桥 `vmbr-ci`（`198.51.100.0/24`）。部署双网卡网关 CT：管理口 `192.0.2.11` 接 `vmbr0`，测试口 `198.51.100.1` 接 `vmbr-ci`；配 DHCP/DNS 和默认拒绝的转发规则。PVE 不会因为新建网桥就自动 NAT；必须显式配 `ip_forward`/nftables。一期 hello-win 测试 VM **默认无出站**：只允许到网关的 DNS/DHCP，拒绝到办公网和互联网；需要 CP/依赖源的项目再按目的地址 allowlist 放行。验证测试 VM 能拿 DHCP、网关可达、访问办公网被拒。
 
 - [ ] **Step 3: 确认 Windows CI 实例、模式与工具链**
-  支持两种构建机模式：`lan`（默认，共享开发机 `windows-build-host` `192.0.2.19:8165`，局域网可达，允许远程 SSH/RDP 登录）和 `nat`（专用 build runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式的防火墙**默认都关闭**；需要收紧时切 allowlist，先加规则再启用。一期 demoapp 用 `lan` + 防火墙关闭。控制器在 LXC 生成专用 ed25519 key，公钥加到 Windows `C:\ProgramData\ssh\administrators_authorized_keys` 并收紧 ACL；不复用 Mac 的私钥。工具链实测：Go 1.27.5、Git Bash、Python 3.13、Git Bash `shasum`、`go-winres`（`D:\dev\go\bin`）；另建 `C:\ci\bin\python3` wrapper 指向真实 `Python313\python.exe`（商店 stub 不可用）。构建后端 PATH 必须含 `/usr/bin/core_perl`、`C:\ci\bin`、`Python313`、`D:\dev\go\bin`、Go bin。用 `C:\ci\runs\<runId>` 每轮独立目录，串行构建；冷构建约 7 分钟、热构建约 1 分钟，超时 20 分钟。验证一次完整 `bash scripts/build.sh` 产出 5 个 exe + bat + 非空 `SHA-256SUMS.txt`；未就绪则 Task 10 暂缓。
+  支持两种构建机模式：`lan`（默认，共享开发机 `windows-build-host` `192.0.2.19:8165`，局域网可达，允许远程 SSH/RDP 登录）和 `nat`（专用 build runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式的防火墙**默认都关闭**；需要收紧时切 allowlist，先加规则再启用。一期 hello-win 用 `lan` + 防火墙关闭。控制器在 LXC 生成专用 ed25519 key，公钥加到 Windows `C:\ProgramData\ssh\administrators_authorized_keys` 并收紧 ACL；不复用 Mac 的私钥。工具链按项目需要：实例至少要有 Go 和 Git Bash（`shasum` 在 `core_perl` 里）；其他项目自带的工具（Python、go-winres 等）由该项目自己声明，不进核心假设。构建后端 PATH 必须显式包含 Git Bash 的 `/usr/bin` 与 `core_perl`、构建工具目录，不能依赖交互式会话。用 `C:\ci\runs\<runId>` 每轮独立目录，串行构建，超时 20 分钟。验证一次完整构建：交叉编译示例项目，产物是 PE32+ 控制台程序且通过 `peSubsystem` 守卫；未就绪则 Task 10 暂缓。
 
 - [ ] **Step 4: 创建 PVE API 对象**
   按 spec §16.2 的对象/权限清单：只读盘点现有 user/pool/token/ACL → 创建 `pve-ci@pve`、池 `pve-ci`、角色 `PVECI`、token `pve-ci@pve!ci` → 验证只读 API → 在 900–999 做一次性 clone/start/stop/destroy → 记录 fingerprint。secret 只写 LXC 上 0600 文件；不打印。
@@ -113,7 +113,7 @@ func TestStoreCreateGetAndCAS(t *testing.T) {
     st, err := Open(filepath.Join(t.TempDir(), "state.db"))
     if err != nil { t.Fatal(err) }
     defer st.Close()
-    r := Run{ID: "r1", Project: "demoapp-uninstaller", Actor: "agent-a", State: "queued"}
+    r := Run{ID: "r1", Project: "hello-win", Actor: "agent-a", State: "queued"}
     if err := st.CreateRun(context.Background(), r); err != nil { t.Fatal(err) }
     got, err := st.GetRun(context.Background(), "r1")
     if err != nil || got.State != "queued" { t.Fatalf("got=%+v err=%v", got, err) }
@@ -231,7 +231,7 @@ Expected: PASS。
   - 路由：`GET /healthz`、`POST /v1/source-snapshots`、`POST /v1/login`、`POST /v1/logout`、`POST /v1/runs`、`GET /v1/runs/{id}`、`POST /v1/runs/{id}/cancel`、`GET /v1/runs`、`GET /v1/projects/{id}/members`、`POST /v1/projects/{id}/ci-configs`（maintainer 发布原始 ci.json，返回 config_sha）、`POST /v1/admin/clusters`（admin 注册集群）、`GET /v1/audit`。
   - 认证：API 用 `Authorization: Bearer <token>`；token 存 `tokens` 表（SHA-256 哈希 + 项目 + scope）。UI 登录用 `pve_ci_session`（HttpOnly/Secure/SameSite=Strict），session 存 `sessions` 表。
   - 源码上传：`POST /v1/source-snapshots` 收 tar（`application/x-tar`，上限 `MaxSourceBytes`），流式计算 sha256，原子落到 `sources/<sha>/source.tar`，返回 `{"sha256":...,"size":...}`。
-  - 提交 body：`{"project":"demoapp-uninstaller","source":{"mode":"snapshot","sha256":"..."},"ciConfigVersion":"...","flags":{"coalesce":true}}`；幂等键从 `Idempotency-Key` 读取。
+  - 提交 body：`{"project":"hello-win","source":{"mode":"snapshot","sha256":"..."},"ciConfigVersion":"...","flags":{"coalesce":true}}`；幂等键从 `Idempotency-Key` 读取。
   - CLI：`pve-ci user add --username --role`（密码从终端读）、`pve-ci token create --project --scope`（token 只打印一次）、`pve-ci config publish --project --file`、`pve-ci project create`、`pve-ci cluster add`。
 
 **Step 1: Write failing handler tests**
@@ -403,7 +403,7 @@ Expected: PASS。
   - `type Backend interface { Build(ctx context.Context, req Request) (Result, error) }`
   - `func NewLocal(workRoot string) Backend`
   - `type WindowsCIConfig struct { Host string; Port int; User, RemoteRoot, IdentityFile string; NetworkMode string; FirewallMode string; AllowRemoteLogin bool; BuildTimeout time.Duration }`：`NetworkMode=lan|nat`，`FirewallMode=off|allowlist`，默认 `lan/off/true`（局域网远程 SSH/RDP 可用）；`nat` 模式接独立网段。
-  - `func NewWindowsCI(cfg WindowsCIConfig) Backend`：通过 Windows OpenSSH（`windows-build-host:8165`）执行固定 Git Bash 入口；源码/产物用 `scp` 传输到 `C:\ci\runs\<runId>`；跑 ci.json 的全部 build 步骤（`build.sh` + hang.exe），返回前在 bin 内校验 `SHA-256SUMS.txt`。固定 PATH：`/usr/bin/core_perl:/usr/bin:/c/ci/bin:/c/Users/demo/AppData/Local/Programs/Python/Python313:/d/dev/go/bin:/c/Program Files/Go/bin:$PATH`；Git Bash 用 `C:\Program Files\Git\bin\bash.exe`。实例无 PVE 凭据；`BuildTimeout` 默认 20 分钟。
+  - `func NewWindowsCI(cfg WindowsCIConfig) Backend`：通过 Windows OpenSSH（`windows-build-host:8165`）执行固定 Git Bash 入口；源码/产物用 `scp` 传输到 `C:\ci\runs\<runId>`；跑 ci.json 的全部 build 步骤（示例是交叉编译出 `bin/hello-win.exe`），返回前执行该 ci.json 的 `buildGuards`（文件存在、PE 子系统、关键字符串）。固定 PATH：`/usr/bin/core_perl:/usr/bin:/c/ci/bin:/c/Program Files/Go/bin:$PATH`（项目额外工具目录由配置追加）；Git Bash 用 `C:\Program Files\Git\bin\bash.exe`。实例无 PVE 凭据；`BuildTimeout` 默认 20 分钟。
   - 错误分类：`ErrBuildFailed`（编译/守卫失败，不重试）、`ErrBuildInfra`（实例离线/超时/传输失败，可重试）。
 
 **Step 1: Write failing tests**
@@ -416,8 +416,8 @@ func TestWindowsBackendRejectsMissingProducts(t *testing.T) {
 ```
 
 ```go
-func TestWindowsBackendVerifiesProductSHA(t *testing.T) {
-    // fake runner 返回的 SHA-256SUMS.txt 与文件不符，或清单为空 -> ErrBuildFailed；
+func TestWindowsBackendVerifiesProducts(t *testing.T) {
+    // 回传的产物缺失、与构建机侧哈希不符，或清单为空 -> ErrBuildFailed；
     // 传输中断/SSH 超时 -> ErrBuildInfra。
 }
 ```
@@ -429,7 +429,7 @@ Expected: FAIL，类型未定义。
 
 **Step 3: Implement `local` 与 `windows-ci`**
 
-`local`：在 `WorkDir` 执行 ci.json build 命令，收集产物；`windows-ci`：`scp` 源码 tar → SSH 用 Git Bash 跑全部 build 步骤 → `scp` 产物回 → 在 bin 内执行 `shasum -a 256 -c SHA-256SUMS.txt`。命令参数固定、路径白名单、无 shell 拼接；同一实例串行构建。
+`local`：在 `WorkDir` 执行 ci.json build 命令，收集产物；`windows-ci`：`scp` 源码 tar → SSH 用固定 Git Bash 入口跑全部 build 步骤 → 逐文件 `sha256` 对账后 `scp` 产物回 → 退出码非 0 或产物缺失/哈希不符即 `ErrBuildFailed`。命令参数固定、路径白名单、无 shell 拼接；同一实例串行构建。
 
 - [ ] **Step 4: Add timeout/offline test**
 
@@ -561,48 +561,48 @@ Expected: PASS。
 
 ---
 
-## Task 10: demoapp 全链路验收
+## Task 10: hello-win 全链路验收
 
 **Files:**
 - Create: `deploy/lxc/acceptance-phase1.md`
-- Modify: `internal/config`（demoapp 项目/集群/Windows CI 配置）
+- Modify: `internal/config`（hello-win 项目/集群/Windows CI 配置）
 
 **Interfaces:**
 - Consumes: 所有前面的组件。
 - Produces: 真实一轮 `passed` verdict + 归档 + 日志轮转证据；负向测试清单。
 
-- [ ] **Step 1: 配置 demoapp 项目**
-  用 CLI 建 project `demoapp-uninstaller`、注册集群、发布 `examples/demoapp-uninstaller/ci.json`（记录 config_sha）；集群/模板 899、Windows CI `192.0.2.19:8165`（`lan`、防火墙 `off`、`AllowRemoteLogin=true`、`C:\ci\runs`、20 分钟超时）、测试 VM 网桥 `vmbr-ci`/地址池 `198.51.100.0/24`、构建机地址 `192.0.2.19`、`maxParallel=1`、`keepOnFailure=false`。
+- [ ] **Step 1: 配置 hello-win 项目**
+  用 CLI 建 project `hello-win`、注册集群、发布 `examples/hello-win/ci.json`（记录 config_sha）；集群/模板 899、Windows CI `192.0.2.19:8165`（`lan`、防火墙 `off`、`AllowRemoteLogin=true`、`C:\ci\runs`、20 分钟超时）、测试 VM 网桥 `vmbr-ci`/地址池 `198.51.100.0/24`、构建机地址 `192.0.2.19`、`maxParallel=1`、`keepOnFailure=false`。
 
 - [ ] **Step 2: 提交一轮**
-  `pve-ci server` 起在 LXC；CLI 先打包 demoapp 工作树（含 `.git`/`testdata`，排除 `bin`/大二进制）上传 `/v1/source-snapshots`，再用返回 sha 提交 run；等待终态；断言 `status=passed`、`evidence=this-run`、teardown/ISO 删除、归档可下载。
+  `pve-ci server` 起在 LXC；CLI 先打包示例源码目录（排除 `bin/`）上传 `/v1/source-snapshots`，再用返回 sha 提交 run；等待终态；断言 `status=passed`、`evidence=this-run`、teardown/ISO 删除、归档可下载。
 
 - [ ] **Step 3: 负向测试**
-  至少覆盖：日志 success 但 exit 非 0 → 不绿；nonce 不匹配 → 不绿；产物哈希篡改（含空 `SHA-256SUMS.txt`）→ build 拒绝；同幂等键重试 → 同一 run；runner 取消他人 run → 403；SQLite 磁盘满 → 拒绝新写、不执行破坏性操作；测试 VM 探测办公网/互联网 → 被网关拒绝；`lan` 模式构建机局域网 SSH/RDP 可用、防火墙默认 `off`；切 `allowlist` 后控制器/管理员可入站、其他被拒；源码快照缺失 → 422 且不建 VM。
+  至少覆盖：日志 success 但 exit 非 0 → 不绿；nonce 不匹配 → 不绿；产物缺失或不是 PE32+（删掉 `bin/hello-win.exe`、换成文本文件）→ 构建守卫拒绝且不建 VM；把 ci.json 的 `-min-build` 提到 99999 → 真实 `test_failed` 且绝不判绿；同幂等键重试 → 同一 run；runner 取消他人 run → 403；SQLite 磁盘满 → 拒绝新写、不执行破坏性操作；测试 VM 探测办公网/互联网 → 被网关拒绝；`lan` 模式构建机局域网 SSH/RDP 可用、防火墙默认 `off`；切 `allowlist` 后控制器/管理员可入站、其他被拒；源码快照缺失 → 422 且不建 VM。
 
 - [ ] **Step 4: 日志轮转/备份验证**
   制造 >50 MiB 服务日志，确认轮转/压缩/保留数；确认 `steps/*.log` 未被截断；从备份恢复后历史可读。
 
 - [ ] **Step 5: 记录验收结果并提交**
 
-`git add deploy/lxc/acceptance-phase1.md internal/config && git commit -m "test: record demoapp phase-1 end-to-end acceptance"`
+`git add deploy/lxc/acceptance-phase1.md internal/config && git commit -m "test: record hello-win phase-1 end-to-end acceptance"`
 
 ---
 
 ## Task 11: 通用化与开源收口
 
 **Files:**
-- Create: `README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `.github/workflows/ci.yml`, `examples/README.md`
-- Modify: `examples/demoapp-uninstaller/ci.json`（`repoDir` 改相对路径），`.gitignore`
+- Create: `SECURITY.md`, `CONTRIBUTING.md`, `.github/workflows/ci.yml`, `examples/README.md`（`README.md`、`LICENSE`（Apache-2.0）已在开源时补上）
+- Modify: `examples/hello-win/ci.json`（`repoDir` 已是相对路径，复核即可），`.gitignore`
 
 **Interfaces:**
 - Produces: 核心无本地环境硬编码；示例可替换；公开仓库可构建、可测试、可发布。
 
 - [ ] **Step 1: 审计核心硬编码**
-  运行 `rg -n "example\.local|/Volumes/Work|172\.16\.|windows-build-host|demoapp|C:\\\\ci|D:\\\\dev" --glob '!docs/**' --glob '!examples/**' internal cmd`；命中数必须为 0。命中只允许出现在 `docs/`、`examples/`、部署样例；核心改成配置/接口注入。
+  运行 `rg -n "example\.local|/Volumes/Work|172\.16\.|windows-build-host|hello-win|C:\\\\ci|D:\\\\dev" --glob '!docs/**' --glob '!examples/**' internal cmd`；命中数必须为 0。命中只允许出现在 `docs/`、`examples/`、部署样例；核心改成配置/接口注入。
 
 - [ ] **Step 2: 示例去本地化**
-  `examples/demoapp-uninstaller/ci.json` 的 `repoDir` 改为相对路径 `../demoapp-uninstaller`；新增 `examples/README.md` 说明占位符与本地覆盖方式；本地 `ci.local.json`/`config.local.json` 加入 `.gitignore`。
+  `examples/hello-win/ci.json` 的 `repoDir` 改为相对路径 `../hello-win`；新增 `examples/README.md` 说明占位符与本地覆盖方式；本地 `ci.local.json`/`config.local.json` 加入 `.gitignore`。
 
 - [ ] **Step 3: 补开源仓库文件**
   README（是什么/给谁/快速开始/架构图/安全边界）、LICENSE（Apache-2.0 或 MIT，发布前定）、SECURITY（漏洞报告渠道、不要公开贴 token）、CONTRIBUTING（分支/提交/测试）、GitHub Actions（`gofmt -l`、`go vet ./...`、`go test ./...`，无 secret）。
@@ -617,7 +617,7 @@ Expected: PASS。
 
 ## 自检（写计划时已过）
 
-- **Spec coverage**：LXC/单二进制（Task 0/9）、SQLite（Task 1）、本地账号/角色（Task 2）、TLS/登录/源码快照/幂等 API（Task 3）、队列/VMID/worker（Task 4）、v1 pipeline 复用（Task 5）、Windows CI 构建（Task 6）、调度/日志轮转（Task 7）、只读 UI（Task 8）、demoapp 全链路（Task 10）、通用化/开源收口（Task 11）。Postgres/S3/远程 worker/审批/通知/外部 IdP/矩阵/多集群真机不在本期，符合 spec 分期。
+- **Spec coverage**：LXC/单二进制（Task 0/9）、SQLite（Task 1）、本地账号/角色（Task 2）、TLS/登录/源码快照/幂等 API（Task 3）、队列/VMID/worker（Task 4）、v1 pipeline 复用（Task 5）、Windows CI 构建（Task 6）、调度/日志轮转（Task 7）、只读 UI（Task 8）、hello-win 全链路（Task 10）、通用化/开源收口（Task 11）。Postgres/S3/远程 worker/审批/通知/外部 IdP/矩阵/多集群真机不在本期，符合 spec 分期。
 - **Step scan**：每个任务先写失败测试、运行、实现、再运行、提交；Task 0/9 是环境/部署动作，用可检查的健康检查/快照恢复/构建冒烟代替单元测试。
 - **Type consistency**：`store.Run/Event`、`auth.Subject/Role/Action`、`buildbackend.Request/Result`、`runner.Request.SourceDir` 在后续任务中复用同一命名；`WindowsCIConfig` 只在 Task 6/10 使用。
 - **Review Focus**：5 个高风险点分别由 Task 4、Task 1/4、Task 6、Task 3、Task 2/3 的测试钉住。

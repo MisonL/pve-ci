@@ -399,7 +399,7 @@ func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 	l, _, clk := newLedger(t)
 	clk.wall = time.Date(2026, 12, 13, 9, 30, 0, 0, time.Local) // 工作时段内
 	w := NewFakeWorld()
-	ci, err := ciproj.Load(filepath.Join("..", "..", "examples", "demoapp-uninstaller", "ci.json"))
+	ci, err := ciproj.Load(filepath.Join("testdata", "ci.json"))
 	if err != nil {
 		t.Fatalf("load ci.json: %v", err)
 	}
@@ -433,7 +433,7 @@ func newRunFxWithCache(t *testing.T, cachePath string) *runFx {
 		},
 		BuildFn:     func(context.Context) (string, error) { return "prod1", nil },
 		RandomNonce: func() string { return "abcd" },
-		RunID:       "20261213T023000-demoapp-abcd",
+		RunID:       "20261213T023000-testproj-abcd",
 		HMACKey:     key,
 		Sleep:       func(context.Context, time.Duration) {},
 		ISOBuild: func(req staging.BuildRequest) (staging.ISOInfo, error) {
@@ -942,7 +942,7 @@ func TestNegativeScenariosNeverGreen(t *testing.T) {
 			fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
 				o, err := base(ctx, vmid, st, wt)
 				if st.ID == "fixture-amd64-test" {
-					o.AppLog = bytes.ReplaceAll(o.AppLog, []byte("服务定义已删除"), []byte("xx"))
+					o.AppLog = bytes.ReplaceAll(o.AppLog, []byte("fixture assertion ok"), []byte("xx"))
 				}
 				return o, err
 			}

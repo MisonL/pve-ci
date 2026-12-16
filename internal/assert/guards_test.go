@@ -65,13 +65,13 @@ func TestShasumCheckResolvesRelativeToManifestDir(t *testing.T) {
 
 func TestStringsContainsIndependentPatterns(t *testing.T) {
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "app.exe"), "prefix Global\\DemoAppUninstaller_ but no other token")
+	write(t, filepath.Join(dir, "app.exe"), "prefix Global\\sample-app_ but no other token")
 	spec := GuardSpec{Type: "stringsContains", File: "app.exe",
-		Patterns: []string{`Global\DemoAppUninstaller_`, "DemoLoginSelfTest", `C:\DemoTest`}}
+		Patterns: []string{`Global\sample-app_`, "sample-selftest", `C:\ci\sample`}}
 	if err := Check(spec, dir); err == nil {
 		t.Fatal("partial pattern hit must fail: all 3 patterns are independent assertions")
 	}
-	write(t, filepath.Join(dir, "app.exe"), `Global\DemoAppUninstaller_ DemoLoginSelfTest C:\DemoTest`)
+	write(t, filepath.Join(dir, "app.exe"), `Global\sample-app_ sample-selftest C:\ci\sample`)
 	if err := Check(spec, dir); err != nil {
 		t.Fatalf("all patterns present: %v", err)
 	}
@@ -79,15 +79,15 @@ func TestStringsContainsIndependentPatterns(t *testing.T) {
 
 func TestTextEqualAcross(t *testing.T) {
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "build.sh"), "GO LDFLAGS -X main.serviceName=DemoLogin end")
-	write(t, filepath.Join(dir, "selftest.go"), `var serviceName = "DemoLogin"`)
+	write(t, filepath.Join(dir, "build.sh"), "GO LDFLAGS -X main.serviceName=sampleapp end")
+	write(t, filepath.Join(dir, "selftest.go"), `var serviceName = "sampleapp"`)
 	spec := GuardSpec{Type: "textEqualAcross",
 		A: TextRef{File: "build.sh", Regex: `-X main\.serviceName=(\w+)`},
 		B: TextRef{File: "selftest.go", Regex: `var serviceName = "(\w+)"`}}
 	if err := Check(spec, dir); err != nil {
 		t.Fatalf("equal values: %v", err)
 	}
-	write(t, filepath.Join(dir, "selftest.go"), `var serviceName = "DemoLoginOther"`)
+	write(t, filepath.Join(dir, "selftest.go"), `var serviceName = "sampleappother"`)
 	if err := Check(spec, dir); err == nil {
 		t.Fatal("mismatched serviceName must fail (mutex name three-places invariant)")
 	}

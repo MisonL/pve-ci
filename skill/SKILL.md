@@ -18,10 +18,10 @@ skill_contract_version: 1
 
 ## 2 踩坑置顶
 
-- `C:\DemoTest` 是测试 exe 的自保护目录：任何测试 exe 或 -log 落进去会 exit 1（项目相关时适用）。
 - PendingFileRenameOperations / CBS 待重启会污染下一轮：pre-checks 断言不通过就不要继续。
-- fixture 假 CP 存续期间禁止重启、登录、锁屏、RDP；`keep-on-failure` 现场只读日志，不登 VM。
-- 互斥名在 build.sh 注入、main.go 默认值、selftest 手抄共三处，改一处要用 ci.json 的 textEqualAcross 守卫。
+- `--keep-on-failure` 保留的现场只读日志，不登 VM：登录、锁屏、重启都会改变现场，也会破坏依赖桌面会话的测试。
+- 同一步骤集里不要多步共用同一个 logPath：见证头能校验，但正文串味会污染 notContains 断言。
+- 项目自己的"自保护目录"（程序拒绝在某个目录下运行或写日志）属于项目约定，写进该项目的 ci.json 断言，不要塞进核心。
 
 ## 3 硬性规则
 

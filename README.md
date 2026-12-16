@@ -43,8 +43,8 @@ $EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等
 拿一个示例项目试跑：
 
 ```bash
-dist/pve-ci preflight --json --ci-file examples/demoapp-uninstaller/ci.json
-dist/pve-ci run --json --ci-file examples/demoapp-uninstaller/ci.json
+dist/pve-ci preflight --json --ci-file examples/hello-win/ci.json
+dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 ```
 
 `run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），退出码与 `failureClass` 一一对应。
@@ -67,7 +67,7 @@ dist/pve-ci run --json --ci-file examples/demoapp-uninstaller/ci.json
 
 ## 项目配置
 
-一个项目一份 `ci.json`，描述构建步骤、guest 步骤、VM 规格与断言。示例见 [`examples/demoapp-uninstaller/ci.json`](examples/demoapp-uninstaller/ci.json)。
+一个项目一份 `ci.json`，描述构建步骤、guest 步骤、VM 规格与断言。示例是 [`examples/hello-win/`](examples/hello-win)：一个只能在 Windows 上构建的十几行 Go 程序，用 `RtlGetVersion` 读真实内核版本；构建产物由 `peSubsystem` 守卫确认为 PE32+ 控制台程序，再在 guest 里跑一遍并断言输出。
 
 核心不绑定任何具体项目：`ci.json` 从目标仓库或 `examples/` 传入，`run` 的 ID 由项目名派生。仓库里没有真实项目名、内网地址或凭据。
 
@@ -84,7 +84,7 @@ scripts/guest/       guest 内执行的 PowerShell 步骤
 scripts/guestbuild/  模板构建期脚本
 deploy/              systemd/launchd/cron 与调度脚本
 skill/               随仓库分发的 agent skill
-examples/            示例项目配置
+examples/            示例项目（Windows 专属小程序 + ci.json）
 docs/superpowers/   设计与实施计划
 ```
 
@@ -101,3 +101,7 @@ docs/superpowers/   设计与实施计划
 - 不提供"改断言/改账本/跳步"的旗标。失败就是失败。
 - 归档默认脱敏：主机地址、MAC、SID、token、口令不会原样落盘或回显。
 - 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+## 许可证
+
+[Apache-2.0](LICENSE)。

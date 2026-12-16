@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 2,
+  "project": "testproj",
+  "repoDir": ".",
+  "source": {
+    "requireClean": false
+  },
+  "build": [
+    {
+      "id": "build",
+      "cmd": "true",
+      "timeout": "60s"
+    }
+  ],
+  "buildGuards": [],
+  "stage": [
+    {
+      "from": "go.mod",
+      "to": "C:\\ci\\go.mod"
+    }
+  ],
+  "vm": {
+    "template": 899,
+    "clone": "linked",
+    "network": "default-dhcp",
+    "cpu": 2,
+    "memoryMiB": 4096,
+    "startupTimeout": "8m",
+    "stabilityWindow": "60s",
+    "vmAgeDeadline": "90m"
+  },
+  "policy": {
+    "maxParallel": 1,
+    "keepOnFailure": false,
+    "failureRetain": {
+      "workWindow": "08:00-22:00",
+      "workRetain": "60m",
+      "idleRetain": "30m"
+    },
+    "retainHardTtl": "2h",
+    "runDeadline": "90m",
+    "artifactsDir": "~/.local/state/pve-ci",
+    "reuse": {
+      "resultCache": true,
+      "maxCacheAgeHours": 72,
+      "warmSpare": 1,
+      "spareMaxAgeHours": 24
+    }
+  },
+  "steps": [
+    {
+      "id": "pre-checks",
+      "kind": "builtin",
+      "run": "C:\\ci\\pre-checks.ps1",
+      "timeout": "2m"
+    },
+    {
+      "id": "selftest",
+      "needs": [
+        "pre-checks"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "C:\\ci\\selftest.exe"
+      },
+      "timeout": "90s",
+      "assert": {
+        "stdoutContains": [
+          "selftest pass"
+        ]
+      },
+      "expectedExitCodes": [
+        0
+      ],
+      "stdoutLog": "C:\\ci\\logs\\selftest.out.log"
+    },
+    {
+      "id": "mutex",
+      "needs": [
+        "selftest"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "C:\\ci\\mutex.exe"
+      },
+      "timeout": "90s",
+      "assert": {
+        "appLogContains": [
+          "mutex held"
+        ]
+      },
+      "expectedExitCodes": [
+        0
+      ]
+    },
+    {
+      "id": "fixture-amd64-setup",
+      "needs": [
+        "mutex"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "C:\\ci\\fx64.exe setup"
+      },
+      "timeout": "2m",
+      "failureKind": "infra",
+      "expectedExitCodes": [
+        0
+      ]
+    },
+    {
+      "id": "fixture-amd64-test",
+      "needs": [
+        "fixture-amd64-setup"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "C:\\ci\\fx64.exe test"
+      },
+      "timeout": "2m",
+      "assert": {
+        "appLogContains": [
+          "fixture assertion ok"
+        ]
+      },
+      "expectedExitCodes": [
+        0
+      ]
+    },
+    {
+      "id": "fixture-x86-setup",
+      "needs": [
+        "fixture-amd64-test"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "C:\\ci\\fx32.exe setup"
+      },
+      "timeout": "2m",
+      "failureKind": "infra",
+      "expectedExitCodes": [
+        0
+      ]
+    },
+    {
+      "id": "fixture-x86-test",
+      "needs": [
+        "fixture-x86-setup"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "C:\\ci\\fx32.exe test"
+      },
+      "timeout": "2m",
+      "assert": {
+        "appLogContains": [
+          "x86 removal ok"
+        ],
+        "recordProbe": "probe.json"
+      },
+      "expectedExitCodes": [
+        0
+      ]
+    }
+  ]
+}
