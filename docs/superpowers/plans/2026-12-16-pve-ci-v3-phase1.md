@@ -514,7 +514,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error)
 func (k *secrets.Key) MarkRun(runID string, vmid int, now time.Time) string
 
 // internal/pipeline
-type Deps struct{ ...; L journal.View; ISOBuild func(staging.BuildRequest) (staging.ISOInfo, error); Backend buildbackend.Backend }
+type Deps struct{ ...; L journal.View; ISOBuild func(staging.BuildRequest) (staging.ISOInfo, error); Backend buildbackend.Backend; AllocVM func(ctx context.Context) (int, error) }
 func StoreProducts(root string, p *ciproj.Project, srcDir string) (string, error)
 func ProductsExist(root, sha string) bool
 
@@ -659,7 +659,7 @@ func TestReapOnlyHmacMarked(t *testing.T) {
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: New`）。
-- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + `config_sha` + 模板/契约版本，**不含 EnvFingerprint**，该字段在构建后由 `SealRun` 写入），校验快照归属，幂等，`ActiveRunByKey` 仅在 leader `queued` 时合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；`AllocateVMID` 后把号注入 `runner.Request.VMID`（`pipeline.Deps.AllocVM` 返回该号），失败必 `ReleaseVMID`；`runner.Request` 同带 `SourceDir`（`source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`）与 `SourceTar`（构建后端用），配置用 `store.GetCIConfig` 字节；领取前检查 `Deadline` → `queue_refused`；每个安全点（构建前、clone 前、步骤之间、teardown 前）查 `CancelRequested`，为真则走 teardown 并置 `done`+`cancelled`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 触发 `Hooks.AfterCandidate`；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
+- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + `config_sha` + 模板/契约版本，**不含 EnvFingerprint**，该字段在构建后由 `SealRun` 写入），校验快照归属，幂等，`ActiveRunByKey` 仅在 leader `queued` 时合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；`AllocateVMID` 后把号注入 `runner.Request.VMID`（`pipeline.Deps.AllocVM` 返回该号），失败必 `ReleaseVMID`；`runner.Request` 同带 `SourceDir`（`source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`）与 `SourceTar = source.Path(tarSHA)`（构建后端用），配置用 `store.GetCIConfig` 字节；领取前检查 `Deadline` → `queue_refused`；每个安全点（构建前、clone 前、步骤之间、teardown 前）查 `CancelRequested`，为真则走 teardown 并置 `done`+`cancelled`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 触发 `Hooks.AfterCandidate`；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
 - [ ] **Step 4: 覆盖清单**：aging；candidate 后崩溃 → 重启 `aborted` 不 clone；Reconcile 四类；不同 content 串行；运行中 `RequestCancel` → 终态 `cancelled` 且 teardown 完成。
 - [ ] **Step 5: 提交** `git add internal/worker && git commit -m "feat: add worker, coalescing, reconcile and reaper"`
 
