@@ -320,7 +320,7 @@ submitted
 
 ### 7.3 ID 与幂等
 
-- run ID：`<UTC 时间 15 位>-<project slug>-<4 位小写随机>`，与 v1 及 `ValidRunID`/孤儿 ISO 正则完全一致，一期不改格式（ULID 变体留到二期，届时必须同时改白名单与回收正则）。
+- run ID：`<UTC 时间 15 位>-<project slug>-<4 位小写随机>`。slug 段沿用 v1 `[a-z0-9]+`：**project slug 里的连字符在 runID 中省略**（`hello-win` → `hellowin`），否则 `ValidRunID` 与孤儿 ISO 正则都不匹配；其余格式一期不改（ULID 变体留到二期，届时必须同时改白名单与回收正则）。
 - 提交幂等键：`Idempotency-Key` + actor + project；同键同 body 返回同一 run；同键不同 body 返回 409。
 - 调度触发幂等键：`schedule:<id>:<fire_time_utc>`；HA 下重复触发只产生一个 run。
 - 重试：同一 run 的新 attempt 用 `(run_id, attempt_no)` 唯一；attempt 预算与失败类别绑定。
@@ -332,7 +332,7 @@ submitted
 1. **提交**：agent/用户调用 `POST /v1/runs`，带项目、源码引用或快照、已发布的 ci 配置版本、参数、优先级、幂等键。
 2. **认证与授权**：token scope、项目成员、配额、集群 allowlist、参数 schema；失败在创建 run 前返回 401/403/429/422。
 3. **源码快照**：服务端 clone 或客户端上传工作树快照；计算 `source_digest`；排除密钥与大文件；快照存本地目录（默认）/对象存储（扩展）。服务模式下快照里的 ci.json 不参与执行，执行只认已发布配置。
-4. **preKey**：源码摘要 + 已发布 ci 配置原始字节 + pve-ci 契约版本 + guest 资产摘要 + 模板逻辑选择（名称/版本约束，不含解析后的摘要）+ 构建环境指纹（镜像/工具链）；构建前、放置前可算。
+4. **preKey**：源码摘要 + 已发布 ci 配置原始字节 + pve-ci 契约版本 + guest 资产摘要 + 模板逻辑选择（名称/版本约束，不含解析后的摘要）+ 构建环境指纹（镜像/工具链）；构建前、放置前可算。**一期只有单构建环境与单模板，buildEnv 是常量，preKey 暂不含 buildEnv（只进 fullKey/identity）；二期多构建环境时按本条加入。**
 5. **构建缓存**：按 preKey 查产物束；命中则校验产物哈希，跳过构建。
 6. **排队**：进入项目/优先级队列；等待构建槽和集群槽；`queueDeadline` 到达则 `queue_refused`。
 7. **构建与组装**：build runner 租约；执行 build；产物上传；用控制面固定的 guest 资产组装 staging ISO，校验 manifest/nonce/文件集与哈希；计算 `buildEnv`。
@@ -1317,7 +1317,7 @@ LXC 注意事项：
 - 撤销：改密、禁用账号、角色变更时删除该用户全部会话；logout 删除当条。三条都要有测试（过期 401、禁用后 401、改密后 401）。
 - 令牌（PAT）：`tokens(id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at, last_used)`；默认 90 天过期；`token create` 只打印一次明文；`token revoke/list` 必须有；认证中间件校验过期与吊销。
 - 角色：组织级 `viewer|runner|admin`；项目级 `viewer|runner|maintainer|admin` 存在 `project_members`。一期只发放这三个组织级角色，但表结构按多角色写；`Allowed(action)` 与项目成员检查都要做（跨项目读取 403）。
-- PAT 授权不冻结：token 行只记 scope 与项目绑定，**每次请求按 `users.status` 与 `project_members` 重算当前角色**；账号禁用→401，角色降级/成员移除→403。禁用账号与移除成员同时吊销该用户全部 token。
+- PAT 授权不冻结：token 行只记 scope 与项目绑定，**每次请求按 `users.status` 与 `project_members` 重算当前角色**；账号禁用→401（并吊销该用户全部 token），角色降级/成员移除→403（只重算角色，不吊销 token，便于排障时保留凭据）。
 - 签发上限：组织角色只能 org admin 签发；项目角色只能 project admin 签发且不得高于自己当前角色。越级签发 403 并写审计。
 - 会话表含 `csrf_hash`；同一请求同时带 cookie 与 Bearer → 400，Bearer 请求不读 cookie 身份；logout 删除当条会话，旧 token 立即 401。
 
