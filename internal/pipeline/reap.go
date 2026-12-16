@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"example.local/pve-ci/internal/config"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
 type VMInfo struct {

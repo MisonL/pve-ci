@@ -10,9 +10,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"example.local/pve-ci/internal/paths"
-	"example.local/pve-ci/internal/preflight"
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/preflight"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 // wrapperOutput 是纯函数：Result → (exit code, alert JSON)。alert 逐项带 state/reason。

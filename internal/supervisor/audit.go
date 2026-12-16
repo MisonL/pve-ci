@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"example.local/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/ledger"
 )
 
 // ParseJournalTimestamp 兼容 journalctl short-iso（+0800 无冒号）与 RFC3339。

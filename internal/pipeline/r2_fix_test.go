@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/assert"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 // P1-2：探测错误必须显式入 Files，fileAbsent 不得因此假绿。

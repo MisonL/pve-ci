@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 // ReadySparesVerified 三分支：digest 命中计入；不符排除；传输失败按存在计入（保守防叠备）。

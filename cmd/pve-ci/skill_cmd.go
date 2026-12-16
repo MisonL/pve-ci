@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"example.local/pve-ci/internal/version"
+	"github.com/MisonL/pve-ci/internal/version"
 )
 
 func skillSourceDir() string {

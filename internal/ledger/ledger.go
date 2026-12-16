@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"example.local/pve-ci/internal/clock"
-	"example.local/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/clock"
+	"github.com/MisonL/pve-ci/internal/lock"
 )
 
 // 事件类型闭集（spec §5.4 序列 + 恢复/回收事件）。

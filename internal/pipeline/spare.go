@@ -16,9 +16,9 @@ import (
 	"syscall"
 	"time"
 
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
 // markerStillOurs：config 的 description 标记 HMAC 有效且 accept(kind,id) 认可。

@@ -10,14 +10,14 @@ import (
 	"path/filepath"
 	"time"
 
-	"example.local/pve-ci/internal/ciproj"
-	"example.local/pve-ci/internal/cliexit"
-	"example.local/pve-ci/internal/clock"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/lock"
-	"example.local/pve-ci/internal/paths"
-	"example.local/pve-ci/internal/pipeline"
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/cliexit"
+	"github.com/MisonL/pve-ci/internal/clock"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/pipeline"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 func runSpareStatus(args []string) int {

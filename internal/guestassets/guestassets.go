@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"sort"
 
-	"example.local/pve-ci/scripts"
+	"github.com/MisonL/pve-ci/scripts"
 )
 
 // FS 返回 guest 脚本目录视图（文件名平铺，如 run-step.ps1）。

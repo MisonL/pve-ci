@@ -12,14 +12,14 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"example.local/pve-ci/internal/assert"
-	"example.local/pve-ci/internal/ciproj"
-	"example.local/pve-ci/internal/config"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/secrets"
-	"example.local/pve-ci/internal/staging"
-	"example.local/pve-ci/internal/verdict"
+	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
 // ---------- FakeWorld：PVE + guest 的最小状态机 ----------

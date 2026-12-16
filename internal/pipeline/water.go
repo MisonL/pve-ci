@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 // waterState 返回 ok|warn|refuse|stop 与原始百分比文本。

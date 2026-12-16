@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"example.local/pve-ci/internal/assert"
-	"example.local/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/staging"
 )
 
 // §5.11.1 超时预算表值全集（任何 ci.json 的 timeout 必须命中其一）。

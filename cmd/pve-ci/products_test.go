@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"example.local/pve-ci/internal/ciproj"
-	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/staging"
 )
 
 // N2：内容寻址产物存储——写入、校验、缺件即不可寻址。

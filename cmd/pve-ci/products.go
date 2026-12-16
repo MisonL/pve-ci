@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 
-	"example.local/pve-ci/internal/ciproj"
-	"example.local/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/paths"
 )
 
 type productsManifest struct {

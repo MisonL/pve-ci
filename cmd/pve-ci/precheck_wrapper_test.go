@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"example.local/pve-ci/internal/preflight"
+	"github.com/MisonL/pve-ci/internal/preflight"
 )
 
 // wrapper 契约：非 0 即调度器跳过；alert 必须逐项带 state/skipped reason，不得伪装 ready。

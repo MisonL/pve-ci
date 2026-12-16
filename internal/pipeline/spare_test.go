@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/guestassets"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/guestassets"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
 // 同一 fullKey 并发到达：恰好一个 leader，其余 follower 拿到 leader runID。

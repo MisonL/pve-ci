@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 func fastRunner(t *testing.T, f *pvetransport.Fake) *Runner {

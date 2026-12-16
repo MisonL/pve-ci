@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"example.local/pve-ci/internal/config"
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 func testConfig() *config.Config {

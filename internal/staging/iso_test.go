@@ -9,7 +9,7 @@ import (
 
 	"testing/fstest"
 
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 func write(t *testing.T, p, content string) string {

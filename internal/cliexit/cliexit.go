@@ -1,7 +1,7 @@
 // Package cliexit 收口退出码语义（D7）。
 package cliexit
 
-import "example.local/pve-ci/internal/verdict"
+import "github.com/MisonL/pve-ci/internal/verdict"
 
 const (
 	OK                = 0

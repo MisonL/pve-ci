@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 type StageEntry struct {

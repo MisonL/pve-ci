@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"example.local/pve-ci/internal/clock"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/paths"
-	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/supervisor"
+	"github.com/MisonL/pve-ci/internal/clock"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/supervisor"
 )
 
 func runSupervisor(args []string) int {

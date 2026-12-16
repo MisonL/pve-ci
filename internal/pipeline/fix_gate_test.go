@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/archive"
-	"example.local/pve-ci/internal/assert"
-	"example.local/pve-ci/internal/ciproj"
-	"example.local/pve-ci/internal/verdict"
+	"github.com/MisonL/pve-ci/internal/archive"
+	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
 // P1-2：PS 5.1 写日志带 UTF-8 BOM——见证首行必须能剥 BOM 解析。

@@ -47,7 +47,7 @@ func TestAllScriptIDsDefined(t *testing.T) {
 	})
 	conf := types.Config{Importer: imp, Error: func(error) {}}
 	// 桩包导致的外部符号“未定义”类型错误可忽略：常量值已在作用域内，枚举不依赖它们。
-	pkg, _ := conf.Check("example.local/pve-ci/internal/pvetransport", fset, files, nil)
+	pkg, _ := conf.Check("github.com/MisonL/pve-ci/internal/pvetransport", fset, files, nil)
 	if pkg == nil {
 		t.Fatal("typecheck produced no package scope")
 	}

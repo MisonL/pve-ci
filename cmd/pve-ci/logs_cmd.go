@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"example.local/pve-ci/internal/archive"
-	"example.local/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/archive"
+	"github.com/MisonL/pve-ci/internal/paths"
 )
 
 func runLogs(args []string) int {

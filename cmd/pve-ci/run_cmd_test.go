@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 func testTime() time.Time { return time.Date(2026, 12, 13, 2, 30, 0, 0, time.UTC) }

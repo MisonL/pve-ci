@@ -3,7 +3,7 @@ package cliexit
 import (
 	"testing"
 
-	"example.local/pve-ci/internal/verdict"
+	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
 func TestCodeTableExhaustive(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"example.local/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/config"
 )
 
 // execFn 是所有远端命令的唯一执行口；测试注入 capture 实现，生产注入 realExec。

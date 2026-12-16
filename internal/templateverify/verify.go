@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"example.local/pve-ci/internal/config"
-	"example.local/pve-ci/internal/paths"
-	"example.local/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
 
 // Result 是 template verify 的检查结果集；任何一项 !OK 上层映射 exit 40。

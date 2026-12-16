@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "project": "demoapp-uninstaller",
-  "repoDir": "/Volumes/Work/code/demoapp-uninstaller",
+  "repoDir": "../demoapp-uninstaller",
   "source": {
     "requireClean": false,
     "allowedDirty": [

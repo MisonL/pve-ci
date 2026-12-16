@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"example.local/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/config"
 )
 
 func testConfig() *config.Config {

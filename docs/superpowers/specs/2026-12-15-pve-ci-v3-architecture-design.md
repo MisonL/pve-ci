@@ -13,6 +13,7 @@
 - 用户再次拍板（2026-12-15）：不要为了“团队/多集群”一上来就上重组件；默认形态要轻，能直接部署在 PVE 里的 LXC、Linux VM 或 PVE 裸机；复杂能力（独立 worker、Postgres/对象存储/HA、审批、通知等）做扩展预留，后续有需要再开。各种规模都要能支持：轻量默认与纵向扩展 profile 用同一套 API/数据模型。
 - 审批、通知、敏感集群双人审批等“暂时不做”，默认关闭/可选；不阻塞一期。
 - 2026-12-16 用户确认：一期部署落点用 **PVE LXC**；demoapp 构建改用已搭建好的 **Windows CI 实例**，不把 build.sh 迁到 Linux，实例未就绪则暂缓该项目的全链路验收；PVE API token 由本设计负责规划并在开工时创建；日志抓重点并自动轮转；一期只接 demoapp 一个项目验证全链路。
+- 2026-12-16 实际环境复核：Windows CI 实例是现有共享开发机 **windows-build-host（192.0.2.19:8165，6 vCPU/10 GiB）**。构建机支持两种模式：`lan`（默认，共享开发机/局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）和 `nat`（专用 build runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式的防火墙默认都关闭；一期 demoapp 用 `lan` + 防火墙关闭；构建用专用 SSH key、每轮独立目录、无 PVE 凭据、串行执行。测试 VM 单独走隔离 NAT（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；一期单集群并发按 demoapp 实际 `maxParallel=1`，两个 agent 并发提交时合并/排队；一期补 TLS、bootstrap 管理员/PAT、客户端源码快照上传。Windows 构建冷启动约 7 分钟、热构建约 1 分钟，构建超时按 20 分钟配置。
 
 ---
 
@@ -243,10 +244,11 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 ### 6.4 构建 runner
 
 - 构建后端做成 `BuildBackend` 接口，一期支持三种：`local`（控制器主机）、`windows-ci`（已搭建的 Windows CI 实例）、`linux-container`（后续可选）。一期 demoapp 用 `windows-ci`，不改它的 `build.sh` 到 Linux。
-- `windows-ci` 形态：一台已装好 Go、go-winres、bash/Git Bash、python3、shasum 的 Windows 实例；控制器把源码快照和构建参数送进去，实例在**每轮独立工作目录**里构建，产物回传后做哈希校验。工作目录用完清理，不跨轮复用；实例不持有 PVE 凭据。
+- 一期实例：现有 **windows-build-host**（`192.0.2.19:8165`，共享开发机），6 vCPU/10 GiB；已装 Go 1.27.5、Git Bash、Python 3.13、Git Bash `shasum`（core_perl）、go-winres（`D:\dev\go\bin`）。实测：冷构建约 7 分钟、热构建约 1 分钟；后端必须显式设置 PATH（`/usr/bin/core_perl`、`C:\ci\bin`、Python313、`D:\dev\go\bin`、Go bin），不能依赖交互式 PATH。
+- `windows-ci` 形态：控制器把源码快照和构建参数送进去，实例在**每轮独立工作目录**（`C:\ci\runs\<runId>`）里构建，产物回传后做哈希校验。工作目录用完清理，不跨轮复用；实例不持有 PVE 凭据。共享开发机只串行跑 `build.sh`，不并发；构建超时 20 分钟。控制器用专用 SSH key（不复用开发者私钥），公钥只放 `administrators_authorized_keys` 并收紧 ACL。构建机网络模式可配置：`lan`（默认，局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）或 `nat`（专用 runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式防火墙默认都关闭；一期 demoapp 用 `lan` + 防火墙关闭；残余风险记录在验收文档，专用 runner 按需切换。
 - 实例未就绪时：demoapp 的构建接入和全链路验收暂缓，不为了赶进度把构建强行改到 Linux；控制面/队列/权限等用 fake transport 和离线测试验证，不临时接入第二个项目，也不算 demoapp 全链路通过。
 - 默认在控制器主机执行构建（或按项目用本机容器）；需要隔离/扩容时再拆独立 build runner 池。
-- 拉取源码快照（本地目录/对象存储或受控 git clone），校验快照摘要；仓库读权限按项目隔离，用只读 deploy key 或短期 token，不共享全局凭据。
+- demoapp 仓库没有远端：一期源码由客户端 CLI 打包工作树快照（含 `.git` 与 `testdata/`，排除 `bin/`、大二进制和已知密钥）并经 `POST /v1/source-snapshots` 上传；服务端按 sha256 存 `sources/<sha>/`，不依赖 git clone。专用 build runner 才用受控 git clone + 只读 deploy key。
 - 在项目构建镜像/沙箱里执行 build 命令；无 PVE 凭据；网络出口按项目策略收紧。
 - 产物清单、哈希、manifest 写入本地/对象存储；构建环境指纹写入 fullKey。
 - 构建失败与基础设施失败分开：编译/守卫失败不重试；工具链/网络失败可按预算重试。
@@ -365,7 +367,7 @@ submitted
   "vmidRange": {"start": 900, "end": 999},
   "templates": [{"name": "win11-26h2", "vmid": 899, "digest": "sha256:...", "machineType": "pc-q35-9.0"}],
   "capacity": {"maxParallel": 4, "maxBuilds": 2, "spareCount": 1, "thinWarn": 70, "thinRefuse": 80, "thinStop": 90},
-  "network": {"bridge": "vmbr0", "dhcpPool": "198.51.100.0/24", "egressPolicy": "restricted"},
+  "network": {"bridge": "vmbr-ci", "dhcpPool": "198.51.100.0/24", "egressPolicy": "restricted"},
   "windows": {"backup": "Sun 05:00-06:00", "maintenance": null},
   "state": "active"
 }
@@ -424,7 +426,7 @@ slots = min(
 
 - 本地存储：VM 固定在克隆目标节点；模板必须在该节点可用；节点维护时先排空。
 - 共享存储：可跨节点迁移；仍以模板可用性和网络为前提。
-- 网络：每集群独立的 DHCP 池与出口策略；并发上限受池大小约束；clone 前探测地址可用性；CI VM 的出站按项目策略收紧。
+- 网络：CI 测试 VM 放每集群独立的隔离网桥/NAT 段（示例 `vmbr-ci` + `198.51.100.0/24`），不要直接桥到办公网；每段独立 DHCP 池与出口策略（一期默认无出站），并发上限受池大小约束；clone 前探测地址可用性；CI VM 的出站按项目 allowlist 收紧。Windows CI 构建机支持 `lan`（默认，共享开发机/局域网可达，远程 SSH/RDP 可用，防火墙默认关闭或 allowlist）和 `nat`（专用 runner，独立网段；远程登录经管理口/端口映射按需开放）两种模式；一期用 `lan`，构建机不持有 PVE 凭据，与测试 VM 二层隔离。
 - 备份/维护窗口：窗口内拒绝新 run；已在跑的 run 按策略允许完成或停止；窗口变更走配置版本与审计。
 - 集群故障域：集群不可用时，未开始的 run 可重排到兼容集群；已开始的 run 按 attempt 失败处理，不在另一个集群“接着跑”；避免同一 run 两个 VM 同时存在。
 
@@ -495,6 +497,8 @@ slots = min(
 ### 11.1 身份
 
 - 人：一期用本地账号（bootstrap 管理员创建/邀请，密码哈希、失败锁定、管理员重置/禁用）；认证实现藏在 `AuthProvider` 接口后，二期接 OIDC device code 或企业微信扫码，不改用户/角色数据模型。角色在应用内维护，不依赖 IdP 组映射（二期可加映射）。
+- bootstrap：安装后用 CLI `pve-ci user add` 创建首个 org admin（密码从 stdin/终端读，不进 argv），`pve-ci token create` 签发首个 PAT；服务启动时若没有管理员，只允许本机 bootstrap CLI，不开放匿名 API。
+- 传输：一期 API/UI 走 TLS（内置自签证书，CLI 用 `--cacert`）；UI 登录换 HttpOnly/Secure/SameSite=Strict session，API 用 Bearer PAT。明文 HTTP 只允许 `127.0.0.1` 调试。
 - agent：项目级 service token/PAT，scope 最小化（`runs:submit`、`runs:read`、`runs:cancel`），默认 90 天过期，支持轮换与吊销。
 - worker：mTLS 客户端证书，集群绑定；证书短周期轮换。
 - 所有写操作记 actor（人或 agent 名称）、token id、request id。
@@ -502,8 +506,10 @@ slots = min(
 ### 11.2 API 草案
 
 ```
-POST   /v1/source-snapshots         初始化快照上传（预签名 URL + 期望 sha256）
-POST   /v1/runs                     提交（Idempotency-Key 必填）
+POST   /v1/source-snapshots         上传工作树快照（tar，sha256 校验；默认存 sources/<sha>/）
+POST   /v1/login                    本地账号登录，签发 HttpOnly/Secure/SameSite session
+POST   /v1/logout                   注销 session
+POST   /v1/runs                     提交（Idempotency-Key 必填；source 引用 snapshot sha256）
 GET    /v1/runs/{id}                状态/verdict/链接
 GET    /v1/runs/{id}/events         SSE 事件流
 GET    /v1/runs/{id}/logs/{step}    日志（脱敏视图）
@@ -545,7 +551,7 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 ```json
 {
   "project": "demoapp-uninstaller",
-  "source": {"mode": "snapshot|git", "ref": "main", "snapshotId": "..."},
+  "source": {"mode": "snapshot", "sha256": "<source tar sha256>"},
   "ciConfigVersion": "sha256:...",
   "flags": {"keepOnFailure": false, "force": false, "noDestroy": false, "coalesce": true},
   "placement": {"mode": "auto|pinned", "cluster": null, "template": "win11-26h2"},
@@ -863,7 +869,7 @@ API token 创建计划（一期前置，已获用户授权，开工时执行）�
 
 ### 18.1 默认：单二进制（推荐）
 
-- 一期落点：PVE 上的 **LXC（unprivileged）**，1–2 vCPU / 1–2 GiB / 20–40 GiB，vmbr0 静态或 DHCP；systemd 托管，状态目录在 LXC 卷上。
+- 一期落点：PVE 上的 **LXC（unprivileged）**，1–2 vCPU / 1–2 GiB / 20–40 GiB；管理口接 vmbr0（静态 `192.0.2.10` 或 DHCP），测试 VM 走独立 NAT 网桥（见 §18.5）；systemd 托管，状态目录在 LXC 卷上。
 - 一个 `pve-ci server` 二进制，内嵌 API、Web 控制台、调度、worker、构建编排；状态在 SQLite + 本地目录（`/var/lib/pve-ci` 或 `~/.local/state/pve-ci`）。
 - 用 systemd 托管，监听内网地址；不需要 Docker、Postgres、对象存储、Kubernetes。
 - 适合从单人开发到中小团队、单集群到少量多集群；`maxParallel` 按主机资源调。
@@ -881,7 +887,7 @@ API token 创建计划（一期前置，已获用户授权，开工时执行）�
 
 LXC 注意事项：
 
-- 网络：给 LXC 配 vmbr0 的静态地址或 DHCP；控制器要能访问各 PVE 的 API（默认 8006）和受限主机 SSH；UI 只对内网开放。
+- 网络：LXC 管理口接 vmbr0 静态地址或 DHCP，控制器要能访问各 PVE 的 API（默认 8006）和受限主机 SSH；UI/API 走 TLS，只对内网开放。CI 测试 VM 不桥到办公网：放独立 NAT 内网段，由双网卡网关 CT（管理 + 测试）做 DHCP/DNS/NAT 和默认拒绝的转发规则（§18.5）。Windows CI 构建机支持 `lan`（默认，局域网可达，远程 SSH/RDP 登录，防火墙默认关闭/可选 allowlist）和 `nat`（专用 runner）两种模式；一期用共享开发机 `lan`。
 - 权限：unprivileged LXC 够用；不要为了省事给特权容器；PVE API token 用最小权限，每集群独立。
 - 存储：状态目录放在 LXC 卷上；需要大归档时挂 NFS/大盘，或把归档放 PVE 的共享存储。
 - 构建：Go/Go-winres 等工具链装在 LXC 里即可；需要 Docker 构建镜像时改用 VM。
@@ -916,7 +922,10 @@ LXC 注意事项：
 
 ### 18.5 网络、备份与升级
 
-- 默认单机：控制器出站访问 PVE API/SSH；UI 监听内网或 `127.0.0.1` 由反代；不要求入站到 PVE。
+- 默认单机：控制器出站访问 PVE API/SSH；UI/API 用 TLS 监听内网（一期内置自签证书，CLI 用 `--cacert`）；不要求入站到 PVE。
+- 测试网络：CI 测试 VM 放独立 NAT 段（示例 `vmbr-ci` + `198.51.100.0/24`），双网卡网关 CT（管理 + 测试）提供 DHCP/DNS，默认拒绝转发；一期 demoapp 测试 VM 默认无出站，SLS 上传由 guest 防火墙封 443，网络层再兜底。需要访问 CP/依赖源的项目按目的地址 allowlist 放行。
+- 构建机网络：支持 `lan` 和 `nat` 两种模式。`lan` 为默认：共享开发机留在管理网，局域网可远程 SSH/RDP 登录，Windows 防火墙默认关闭；需要时切 allowlist，只放行控制器/管理员。`nat`：专用 build runner 放独立网段，网关默认拒绝；远程登录可经管理口/端口映射按需开放，Windows 防火墙仍默认关闭。一期 demoapp 用 `lan` + 防火墙关闭；构建机不持有 PVE 凭据，与测试 VM 二层隔离。
+- NAT 不是网桥自带的：PVE 不会因为新建网桥就提供 NAT；必须显式部署双网卡网关 CT 或宿主防火墙，并用默认拒绝验证。NAT 只隐藏入站，出站仍要靠转发规则限制到办公网。
 - 备份：SQLite 热备/停服复制 + 归档目录；LXC/VM 快照；每季度恢复演练。最小 profile 接受 RPO ≤24 小时；扩展 profile 用 PITR。
 - 升级：替换二进制 → 重启 systemd → 自动 DB 迁移（expand/contract）；归档格式向后兼容；升级前打快照。
 - 监控：默认看 `/healthz`、状态页、日志告警；扩展接 Prometheus/OpenTelemetry。
@@ -1013,8 +1022,8 @@ LXC 注意事项：
 
 - 源码快照缺失/摘要不符：构建前失败，不占 VM。
 - 构建镜像/工具链缺失：preflight/build 失败；不重试测试。
-- 构建命令超时：build_timeout；终止进程树；不判测试失败。
-- 构建产物缺失/哈希不符：build_failed；不进入 VM。
+- 构建命令超时：`build_timeout`（Windows CI 默认 20 分钟，冷构建实测约 7 分钟）；终止进程树；不判测试失败。
+- 构建产物缺失/哈希不符（含空 `SHA-256SUMS.txt`）：`build_failed`；不进入 VM。
 - 构建缓存损坏：校验失败即 miss；真构建；隔离条目。
 - 产物超过大小上限：拒绝/截断非断言证据；明确错误。
 - 构建密钥泄漏模式命中日志：脱敏/截断；告警；不写对象存储原文。
@@ -1089,8 +1098,8 @@ LXC 注意事项：
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | 一期 P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
-| 一期 P1 控制面骨架 | `pve-ci server` 单进程：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、ci 配置注册表（发布/摘要）、SQLite schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；内嵌 UI 只读 | 两个 agent 并发提交；同幂等键去重；快照内弱化断言被忽略；状态可查 |
-| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配；模板注册；Windows CI 构建后端接入（实例未就绪则暂缓）；xorriso ISO 组装与校验；本地归档；单集群并发 2；本地保留与回收 | 并发 2 真机；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
+| 一期 P1 控制面骨架 | `pve-ci server` 单进程：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、bootstrap CLI、TLS 与 UI session、客户端源码快照上传、ci 配置注册表（发布/摘要）、SQLite schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；内嵌 UI 只读 | 两个 agent 并发提交（同源码合并，不同源码排队）；同幂等键去重；快照内弱化断言被忽略；bootstrap 管理员/PAT/TLS 登录可用；状态可查 |
+| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配；模板注册；Windows CI 构建后端接入（windows-build-host；实例未就绪则暂缓）；xorriso ISO 组装与校验；本地归档；单集群并发 1；本地保留与回收 | 并发 1 真机通过（并发 2 作为二期容量验收）；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
 | 二期 P3 多集群与团队 | 单进程内多集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹）；按需启用 Postgres/S3/远程 worker 扩展 profile | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
 | 三期 P4 外部身份与高级能力 | OIDC/企业微信等外部身份 provider、自定义角色/组映射；矩阵 run；PR/CI 系统集成；跨集群真机扩容；HA/DR、升级/排空/备份恢复演练；容器镜像/Helm；开源整理 | 外部 IdP 登录；自定义角色；矩阵聚合；N-1 升级；恢复演练通过；新增 PVE 后多集群真机验收 |
 
@@ -1141,13 +1150,17 @@ LXC 注意事项：
 20. **默认轻量单二进制**：SQLite + 本地目录 + 内嵌 worker/调度/UI；一期部署在 PVE LXC，需要 Docker/构建隔离时再换 Linux VM；裸机仅试点/应急，不作为长期形态；Docker 容器可选，不装在 PVE 宿主上。Postgres/S3/远程 worker/HA 是同一 API 下的扩展 profile。
 21. **审批、通知暂不做**：接口/数据模型预留（`approval`、通知适配），默认关闭；需要时二期/三期再开，不影响一期权限模型。
 
-### 22.2 仍需你确认的点
+### 22.2 已确认的一期落地参数
 
-1. LXC 落点资源：哪台 PVE、给多少 vCPU/内存/系统盘、用哪个网桥/地址段。默认 1–2 vCPU / 1–2 GiB / 20–40 GiB、vmbr0 DHCP 或静态地址。
-2. Windows CI 实例：哪台、地址/访问方式、是否已装 Go/go-winres/bash(Git Bash)/python3/shasum、是否允许控制器远程送源码/取产物。实例未就绪则 demoapp 全链路验收暂缓，不强行迁 Linux。
-3. 归档保留与磁盘预算：默认本地目录、按磁盘余量保留 30 天；不够时再扩 NFS/对象存储。
-4. PVE API token：按本设计的权限清单创建，开工时先只读盘点现有用户/池/ACL，再建用户/池/角色/token，验证后把 secret 放 0600 文件；你已授权。
-5. 审批/通知：当前按“暂不做”处理，接口预留。
+1. LXC：PVE `192.0.2.251`，VMID 待 Task 0 选；2 vCPU / 2 GiB / 30 GiB，管理地址 `192.0.2.10`，接 `vmbr0`；到测试内网 `198.51.100.0/24` 加静态路由，下一跳网关 CT `192.0.2.11`。
+2. Windows CI：构建机支持 `lan`/`nat` 两种模式；一期 demoapp 用现有共享开发机 `windows-build-host`（`192.0.2.19:8165`，6 vCPU/10 GiB）的 `lan` 模式，局域网允许远程 SSH/RDP 登录，防火墙默认关闭（可选 allowlist）；用专用 SSH key、`C:\ci\runs\<runId>` 独立目录、无 PVE 凭据、串行构建，超时 20 分钟。`nat` 模式留给专用 runner，远程登录可经管理口/端口映射按需开放；共享开发机的 LAN 可达性作为已知边界记录。
+3. 测试网络：`vmbr-ci` + `198.51.100.0/24`，双网卡网关 CT（`192.0.2.11` / `198.51.100.1`）提供 DHCP/DNS，默认无出站；CI 测试 VM 不桥到办公网。
+4. 归档保留：本地目录 30 天；磁盘到 thin 水位时先清最旧成功归档，不删仍被 run 引用的产物；服务日志 14 天。
+5. PVE API token：按本设计权限清单创建，开工时先只读盘点，再建用户/池/角色/token，secret 放 0600 文件；已授权。
+6. 认证/TLS：一期内置 TLS（自签证书 + `--cacert`）；`pve-ci user add` 建首个 admin，`pve-ci token create` 发 PAT；UI 用 session。
+7. 并发：一期 `maxParallel=1`；两个 agent 同源码合并/attach，不同源码排队；二期再验收 2。
+8. 源码：demoapp 无远端，客户端 CLI 打包工作树 tar（含 `.git`/`testdata`，排除 `bin`/大二进制）上传 `POST /v1/source-snapshots`；服务端按 sha256 存 `sources/<sha>/`。
+9. 审批/通知：仍按“暂不做”处理，接口预留。
 
 其余之前挂起的点已按“实际使用场景”默认决定：PVE API token 默认可用；身份一期本地；跨集群缓存仅同环境指纹且项目显式开启；矩阵/PR 集成放三期；v1 历史默认不导入；多集群测试先用模拟器；一期只接 demoapp 一个项目。
 
@@ -1161,17 +1174,17 @@ LXC 注意事项：
 
 | 阶段 | 必过门槛 |
 |---|---|
-| 一期（单集群、单项目） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号登录；viewer/runner/admin 固定角色；只接 demoapp；两个 agent 并发/合并；单集群并发 2；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载；日志重点化 + 自动轮转 |
+| 一期（单集群、单项目） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号 + TLS + bootstrap 管理员/PAT；viewer/runner/admin 固定角色；只接 demoapp；两个 agent 并发提交（同源码合并，不同源码排队）；单集群并发 1；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载；日志重点化 + 自动轮转 |
 | 二期（多集群/团队） | 3 个模拟集群放置/重排；多用户/多项目/完整角色与配额/审计；调度 HA；跨集群缓存（同环境指纹）；UI 操作 |
 | 三期（外部身份/高级） | OIDC/企微登录；自定义角色/组映射；矩阵聚合；PR/CI 集成；HA/DR 与升级演练；新增 PVE 后真机多集群 |
 
 以下是功能细则（未标阶段的按对应阶段执行）：
 
 - 两个 agent 并发提交同一源码：合并为一个 leader，另一个 attach，两者都拿到同一 verdict。
-- 两个 agent 并发提交不同源码：并行执行，互不污染；事件/日志/产物按 run 隔离。
+- 两个 agent 并发提交不同源码：一期排队、互不污染；二期开单集群并发 2 后并行执行；事件/日志/产物按 run 隔离。
 - 幂等：同键重试返回同一 run；同键不同 body 409。
 - 多集群：有 ≥2 个真实集群时做真机放置；不足时用 fake transport 覆盖过滤/评分/故障逻辑，至少 1 个真实集群做 e2e；pinned 集群不可用时不静默换。验收报告必须写明哪些项是真机、哪些是 fake。
-- 并发：单集群 `maxParallel=2` 真机通过；thin/VMID/DHCP 门禁在 clone 前生效。
+- 并发：一期单集群 `maxParallel=1` 真机通过；二期在容量/构建机允许时验收 `maxParallel=2`；thin/VMID/DHCP 门禁在 clone 前生效。
 - worker 故障：kill active worker 后，standby 标 unreachable、不重派、不产生第二个 VM；证明 owner 死（或到 runDeadline/人工确认）后只做 teardown 回收，run 记 lost/aborted。
 - 控制面故障：kill 一个副本，API 不中断；kill 全部，worker 完成当前 run 并在恢复后补事件。
 - 取消：运行中取消在安全点生效；teardown 完成；verdict cancelled；无残留 VM。
@@ -1239,4 +1252,16 @@ LXC 注意事项：
 
 ---
 
-本文是架构草案，不包含实现计划和代码改动。评审通过后再进入 `writing-plans`，按阶段拆分实施。
+## 24. 通用化与开源发布
+
+核心是**项目无关的 CI 引擎**，不是 demoapp 专用工具；本地部署值只存在于配置和示例，不能进核心代码。
+
+- 核心/适配器分层：`pipeline`、`store`、`worker`、`scheduler`、`server` 不出现具体项目名、集群名、主机名、IP、用户名、盘符或公司名；项目/集群/构建机/模板全部由配置和接口注入。demoapp 只作为 `examples/demoapp-uninstaller/` 示例。
+- 配置优先：不设内置默认主机、IP、路径、token、密码或账号；缺配置就报错，不静默回退。示例用 `<pve-host>`、`<state-dir>`、`<windows-build-host>` 等占位；本地覆盖文件（如 `ci.local.json`、`config.local.json`）加入 `.gitignore`。
+- 接口稳定：`BuildBackend`（local/windows-ci/linux-container 后续）、`AuthProvider`（local/OIDC 后续）、`StateStore`（SQLite/Postgres 后续）、`Transport`（PVE API/fake）都按接口实现；核心不直接调具体实现。
+- 测试可离线：`go test ./...` 不依赖真实 PVE、Windows 主机、网络或本机路径；多集群/构建机用 fake transport/fixture。真实链路验收单独标记，不混进单元测试。
+- 跨平台：控制器支持 Linux（LXC/VM）和 macOS（本地开发）；Windows 只作为 build runner/guest，不要求控制器跑 Windows。shell/路径/编码差异走平台分支，不把 macOS `hdiutil` 或 Linux `xorriso` 写死成唯一路径。
+- 仓库卫生：公开前补 README、LICENSE、SECURITY、CONTRIBUTING、GitHub Actions（`go vet`/`go test`/`gofmt`）；模块路径改为公开仓库（一期目标 `github.com/MisonL/pve-ci`）；提交历史和示例里的内网 IP、主机名、公司/项目数据、凭据必须脱敏。
+- 发布门槛：`go test ./...`、`go vet ./...`、`git grep` 内网地址/绝对本地路径/项目名、secret scan、示例可启动、Linux 与 macOS 各跑一遍；未过门槛不转 public。
+
+本文是架构草案，不包含代码改动。一期实施计划见 `docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`；评审通过后按该计划执行，后续阶段再拆计划。

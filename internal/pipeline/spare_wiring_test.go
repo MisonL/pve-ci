@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"example.local/pve-ci/internal/assert"
-	"example.local/pve-ci/internal/ciproj"
-	"example.local/pve-ci/internal/guestassets"
-	"example.local/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/guestassets"
+	"github.com/MisonL/pve-ci/internal/staging"
 )
 
 // P2-1：ready spare 必须被 run 消费（不冷克隆），verdict.vm.spare=true。

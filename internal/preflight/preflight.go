@@ -13,14 +13,14 @@ import (
 	"strings"
 	"time"
 
-	"example.local/pve-ci/internal/clock"
-	"example.local/pve-ci/internal/config"
-	"example.local/pve-ci/internal/ledger"
-	"example.local/pve-ci/internal/lock"
-	"example.local/pve-ci/internal/paths"
-	"example.local/pve-ci/internal/pvetransport"
-	"example.local/pve-ci/internal/secrets"
-	"example.local/pve-ci/internal/templateverify"
+	"github.com/MisonL/pve-ci/internal/clock"
+	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/templateverify"
 )
 
 type Item struct {

@@ -2,3 +2,7 @@ bin/
 dist/
 *.iso
 .superpowers/
+ci.local.json
+config.local.json
+*.local.json
+.env
