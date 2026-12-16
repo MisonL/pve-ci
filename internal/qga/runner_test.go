@@ -13,8 +13,8 @@ import (
 func fastRunner(t *testing.T, f *pvetransport.Fake) *Runner {
 	t.Helper()
 	return &Runner{
-		T: f,
-		Now: func() time.Time { return time.Unix(1765600000, 0) },
+		T:     f,
+		Now:   func() time.Time { return time.Unix(1765600000, 0) },
 		Sleep: func(ctx context.Context, d time.Duration) {},
 	}
 }
@@ -53,8 +53,8 @@ func TestTimeoutTaskkillEvidenceMissingPoisonsVM(t *testing.T) {
 		On("ExecStatus", alive, nil).
 		On("ExecStatus", alive, nil).
 		On("GuestExecSync", pvetransport.ExecResult{Pid: 4301, Exited: true, ExitCode: 0}, nil). // taskkill
-		On("ExecStatus", alive, nil).                                                             // 验证 1：仍活着
-		On("ExecStatus", alive, nil)                                                              // 验证 2：仍活着 → poisoned
+		On("ExecStatus", alive, nil).                                                            // 验证 1：仍活着
+		On("ExecStatus", alive, nil)                                                             // 验证 2：仍活着 → poisoned
 	if err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "gui", Args: []string{"C:\\ci\\g.exe"}, Timeout: 5 * time.Second}, testClock()); err == nil {
 		t.Fatal("timeout with surviving process must fail")
 	} else if !errors.Is(err, ErrPoisoned) {
@@ -82,8 +82,10 @@ func TestTimeoutWithKillEvidence(t *testing.T) {
 // 测试用时钟：每次 Now 前进 1s，让 deadline 必然过期但不真实等待。
 type stepClock struct{ n int64 }
 
-func (c *stepClock) Now() time.Time { return time.Unix(1765600000, 0).Add(time.Duration(c.n) * time.Second) }
-func (c *stepClock) Advance()        { c.n += 2 }
+func (c *stepClock) Now() time.Time {
+	return time.Unix(1765600000, 0).Add(time.Duration(c.n) * time.Second)
+}
+func (c *stepClock) Advance() { c.n += 2 }
 
 func testClock() *stepClock { return &stepClock{} }
 

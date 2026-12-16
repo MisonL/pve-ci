@@ -20,50 +20,50 @@ import (
 
 // 事件类型闭集（spec §5.4 序列 + 恢复/回收事件）。
 const (
-	TypeRunCreated       = "run_created"
-	TypeQueueWait        = "queue_wait"
-	TypeVMIDAllocated    = "vmid_allocated"
-	TypeBuildStarted     = "build_started"
-	TypeBuildDone        = "build_done"
-	TypeISOBuilt         = "iso_built"
-	TypeISOUploaded      = "iso_uploaded"
-	TypeCloneStarted     = "clone_started"
-	TypeCloneDone        = "clone_done"
-	TypeProtectionCleared = "protection_cleared"
-	TypeCDAttached       = "cd_attached"
-	TypeVMStarted        = "vm_started"
-	TypeReadyProbe       = "ready_probe"
-	TypeEvidence         = "evidence"
-	TypeStaged           = "staged"
-	TypePrechecks        = "prechecks"
-	TypeStepStarted      = "step_started"
-	TypeStepFinished     = "step_finished"
-	TypeCollectDone      = "collect_done"
-	TypeVerdictCandidate = "verdict_candidate"
-	TypeTeardownStarted  = "teardown_started"
-	TypeVMStopped        = "vm_stopped"
-	TypeStartIssued      = "start_issued"
-	TypeStopIssued       = "stop_issued"
-	TypeDestroyIssued    = "destroy_issued"
-	TypeISODeleteIssued  = "iso_delete_issued"
+	TypeRunCreated           = "run_created"
+	TypeQueueWait            = "queue_wait"
+	TypeVMIDAllocated        = "vmid_allocated"
+	TypeBuildStarted         = "build_started"
+	TypeBuildDone            = "build_done"
+	TypeISOBuilt             = "iso_built"
+	TypeISOUploaded          = "iso_uploaded"
+	TypeCloneStarted         = "clone_started"
+	TypeCloneDone            = "clone_done"
+	TypeProtectionCleared    = "protection_cleared"
+	TypeCDAttached           = "cd_attached"
+	TypeVMStarted            = "vm_started"
+	TypeReadyProbe           = "ready_probe"
+	TypeEvidence             = "evidence"
+	TypeStaged               = "staged"
+	TypePrechecks            = "prechecks"
+	TypeStepStarted          = "step_started"
+	TypeStepFinished         = "step_finished"
+	TypeCollectDone          = "collect_done"
+	TypeVerdictCandidate     = "verdict_candidate"
+	TypeTeardownStarted      = "teardown_started"
+	TypeVMStopped            = "vm_stopped"
+	TypeStartIssued          = "start_issued"
+	TypeStopIssued           = "stop_issued"
+	TypeDestroyIssued        = "destroy_issued"
+	TypeISODeleteIssued      = "iso_delete_issued"
 	TypeSpareProvisionIssued = "spare_provision_issued"
 	TypeSpareConsumeIssued   = "spare_consume_issued"
 	TypeSpareDiscardIssued   = "spare_discard_issued"
-	TypeDestroyed        = "destroyed"
-	TypeISODeleted       = "iso_deleted"
-	TypeVerdictFinal     = "verdict_final"
-	TypeLedgerCommitted  = "ledger_committed"
-	TypeRetainSet        = "retain_set"
-	TypeTimeoutIntent    = "timeout_intent"
-	TypeRequestReceived  = "request_received"
-	TypeAdopt            = "adopt"
-	TypeAbandon          = "abandon"
-	TypeUnknownOp        = "unknown_op"
-	TypeReapEvent        = "reap_event"
-	TypeLost             = "lost"
-	TypeSpareProvisioned = "spare_provisioned"
-	TypeSpareConsumed    = "spare_consumed"
-	TypeSpareDiscarded   = "spare_discarded"
+	TypeDestroyed            = "destroyed"
+	TypeISODeleted           = "iso_deleted"
+	TypeVerdictFinal         = "verdict_final"
+	TypeLedgerCommitted      = "ledger_committed"
+	TypeRetainSet            = "retain_set"
+	TypeTimeoutIntent        = "timeout_intent"
+	TypeRequestReceived      = "request_received"
+	TypeAdopt                = "adopt"
+	TypeAbandon              = "abandon"
+	TypeUnknownOp            = "unknown_op"
+	TypeReapEvent            = "reap_event"
+	TypeLost                 = "lost"
+	TypeSpareProvisioned     = "spare_provisioned"
+	TypeSpareConsumed        = "spare_consumed"
+	TypeSpareDiscarded       = "spare_discarded"
 )
 
 type EpochSource interface{ Epoch() uint64 }
@@ -220,38 +220,38 @@ func (l *Ledger) CurrentEpoch() uint64 {
 }
 
 var statusByType = map[string]string{
-	TypeRunCreated:        "created",
-	TypeBuildStarted:      "building",
-	TypeBuildDone:         "built",
-	TypeISOBuilt:          "iso_built",
-	TypeISOUploaded:       "iso_uploaded",
-	TypeCloneStarted:      "cloning",
-	TypeCloneDone:         "cloned",
-	TypeProtectionCleared: "prepared",
-	TypeCDAttached:        "cd_attached",
-	TypeVMStarted:         "booting",
-	TypeReadyProbe:        "ready",
-	TypeStaged:            "staged",
-	TypePrechecks:         "prechecked",
-	TypeStepStarted:       "running_step",
-	TypeStepFinished:      "step_done",
-	TypeCollectDone:       "collected",
-	TypeVerdictCandidate:  "candidate",
-	TypeTeardownStarted:   "tearing_down",
-	TypeVMStopped:         "vm_stopped",
-	TypeStartIssued:       "starting",
-	TypeStopIssued:        "stopping",
-	TypeDestroyIssued:     "destroying",
-	TypeISODeleteIssued:   "deleting_iso",
+	TypeRunCreated:           "created",
+	TypeBuildStarted:         "building",
+	TypeBuildDone:            "built",
+	TypeISOBuilt:             "iso_built",
+	TypeISOUploaded:          "iso_uploaded",
+	TypeCloneStarted:         "cloning",
+	TypeCloneDone:            "cloned",
+	TypeProtectionCleared:    "prepared",
+	TypeCDAttached:           "cd_attached",
+	TypeVMStarted:            "booting",
+	TypeReadyProbe:           "ready",
+	TypeStaged:               "staged",
+	TypePrechecks:            "prechecked",
+	TypeStepStarted:          "running_step",
+	TypeStepFinished:         "step_done",
+	TypeCollectDone:          "collected",
+	TypeVerdictCandidate:     "candidate",
+	TypeTeardownStarted:      "tearing_down",
+	TypeVMStopped:            "vm_stopped",
+	TypeStartIssued:          "starting",
+	TypeStopIssued:           "stopping",
+	TypeDestroyIssued:        "destroying",
+	TypeISODeleteIssued:      "deleting_iso",
 	TypeSpareProvisionIssued: "spare_provisioning",
 	TypeSpareConsumeIssued:   "spare_consuming",
 	TypeSpareDiscardIssued:   "spare_discarding",
-	TypeDestroyed:         "destroyed",
-	TypeISODeleted:        "iso_deleted",
-	TypeVerdictFinal:      "finished",
-	TypeLost:              "lost",
-	TypeAdopt:             "adopted",
-	TypeAbandon:           "abandoned",
+	TypeDestroyed:            "destroyed",
+	TypeISODeleted:           "iso_deleted",
+	TypeVerdictFinal:         "finished",
+	TypeLost:                 "lost",
+	TypeAdopt:                "adopted",
+	TypeAbandon:              "abandoned",
 }
 
 func dataInt(ev *Event, key string) (int, bool) {
