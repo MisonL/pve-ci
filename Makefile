@@ -1,5 +1,5 @@
 VERSION := $(shell cat VERSION)
-LDFLAGS := -ldflags "-X example.local/pve-ci/internal/version.Version=$(VERSION)"
+LDFLAGS := -ldflags "-X github.com/MisonL/pve-ci/internal/version.Version=$(VERSION)"
 
 .PHONY: build test vet
 

@@ -38,7 +38,7 @@ func TestAllScriptIDsDefined(t *testing.T) {
 	// 解析（模块模式），桩返回空包并吞掉由此产生的类型错误，仅用于枚举常量值。
 	std := importer.Default()
 	imp := importerFunc(func(path string) (*types.Package, error) {
-		if strings.HasPrefix(path, "example.local/") { // 模块内包 → 空桩
+		if strings.HasPrefix(path, "github.com/MisonL/pve-ci/") { // 模块内包 → 空桩
 			p := types.NewPackage(path, path[strings.LastIndex(path, "/")+1:])
 			p.MarkComplete()
 			return p, nil
