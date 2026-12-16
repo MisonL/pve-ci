@@ -3,6 +3,7 @@ package logging
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -212,5 +213,17 @@ func TestReportRotateErrorsPrintsOnce(t *testing.T) {
 	<-done
 	if got := strings.Count(buf.String(), "rotate failed"); got != 1 {
 		t.Fatalf("rotate failure reported %d times, want 1: %q", got, buf.String())
+	}
+}
+
+// 轮转错误去重要看稳定身份（op + 底层错误），不能带时间戳路径。
+func TestRotateErrorKeyIgnoresPath(t *testing.T) {
+	e1 := &os.PathError{Op: "open", Path: "/var/log/pve-ci/server-20260101T000001.log.gz", Err: os.ErrPermission}
+	e2 := &os.PathError{Op: "open", Path: "/var/log/pve-ci/server-20260101T000002.log.gz", Err: os.ErrPermission}
+	if rotateErrKey(e1) != rotateErrKey(e2) {
+		t.Fatalf("keys differ: %q vs %q", rotateErrKey(e1), rotateErrKey(e2))
+	}
+	if rotateErrKey(nil) != "" || rotateErrKey(errors.New("boom")) != "boom" {
+		t.Fatalf("plain error keys wrong: %q %q", rotateErrKey(nil), rotateErrKey(errors.New("boom")))
 	}
 }

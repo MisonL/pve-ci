@@ -199,3 +199,54 @@ func TestRedactJSONLAndTopLevelString(t *testing.T) {
 		t.Fatalf("top-level secret leaked: %s", out2)
 	}
 }
+
+// 含 JSON 行的混合日志里，跨行的 PEM 私钥块仍要整段脱敏。
+func TestRedactPEMMixedWithJSONLines(t *testing.T) {
+	in := "{\"a\":1}\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\npassword=abc\n"
+	out := string(Redact([]byte(in)))
+	if strings.Contains(out, "AAAAB3NzaC1yc2E") {
+		t.Fatalf("PEM key leaked: %q", out)
+	}
+	if strings.Contains(out, "abc") {
+		t.Fatalf("text secret leaked: %q", out)
+	}
+	if !json.Valid([]byte(strings.Split(out, "\n")[0])) {
+		t.Fatalf("JSON line invalid: %q", out)
+	}
+}
+
+// JSON 字符串里嵌的 JSON 也要结构化脱敏（access_token 等键在解码后的文本里命中不了文本规则）。
+func TestRedactJSONInJSONStrings(t *testing.T) {
+	cases := []string{
+		`{"body":"{\"access_token\":\"zzz\"}"}`,
+		`{"body":"{\"token\":{\"x\":\"y\"}}"}`,
+	}
+	for _, in := range cases {
+		out := Redact([]byte(in))
+		if !json.Valid(out) {
+			t.Fatalf("invalid JSON: %s", out)
+		}
+		if strings.Contains(string(out), "zzz") || strings.Contains(string(out), `"y"`) {
+			t.Fatalf("nested secret leaked: %s", out)
+		}
+	}
+}
+
+// 敏感键名按词尾匹配：access_token/apiToken/client_secret 命中，tokens/token_count/secretary 不误伤。
+func TestRedactJSONKeyMatchScope(t *testing.T) {
+	in := `{"tokens":["a"],"token_count":5,"secretary":"bob","client_secret":"s3","access_token":"t4"}`
+	out := Redact([]byte(in))
+	var v map[string]any
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if _, ok := v["tokens"]; !ok {
+		t.Fatalf("tokens must survive: %s", out)
+	}
+	if v["token_count"] != float64(5) || v["secretary"] != "bob" {
+		t.Fatalf("non-secret keys over-redacted: %s", out)
+	}
+	if v["client_secret"] != "[REDACTED]" || v["access_token"] != "[REDACTED]" {
+		t.Fatalf("secret keys not redacted: %s", out)
+	}
+}

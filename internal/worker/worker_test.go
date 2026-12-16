@@ -850,3 +850,41 @@ func TestReconcileReleasesUnreachableAllocation(t *testing.T) {
 		t.Fatalf("unreachable run's absent-VM allocation must be released: %+v %v", allocs, err)
 	}
 }
+
+// 崩溃留在 unreachable 的 run：VM 还在时必须能被 Reap 收敛（销毁 + aborted 终态 + 释放分配）。
+func TestReapConvergesUnreachableRun(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kur")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now) + "\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil || len(acts) != 1 || acts[0].Err != "" {
+		t.Fatalf("acts=%+v err=%v", acts, err)
+	}
+	got, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "done" || !strings.Contains(string(got.VerdictJSON), "aborted") {
+		t.Fatalf("unreachable run must converge to done+aborted: state=%s verdict=%s", got.State, got.VerdictJSON)
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil || len(allocs) != 0 {
+		t.Fatalf("allocation must be released after reap: %+v %v", allocs, err)
+	}
+}

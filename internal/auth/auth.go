@@ -53,7 +53,7 @@ type Authenticator struct {
 	now func() time.Time
 
 	mu       sync.Mutex
-	fails    map[string]int
+	fails    map[string]failRec
 	lockedAt map[string]time.Time
 	rates    map[string][]time.Time
 	auditAt  map[string]time.Time // 登录失败/限流审计按 IP 节流
@@ -64,7 +64,7 @@ func NewLocal(st *store.Store, now func() time.Time) *Authenticator {
 	if now == nil {
 		now = time.Now
 	}
-	return &Authenticator{st: st, now: now, fails: map[string]int{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{}}
+	return &Authenticator{st: st, now: now, fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{}}
 }
 
 func randomHex(n int) (string, error) {
@@ -277,25 +277,84 @@ func mustRandom(n int) string {
 	return s
 }
 
+// failRec 是一个用户名的连续失败计数与最近失败时间（超过 lockWindow 视为过期）。
+type failRec struct {
+	n  int
+	at time.Time
+}
+
 func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
-	// 失败计数/锁定表按攻击者可控用户名增长：超限先清过期锁，再不行重置计数。
-	if len(a.fails)+len(a.lockedAt) > 4096 {
-		now := a.now()
-		for k, until := range a.lockedAt {
-			if !now.Before(until) {
-				delete(a.lockedAt, k)
+	now := a.now()
+	// 失败计数/锁定表按攻击者可控用户名增长：超限先清过期项，
+	// 再按最早到期/最旧淘汰，绝不清空整表（否则真实账户的失败计数被洗掉、锁定被绕过）。
+	if len(a.fails)+len(a.lockedAt) >= 4096 {
+		a.pruneAuthState(now)
+		for len(a.fails)+len(a.lockedAt) >= 4096 {
+			if a.evictEarliestLock() {
+				continue
 			}
-		}
-		if len(a.fails)+len(a.lockedAt) > 4096 {
-			a.fails = map[string]int{}
+			if a.evictOldestFail() {
+				continue
+			}
+			break
 		}
 	}
-	a.fails[name]++
-	if a.fails[name] >= maxFailures {
-		a.lockedAt[name] = a.now().Add(lockWindow)
-		a.fails[name] = 0
+	rec := a.fails[name]
+	if rec.n == 0 || now.Sub(rec.at) > lockWindow {
+		rec = failRec{}
+	}
+	rec.n++
+	rec.at = now
+	if rec.n >= maxFailures {
+		a.lockedAt[name] = now.Add(lockWindow)
+		delete(a.fails, name)
+	} else {
+		a.fails[name] = rec
 	}
 	a.auditLogin(ctx, ip, name, "login_failed")
+}
+
+func (a *Authenticator) pruneAuthState(now time.Time) {
+	for k, until := range a.lockedAt {
+		if !now.Before(until) {
+			delete(a.lockedAt, k)
+		}
+	}
+	for k, rec := range a.fails {
+		if now.Sub(rec.at) > lockWindow {
+			delete(a.fails, k)
+		}
+	}
+}
+
+func (a *Authenticator) evictEarliestLock() bool {
+	key := ""
+	var earliest time.Time
+	for k, until := range a.lockedAt {
+		if key == "" || until.Before(earliest) {
+			key, earliest = k, until
+		}
+	}
+	if key == "" {
+		return false
+	}
+	delete(a.lockedAt, key)
+	return true
+}
+
+func (a *Authenticator) evictOldestFail() bool {
+	key := ""
+	var oldest time.Time
+	for k, rec := range a.fails {
+		if key == "" || rec.at.Before(oldest) {
+			key, oldest = k, rec.at
+		}
+	}
+	if key == "" {
+		return false
+	}
+	delete(a.fails, key)
+	return true
 }
 
 // auditLogin 给登录失败/限流留痕，但按 IP 每分钟至多一行（调用方持有 a.mu）。

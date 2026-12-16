@@ -8,6 +8,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
 type Action struct {
@@ -48,8 +49,8 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		if rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
 			continue
 		}
-		if rerr == nil && run.State != "done" {
-			continue // 活跃 run 的 VM 留给 Reconcile/RunOnce
+		if rerr == nil && run.State != "done" && run.State != "unreachable" {
+			continue // 活跃 run 的 VM 留给 Reconcile/RunOnce；unreachable 是崩溃遗留，由本路径收敛
 		}
 		if rerr == nil {
 			if until, keep := retainedUntil(run.VerdictJSON); keep && until.After(w.d.Now()) {
@@ -59,6 +60,8 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		reason := "terminal-run"
 		if errors.Is(rerr, store.ErrNotFound) {
 			reason = "orphan-run"
+		} else if run.State == "unreachable" {
+			reason = "unreachable-run"
 		}
 		acts = append(acts, Action{VMID: vm.VMID, RunID: id, Kind: "destroy", Reason: reason})
 	}
@@ -109,6 +112,14 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		if rerr == nil {
 			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroyed",
 				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})})
+			if run.State == "unreachable" {
+				// 崩溃遗留在 unreachable 的 run：VM 已销毁，补 aborted 终态并同步 followers。
+				raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reap)")
+				_ = w.d.Store.SetVerdict(ctx, a.RunID, raw)
+				if _, terr := w.d.Store.TransitionRun(ctx, a.RunID, "unreachable", "done", run.Epoch); terr == nil {
+					w.copyToFollowers(ctx, a.RunID, raw)
+				}
+			}
 		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, a.VMID, a.RunID)
 	}

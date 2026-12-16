@@ -4,6 +4,7 @@ package logging
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -230,14 +231,24 @@ func ReportRotateErrors(ctx context.Context, w *Writer, out io.Writer, interval 
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			cur := ""
-			if err := w.RotateError(); err != nil {
-				cur = err.Error()
+			err := w.RotateError()
+			key := rotateErrKey(err)
+			if key != "" && key != last {
+				fmt.Fprintf(out, "logging: rotate failed: %s\n", err.Error())
 			}
-			if cur != "" && cur != last {
-				fmt.Fprintf(out, "logging: rotate failed: %s\n", cur)
-			}
-			last = cur
+			last = key
 		}
 	}
+}
+
+// rotateErrKey 是轮转失败的稳定身份：错误文本里带时间戳归档路径，去重不能按全文比。
+func rotateErrKey(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Op + ": " + pe.Err.Error()
+	}
+	return err.Error()
 }

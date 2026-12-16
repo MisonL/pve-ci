@@ -7,13 +7,18 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"strings"
 )
+
+// pemRe 跨行匹配私钥块；它在分派到 JSON/逐行/文本路径之前先整段套用，
+// 否则含 JSON 行的混合日志按行处理时跨行规则失效。
+var pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 
 var redactions = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	{regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`), `[REDACTED-PRIVATE-KEY]`},
+	{pemRe, `[REDACTED-PRIVATE-KEY]`},
 	{regexp.MustCompile(`(?i)PVEAPIToken=[^\s"'}]+`), `PVEAPIToken=[REDACTED]`}, // PVE API token 形态（止于引号/花括号，保持 JSON 完整）
 	{regexp.MustCompile(`(?i)\bbearer\s+[^\s]+`), `Bearer [REDACTED]`},          // Authorization: bearer ...
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`},    // user:pass@host
@@ -33,14 +38,16 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\b[A-Z]:\\Users\\[^\\\s]+`), `[REDACTED-USERDIR]`},
 }
 
-// sensitiveKeyRe 命中 JSON 键名里的敏感词（token/password/passwd/secret，含 access_token、apiToken 等）。
-var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret)`)
+// sensitiveKeyRe 命中以敏感词结尾的 JSON 键名（token/password/passwd/secret，含 access_token、apiToken、client_secret），
+// 不误伤 tokens/token_count/secretary 这类非密钥字段。
+var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret)$`)
 
 // Redact 返回脱敏后的内容（不修改输入）。
 //   - 整份是合法 JSON（对象/数组/字符串）：结构化重写，只改字符串值/键，原始排版保留；
 //   - 多行内容：逐行处理，单行是合法 JSON 就结构化重写，其余行走文本规则（JSONL 不会跨行误伤）；
 //   - 其余：文本规则。
 func Redact(b []byte) []byte {
+	b = pemRe.ReplaceAll(b, []byte(`[REDACTED-PRIVATE-KEY]`))
 	if out, ok := redactWholeJSON(b); ok {
 		return out
 	}
@@ -144,14 +151,21 @@ func redactLine(line []byte) []byte {
 // ---------- 结构化 JSON 重写 ----------
 
 type jsonRewriter struct {
-	b   []byte
-	i   int
-	out bytes.Buffer
+	b     []byte
+	i     int
+	depth int
+	out   bytes.Buffer
 }
+
+const maxJSONDepth = 8
 
 // redactJSONValue 对一段合法 JSON 值做结构化脱敏；失败返回 nil。
 func redactJSONValue(b []byte) []byte {
-	r := &jsonRewriter{b: b}
+	return redactJSONValueDepth(b, 0)
+}
+
+func redactJSONValueDepth(b []byte, depth int) []byte {
+	r := &jsonRewriter{b: b, depth: depth}
 	r.copyWS()
 	if !r.value(false) {
 		return nil
@@ -382,11 +396,11 @@ func (r *jsonRewriter) value(sensitive bool) bool {
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return false
 		}
-		red := redactText([]byte(s))
-		if bytes.Equal(red, []byte(s)) {
+		red := r.redactStringValue(s)
+		if red == s {
 			r.out.Write(raw)
 		} else {
-			enc, _ := json.Marshal(string(red))
+			enc, _ := json.Marshal(red)
 			r.out.Write(enc)
 		}
 		return true
@@ -405,4 +419,16 @@ func (r *jsonRewriter) value(sensitive bool) bool {
 		r.out.Write(r.b[start:r.i])
 		return true
 	}
+}
+
+// redactStringValue 处理 JSON 字符串值：内容本身是合法 JSON（对象/数组/字符串）时递归结构化脱敏，
+// 否则走文本规则。深度有上限，避免病态嵌套。
+func (r *jsonRewriter) redactStringValue(s string) string {
+	trim := strings.TrimSpace(s)
+	if r.depth < maxJSONDepth && len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"') && json.Valid([]byte(trim)) {
+		if out := redactJSONValueDepth([]byte(s), r.depth+1); out != nil {
+			return string(out)
+		}
+	}
+	return string(redactText([]byte(s)))
 }
