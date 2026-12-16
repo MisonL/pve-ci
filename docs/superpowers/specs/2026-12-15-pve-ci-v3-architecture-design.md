@@ -784,7 +784,7 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 - 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 登录；`authorized_keys` 用 `command="sudo /usr/local/sbin/pve-ci-host",restrict,from="<控制器 LXC 固定地址>"`；sudoers 用一个 drop-in，含两行：`Defaults:pve-ci env_keep += "SSH_ORIGINAL_COMMAND"` 与 `pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host`。**`env_keep` 那行不能省**：sudo 默认 `env_reset` 只保留 TERM/PATH/HOME/MAIL/SHELL/LOGNAME/USER/SUDO_* 与 `env_keep` 白名单，`SSH_ORIGINAL_COMMAND` 会被清掉，wrapper 拿不到动词（sudoers(5) 已核）。
 - wrapper 协议：客户端**只发裸动词**（`^[a-z0-9-]+$`，不带参数、不带 sudo 前缀），sshd 把整行放进 `SSH_ORIGINAL_COMMAND`；wrapper 对整行精确匹配，多词、引号、分号、换行一律拒绝；参数走 stdin，wrapper 不做 shell 求值。**ssh 命令里 destination 之后不能再有 `--`**（它会并入 `SSH_ORIGINAL_COMMAND`）。
-- 每个动词写死**参数元组**（顺序、类型、取值范围、行数），多余行一律 `exit 65`。命令行标志（`--skiplock`、`--forceStop`、`--purge` 等）只由 host 侧常量决定，**绝不从 stdin 取**；`qm-set` 按用途拆成 `qm-set-tags|digest|scsi-iso|protection|delete`，每种的键集合固定。`iso-put`/`mirror-put` 用「参数行 + 长度前缀二进制帧」格式，不接受裸行混排。
+- 每个动词写死**参数元组**（顺序、类型、取值范围、行数），多余行一律 `exit 65`。`qm-guest-exec` 例外用「先读条数 N（≤64），再读恰好 N 行，逐行过 guest 参数白名单」的元组。命令行标志（`--skiplock`、`--forceStop`、`--purge` 等）只由 host 侧常量决定，**绝不从 stdin 取**；`qm-set` 按用途拆成 `qm-set-tags|digest|scsi-iso|protection|delete`，每种的键集合固定。`iso-put`/`mirror-put` 用「参数行 + 长度前缀二进制帧」格式，不接受裸行混排。
 - wrapper 动词表（一期 transport 的每个远端调用都必须映射到表内动词，不允许保留内联远端命令）：
   - VM 生命周期：`qm-clone|qm-set-tags|qm-set-digest|qm-set-scsi-iso|qm-set-protection|qm-set-delete|qm-start|qm-stop|qm-shutdown|qm-destroy|qm-unlock|qm-config|qm-status|qm-list|qm-pending|qm-listsnapshot`。
   - QGA：`qm-agent|qm-guest-exec|qm-guest-exec-status|qm-guest-cmd`（子命令与参数各自白名单）。
@@ -1243,7 +1243,7 @@ LXC 注意事项：
 
 - run 状态：`submitted/validating/queued/building/staged/placed/vm_leased/booting/running/collecting/verdict_candidate/tearing_down/archiving/done`。
 - 终态：`runs.state='done'`，具体结果放在 verdict（`passed/failed/no_change/cancelled/aborted/lost`）。`state` 不再承担终态语义；worker/server/UI 一律以 `state='done'` + `verdict` 展示。
-- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/vm_stopped/destroy_issued/destroyed/iso_delete_issued/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
+- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/stop_issued/start_issued/vm_stopped/destroy_issued/destroyed/iso_delete_issued/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
 - 失败分类闭集：`test_failed/test_timeout/infra_failed/infra_timeout/build_failed/build_infra_failed/cancelled/aborted/queue_refused/config_invalid/internal`。
 - 退出码映射沿用 v1 D7；新增 `build_failed` 映射到 10（不重试）、`build_infra_failed` 映射到 20（可重试）、`queue_refused` 映射到 22。
 
@@ -1299,7 +1299,7 @@ LXC 注意事项：
   - 归属按 `(project, tar_sha)` 唯一；同一 tar 被两个项目上传时各自独立一行。
   - 运行时 `Unpack` 只校验 `tar_sha`（字节摘要），返回文件清单 `Manifest`；caller 用清单算 `content_sha` 放进身份与缓存键。
 - 归属：`source_snapshots` 记 `project_id/actor/size/tar_sha/content_sha/created_at`；提交时校验快照属于该项目（或提交者对该项目有 runner 权限），跨项目引用直接 403。
-- 快照里的 `ci.json` **永不执行**：执行配置只来自 `ci_configs` 注册表（`config_sha`），runner 只读注册表物化出的配置；快照内同名文件被忽略并有单测钉死。
+- 快照里的 `ci.json` **永不执行**：执行配置只来自 `ci_configs` 注册表（`config_sha`），runner 经 `store.GetCIConfig(project, config_sha)` 直接读注册表字节；不做文件物化；快照内同名文件被忽略并有单测钉死。
 
 ### 25.2 标识符 schema
 
