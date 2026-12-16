@@ -29,6 +29,7 @@
 - 故障注入只经 `internal/faults`（env 双门控 `PVE_CI_FAULT_ALLOW=1` + `PVE_CI_FAULT=<name>`），名字闭集 `journal_fail/after_candidate/build_unreachable`；生产默认不触发。
 - 核心不出现内网 IP、绝对 home、用户名、公司名、项目名；白名单：`C:\ci\`、`testdata/`、`examples/`、`docs/`、`github.com/MisonL/pve-ci`。
 - 每任务先写失败测试（真实断言、`ctx := context.Background()` 写全）、看它红，再实现；`go test ./...` 全绿才完成。
+- 测试夹具约定：`testutil.Hex64(seed string) string`、`testutil.ExitErr(code int) error`；其余 fixture 放各自包的 `*_test.go`（`openTempAt`、`mkRun`、`openSource`、`newAuth`、`newRunnerFx`、`newWorkerFx`、`newServerFx`、`fakeExec`、`clock`、`mkTar*`），共享 fake 放 `internal/testutil`。
 
 ## Review Focus
 
@@ -82,6 +83,12 @@ type Run struct{ ID, Project, Actor, State, Cluster, AttachedTo string
     CreatedAt, StartedAt, FinishedAt, Deadline time.Time; Epoch int; VerdictJSON []byte }
 type CreateRunParams struct{ ID, Project, Actor, Cluster, PreKey, TarSHA, ContentSHA, ConfigSHA,
     FlagsJSON, IdempotencyKey, RequestHash string; Priority int; Deadline time.Time }
+type Project struct{ ID, Name string }
+type Member struct{ ProjectID, UserID, Role string }
+type Cluster struct{ ID, Node string }
+type AuditRow struct{ At time.Time; Actor, Action, Target, Result string }
+var ErrNotFound, ErrDuplicateRun, ErrIdempotencyConflict, ErrStateConflict, ErrNoSlot, ErrLeaseBusy, ErrNoVMID, ErrNotMember error
+func (s *Store) RawExecForTest(query string) error // 仅 _test 构建可见（store_export_test.go）
 func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (run *Run, created bool, err error)
 func (s *Store) SealRun(ctx context.Context, id, preKey, fullKey, envFingerprint string) error
 func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) error // 挂到根 leader
@@ -255,7 +262,7 @@ func TestPATCeilingDisableAndDualCreds(t *testing.T) {
 **Interfaces:**
 ```go
 func NewStore(root string, st *store.Store) *Store
-func (s *Store) Save(ctx context.Context, project, actor string, r io.Reader, maxBytes int64) (*store.SnapshotRow, error)
+func (s *Store) Save(ctx context.Context, project, actor string, r io.Reader, maxBytes int64) (*store.SnapshotRow, error) // ErrArchiveTooLarge/ErrSecretDetected
 func (s *Store) Open(ctx context.Context, tarSHA string) (*os.File, error)
 func (s *Store) Path(tarSHA string) (string, error)
 type Limits struct{ MaxEntryBytes, MaxTotalBytes int64; MaxEntries int }
@@ -265,6 +272,8 @@ func Validate(archivePath string, lim Limits) (*Manifest, error)
 func Unpack(archivePath, dst, wantTarSHA string, lim Limits) (*Manifest, error)
 func ContentSHA(m *Manifest) (string, error)
 var ErrPathEscape, ErrUnsupportedEntry, ErrArchiveTooLarge, ErrTarSHAMismatch, ErrSecretDetected error
+// 测试夹具：type entry struct{ name string; typ byte; body string }；mkTar(t, entries)、mkTarMode(t, name, mode)、
+// mkTarWithPax、mkTarWithGnuLongName、openSource(t)（返回带 root/st 字段的 *Store）。
 ```
 校验顺序：归一化分隔符（`/` 与 `\`）→ 路径逃逸（绝对、`..`、修剪末尾点空格后变成 `..`）→ 名称规则（保留名按基名、非法字符、空分量、>255、大小写碰撞）→ 重复/前缀冲突 → 体积/条目数。
 - [ ] **Step 1: 失败测试**
@@ -286,7 +295,7 @@ func TestValidateMatrix(t *testing.T) {
 			t.Fatalf("%q: %v", c.name, err)
 		}
 	}
-	setuid := mkTar(t, []entry{{mode: 0o4755, name: "bin/x", typ: tar.TypeReg}})
+	setuid := mkTarMode(t, "bin/x", 0o4755)
 	if _, err := Validate(setuid, DefaultLimits()); !errors.Is(err, ErrUnsupportedEntry) { t.Fatal("setuid") }
 }
 func TestValidateDuplicatesPrefixLimitsAndPax(t *testing.T) {
@@ -331,7 +340,7 @@ func TestContentSHAIsDeterministic(t *testing.T) {
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: Validate`）。
 - [ ] **Step 3: 实现**：`rules.go` 单一校验器；`Save` 流式 `tar_sha` → 密钥四模式 → `Validate` → 临时文件 `rename`；命中写审计 `secret_detected`；`Unpack` 重跑校验 + `wantTarSHA`，失败清空目标。
-- [ ] **Step 4: 覆盖清单**：`Save` 超 256MiB → `ErrTooLarge`；单条目 65MiB/总量 >512MiB → `ErrArchiveTooLarge`。
+- [ ] **Step 4: 覆盖清单**：`Save` 超 256MiB → `ErrArchiveTooLarge`；单条目 65MiB/总量 >512MiB → `ErrArchiveTooLarge`。
 - [ ] **Step 5: 提交** `git add internal/source && git commit -m "feat: add validated source snapshots"`
 
 ---
@@ -371,7 +380,7 @@ func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
 }
 func TestWindowsBuildClassification(t *testing.T) {
 	ctx := context.Background()
-	exit1 := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, (&fakeExec{err: &exec.ExitError{Code: 1}}).fn)
+	exit1 := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, (&fakeExec{err: testutil.ExitErr(1)}).fn)
 	if _, err := exit1.Build(ctx, req()); !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) { t.Fatalf("exit1: %v", err) }
 	to := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, (&fakeExec{err: context.DeadlineExceeded}).fn)
 	if _, err := to.Build(ctx, req()); !errors.Is(err, ErrBuildInfra) || errors.Is(err, ErrBuildFailed) { t.Fatalf("timeout: %v", err) }
@@ -404,6 +413,9 @@ func (t *SSHTransport) HostVerb(ctx context.Context, verb string, stdin io.Reade
 func LinuxBuilder() ISOBuilder
 func DefaultBuilder() ISOBuilder
 func CheckBuildChain(lookup func(string)(string,error), goos string) Item
+type transportCall struct{ name, verb string; args []string; stdin string }
+func transportCases() map[string]transportCall // *_test.go，覆盖 Transport 全部方法
+var wrapperVerbs map[string]bool              // 与 deploy/pve-host 动词表同源（封闭集）
 // config 新增（可选字段，v1 default.json 仍可 Load）：IdentityFile, KnownHosts, MirrorRoot, MinPVEVersion, BackupWindow, Addr, TLSCert, TLSKey
 ```
 **transport → wrapper 动词（行 = 现有 Transport 方法）**
@@ -494,14 +506,15 @@ type Deps struct{ ...; L journal.View; ISOBuild func(staging.BuildRequest) (stag
 func StoreProducts(root string, p *ciproj.Project, srcDir string) (string, error)
 func ProductsExist(root, sha string) bool
 
+// verdict 新增：FCBuildFailed/FCBuildInfraFailed/FCQueueRefused/FCConfigInvalid/FCInternal，并加入 AllFailureClasses
 // cliexit
 func CodeForClass(class string) int // 10/20/22/30/50
 ```
 - [ ] **Step 1: 失败测试**
 ```go
 func TestFailureClassExitCodes(t *testing.T) {
-	for _, c := range []struct{ c string; code int }{{verdict.BuildFailed, 10}, {verdict.BuildInfraFailed, 20},
-		{verdict.QueueRefused, 22}, {verdict.ConfigInvalid, 30}, {verdict.Internal, 50}, {verdict.TestFailed, 10}} {
+	for _, c := range []struct{ c string; code int }{{verdict.FCBuildFailed, 10}, {verdict.FCBuildInfraFailed, 20},
+		{verdict.FCQueueRefused, 22}, {verdict.FCConfigInvalid, 30}, {verdict.FCInternal, 50}, {verdict.FCTestFailed, 10}} {
 		if CodeForClass(c.c) != c.code { t.Fatalf("%s", c.c) }
 	}
 }
@@ -543,13 +556,13 @@ func TestBuildErrorMappingAndNoSpare(t *testing.T) {
 	ctx := context.Background()
 	fx := newRunnerFx(t, okJournal{}); fx.BuildErr = buildbackend.ErrBuildFailed
 	res, _ := fx.r.Run(ctx, fx.request())
-	if res.Verdict.FailureClass == nil || *res.Verdict.FailureClass != verdict.BuildFailed || res.Verdict.Retryable { t.Fatal("build_failed") }
+	if res.Verdict.FailureClass == nil || *res.Verdict.FailureClass != verdict.FCBuildFailed || res.Verdict.Retryable { t.Fatal("build_failed") }
 	fx.BuildErr = nil; _, _ = fx.r.Run(ctx, fx.request())
 	if fx.calls.count("QmClone") != 1 { t.Fatal("no spare clone allowed") }
 }
 ```
-（`TestSupervisorReapGates` 写成真实断言：三个包各自 `newFx`，注入 journal 失败，断言 `QmDestroy` 计数为 0。）
-- [ ] **Step 2: 运行** → FAIL（`undefined: verdict.BuildFailed`、`undefined: NewStore`）。
+（`TestSupervisorReapGates` 写成真实断言：三个包各自 `newFx`，注入 journal 失败，断言 `QmDestroy` 计数为 0；`newRunnerFx`/`failingAtJournal`/`okJournal`/`fx.calls`/`pos` 定义在 `runner_test.go`。）
+- [ ] **Step 2: 运行** → FAIL（`undefined: verdict.FCBuildFailed`、`undefined: NewStore`）。
 - [ ] **Step 3: 实现**：verdict 补 5 类；`Code(v)` 走 `CodeForClass`；`isInfraClass` 加 `build_infra_failed`；redact 先具体后宽泛、保留 64-hex，在归档写入、store journal 写入、`/events`/`/logs` 出口、mirror 出口统一调用；`ev()` 返回错误；**意图事件先写后执行**（clone/stop/start/destroy/iso_delete/spare/supervisor/reconcile/reap）；`doTeardown` 顺序 shutdown→destroy→证明→ISO、互不跳过；`runMarker` purpose 含 vmid，所有验证点传 vmid；v3 强制 `WarmSpare=0`；`FileReadAll` 文件 64MiB/run 512MiB；`products.go` 拆成 `pipeline.StoreProducts(root, p, srcDir)`；`faults.Enabled("journal_fail")` 时 journal 写固定失败（仅测试构建）。
 - [ ] **Step 4: 覆盖清单**：`TestArchiveWrittenRedacted`；store journal 写库前 redact；`/events`、`/logs`、mirror 各一条含 `PVEAPIToken=` 的出口测试；无 `.git` 时 `source_digest` 稳定。
 - [ ] **Step 5: 提交** `git add internal cmd skill && git commit -m "feat: journal, faults, redact at write, runner extraction and destructive gates"`
@@ -627,7 +640,7 @@ func TestReapOnlyHmacMarked(t *testing.T) {
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: New`）。
-- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + config 字节 + `Backend.EnvFingerprint` + 契约版本），校验快照归属，幂等，`ActiveRunByKey` 合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；`runner.Request` 用 `source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`，配置用 `store.GetCIConfig` 字节；领取前检查 `Deadline` → `queue_refused`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 触发 `Hooks.AfterCandidate`；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（含 lease 过期 + VM 存在 → adopt teardown 或 abandon 置 `lost`）；`Reap` 三级证据 + HMAC/vmid。
+- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + config 字节 + `Backend.EnvFingerprint` + 契约版本），校验快照归属，幂等，`ActiveRunByKey` 合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；`runner.Request` 用 `source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`，配置用 `store.GetCIConfig` 字节；领取前检查 `Deadline` → `queue_refused`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 触发 `Hooks.AfterCandidate`；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
 - [ ] **Step 4: 覆盖清单**：aging；candidate 后崩溃 → 重启 `aborted` 不 clone；Reconcile 四类；不同 content 串行。
 - [ ] **Step 5: 提交** `git add internal/worker && git commit -m "feat: add worker, coalescing, reconcile and reaper"`
 
@@ -650,6 +663,12 @@ func TestReapOnlyHmacMarked(t *testing.T) {
 | POST/GET `/v1/projects`、`/members`、`/ci-configs`、`/tokens`、`DELETE /v1/projects/{id}` | 200/201 | 400/401/403/404/422 |
 | `/v1/admin/clusters`、`/v1/admin/users`、`/v1/admin/tokens`、`/v1/admin/reap`、`/v1/capacity`、`/v1/audit` | 200 | 401/403/404/422 |
 
+**Interfaces:**
+```go
+type Config struct{ Addr, TLSCert, TLSKey, StateDir string; Store *store.Store; Auth *auth.Authenticator; Worker *worker.Worker }
+func New(cfg Config) (*Server, error)
+func (s *Server) Handler() http.Handler
+```
 **客户端：** `login`、`user add`（无 admin 时离线直写 stateDir DB，server 须停止；有 admin 时走 `/v1/admin/users`）、`project create|delete`、`cluster add`、`config publish`、`snapshot upload`、`run submit|wait|logs|artifacts|cancel`、`token create|revoke|list`；旗标 `--server`、`--cacert`、`--force`、`--config-sha`、`--offline`；口令从 stdin/终端读。
 - [ ] **Step 1: 失败测试**
 ```go

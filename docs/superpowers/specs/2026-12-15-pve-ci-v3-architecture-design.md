@@ -1241,9 +1241,9 @@ LXC 注意事项：
 
 ## 附录 A：状态与事件命名
 
-- run 状态：`submitted/validating/queued/building/staged/placed/vm_leased/booting/running/collecting/verdict_candidate/tearing_down/archiving/done`。
+- run 状态：`submitted/validating/queued/building/staged/placed/vm_leased/booting/running/collecting/verdict_candidate/tearing_down/archiving/unreachable/done`（`unreachable` = 租约过期且 owner 失联，未判死）。
 - 终态：`runs.state='done'`，具体结果放在 verdict（`passed/failed/no_change/cancelled/aborted/lost`）。`state` 不再承担终态语义；worker/server/UI 一律以 `state='done'` + `verdict` 展示。
-- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/stop_issued/start_issued/vm_stopped/destroy_issued/destroyed/iso_delete_issued/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
+- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/stop_issued/start_issued/vm_stopped/destroy_issued/spare_provision_issued/spare_consume_issued/spare_discard_issued/destroyed/iso_delete_issued/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
 - 失败分类闭集：`test_failed/test_timeout/infra_failed/infra_timeout/build_failed/build_infra_failed/cancelled/aborted/queue_refused/config_invalid/internal`。
 - 退出码映射沿用 v1 D7；新增 `build_failed` 映射到 10（不重试）、`build_infra_failed` 映射到 20（可重试）、`queue_refused` 映射到 22。
 
@@ -1253,7 +1253,7 @@ LXC 注意事项：
 - `lease`：`UNIQUE(kind, resource_id) WHERE active`；epoch 单调。
 - `event`：`UNIQUE(run_id, epoch, seq)`；按 `created_at` 月分区。
 - `idempotency_key`：`UNIQUE(actor, project_id, key)`；存 request_hash。
-- `cache_entry`：`UNIQUE(project_id, full_key, seq)`；查询取 seq 最大；`env_fingerprint` 只作索引/诊断，不重复参与唯一性。
+- `cache_entry`：`UNIQUE(project_id, full_key, seq)`；查询取 seq 最大；`env_fingerprint` 只作索引/诊断，不重复参与唯一性。**一期仍用 v1 文件缓存，`cache_entry` 表排二期。**
 - `schedule_fire`：`UNIQUE(schedule_id, fire_time_utc)`。
 - `audit_log`：只插入；禁止更新/删除（权限层面）。
 
