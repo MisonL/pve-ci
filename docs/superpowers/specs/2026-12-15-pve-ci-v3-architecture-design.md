@@ -783,15 +783,17 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 ### 16.2 PVE 凭据
 
 - 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 登录；`authorized_keys` 用 `command="sudo /usr/local/sbin/pve-ci-host",restrict,from="<控制器 LXC 固定地址>"`；sudoers 用一个 drop-in，含两行：`Defaults:pve-ci env_keep += "SSH_ORIGINAL_COMMAND"` 与 `pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host`。**`env_keep` 那行不能省**：sudo 默认 `env_reset` 只保留 TERM/PATH/HOME/MAIL/SHELL/LOGNAME/USER/SUDO_* 与 `env_keep` 白名单，`SSH_ORIGINAL_COMMAND` 会被清掉，wrapper 拿不到动词（sudoers(5) 已核）。
-- wrapper 协议：客户端**只发裸动词**（`^[a-z0-9-]+$`，不带参数、不带 sudo 前缀），sshd 把整行放进 `SSH_ORIGINAL_COMMAND`；wrapper 对整行精确匹配，多词、引号、分号、换行一律拒绝；参数全部走 stdin（每行一个值），wrapper 不做 shell 求值。
+- wrapper 协议：客户端**只发裸动词**（`^[a-z0-9-]+$`，不带参数、不带 sudo 前缀），sshd 把整行放进 `SSH_ORIGINAL_COMMAND`；wrapper 对整行精确匹配，多词、引号、分号、换行一律拒绝；参数走 stdin，wrapper 不做 shell 求值。**ssh 命令里 destination 之后不能再有 `--`**（它会并入 `SSH_ORIGINAL_COMMAND`）。
+- 每个动词写死**参数元组**（顺序、类型、取值范围、行数），多余行一律 `exit 65`。命令行标志（`--skiplock`、`--forceStop`、`--purge` 等）只由 host 侧常量决定，**绝不从 stdin 取**；`qm-set` 按用途拆成 `qm-set-tags|digest|scsi-iso|protection|delete`，每种的键集合固定。`iso-put`/`mirror-put` 用「参数行 + 长度前缀二进制帧」格式，不接受裸行混排。
 - wrapper 动词表（一期 transport 的每个远端调用都必须映射到表内动词，不允许保留内联远端命令）：
-  - VM 生命周期：`qm-clone|qm-set|qm-start|qm-stop|qm-shutdown|qm-destroy|qm-unlock|qm-agent|qm-config|qm-status|qm-list|qm-pending|qm-listsnapshot`。
-  - 存储：`pvesm-list|pvesm-path|pvesm-alloc|pvesm-free|storage-status`、`lvs|vgs|thin-water`。
-  - 只读 PVE 查询：`pvesh-get <path>`，path 只允许固定模板：`/nodes/<node>/status`、`/nodes/<node>/storage`、`/nodes/<node>/storage/<id>/status`、`/nodes/<node>/storage/<id>/content`、`/nodes/<node>/tasks/<upid>/status|log`、`/nodes/<node>/qemu/<vmid>/config|status|pending|agent/file-read`；`<vmid>` 必须在 900–999 或部署期登记的模板 VMID（模板只读）。
-  - ISO：`iso-alloc|iso-put|iso-path|iso-delete`（volid 必须解析到 `<iso-storage>:iso/ci-*.iso`；`iso-put` 有大小上限，超限清理）；`sha256`/`iso-delete` 先 `realpath`+`lstat` 校验，拒绝指向允许前缀之外的 symlink。
-  - 日志镜像：`mirror-put|mirror-get`（根是 host 侧常量，不接受调用方传根）。
+  - VM 生命周期：`qm-clone|qm-set-tags|qm-set-digest|qm-set-scsi-iso|qm-set-protection|qm-set-delete|qm-start|qm-stop|qm-shutdown|qm-destroy|qm-unlock|qm-config|qm-status|qm-list|qm-pending|qm-listsnapshot`。
+  - QGA：`qm-agent|qm-guest-exec|qm-guest-exec-status|qm-guest-cmd`（子命令与参数各自白名单）。
+  - 存储：`pvesm-list|pvesm-path|storage-status`、`lvs|vgs|thin-water`。
+  - 只读 PVE 查询：`pvesh-get <path>`，path 只允许固定模板：`/nodes/<node>/status`、`/nodes/<node>/storage`、`/nodes/<node>/storage/<id>/status`、`/nodes/<node>/storage/<id>/content`、`/nodes/<node>/tasks`、`/nodes/<node>/tasks/<upid>/status|log`、`/nodes/<node>/qemu/<vmid>/config|status|status/current|pending|agent/file-read`；`<vmid>` 必须在 900–999 或部署期登记的模板 VMID（模板只读）。
+  - ISO：`iso-alloc|iso-put|iso-path|iso-delete`（volid 必须解析到 `<iso-storage>:iso/ci-*.iso`；`iso-put` 有大小上限，超限清理）；`sha256`/`iso-delete` 先 `realpath`+`lstat` 校验，**realpath 后必须落在允许前缀内，无论是否 symlink，前缀外一律拒绝**。
+  - 日志镜像：`mirror-put|mirror-get|mirror-probe-delete`（根是 host 侧常量，不接受调用方传根）。
   - 任务与审计：`task-status|task-log`、`ssh-audit`、`exposure-probe`（IP 必须在 host 侧配置的 CI 网段内）。
-- wrapper 自己校验：`..`、绝对路径、VMID 段（**写动词**只允许 900–999；**只读动词**允许 900–999 ∪ 部署期登记的模板 VMID）、volid 前缀、镜像路径前缀；不执行任意 shell。`restrict` 下 scp/sftp 不可用，ISO 一律经 `iso-put` 流式写入。控制器不能传镜像根或校验基准。
+- wrapper 自己校验：`..`、绝对路径、VMID 段（**写动词**只允许 900–999；**只读动词**允许 900–999 ∪ 部署期登记的模板 VMID）、volid 前缀、镜像路径前缀；不执行任意 shell。`command=` 强制命令使 exec/subsystem 请求一律被拒，scp/sftp 不可用（`restrict` 只关转发/PTY/X11/agent），ISO 一律经 `iso-put` 流式写入。控制器不能传镜像根或校验基准。
 - 一期不用 PVE API：QGA 仍走 `qm agent` 与 `pvesh-get .../agent/file-read`，ISO 经 wrapper 的 `iso-alloc/iso-put` 写入，VM 生命周期走 wrapper 的 `qm` 动词。API token + API transport 排到二期。
 - **不要把 PVE ACL 当作宿主命令的兜底**：`qm`/`pvesh` 在宿主本地以 root 执行，不经过 PVE ACL；真正的边界是 wrapper 动词白名单、参数校验、VMID/模板段限制与来源地址。一期不建池/ACL（对 root 路径无效），池与 ACL 只随二期 API token 方案出现。
 - 特殊集群（旧版本、无法装 wrapper）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
@@ -1240,8 +1242,8 @@ LXC 注意事项：
 ## 附录 A：状态与事件命名
 
 - run 状态：`submitted/validating/queued/building/staged/placed/vm_leased/booting/running/collecting/verdict_candidate/tearing_down/archiving/done`。
-- 终态：`passed/failed/no_change/cancelled/aborted/lost`。
-- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/vm_stopped/destroy_issued/destroyed/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
+- 终态：`runs.state='done'`，具体结果放在 verdict（`passed/failed/no_change/cancelled/aborted/lost`）。`state` 不再承担终态语义；worker/server/UI 一律以 `state='done'` + `verdict` 展示。
+- 事件：`request_received/validation_failed/queued/build_started/build_finished/stage_built/placement_selected/vmid_allocated/clone_started/clone_done/protection_cleared/cd_attached/vm_started/ready_probe/evidence/staged/prechecks/step_started/step_finished/collect_done/verdict_candidate/teardown_started/vm_stopped/destroy_issued/destroyed/iso_delete_issued/iso_deleted/verdict_final/archive_sealed/lease_lost/adopt/abandon/unknown_op/reap_event`。
 - 失败分类闭集：`test_failed/test_timeout/infra_failed/infra_timeout/build_failed/build_infra_failed/cancelled/aborted/queue_refused/config_invalid/internal`。
 - 退出码映射沿用 v1 D7；新增 `build_failed` 映射到 10（不重试）、`build_infra_failed` 映射到 20（可重试）、`queue_refused` 映射到 22。
 
@@ -1335,7 +1337,7 @@ LXC 注意事项：
 
 - 一期只有一个状态目录：`--state-dir` 同时喂给 SQLite、`pipeline.Deps.StateDir`、cache、归档、HMAC key（`<stateDir>/reap-hmac.key`，0600，创建用 `O_CREAT|O_EXCL` 并校验已有文件权限/属主）；systemd 里用 `Environment=PVE_CI_STATE_DIR=...` 固定。
 - `pve-ci server` 启动即持有单写者锁（`internal/lock`）；CLI 的 `status/reap/logs` 只读，`reap --execute` 由 admin 角色或 scheduler 调用。
-- 事件只有一个事实源：引入 `Journal` 接口（`Append(ctx, type string, data any) error`），v3 server 用 store 事件实现、v1 CLI 用 ledger 适配器；run 内所有阶段事件经 Journal 落盘，不再出现"账本写一份、事件表写另一份"。
+- 事件只有一个事实源：引入 `journal.View` 接口（`Append/Events/CurrentEpoch/RetainUntil`），v3 server 用 store 事件实现、v1 CLI 用 ledger 适配器；pipeline 的读与写都走同一个 View，不再出现"账本写一份、事件表写另一份"。
 - Journal 写入失败时**不得执行破坏性操作**（clone/destroy/ISO 删除/spare 复用/回收）：意图事件写成功才执行，出错即终止该阶段并判 `internal`。覆盖 `run.go` 的 clone/stop/start、`spare` 的 Provision/Consume/Discard、`supervisor` 的 destroy、`reconcile` 的 adopt、`reap` 的 destroy，每个动词都要有「Append 失败 → 远端调用 0 次」的故障注入测试。
 - `teardown` 顺序固定 shutdown → destroy → 销毁证明 → ISO 删除；两段各自记录，任一失败都不跳过另一段；ISO 删除前先写 `iso_delete_issued`。
 - 任何 destroy 之前（run teardown、supervisor、reconcile、reap）都要复核所有权标记的 HMAC，且标记绑定 vmid（`run=<id>:<vmid>:<ts>`）；坏标记只告警，不销毁。
