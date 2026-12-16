@@ -14,11 +14,21 @@ import (
 // 否则含 JSON 行的混合日志按行处理时跨行规则失效。
 var pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 
+// redactPEM 替换真实私钥块；匹配跨过引号说明是跨 JSON 字段的伪标记（真 PEM 的 base64 不含引号），
+// 跳过交给结构化路径，避免吃掉中间字段。
+func redactPEM(b []byte) []byte {
+	return pemRe.ReplaceAllFunc(b, func(m []byte) []byte {
+		if bytes.IndexByte(m, '"') >= 0 {
+			return m
+		}
+		return []byte(`[REDACTED-PRIVATE-KEY]`)
+	})
+}
+
 var redactions = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	{pemRe, `[REDACTED-PRIVATE-KEY]`},
 	{regexp.MustCompile(`(?i)PVEAPIToken=[^\s"'}]+`), `PVEAPIToken=[REDACTED]`}, // PVE API token 形态（止于引号/花括号，保持 JSON 完整）
 	{regexp.MustCompile(`(?i)\bbearer\s+[^\s]+`), `Bearer [REDACTED]`},          // Authorization: bearer ...
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`},    // user:pass@host
@@ -47,12 +57,7 @@ var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret)$`)
 //   - 多行内容：逐行处理，单行是合法 JSON 就结构化重写，其余行走文本规则（JSONL 不会跨行误伤）；
 //   - 其余：文本规则。
 func Redact(b []byte) []byte {
-	b = pemRe.ReplaceAllFunc(b, func(m []byte) []byte {
-		if bytes.IndexByte(m, '"') >= 0 {
-			return m // 跨过引号的匹配多半是跨 JSON 字段的伪标记，交给结构化路径
-		}
-		return []byte(`[REDACTED-PRIVATE-KEY]`)
-	})
+	b = redactPEM(b)
 	if out, ok := redactWholeJSON(b); ok {
 		return out
 	}
@@ -75,7 +80,7 @@ func hasJSONLine(b []byte) bool {
 }
 
 func redactText(b []byte) []byte {
-	out := append([]byte{}, b...)
+	out := redactPEM(append([]byte{}, b...))
 	for _, r := range redactions {
 		out = r.re.ReplaceAll(out, []byte(r.repl))
 	}
@@ -429,8 +434,8 @@ func (r *jsonRewriter) value(sensitive bool) bool {
 // redactStringValue 处理 JSON 字符串值：内容本身是合法 JSON（对象/数组/字符串）时递归结构化脱敏，
 // 否则走文本规则。深度有上限，避免病态嵌套。
 func (r *jsonRewriter) redactStringValue(s string) string {
-	// 解码后的字符串里才看得到真实的换行，PEM 块在这里脱敏。
-	s = string(pemRe.ReplaceAll([]byte(s), []byte(`[REDACTED-PRIVATE-KEY]`)))
+	// 解码后的字符串里才看得到真实的换行，PEM 块在这里脱敏（同样带引号守卫）。
+	s = string(redactPEM([]byte(s)))
 	trim := strings.TrimSpace(s)
 	if r.depth < maxJSONDepth && len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"') && json.Valid([]byte(trim)) {
 		if out := redactJSONValueDepth([]byte(s), r.depth+1); out != nil {

@@ -276,3 +276,38 @@ func TestRedactJSONKeyMatchScope(t *testing.T) {
 		t.Fatalf("secret keys not redacted: %s", out)
 	}
 }
+
+// 引号守卫必须覆盖嵌套 JSON 与文本规则：伪 PEM 标记跨过引号不能吃掉中间内容，真 PEM 仍要脱敏。
+func TestRedactPEMFakeMarkersAcrossQuotes(t *testing.T) {
+	nested := `{"body":"{\"a\":\"-----BEGIN PRIVATE KEY-----\",\"b\":\"important\",\"c\":\"-----END PRIVATE KEY-----\",\"d\":\"kept\"}"}`
+	out := Redact([]byte(nested))
+	if !json.Valid(out) {
+		t.Fatalf("invalid outer JSON: %s", out)
+	}
+	var outer map[string]string
+	if err := json.Unmarshal(out, &outer); err != nil {
+		t.Fatal(err)
+	}
+	var inner map[string]string
+	if err := json.Unmarshal([]byte(outer["body"]), &inner); err != nil {
+		t.Fatalf("nested body must stay valid JSON: %v\n%s", err, outer["body"])
+	}
+	if inner["b"] != "important" || inner["d"] != "kept" {
+		t.Fatalf("nested fields dropped by PEM match: %s", outer["body"])
+	}
+
+	text := `a="-----BEGIN PRIVATE KEY-----" b="important" c="-----END PRIVATE KEY-----"`
+	if got := string(Redact([]byte(text))); !strings.Contains(got, "important") {
+		t.Fatalf("text fields dropped by PEM match: %s", got)
+	}
+
+	realPEM := "-----BEGIN PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END PRIVATE KEY-----"
+	if got := string(Redact([]byte("x " + realPEM + " y"))); strings.Contains(got, "AAAAB3NzaC1yc2E") {
+		t.Fatalf("real PEM leaked in text: %s", got)
+	}
+	nestedReal := `{"body":"{\"key\":\"-----BEGIN PRIVATE KEY-----\\nAAAAB3NzaC1yc2E\\n-----END PRIVATE KEY-----\",\"b\":\"important\"}"}`
+	out2 := Redact([]byte(nestedReal))
+	if !json.Valid(out2) || strings.Contains(string(out2), "AAAAB3NzaC1yc2E") || !strings.Contains(string(out2), "important") {
+		t.Fatalf("nested real PEM: %s", out2)
+	}
+}

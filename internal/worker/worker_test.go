@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ type fastTransport struct {
 	destroyed               map[int]bool
 	destroyErr              error
 	destroyHook             func()
+	listHook                func()
 	destroyCalls, stopCalls int
 	listCalls               int
 	configCalls             int
@@ -46,6 +48,9 @@ func newFastTransport() *fastTransport {
 
 func (f *fastTransport) QmList(context.Context) ([]pvetransport.VMRow, error) {
 	f.listCalls++
+	if f.listHook != nil {
+		f.listHook()
+	}
 	return f.vms, nil
 }
 
@@ -940,16 +945,32 @@ func TestAdminReapSerializesWithReconcile(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	fx.tr.destroyHook = func() { once.Do(func() { close(entered); <-release }) }
+	var inDestroy atomic.Bool
+	// Reconcile 在 destroy 里阻塞期间，Reap 不应已经开始列 VM（否则 opMu 没生效）。
+	fx.tr.listHook = func() {
+		if inDestroy.Load() {
+			t.Error("admin Reap listed VMs while Reconcile was mid-destroy")
+		}
+	}
+	fx.tr.destroyHook = func() {
+		once.Do(func() {
+			inDestroy.Store(true)
+			close(entered)
+			<-release
+			inDestroy.Store(false)
+		})
+	}
 	recDone := make(chan error, 1)
 	go func() { _, rerr := fx.w.Reconcile(ctx); recDone <- rerr }()
 	<-entered
+	reapStarted := make(chan struct{})
 	reapDone := make(chan struct{})
-	go func() { _, _ = fx.w.Reap(ctx, false); close(reapDone) }()
+	go func() { close(reapStarted); _, _ = fx.w.Reap(ctx, false); close(reapDone) }()
+	<-reapStarted
 	select {
 	case <-reapDone:
 		t.Fatal("admin Reap must wait for the in-flight Reconcile")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
 	if rerr := <-recDone; rerr != nil {
