@@ -1,0 +1,866 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schemaFS embed.FS
+
+var (
+	ErrNotFound            = errors.New("store: not found")
+	ErrDuplicateRun        = errors.New("store: duplicate run")
+	ErrIdempotencyConflict = errors.New("store: idempotency conflict")
+	ErrStateConflict       = errors.New("store: state conflict")
+	ErrNoSlot              = errors.New("store: no queued run")
+	ErrLeaseBusy           = errors.New("store: lease busy")
+	ErrNoVMID              = errors.New("store: no free vmid")
+	ErrNotMember           = errors.New("store: not a project member")
+	ErrDuplicateEvent      = errors.New("store: duplicate event")
+)
+
+// Store is the SQLite-backed state database.
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+// Options configures a Store.
+type Options struct {
+	Now func() time.Time
+}
+
+// Event is one run event.
+type Event struct {
+	RunID string
+	Epoch int
+	Seq   int64
+	Type  string
+	At    time.Time
+	Data  []byte
+}
+
+// Run is a logical run row.
+type Run struct {
+	ID                string
+	Project           string
+	Actor             string
+	State             string
+	Cluster           string
+	AttachedTo        string
+	Priority          int
+	EffectivePriority int
+	PreKey            string
+	FullKey           string
+	EnvFingerprint    string
+	BuildEnv          string
+	TarSHA            string
+	ContentSHA        string
+	ConfigSHA         string
+	FlagsJSON         string
+	IdempotencyKey    string
+	RequestHash       string
+	CancelRequested   bool
+	CreatedAt         time.Time
+	StartedAt         time.Time
+	FinishedAt        time.Time
+	Deadline          time.Time
+	Epoch             int
+	VerdictJSON       []byte
+}
+
+// CreateRunParams carries submit-time fields only.
+type CreateRunParams struct {
+	ID, Project, Actor, Cluster, PreKey, TarSHA, ContentSHA, ConfigSHA,
+	FlagsJSON, IdempotencyKey, RequestHash string
+	Priority int
+	Deadline time.Time
+}
+
+type Project struct{ ID, Name string }
+type Member struct{ ProjectID, UserID, Role string }
+type Cluster struct{ ID, Node string }
+type AuditRow struct {
+	At             time.Time
+	Actor, Action  string
+	Target, Result string
+	DetailJSON     string
+}
+
+type SnapshotRow struct {
+	Project, TarSHA, ContentSHA, Actor string
+	Size                               int64
+	CreatedAt                          time.Time
+}
+
+type CIConfigRow struct {
+	Project, SHA, SchemaVersion string
+	Raw                         []byte
+	CreatedAt                   time.Time
+}
+
+type Lease struct {
+	Kind, Resource, InstanceID string
+	Epoch                      int
+	ExpiresAt                  time.Time
+}
+
+type Allocation struct {
+	Cluster string
+	VMID    int
+	RunID   string
+	State   string
+}
+
+// Open opens (creating if needed) the state database at path.
+func Open(path string, opts Options) (*Store, error) {
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("store: mkdir %s: %w", dir, err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("store: create %s: %w", path, err)
+	}
+	_ = f.Close()
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open: %w", err)
+	}
+	db.SetMaxOpenConns(4)
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Store{db: db, now: now}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// Migrate applies the schema. It is idempotent.
+func (s *Store) Migrate(ctx context.Context) error {
+	raw, err := schemaFS.ReadFile("schema.sql")
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, string(raw)); err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM schema_version").Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := s.db.ExecContext(ctx, "INSERT INTO schema_version(version) VALUES(1)"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) timeToDB(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+func dbToTime(v int64) time.Time {
+	if v == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, v).UTC()
+}
+
+const runCols = `id, project, actor, state, cluster, attached_to, priority, pre_key, full_key,
+	env_fingerprint, build_env, tar_sha, content_sha, config_sha, flags_json,
+	idempotency_key, request_hash, cancel_requested, created_at, started_at, finished_at, deadline, epoch, verdict_json`
+
+func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
+	var r Run
+	var created, started, finished, deadline int64
+	var cancel int
+	err := row.Scan(&r.ID, &r.Project, &r.Actor, &r.State, &r.Cluster, &r.AttachedTo, &r.Priority,
+		&r.PreKey, &r.FullKey, &r.EnvFingerprint, &r.BuildEnv, &r.TarSHA, &r.ContentSHA, &r.ConfigSHA,
+		&r.FlagsJSON, &r.IdempotencyKey, &r.RequestHash, &cancel, &created, &started, &finished, &deadline,
+		&r.Epoch, &r.VerdictJSON)
+	if err != nil {
+		return nil, err
+	}
+	r.CancelRequested = cancel != 0
+	r.CreatedAt = dbToTime(created)
+	r.StartedAt = dbToTime(started)
+	r.FinishedAt = dbToTime(finished)
+	r.Deadline = dbToTime(deadline)
+	return &r, nil
+}
+
+// CreateRun inserts a run, honoring idempotency keys and distinct run ids.
+func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (*Run, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := s.now()
+	expires := now.Add(24 * time.Hour)
+
+	var existingRun, existingHash string
+	err = tx.QueryRowContext(ctx,
+		`SELECT run_id, request_hash FROM idempotency_key WHERE actor=? AND project_id=? AND key=?`,
+		p.Actor, p.Project, p.IdempotencyKey).Scan(&existingRun, &existingHash)
+	switch {
+	case err == nil:
+		if existingHash != p.RequestHash {
+			return nil, false, ErrIdempotencyConflict
+		}
+		var run *Run
+		run, err = scanRun(tx.QueryRowContext(ctx, `SELECT `+runCols+` FROM runs WHERE id=?`, existingRun))
+		if err != nil {
+			return nil, false, err
+		}
+		return run, false, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO runs(`+runCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Project, p.Actor, "queued", p.Cluster, "", p.Priority, p.PreKey, "", "", "",
+		p.TarSHA, p.ContentSHA, p.ConfigSHA, p.FlagsJSON, p.IdempotencyKey, p.RequestHash, 0,
+		now.UnixNano(), 0, 0, s.timeToDB(p.Deadline), 0, []byte(nil)); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, false, ErrDuplicateRun
+		}
+		return nil, false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO idempotency_key(actor, project_id, key, request_hash, run_id, created_at, expires_at)
+		 VALUES(?,?,?,?,?,?,?)`,
+		p.Actor, p.Project, p.IdempotencyKey, p.RequestHash, p.ID, now.UnixNano(), expires.UnixNano()); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	run, err := s.GetRun(ctx, p.ID)
+	return run, true, err
+}
+
+// SealRun records post-build identity fields.
+func (s *Store) SealRun(ctx context.Context, id, preKey, fullKey, envFingerprint, buildEnv string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET pre_key=?, full_key=?, env_fingerprint=?, build_env=? WHERE id=?`,
+		preKey, fullKey, envFingerprint, buildEnv, id)
+	return err
+}
+
+// AttachRun marks follower as attached to the root leader.
+func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) error {
+	root := leaderID
+	for {
+		var next string
+		err := s.db.QueryRowContext(ctx, `SELECT attached_to FROM runs WHERE id=?`, root).Scan(&next)
+		if err != nil {
+			return err
+		}
+		if next == "" {
+			break
+		}
+		root = next
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to=''`, root, followerID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrStateConflict
+	}
+	return nil
+}
+
+func (s *Store) GetRun(ctx context.Context, id string) (*Run, error) {
+	run, err := scanRun(s.db.QueryRowContext(ctx, `SELECT `+runCols+` FROM runs WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return run, err
+}
+
+// TransitionRun applies a CAS state transition.
+func (s *Store) TransitionRun(ctx context.Context, id, from, to string, epoch int) (*Run, error) {
+	now := s.now().UnixNano()
+	var res sql.Result
+	var err error
+	switch to {
+	case "running":
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE runs SET state=?, epoch=epoch+1, started_at=CASE WHEN started_at=0 THEN ? ELSE started_at END
+			 WHERE id=? AND state=? AND epoch=?`, to, now, id, from, epoch)
+	case "done":
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE runs SET state=?, epoch=epoch+1, finished_at=? WHERE id=? AND state=? AND epoch=?`,
+			to, now, id, from, epoch)
+	default:
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE runs SET state=?, epoch=epoch+1 WHERE id=? AND state=? AND epoch=?`, to, id, from, epoch)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, ErrStateConflict
+	}
+	return s.GetRun(ctx, id)
+}
+
+func (s *Store) SetVerdict(ctx context.Context, id string, raw []byte) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET verdict_json=? WHERE id=?`, raw, id)
+	return err
+}
+
+func (s *Store) RequestCancel(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET cancel_requested=1 WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) CancelRequested(ctx context.Context, id string) (bool, error) {
+	var v int
+	err := s.db.QueryRowContext(ctx, `SELECT cancel_requested FROM runs WHERE id=?`, id).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return v != 0, err
+}
+
+// NextQueued returns the highest effective-priority queued leader.
+func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+runCols+` FROM runs WHERE cluster=? AND state='queued' AND attached_to=''`, cluster)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var best *Run
+	bestEff := -1 << 31
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		eff := r.Priority + int(now.Sub(r.CreatedAt)/time.Hour)
+		if eff > 10 {
+			eff = 10
+		}
+		r.EffectivePriority = eff
+		if eff > bestEff {
+			best, bestEff = r, eff
+		}
+	}
+	if best == nil {
+		return nil, ErrNoSlot
+	}
+	return best, nil
+}
+
+func (s *Store) ActiveRunByKey(ctx context.Context, project, preKey, flagsJSON string) (*Run, error) {
+	run, err := scanRun(s.db.QueryRowContext(ctx,
+		`SELECT `+runCols+` FROM runs WHERE project=? AND pre_key=? AND flags_json=? AND attached_to='' AND state='queued' ORDER BY created_at LIMIT 1`,
+		project, preKey, flagsJSON))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return run, err
+}
+
+func (s *Store) FollowersOf(ctx context.Context, leaderID string) ([]*Run, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+runCols+` FROM runs WHERE attached_to=?`, leaderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecordAttempt(ctx context.Context, runID, outcome, errText string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var maxN sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT max(n) FROM run_attempt WHERE run_id=?`, runID).Scan(&maxN); err != nil {
+		return 0, err
+	}
+	n := int(maxN.Int64) + 1
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO run_attempt(run_id, n, outcome, err_text, at) VALUES(?,?,?,?,?)`,
+		runID, n, outcome, errText, s.now().UnixNano()); err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+func (s *Store) Attempts(ctx context.Context, runID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM run_attempt WHERE run_id=?`, runID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var maxSeq sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT max(seq) FROM event WHERE run_id=? AND epoch=?`, ev.RunID, ev.Epoch).Scan(&maxSeq); err != nil {
+		return 0, err
+	}
+	seq := maxSeq.Int64 + 1
+	if _, err := tx.ExecContext(ctx, `INSERT INTO event(run_id, epoch, seq, type, at, data) VALUES(?,?,?,?,?,?)`,
+		ev.RunID, ev.Epoch, seq, ev.Type, s.timeToDB(ev.At), ev.Data); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return 0, ErrDuplicateEvent
+		}
+		return 0, err
+	}
+	return seq, tx.Commit()
+}
+
+func (s *Store) Events(ctx context.Context, runID string, afterSeq int64) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND seq>? ORDER BY epoch, seq`,
+		runID, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var e Event
+		var at int64
+		if err := rows.Scan(&e.RunID, &e.Epoch, &e.Seq, &e.Type, &at, &e.Data); err != nil {
+			return nil, err
+		}
+		e.At = dbToTime(at)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ClaimLease(ctx context.Context, kind, resource, instanceID string, ttl time.Duration, now time.Time) (*Lease, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE lease SET active=0 WHERE active=1 AND expires_at<=?`, now.UnixNano()); err != nil {
+		return nil, err
+	}
+	var cur Lease
+	var exp int64
+	err = tx.QueryRowContext(ctx, `SELECT instance_id, epoch, expires_at FROM lease WHERE kind=? AND resource=? AND active=1`,
+		kind, resource).Scan(&cur.InstanceID, &cur.Epoch, &exp)
+	if err == nil {
+		return nil, ErrLeaseBusy
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var maxEpoch sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT max(epoch) FROM lease WHERE kind=? AND resource=?`, kind, resource).Scan(&maxEpoch); err != nil {
+		return nil, err
+	}
+	epoch := int(maxEpoch.Int64) + 1
+	expires := now.Add(ttl)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO lease(kind, resource, instance_id, epoch, expires_at, active) VALUES(?,?,?,?,?,1)`,
+		kind, resource, instanceID, epoch, expires.UnixNano()); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Lease{Kind: kind, Resource: resource, InstanceID: instanceID, Epoch: epoch, ExpiresAt: expires}, nil
+}
+
+func (s *Store) RenewLease(ctx context.Context, kind, resource, instanceID string, ttl time.Duration, now time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE lease SET expires_at=? WHERE kind=? AND resource=? AND instance_id=? AND active=1`,
+		now.Add(ttl).UnixNano(), kind, resource, instanceID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) LeaseOf(ctx context.Context, kind, resource string) (*Lease, error) {
+	var l Lease
+	var exp int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT instance_id, epoch, expires_at FROM lease WHERE kind=? AND resource=? AND active=1`,
+		kind, resource).Scan(&l.InstanceID, &l.Epoch, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.Kind, l.Resource, l.ExpiresAt = kind, resource, dbToTime(exp)
+	return &l, nil
+}
+
+func (s *Store) ActiveLeases(ctx context.Context, kind string) ([]Lease, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT resource, instance_id, epoch, expires_at FROM lease WHERE kind=? AND active=1`, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Lease
+	for rows.Next() {
+		l := Lease{Kind: kind}
+		var exp int64
+		if err := rows.Scan(&l.Resource, &l.InstanceID, &l.Epoch, &exp); err != nil {
+			return nil, err
+		}
+		l.ExpiresAt = dbToTime(exp)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ReleaseLease(ctx context.Context, kind, resource, instanceID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE lease SET active=0 WHERE kind=? AND resource=? AND instance_id=? AND active=1`,
+		kind, resource, instanceID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) AllocateVMID(ctx context.Context, cluster, runID string, from, to int) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT vmid FROM vm_allocation WHERE cluster=? AND state<>'released'`, cluster)
+	if err != nil {
+		return 0, err
+	}
+	used := map[int]bool{}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		used[v] = true
+	}
+	rows.Close()
+	for v := from; v <= to; v++ {
+		if used[v] {
+			continue
+		}
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO vm_allocation(cluster, vmid, run_id, state) VALUES(?,?,?,'allocated')`, cluster, v, runID)
+		if err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				continue
+			}
+			return 0, err
+		}
+		return v, nil
+	}
+	return 0, ErrNoVMID
+}
+
+func (s *Store) ReleaseVMID(ctx context.Context, cluster string, vmid int, runID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE vm_allocation SET state='released' WHERE cluster=? AND vmid=? AND run_id=? AND state<>'released'`,
+		cluster, vmid, runID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) Allocations(ctx context.Context, cluster string) ([]Allocation, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT cluster, vmid, run_id, state FROM vm_allocation WHERE cluster=? AND state<>'released'`, cluster)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Allocation
+	for rows.Next() {
+		var a Allocation
+		if err := rows.Scan(&a.Cluster, &a.VMID, &a.RunID, &a.State); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AllocationOf(ctx context.Context, cluster string, vmid int) (*Allocation, error) {
+	var a Allocation
+	err := s.db.QueryRowContext(ctx,
+		`SELECT cluster, vmid, run_id, state FROM vm_allocation WHERE cluster=? AND vmid=? AND state<>'released'`,
+		cluster, vmid).Scan(&a.Cluster, &a.VMID, &a.RunID, &a.State)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &a, err
+}
+
+func (s *Store) PutSnapshot(ctx context.Context, p SnapshotRow) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO source_snapshots(project, tar_sha, content_sha, actor, size, created_at)
+		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO NOTHING`,
+		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size, s.timeToDB(p.CreatedAt))
+	return err
+}
+
+func (s *Store) GetSnapshot(ctx context.Context, project, tarSHA string) (*SnapshotRow, error) {
+	var r SnapshotRow
+	var at int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT project, tar_sha, content_sha, actor, size, created_at FROM source_snapshots WHERE project=? AND tar_sha=?`,
+		project, tarSHA).Scan(&r.Project, &r.TarSHA, &r.ContentSHA, &r.Actor, &r.Size, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	r.CreatedAt = dbToTime(at)
+	return &r, err
+}
+
+func (s *Store) PutCIConfig(ctx context.Context, project, sha, schemaVersion string, raw []byte) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO ci_configs(project, sha, schema_version, raw, created_at) VALUES(?,?,?,?,?)
+		 ON CONFLICT(project, sha) DO NOTHING`,
+		project, sha, schemaVersion, raw, s.now().UnixNano())
+	return err
+}
+
+func (s *Store) GetCIConfig(ctx context.Context, project, sha string) (*CIConfigRow, error) {
+	var r CIConfigRow
+	var at int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT project, sha, schema_version, raw, created_at FROM ci_configs WHERE project=? AND sha=?`,
+		project, sha).Scan(&r.Project, &r.SHA, &r.SchemaVersion, &r.Raw, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	r.CreatedAt = dbToTime(at)
+	return &r, err
+}
+
+func (s *Store) ListCIConfigs(ctx context.Context, project string) ([]CIConfigRow, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT project, sha, schema_version, raw, created_at FROM ci_configs WHERE project=? ORDER BY created_at DESC`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CIConfigRow
+	for rows.Next() {
+		var r CIConfigRow
+		var at int64
+		if err := rows.Scan(&r.Project, &r.SHA, &r.SchemaVersion, &r.Raw, &at); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = dbToTime(at)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListRuns(ctx context.Context, project string, limit int) ([]*Run, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+runCols+` FROM runs WHERE (?='' OR project=?) ORDER BY created_at DESC LIMIT ?`, project, project, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateProject(ctx context.Context, id, name string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO projects(id, name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name`, id, name)
+	return err
+}
+
+func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM projects ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Project
+	for rows.Next() {
+		var p Project
+		if err := rows.Scan(&p.ID, &p.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteProject(ctx context.Context, id string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM project_members WHERE project_id=?`, id); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) AddMember(ctx context.Context, projectID, userID, role string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO project_members(project_id, user_id, role) VALUES(?,?,?)
+		 ON CONFLICT(project_id, user_id) DO UPDATE SET role=excluded.role`, projectID, userID, role)
+	return err
+}
+
+func (s *Store) ListMembers(ctx context.Context, projectID string) ([]Member, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT project_id, user_id, role FROM project_members WHERE project_id=? ORDER BY user_id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Member
+	for rows.Next() {
+		var m Member
+		if err := rows.Scan(&m.ProjectID, &m.UserID, &m.Role); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RemoveMember(ctx context.Context, projectID, userID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM project_members WHERE project_id=? AND user_id=?`, projectID, userID)
+	return err
+}
+
+func (s *Store) ProjectRole(ctx context.Context, userID, projectID string) (string, error) {
+	var role string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT role FROM project_members WHERE project_id=? AND user_id=?`, projectID, userID).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotMember
+	}
+	return role, err
+}
+
+func (s *Store) CreateCluster(ctx context.Context, id, node string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO clusters(id, node) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET node=excluded.node`, id, node)
+	return err
+}
+
+func (s *Store) ListClusters(ctx context.Context) ([]Cluster, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, node FROM clusters ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Cluster
+	for rows.Next() {
+		var c Cluster
+		if err := rows.Scan(&c.ID, &c.Node); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result string, detail map[string]any) error {
+	raw := []byte("{}")
+	if detail != nil {
+		if b, err := json.Marshal(detail); err == nil {
+			raw = b
+		}
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO audit_log(at, actor, action, target, result, detail_json) VALUES(?,?,?,?,?,?)`,
+		s.now().UnixNano(), actor, action, target, result, string(raw))
+	return err
+}
+
+func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditRow, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT at, actor, action, target, result, detail_json FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditRow
+	for rows.Next() {
+		var a AuditRow
+		var at int64
+		if err := rows.Scan(&at, &a.Actor, &a.Action, &a.Target, &a.Result, &a.DetailJSON); err != nil {
+			return nil, err
+		}
+		a.At = dbToTime(at)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountAudit(ctx context.Context, action string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM audit_log WHERE action=?`, action).Scan(&n)
+	return n, err
+}
+
+func (s *Store) PruneIdempotency(ctx context.Context, before time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM idempotency_key WHERE expires_at<=?`, before.UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}

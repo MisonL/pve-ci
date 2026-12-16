@@ -1,0 +1,228 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/testutil"
+)
+
+const runA = "20261216T010203-demo-abcd"
+const runB = "20261216T010203-demo-efgh"
+
+func openTempAt(t *testing.T, now time.Time) *Store {
+	t.Helper()
+	s, err := Open(t.TempDir()+"/state.db", Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func mkRun(id string) CreateRunParams {
+	return CreateRunParams{
+		ID: id, Project: "demo", Actor: "a", Cluster: "c1", PreKey: "pk",
+		TarSHA: testutil.Hex64("t"), ContentSHA: testutil.Hex64("c"), ConfigSHA: testutil.Hex64("g"),
+		FlagsJSON: "{}", IdempotencyKey: "k-" + id, RequestHash: "rh1", Priority: 1,
+	}
+}
+
+func TestCreateRunIdempotencyTTLAndVMIDReuse(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	mk := func(id, rh string) CreateRunParams {
+		p := mkRun(id)
+		p.RequestHash = rh
+		p.Deadline = now.Add(time.Hour)
+		return p
+	}
+	r, created, err := s.CreateRun(ctx, mk(runA, "rh1"))
+	if err != nil || !created {
+		t.Fatalf("%v %v", created, err)
+	}
+	again, created2, err := s.CreateRun(ctx, mk(runA, "rh1"))
+	if err != nil || created2 || again.ID != r.ID {
+		t.Fatalf("replay: %v %v", created2, err)
+	}
+	if _, _, err := s.CreateRun(ctx, mk(runA, "rh2")); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("diff body: %v", err)
+	}
+	if n, err := s.PruneIdempotency(ctx, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("prune: %d %v", n, err)
+	}
+	if _, created3, err := s.CreateRun(ctx, mk(runB, "rh2")); err != nil || !created3 {
+		t.Fatalf("reuse: %v %v", created3, err)
+	}
+	v, err := s.AllocateVMID(ctx, "c1", r.ID, 900, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseVMID(ctx, "c1", v, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v2, err := s.AllocateVMID(ctx, "c1", r.ID, 900, 999); err != nil || v2 != v {
+		t.Fatalf("reuse vmid: %d %v", v2, err)
+	}
+}
+
+func TestQueueFollowerAndLeaseFence(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	leader, _, err := s.CreateRun(ctx, mkRun(runA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := s.CreateRun(ctx, mkRun(runB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AttachRun(ctx, f.ID, leader.ID); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	got, err := s.NextQueued(ctx, "c1", now)
+	if err != nil || got.ID != leader.ID {
+		t.Fatalf("leader only: %v %v", got, err)
+	}
+	if got, err := s.ActiveRunByKey(ctx, "demo", "pk", "{}"); err != nil || got.ID != leader.ID {
+		t.Fatalf("merge target must be the leader: %v %v", got, err)
+	}
+	if _, err := s.TransitionRun(ctx, leader.ID, "queued", "running", leader.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ActiveRunByKey(ctx, "demo", "pk", "{}"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("running leader must not merge: %v", err)
+	}
+	if _, err := s.TransitionRun(ctx, leader.ID, "running", "queued", leader.Epoch); !errors.Is(err, ErrStateConflict) {
+		t.Fatalf("from-state guard: %v", err)
+	}
+	if _, err := s.NextQueued(ctx, "c1", now); !errors.Is(err, ErrNoSlot) {
+		t.Fatalf("follower must stay queued: %v", err)
+	}
+	if _, err := s.ClaimLease(ctx, "worker", "c1", "inst1", time.Minute, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimLease(ctx, "worker", "c1", "inst2", time.Minute, now); !errors.Is(err, ErrLeaseBusy) {
+		t.Fatalf("fence: %v", err)
+	}
+	l, err := s.ClaimLease(ctx, "worker", "c1", "inst2", time.Minute, now.Add(2*time.Minute))
+	if err != nil || l.Epoch != 2 {
+		t.Fatalf("takeover: %+v %v", l, err)
+	}
+	if err := s.RawExecForTest(`INSERT INTO audit_log(at,actor,action,target,result) VALUES(1,'a','x','y','ok')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RawExecForTest(`UPDATE audit_log SET result='bad'`); err == nil {
+		t.Fatal("audit update must abort")
+	}
+	if err := s.RawExecForTest(`DELETE FROM audit_log`); err == nil {
+		t.Fatal("audit delete must abort")
+	}
+}
+
+func TestReadOnlyDirRejectsWrites(t *testing.T) {
+	dir := t.TempDir()
+	ro := dir + "/ro"
+	if err := os.Mkdir(ro, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
+	s, err := Open(ro+"/state.db", Options{})
+	if err == nil {
+		err = s.Migrate(context.Background())
+	}
+	if err == nil {
+		_, _, err = s.CreateRun(context.Background(), mkRun(runA))
+	}
+	if err == nil {
+		t.Fatal("read-only dir must fail")
+	}
+}
+
+func TestConcurrentAppendEventKeepsSeqUnique(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	if _, _, err := s.CreateRun(ctx, mkRun(runA)); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := s.AppendEvent(ctx, Event{RunID: runA, Type: "step_started", At: now}); err != nil {
+				t.Errorf("append %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	evs, err := s.Events(ctx, runA, 0)
+	if err != nil || len(evs) != 16 {
+		t.Fatalf("events: %d %v", len(evs), err)
+	}
+	seen := map[int64]bool{}
+	for _, e := range evs {
+		if seen[e.Seq] {
+			t.Fatalf("dup seq %d", e.Seq)
+		}
+		seen[e.Seq] = true
+	}
+}
+
+func TestSnapshotScopeSealAttemptsAndAllocations(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	run, _, err := s.CreateRun(ctx, mkRun(runA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSnapshot(ctx, SnapshotRow{Project: "a", TarSHA: testutil.Hex64("t"), ContentSHA: testutil.Hex64("c"), Actor: "x", Size: 1, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSnapshot(ctx, "b", testutil.Hex64("t")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross project snapshot: %v", err)
+	}
+	if err := s.SealRun(ctx, run.ID, "pk2", "fk2", "env2", "benv2"); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := s.GetRun(ctx, run.ID)
+	if err != nil || sealed.FullKey != "fk2" || sealed.EnvFingerprint != "env2" || sealed.BuildEnv != "benv2" {
+		t.Fatalf("seal: %+v %v", sealed, err)
+	}
+	for want := 1; want <= 3; want++ {
+		n, err := s.RecordAttempt(ctx, run.ID, "attempt", "")
+		if err != nil || n != want {
+			t.Fatalf("attempt %d: %v", want, err)
+		}
+	}
+	if n, _ := s.Attempts(ctx, run.ID); n != 3 {
+		t.Fatalf("attempts: %d", n)
+	}
+	v, err := s.AllocateVMID(ctx, "c1", run.ID, 900, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := s.AllocationOf(ctx, "c1", v); err != nil || a.RunID != run.ID {
+		t.Fatalf("allocation: %+v %v", a, err)
+	}
+	if all, err := s.Allocations(ctx, "c1"); err != nil || len(all) != 1 {
+		t.Fatalf("allocations: %v %v", all, err)
+	}
+	if _, err := s.ClaimLease(ctx, "worker", "c1", "i1", time.Minute, now); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := s.ActiveLeases(ctx, "worker"); err != nil || len(ls) != 1 {
+		t.Fatalf("leases: %v %v", ls, err)
+	}
+}
