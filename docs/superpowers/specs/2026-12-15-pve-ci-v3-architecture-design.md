@@ -320,7 +320,7 @@ submitted
 
 ### 7.3 ID 与幂等
 
-- run ID：`<UTC 时间>-<project slug>-<ULID>`，全局唯一、可排序；本地模式可沿用 v1 格式。
+- run ID：`<UTC 时间 15 位>-<project slug>-<4 位小写随机>`，与 v1 及 `ValidRunID`/孤儿 ISO 正则完全一致，一期不改格式（ULID 变体留到二期，届时必须同时改白名单与回收正则）。
 - 提交幂等键：`Idempotency-Key` + actor + project；同键同 body 返回同一 run；同键不同 body 返回 409。
 - 调度触发幂等键：`schedule:<id>:<fire_time_utc>`；HA 下重复触发只产生一个 run。
 - 重试：同一 run 的新 attempt 用 `(run_id, attempt_no)` 唯一；attempt 预算与失败类别绑定。
@@ -780,20 +780,21 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 16.2 PVE 凭据
 
-- 默认走 PVE API token（用户已确认允许建专用用户/池/角色）：权限限定到 CI 池与模板路径（VM.Clone、VM.Allocate、VM.Config.*、VM.PowerMgmt、VM.Audit、Datastore.AllocateSpace、Datastore.Audit，作用域到 CI 池与模板）；默认 token 存本机 0600 文件/systemd credentials，扩展放外部密钥管理；控制面 API 不返回明文。
+- 一期定案（2026-12-16 评审）：**继续用 SSH 通道，但换成专用受限用户 + sudo 白名单**，不建 API token。原因：v1 transport 的 clone/start/stop/config/agent exec/file/a`lvs` 等能力全部建立在命令模板上，一期改用 API 会重写整层并引入新风险，而专用用户 + 白名单能把权限收到同等范围。API token + API transport 排到二期，届时二期完成后再回收 sudo 权限。
 - QGA 操作走 PVE API agent 端点；ISO 上传走 storage upload API；VM 生命周期走 qemu API。
 - 仍需主机通道的少数操作（thin 水位 `lvs`、ISO 哈希/清理、任务日志）用受限 SSH 用户 + sudo 白名单，或专用 host agent；不使用 root 全权。
 - 只有特殊集群（旧版本、ACL 受限、无法建 token）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
 - 凭据轮换：双凭据窗口；worker 热加载；旧凭据到期前告警。
 
-API token 创建计划（一期前置，已获用户授权，开工时执行）：
+一期受限 SSH 账号（一期前置，开工时执行）：
 
-- 对象：PVE 用户 `pve-ci@pve`（只用于 token，不设登录密码）、池 `pve-ci`（模板 899 与 CI VM）、角色 `PVECI`、token `pve-ci@pve!ci`（privsep=0，权限继承受限用户）。名称可按 PVE 现有命名调整，但对象类型不变。
-- 权限（最小集）：`VM.Clone`、`VM.Allocate`、`VM.Config.CDROM`、`VM.Config.Disk`、`VM.Config.Options`、`VM.PowerMgmt`、`VM.Audit`、`VM.GuestAgent.Audit`、`VM.GuestAgent.FileRead`、`VM.GuestAgent.Unrestricted`、`Datastore.AllocateSpace`、`Datastore.Audit`、`Sys.Audit`。ACL 作用域：`/pool/pve-ci`、`/storage/<vm-storage>`、`/storage/<iso-storage>`、`/nodes/<node>`。不给 `Datastore.Allocate`、不给 root、不给 datacenter 写。
-- 验证：只读调用 `/version`、`/cluster/resources`、`/nodes/<node>/storage/<id>/status`；再在 900–999 段用一次性 VM 做 clone/start/stop/destroy 的隔离验证；显式验证 token 不能写 100/899、不能改 `/etc/pve`/datacenter。
-- 存储：token secret 只写本机 0600 文件或 systemd credential；不进 git、日志、聊天、Web 页面；记录 token fingerprint/创建时间/权限清单，便于轮换。
-- 回滚：先禁用/删除 token，再撤 ACL、user、pool；模板与 VM 不动。创建前先只读盘点现有 user/pool/token/ACL，避免与现有对象重名或覆盖。
-- 执行时机：一期 LXC 就绪后、第一次真机 run 前；不在设计阶段提前创建，避免长期闲置的凭据。
+- 账号：PVE 宿主上的专用用户 `pve-ci`（无交互 shell 风险由 SSH 强制命令/白名单约束），只允许 `pve-ci` 控制器 LXC 的来源地址登录；控制器侧专用 ed25519 key，不复用任何人的私钥。
+- sudo 白名单（只列 transport 实际用到的命令，参数由命令模板固定、变量走 stdin，不用 shell 拼接）：`qm`（clone/start/stop/shutdown/destroy/set/config/list/agent）、`pvesm`（list/path/free/alloc）、`lvs`、`journalctl -u pvedaemon`（只看 PVE 任务/错误）、ISO 清理用 `pvesm free` 而不是 `rm`。不授 `sudo ALL`、不授 shell。
+- PVE 侧 ACL（对象层面兜底，即使 sudo 白名单被绕过也限制在池内）：池 `pve-ci` 收模板 899 与 900–999 的 CI VM；角色 `PVECI` 只含 VM.*、Datastore.Audit/AllocateSpace、Sys.Audit；ACL 作用域 `/pool/pve-ci`、模板与 ISO 存储。不给 Datastore.Allocate、不给 datacenter 写、不给 `/etc/pve` 写。
+- 验证：只读盘点现有 user/pool/ACL；再用一次性 VM 在 900–999 做 clone/start/stop/destroy 隔离验证；显式验证该用户不能改 100/899、不能改 datacenter。
+- 存储：控制器侧 SSH key 只写 LXC 上 0600 文件；不进 git/日志/聊天/Web。记录权限清单与 key fingerprint，便于轮换。
+- 回滚：撤 sudo 白名单 → 撤 ACL → 删池/用户；模板与 VM 不动。
+- 执行时机：一期 LXC 就绪后、第一次真机 run 前。
 
 ### 16.3 构建与供应链
 
@@ -1097,10 +1098,9 @@ LXC 注意事项：
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| 一期 P0 重构 | 把 pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口；本地模式行为不变；补接口测试 | v1 全部测试绿；本地真机 run 仍通过 |
-| 一期 P1 控制面骨架 | `pve-ci server` 单进程：API、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、bootstrap CLI、TLS 与 UI session、客户端源码快照上传、ci 配置注册表（发布/摘要）、SQLite schema、事件表、run 状态机；固定角色 viewer/runner/admin；CLI `--server`；内嵌 UI 只读 | 两个 agent 并发提交（同源码合并，不同源码排队）；同幂等键去重；快照内弱化断言被忽略；bootstrap 管理员/PAT/TLS 登录可用；状态可查 |
-| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配；模板注册；Windows CI 构建后端接入（windows-build-host；实例未就绪则暂缓）；xorriso ISO 组装与校验；本地归档；单集群并发 1；本地保留与回收 | 并发 1 真机通过（并发 2 作为二期容量验收）；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
-| 二期 P3 多集群与团队 | 单进程内多集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹）；按需启用 Postgres/S3/远程 worker 扩展 profile | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
+| 一期 P1 控制面骨架 | `pve-ci server` 单进程：API（含日志/归档/等待路由）、项目/令牌、本地账号（bootstrap 管理员 + 邀请）、bootstrap CLI、TLS 与 UI session、客户端源码快照上传与安全解包、ci 配置注册表（发布/摘要）、SQLite schema、事件表、审计表、run 状态机；组织级固定角色 viewer/runner/admin，项目成员表承载 project 级角色；CLI `--server`；内嵌 UI 只读 | 两个 agent 并发提交（同源码合并，不同源码排队）；同幂等键去重；快照内弱化断言被忽略；bootstrap 管理员/PAT/TLS 登录可用；状态可查 |
+| 一期 P2 单集群 worker | 内嵌 worker：注册/心跳/本地锁；VMID 分配（分配表为准、失败归还）；模板注册；Windows CI 构建后端接入（实例未就绪则暂缓）；xorriso ISO 组装与校验；进程内 reconcile + reaper；单集群并发 1；本地保留与回收；同源码合并/attach | 并发 1 真机通过（并发 2 作为二期容量验收）；worker kill 不重派、到期回收；ISO 在 Linux 产出可被 guest 读取；归档可下载；LXC 部署通过 |
+| 二期 P3 多集群与团队 | pipeline 拆成 Engine + Transport/Journal/Cache/Artifact 接口（一期只搬移不改语义）；单进程内多集群分组/放置/容量/维护窗口/多集群模板；多用户、完整固定角色与权限矩阵、配额、审计；多 agent 独立服务账号；调度器内置/HA；UI 操作；跨集群缓存（同环境指纹）；按需启用 Postgres/S3/远程 worker 扩展 profile | 3 个模拟集群 + 至少 1 个真机集群；配额/权限/角色负向测试；调度 HA；跨集群放置与故障重排 |
 | 三期 P4 外部身份与高级能力 | OIDC/企业微信等外部身份 provider、自定义角色/组映射；矩阵 run；PR/CI 系统集成；跨集群真机扩容；HA/DR、升级/排空/备份恢复演练；容器镜像/Helm；开源整理 | 外部 IdP 登录；自定义角色；矩阵聚合；N-1 升级；恢复演练通过；新增 PVE 后多集群真机验收 |
 
 一期只接 hello-win 一个项目做全链路验证，只开放固定角色与单集群操作，但数据库/API/身份模型按多用户、多项目、多集群设计，不埋“以后再拆”的窄字段；通用性靠“核心不绑定项目”的护栏测试，不靠第二个项目。二期开多集群/多用户/完整角色，三期接外部身份与高级能力。当前没有多余 PVE，二期验收用 fake transport 模拟 3 个集群，真机部分等新 PVE 到位后补。hello-win 构建走 Windows CI 实例；实例未就绪则其全链路验收暂缓。
@@ -1174,7 +1174,7 @@ LXC 注意事项：
 
 | 阶段 | 必过门槛 |
 |---|---|
-| 一期（单集群、单项目） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号 + TLS + bootstrap 管理员/PAT；viewer/runner/admin 固定角色；只接 hello-win；两个 agent 并发提交（同源码合并，不同源码排队）；单集群并发 1；幂等/取消/保现场；worker kill 不重派、到期回收；归档可下载；日志重点化 + 自动轮转 |
+| 一期（单集群、单项目） | 单二进制 LXC 部署；SQLite + 本地归档；本地账号 + TLS + bootstrap 管理员/PAT（含过期与吊销）；组织级 viewer/runner/admin + 项目成员；只接 hello-win；源码快照解包安全（`..`/绝对路径/symlink/体积上限负向全绿）；两个 agent 并发提交（同源码合并，不同源码排队）；单集群并发 1；幂等/取消/保现场；构建失败分类（`build_failed` 不可重试 vs `build_infra_failed` 可重试）；worker kill 不重派、到期回收；进程内 reconcile + reaper；审计写入可查；归档可下载（脱敏）；升级/回滚 runbook 与备份 timer；日志重点化 + 自动轮转 |
 | 二期（多集群/团队） | 3 个模拟集群放置/重排；多用户/多项目/完整角色与配额/审计；调度 HA；跨集群缓存（同环境指纹）；UI 操作 |
 | 三期（外部身份/高级） | OIDC/企微登录；自定义角色/组映射；矩阵聚合；PR/CI 集成；HA/DR 与升级演练；新增 PVE 后真机多集群 |
 
@@ -1265,3 +1265,62 @@ LXC 注意事项：
 - 发布门槛：`go test ./...`、`go vet ./...`、`git grep` 内网地址/绝对本地路径/项目名、secret scan、示例可启动、Linux 与 macOS 各跑一遍；未过门槛不转 public。
 
 本文是架构草案，不包含代码改动。一期实施计划见 `docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`；评审通过后按该计划执行，后续阶段再拆计划。
+
+---
+
+## 25. 一期实现契约（2026-12-16 评审补充）
+
+评审发现一期计划在几处新信任边界上只有"动作"没有"契约"。以下条款为一期实现的硬约束，计划里每个条款都要有对应的失败测试。
+
+### 25.1 源码快照：上传与解包
+
+- 上传：`POST /v1/source-snapshots` 只接受 `application/x-tar`，流式计算 sha256，超过 `MaxSourceBytes`（默认 256 MiB）返回 413，写临时文件后原子 rename 到 `sources/<sha>/source.tar`；失败要删除临时文件。
+- 解包（`internal/source/Unpack`）：逐条目校验，任何一条不满足即整体失败且不落盘到工作树——
+  - 只接受普通文件与目录；拒绝 symlink、hardlink、char/block/FIFO、setuid 位。
+  - 拒绝绝对路径与含 `..` 段的路径；清洗后必须以目标根为前缀（`filepath.Rel` 不以 `..` 开头）。
+  - 单条目 ≤ 64 MiB、解包总量 ≤ 512 MiB、条目数 ≤ 20000；超限返回 `ErrArchiveTooLarge`。
+  - 解包完成后重算文件清单 sha256，必须等于上传时的 `source_sha`，否则 `config_invalid` 且不建 VM。
+- 归属：`source_snapshots` 记 `project_id/actor/size/sha/created_at`；提交时校验快照属于该项目（或提交者对该项目有 runner 权限），跨项目引用直接 403。
+- 快照里的 `ci.json` **永不执行**：执行配置只来自 `ci_configs` 注册表（`config_sha`），runner 只读注册表物化出的配置；快照内同名文件被忽略并有单测钉死。
+
+### 25.2 标识符 schema
+
+进入路径、SSH 参数、HMAC purpose、日志/归档文件名之前必须校验：
+
+- `source_sha` / `config_sha` / `products_sha`：`^[0-9a-f]{64}$`。
+- project slug：`^[a-z0-9][a-z0-9-]{0,63}$`。
+- runID：沿用 v1 `^[0-9]{8}T[0-9]{6}-[a-z0-9]+-[a-z0-9]{4}$`（§7.3）。
+- cluster id / template id：`^[a-z0-9][a-z0-9-]{0,31}$`。
+- 任何拼路径的位置先校验再用；校验失败 400，不进入存储层。
+
+### 25.3 会话与令牌
+
+- 会话：`sessions(id, user_id, token_hash, created_at, last_seen, expires_at, ua, ip)`；绝对 TTL 12 小时，空闲 2 小时过期；每次请求校验并滑动 `last_seen`。
+- 撤销：改密、禁用账号、角色变更时删除该用户全部会话；logout 删除当条。三条都要有测试（过期 401、禁用后 401、改密后 401）。
+- 令牌（PAT）：`tokens(id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at, last_used)`；默认 90 天过期；`token create` 只打印一次明文；`token revoke/list` 必须有；认证中间件校验过期与吊销。
+- 角色：组织级 `viewer|runner|admin`；项目级 `viewer|runner|maintainer|admin` 存在 `project_members`。一期只发放这三个组织级角色，但表结构按多角色写；`Allowed(action)` 与项目成员检查都要做（跨项目读取 403）。
+
+### 25.4 审计
+
+- `audit_log(id, at, actor, action, target, result, detail_json)` 只插入不修改；登录失败、401/403、令牌签发/吊销、成员变更、配置发布、集群注册、run 取消、reap/destroy 全部写一行。
+- `GET /v1/audit` 只对 admin/auditor 开放；审计表不随 run 归档清理。
+
+### 25.5 构建失败分类
+
+- verdict 闭集在一期补齐：`build_failed`（编译/守卫失败，不重试，退出码 10）、`build_infra_failed`（构建机离线/超时/传输失败，可重试，退出码 20）、`queue_refused`、`config_invalid`、`internal`。
+- 退出码映射与 `internal/cliexit` 同源并有表驱动测试；`build_failed` 与 `build_infra_failed` 不得互相冒充。
+- `buildEnv` 由构建后端采集（`Backend.EnvFingerprint`），不再由控制器探测本地工具链；Windows 后端至少纳入远端 `go version` 与 Git Bash 版本。
+
+### 25.6 状态、账本与单写者
+
+- 一期只有一个状态目录：`--state-dir` 同时喂给 SQLite、`pipeline.Deps.StateDir`、cache、归档、HMAC key；systemd 里用 `Environment=PVE_CI_STATE_DIR=...` 固定。
+- `pve-ci server` 启动即持有单写者锁（`internal/lock`）；CLI 的 `status/reap/logs` 只读，`reap --execute` 由 admin 角色或 scheduler 调用。
+- 账本/事件写入失败时，**不得执行破坏性操作**（clone/destroy/ISO 删除）：`Append` 出错即终止该阶段并判 `internal`；`teardown` 先 destroy 并证明、再删 ISO，两段各自记录，任一失败都不跳过另一段。
+- 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM""PVE 有 VM、DB 无 run""ISO 残留"三类；周期 reaper 复用 v1 的三级证据（HMAC 标记 + 分配表 + PVE 任务收敛）。
+
+### 25.7 迁移割接与升级
+
+- 割接顺序固定：先停用 v1 的 launchd/cron/supervisor → 隔离状态目录与 HMAC key（v3 用新 key）→ 清空/确认 900–999 无 v1 遗留 VM → 起 v3 server。v1 与 v3 不得共享同一状态目录或同一把 key（否则旧 reap 会把 v3 正在跑的 VM 当孤儿销毁）。
+- 备份：`deploy/lxc` 提供 systemd timer，每天 `sqlite3 .backup` + 归档/账本 rsync，保留 30 天，权限 0700/0600；恢复演练必须包含"写事务进行中备份 → 恢复后 `PRAGMA integrity_check` 通过"。
+- 升级：`schema_version` 表 + `pve-ci server migrate`；升级顺序为停服 → 打 LXC 快照 → 换二进制 → migrate → 起服 → 健康检查；失败回滚到快照与上一版二进制。一期发布前必须演练一次。
+
