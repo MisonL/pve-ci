@@ -1,0 +1,189 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// User is a local account row.
+type User struct {
+	ID, Name, PasswordHash, OrgRole, Status string
+	CreatedAt                               time.Time
+}
+
+// Session is a cookie session row.
+type Session struct {
+	ID, UserID, TokenHash, CSRFHash string
+	CreatedAt, LastSeen, ExpiresAt  time.Time
+	UA, IP                          string
+}
+
+// Token is a personal access token row.
+type Token struct {
+	ID, ProjectID, Subject, Role, SecretHash string
+	CreatedAt, ExpiresAt                     time.Time
+	RevokedAt                                time.Time
+}
+
+func (s *Store) CreateUserRow(ctx context.Context, id, name, passwordHash, orgRole string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO users(id, name, password_hash, org_role, status, created_at) VALUES(?,?,?,?, 'active', ?)`,
+		id, name, passwordHash, orgRole, s.now().UnixNano())
+	return err
+}
+
+func scanUser(row interface{ Scan(...any) error }) (*User, error) {
+	var u User
+	var at int64
+	err := row.Scan(&u.ID, &u.Name, &u.PasswordHash, &u.OrgRole, &u.Status, &at)
+	if err != nil {
+		return nil, err
+	}
+	u.CreatedAt = dbToTime(at)
+	return &u, nil
+}
+
+func (s *Store) GetUserByName(ctx context.Context, name string) (*User, error) {
+	u, err := scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, name, password_hash, org_role, status, created_at FROM users WHERE name=?`, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return u, err
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
+	u, err := scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, name, password_hash, org_role, status, created_at FROM users WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return u, err
+}
+
+func (s *Store) SetUserStatus(ctx context.Context, id, status string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET status=? WHERE id=?`, status, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdatePasswordHash(ctx context.Context, id, hash string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash=? WHERE id=?`, hash, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) InsertSession(ctx context.Context, v Session) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions(id, user_id, token_hash, csrf_hash, created_at, last_seen, expires_at, ua, ip)
+		 VALUES(?,?,?,?,?,?,?,?,?)`,
+		v.ID, v.UserID, v.TokenHash, v.CSRFHash, s.timeToDB(v.CreatedAt), s.timeToDB(v.LastSeen),
+		s.timeToDB(v.ExpiresAt), v.UA, v.IP)
+	return err
+}
+
+func (s *Store) SessionByHash(ctx context.Context, hash string) (*Session, error) {
+	var v Session
+	var created, last, exp int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, user_id, token_hash, csrf_hash, created_at, last_seen, expires_at, ua, ip
+		 FROM sessions WHERE token_hash=?`, hash).
+		Scan(&v.ID, &v.UserID, &v.TokenHash, &v.CSRFHash, &created, &last, &exp, &v.UA, &v.IP)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	v.CreatedAt, v.LastSeen, v.ExpiresAt = dbToTime(created), dbToTime(last), dbToTime(exp)
+	return &v, nil
+}
+
+func (s *Store) TouchSession(ctx context.Context, id string, lastSeen time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET last_seen=? WHERE id=?`, s.timeToDB(lastSeen), id)
+	return err
+}
+
+func (s *Store) DeleteSessionByHash(ctx context.Context, hash string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash=?`, hash)
+	return err
+}
+
+func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=?`, userID)
+	return err
+}
+
+func (s *Store) InsertToken(ctx context.Context, v Token) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO tokens(id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at)
+		 VALUES(?,?,?,?,?,?,?,0)`,
+		v.ID, v.ProjectID, v.Subject, v.Role, v.SecretHash, s.timeToDB(v.CreatedAt), s.timeToDB(v.ExpiresAt))
+	return err
+}
+
+func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
+	var v Token
+	var created, exp, rev int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at
+		 FROM tokens WHERE secret_hash=?`, hash).
+		Scan(&v.ID, &v.ProjectID, &v.Subject, &v.Role, &v.SecretHash, &created, &exp, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	v.CreatedAt, v.ExpiresAt, v.RevokedAt = dbToTime(created), dbToTime(exp), dbToTime(rev)
+	return &v, nil
+}
+
+func (s *Store) RevokeToken(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE id=? AND revoked_at=0`, s.now().UnixNano(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) RevokeTokensForSubject(ctx context.Context, subject string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE subject=? AND revoked_at=0`, s.now().UnixNano(), subject)
+	return err
+}
+
+func (s *Store) ListTokens(ctx context.Context, projectID string) ([]Token, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at
+		 FROM tokens WHERE (?='' OR project_id=?) ORDER BY created_at DESC`, projectID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Token
+	for rows.Next() {
+		var v Token
+		var created, exp, rev int64
+		if err := rows.Scan(&v.ID, &v.ProjectID, &v.Subject, &v.Role, &v.SecretHash, &created, &exp, &rev); err != nil {
+			return nil, err
+		}
+		v.CreatedAt, v.ExpiresAt, v.RevokedAt = dbToTime(created), dbToTime(exp), dbToTime(rev)
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}

@@ -1,0 +1,127 @@
+package auth_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/auth"
+	"github.com/MisonL/pve-ci/internal/store"
+)
+
+type testClock struct{ t time.Time }
+
+func (c *testClock) now() time.Time          { return c.t }
+func (c *testClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func newAuth(t *testing.T) (*auth.Authenticator, *testClock) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir()+"/state.db", store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	clk := &testClock{t: time.Unix(1781000000, 0)}
+	a := auth.NewLocal(st, clk.now)
+	if _, err := a.CreateUser(ctx, "admin", "pw", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	return a, clk
+}
+
+func TestSessionRevocationPaths(t *testing.T) {
+	a, clk := newAuth(t)
+	ctx := context.Background()
+	adminTok, csrf, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	if err != nil || csrf == "" {
+		t.Fatalf("%v %v", csrf, err)
+	}
+	if _, err := a.Authenticate(ctx, adminTok, ""); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(3 * time.Hour)
+	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("idle expiry: %v", err)
+	}
+	adminTok, _, _ = a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	clk.Advance(13 * time.Hour)
+	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("absolute expiry: %v", err)
+	}
+	adminTok, _, _ = a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	bobID, err := a.CreateUser(ctx, "bob", "pw2", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobTok, _, err := a.Login(ctx, "bob", "pw2", "ua", "192.0.2.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DisableUser(ctx, bobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, bobTok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatal("disabled user's session must fail")
+	}
+	if _, err := a.Authenticate(ctx, adminTok, ""); err != nil {
+		t.Fatal("admin must stay logged in")
+	}
+	if err := a.ChangePassword(ctx, bobID, "pw3"); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("disabled user cannot change password: %v", err)
+	}
+	if err := a.Logout(ctx, adminTok); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatal("logout must revoke session")
+	}
+}
+
+func TestPATCeilingDisableAndDualCreds(t *testing.T) {
+	a, _ := newAuth(t)
+	ctx := context.Background()
+	runner := &auth.Subject{ID: "u_r", Name: "r", OrgRole: "runner"}
+	if _, _, err := a.CreateToken(ctx, runner, "p1", "admin", time.Hour); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("ceiling: %v", err)
+	}
+	admin := &auth.Subject{ID: "u_admin", Name: "admin", OrgRole: "admin"}
+	_, plain, err := a.CreateToken(ctx, admin, "p1", "runner", 90*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, "", plain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, "sess", plain); !errors.Is(err, auth.ErrAmbiguousCredentials) {
+		t.Fatalf("dual creds: %v", err)
+	}
+	uid, err := a.CreateUser(ctx, "carol", "pw", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctok, _, err := a.Login(ctx, "carol", "pw", "ua", "192.0.2.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ChangePassword(ctx, uid, "pw2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, ctok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatal("password change must revoke sessions")
+	}
+	_, cplain, err := a.CreateToken(ctx, admin, "p1", "viewer", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DisableUser(ctx, "u_admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, "", cplain); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatal("disabled owner's PAT must fail")
+	}
+}
