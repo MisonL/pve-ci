@@ -1,0 +1,145 @@
+package source
+
+import (
+	"archive/tar"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/testutil"
+)
+
+func openSource(t *testing.T) *Store {
+	t.Helper()
+	st, err := store.Open(t.TempDir()+"/state.db", store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return NewStore(t.TempDir(), st)
+}
+
+func TestValidateMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		typ  byte
+		want error
+	}{
+		{"../evil", tar.TypeReg, ErrPathEscape}, {"/abs", tar.TypeReg, ErrPathEscape},
+		{"a\\..\\..\\x", tar.TypeReg, ErrPathEscape}, {"a/../../x", tar.TypeReg, ErrPathEscape},
+		{".. ", tar.TypeReg, ErrPathEscape}, {"dir/x. ", tar.TypeReg, ErrUnsupportedEntry},
+		{"CON", tar.TypeReg, ErrUnsupportedEntry}, {"CON.txt", tar.TypeReg, ErrUnsupportedEntry},
+		{"dir/NUL/x", tar.TypeReg, ErrUnsupportedEntry}, {"a\x01b", tar.TypeReg, ErrUnsupportedEntry},
+		{"C:x", tar.TypeReg, ErrUnsupportedEntry}, {"a<b", tar.TypeReg, ErrUnsupportedEntry},
+		{"a//b", tar.TypeReg, ErrUnsupportedEntry}, {strings.Repeat("a", 256), tar.TypeReg, ErrUnsupportedEntry},
+		{"link", tar.TypeSymlink, ErrUnsupportedEntry}, {"hard", tar.TypeLink, ErrUnsupportedEntry},
+		{"dev", tar.TypeChar, ErrUnsupportedEntry}, {"fifo", tar.TypeFifo, ErrUnsupportedEntry},
+	}
+	for _, c := range cases {
+		if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{Name: c.name, Type: c.typ}}), DefaultLimits()); !errors.Is(err, c.want) {
+			t.Fatalf("%q: %v", c.name, err)
+		}
+	}
+	if _, err := Validate(testutil.MkTarMode(t, "bin/x", 0o4755), DefaultLimits()); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("setuid: %v", err)
+	}
+}
+
+func TestValidateDuplicatesPrefixLimitsAndPax(t *testing.T) {
+	lim := Limits{MaxEntryBytes: 1 << 20, MaxTotalBytes: 1 << 20, MaxEntries: 2}
+	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{Name: "a.txt", Type: tar.TypeReg}, {Name: "a.txt", Type: tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("dup: %v", err)
+	}
+	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{Name: "a", Type: tar.TypeReg}, {Name: "a/b", Type: tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("prefix: %v", err)
+	}
+	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{Name: "a", Type: tar.TypeReg}, {Name: "b", Type: tar.TypeReg}, {Name: "c", Type: tar.TypeReg}}), lim); !errors.Is(err, ErrArchiveTooLarge) {
+		t.Fatalf("count: %v", err)
+	}
+	if _, err := Validate(testutil.MkTarWithPax(t, "../../evil"), lim); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("pax: %v", err)
+	}
+	if _, err := Validate(testutil.MkTarWithGnuLongName(t, "../../evil"), lim); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("gnu: %v", err)
+	}
+}
+
+func TestUnpackRevalidatesAndCleans(t *testing.T) {
+	bad := testutil.MkTar(t, []testutil.Entry{{Name: "../x", Type: tar.TypeReg}})
+	dst := t.TempDir()
+	if _, err := Unpack(bad, dst, "", DefaultLimits()); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("revalidate: %v", err)
+	}
+	if ents, _ := os.ReadDir(dst); len(ents) != 0 {
+		t.Fatalf("dst must stay empty, got %d", len(ents))
+	}
+	good := testutil.MkTar(t, []testutil.Entry{{Name: "a.txt", Type: tar.TypeReg}})
+	if _, err := Unpack(good, dst, testutil.Hex64("wrong"), DefaultLimits()); !errors.Is(err, ErrTarSHAMismatch) {
+		t.Fatalf("sha gate: %v", err)
+	}
+	if _, err := Unpack(good, dst, "", DefaultLimits()); err != nil {
+		t.Fatalf("good: %v", err)
+	}
+}
+
+func TestSaveScansSecretsAndAudits(t *testing.T) {
+	ctx := context.Background()
+	s := openSource(t)
+	cases := map[string]string{
+		"pem":    "-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+		"pve":    "PVEAPIToken=root@pam!ci=secret\n",
+		"bearer": "Authorization: Bearer abc\n",
+		"akia":   "AKIAABCDEFGHIJKLMNOP\n",
+	}
+	for name, body := range cases {
+		f, err := os.Open(testutil.MkTarBody(t, "s", body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Save(ctx, "demo", "actor", f, 1<<20); !errors.Is(err, ErrSecretDetected) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		f.Close()
+	}
+	n, err := s.st.CountAudit(ctx, "secret_detected")
+	if err != nil || n != len(cases) {
+		t.Fatalf("audit: %d %v", n, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(s.root, "sources")); !os.IsNotExist(statErr) {
+		t.Fatal("sources dir must not exist")
+	}
+}
+
+func TestSaveEnforcesSizeLimit(t *testing.T) {
+	ctx := context.Background()
+	s := openSource(t)
+	big := strings.Repeat("x", 2048)
+	f, err := os.Open(testutil.MkTarBody(t, "big", big))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := s.Save(ctx, "demo", "actor", f, 1024); !errors.Is(err, ErrArchiveTooLarge) {
+		t.Fatalf("size: %v", err)
+	}
+}
+
+func TestContentSHAIsDeterministic(t *testing.T) {
+	m1 := &Manifest{Files: map[string]string{"b": testutil.Hex64("b"), "a": testutil.Hex64("a")}}
+	m2 := &Manifest{Files: map[string]string{"a": testutil.Hex64("a"), "b": testutil.Hex64("b")}}
+	s1, err := ContentSHA(m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := ContentSHA(m2)
+	if s1 != s2 || len(s1) != 64 {
+		t.Fatalf("%q %q", s1, s2)
+	}
+}

@@ -1,0 +1,285 @@
+package source
+
+import (
+	"archive/tar"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+var (
+	ErrPathEscape       = errors.New("source: path escape")
+	ErrUnsupportedEntry = errors.New("source: unsupported entry")
+	ErrArchiveTooLarge  = errors.New("source: archive too large")
+	ErrTarSHAMismatch   = errors.New("source: tar sha mismatch")
+	ErrSecretDetected   = errors.New("source: secret detected")
+)
+
+// Limits bounds a snapshot.
+type Limits struct {
+	MaxEntryBytes int64
+	MaxTotalBytes int64
+	MaxEntries    int
+}
+
+// DefaultLimits returns the phase-1 limits.
+func DefaultLimits() Limits {
+	return Limits{MaxEntryBytes: 64 << 20, MaxTotalBytes: 512 << 20, MaxEntries: 20000}
+}
+
+// Manifest is the unpacked file inventory.
+type Manifest struct {
+	Files      map[string]string
+	TotalBytes int64
+}
+
+var reservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+// cleanPath normalizes a tar member name for Windows and returns its segments.
+func cleanPath(name string) ([]string, error) {
+	if name == "" {
+		return nil, ErrUnsupportedEntry
+	}
+	s := strings.ReplaceAll(name, `\`, "/")
+	if strings.HasPrefix(s, "/") {
+		return nil, ErrPathEscape
+	}
+	if len(s) >= 2 && s[1] == ':' {
+		return nil, ErrUnsupportedEntry
+	}
+	if i := strings.LastIndex(s, "/"); i == len(s)-1 {
+		s = s[:i]
+	}
+	segs := strings.Split(s, "/")
+	for _, seg := range segs {
+		if seg == "" {
+			return nil, ErrUnsupportedEntry
+		}
+		if seg == ".." {
+			return nil, ErrPathEscape
+		}
+		if seg == "." {
+			return nil, ErrUnsupportedEntry
+		}
+		// Win32 strips trailing spaces and dots, so a segment that trims to
+		// ".." is still a traversal, and any other trailing dot or space
+		// would alias a different name.
+		trimmed := strings.TrimRight(seg, " ")
+		if trimmed == ".." {
+			return nil, ErrPathEscape
+		}
+		if trimmed == "" || strings.HasSuffix(trimmed, ".") {
+			return nil, ErrUnsupportedEntry
+		}
+		if len(seg) > 255 {
+			return nil, ErrUnsupportedEntry
+		}
+		if !utf8.ValidString(seg) {
+			return nil, ErrUnsupportedEntry
+		}
+		for _, r := range seg {
+			if r < 0x20 || r == 0x7f || strings.ContainsRune(`<>:"|?*`, r) {
+				return nil, ErrUnsupportedEntry
+			}
+		}
+		base := seg
+		if i := strings.IndexByte(base, '.'); i >= 0 {
+			base = base[:i]
+		}
+		if reservedNames[strings.ToUpper(base)] {
+			return nil, ErrUnsupportedEntry
+		}
+	}
+	return segs, nil
+}
+
+func joinSegs(segs []string) string { return strings.Join(segs, "/") }
+
+// Validate checks structure and returns the file manifest.
+func Validate(archivePath string, lim Limits) (*Manifest, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	m := &Manifest{Files: map[string]string{}}
+	var total int64
+	seen := map[string]bool{}
+	var dirs []string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnsupportedEntry, err)
+		}
+		segs, err := cleanPath(hdr.Name)
+		if err != nil {
+			return nil, err
+		}
+		p := joinSegs(segs)
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+			if hdr.Mode&0o4000 != 0 || hdr.Mode&0o2000 != 0 {
+				return nil, ErrUnsupportedEntry
+			}
+		case tar.TypeDir:
+			dirs = append(dirs, p)
+		default:
+			return nil, ErrUnsupportedEntry
+		}
+		if hdr.Size > lim.MaxEntryBytes {
+			return nil, ErrArchiveTooLarge
+		}
+		total += hdr.Size
+		if total > lim.MaxTotalBytes {
+			return nil, ErrArchiveTooLarge
+		}
+		if len(m.Files)+len(dirs)+1 > lim.MaxEntries {
+			return nil, ErrArchiveTooLarge
+		}
+		if seen[p] {
+			return nil, ErrUnsupportedEntry
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			h := sha256.New()
+			if _, err := io.Copy(h, tr); err != nil {
+				return nil, err
+			}
+			m.Files[p] = hex.EncodeToString(h.Sum(nil))
+		}
+		seen[p] = true
+	}
+	// A file may not also be a directory prefix, and vice versa.
+	for p := range m.Files {
+		parts := strings.Split(p, "/")
+		for i := 1; i < len(parts); i++ {
+			if seen[joinSegs(parts[:i])] {
+				return nil, ErrUnsupportedEntry
+			}
+		}
+	}
+	for _, d := range dirs {
+		parts := strings.Split(d, "/")
+		for i := 1; i < len(parts); i++ {
+			if seen[joinSegs(parts[:i])] {
+				return nil, ErrUnsupportedEntry
+			}
+		}
+	}
+	m.TotalBytes = total
+	// Case-insensitive collision check on the cleaned names.
+	lower := make([]string, 0, len(seen))
+	for p := range seen {
+		lower = append(lower, strings.ToLower(p))
+	}
+	sort.Strings(lower)
+	for i := 1; i < len(lower); i++ {
+		if lower[i] == lower[i-1] {
+			return nil, ErrUnsupportedEntry
+		}
+	}
+	return m, nil
+}
+
+// ContentSHA hashes the canonical manifest serialization.
+func ContentSHA(m *Manifest) (string, error) {
+	paths := make([]string, 0, len(m.Files))
+	for p := range m.Files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		if _, err := io.WriteString(h, p+"\x00"+m.Files[p]+"\n"); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Unpack re-validates archive integrity and extracts it under dst.
+func Unpack(archivePath, dst, wantTarSHA string, lim Limits) (*Manifest, error) {
+	m, err := Validate(archivePath, lim)
+	if err != nil {
+		return nil, err
+	}
+	if wantTarSHA != "" {
+		got, err := fileSHA256(archivePath)
+		if err != nil {
+			return nil, err
+		}
+		if got != wantTarSHA {
+			return nil, ErrTarSHAMismatch
+		}
+	}
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		segs, err := cleanPath(hdr.Name)
+		if err != nil {
+			return nil, err
+		}
+		target := path.Join(append([]string{dst}, segs...)...)
+		if hdr.Typeflag == tar.TypeDir {
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := os.MkdirAll(path.Dir(target), 0o700); err != nil {
+			return nil, err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := io.Copy(out, tr); err != nil {
+			out.Close()
+			return nil, err
+		}
+		if err := out.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
