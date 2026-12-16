@@ -667,8 +667,8 @@ envFingerprint= sha256(template digest + PVE 版本 + qemu machine type +
                        CPU 型号/关键 flags + VM 配置)
 preKey        = sha256(source_digest + config_sha + pve-ci 契约版本 +
                        guest 资产摘要 + template 选择(逻辑名称/版本约束) + buildEnv)
-fullKey       = sha256(preKey + products_sha + envFingerprint)
-identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
+fullKey       = sha256(preKey + products_sha + envFingerprint + buildEnv)   # envFingerprint=模板/PVE/QEMU 摘要；buildEnv=构建机工具链
+identity      = sha256(preKey + products_sha + envFingerprint + buildEnv + stage manifest)
 ```
 
 - `preKey` 在提交时、构建前、放置前就能算：模板只放逻辑名称/版本约束，不放解析后的摘要；构建缓存按它复用，可跨集群。

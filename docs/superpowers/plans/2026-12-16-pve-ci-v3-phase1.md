@@ -20,7 +20,7 @@
 - 构建机：`lan`（默认）/`nat`，防火墙默认关闭（用户拍板）；专用非管理员账户，key 放 `%USERPROFILE%\.ssh\authorized_keys`；`C:\ci\runs\<runId>`、串行、20 分钟超时、无 PVE 凭据；主机/端口来自 server 配置 `Build.WindowsCI`。
 - runID 的 slug 段用 project slug 去连字符（`hello-win` → `hellowin`），与 v1 正则一致。
 - 状态：中间态用附录 A，终态一律 `state='done'` + verdict；无 `attached` 状态，follower 保持 `queued` + `attached_to=<根 leader>`；队列过滤 `attached_to = ''`。
-- 表名：`vm_allocation`、`lease`、`event`、`idempotency_key`、`attempt`。
+- 表名：`vm_allocation`、`lease`、`event`、`idempotency_key`、`run_attempt`。
 - 事件单一事实源 `journal.View`；写失败不得执行破坏性操作（clone/stop/start/destroy/ISO 删除/spare/supervisor/reconcile/reap）。
 - 任何 destroy 前复核 HMAC 标记且 purpose 绑定 vmid。
 - 快照：上传即校验 + 解包再校验；`tar_sha` 与 `content_sha` 分开；`(project, tar_sha)` 唯一；快照内 `ci.json` 永不执行；执行配置经 `store.GetCIConfig` 直读（不物化文件）。
@@ -30,7 +30,7 @@
 - 故障注入只经 `internal/faults`（env 双门控 `PVE_CI_FAULT_ALLOW=1` + `PVE_CI_FAULT=<name>`），名字闭集 `journal_fail/after_candidate/build_unreachable`；生产默认不触发。
 - 核心不出现内网 IP、绝对 home、用户名、公司名、项目名；白名单：`C:\ci\`、`testdata/`、`examples/`、`docs/`、`github.com/MisonL/pve-ci`。
 - 每任务先写失败测试（真实断言、`ctx := context.Background()` 写全）、看它红，再实现；`go test ./...` 全绿才完成。
-- 测试夹具约定：`testutil.Hex64(seed string) string`、`testutil.ExitErr(code int) error`；其余 fixture 放各自包的 `*_test.go`（`openTempAt`、`mkRun`、`openSource`、`newAuth`、`newRunnerFx`、`newWorkerFx`、`newServerFx`、`fakeExec`、`clock`、`mkTar*`），共享 fake 放 `internal/testutil`。
+- 测试夹具约定：`internal/testutil`（非 `_test` 文件）导出 `Hex64(seed) string`、`ExitErr(code) error`、`Entry{Name string; Type byte}`、`MkTar/MkTarBody/MkTarMode/MkTarWithPax/MkTarWithGnuLongName`（返回 tar 文件路径）；包内 fixture（`openTempAt`、`mkRun`、`openSource`、`newAuth`、`newRunnerFx`、`newWorkerFx`、`newServerFx`、`fakeExec`、`clock`）放各自 `*_test.go`。
 
 ## Review Focus
 
@@ -80,7 +80,7 @@ func (s *Store) Migrate(ctx context.Context) error
 type Event struct{ RunID string; Epoch int; Seq int64; Type string; At time.Time; Data []byte }
 type Run struct{ ID, Project, Actor, State, Cluster, AttachedTo string
     Priority, EffectivePriority int
-    PreKey, FullKey, EnvFingerprint, TarSHA, ContentSHA, ConfigSHA, FlagsJSON, IdempotencyKey, RequestHash string
+    PreKey, FullKey, EnvFingerprint, BuildEnv, TarSHA, ContentSHA, ConfigSHA, FlagsJSON, IdempotencyKey, RequestHash string
     CreatedAt, StartedAt, FinishedAt, Deadline time.Time; Epoch int; VerdictJSON []byte }
 type CreateRunParams struct{ ID, Project, Actor, Cluster, PreKey, TarSHA, ContentSHA, ConfigSHA,
     FlagsJSON, IdempotencyKey, RequestHash string; Priority int; Deadline time.Time }
@@ -91,7 +91,7 @@ type AuditRow struct{ At time.Time; Actor, Action, Target, Result string }
 var ErrNotFound, ErrDuplicateRun, ErrIdempotencyConflict, ErrStateConflict, ErrNoSlot, ErrLeaseBusy, ErrNoVMID, ErrNotMember error
 func (s *Store) RawExecForTest(query string) error // 仅 _test 构建可见（store_export_test.go）
 func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (run *Run, created bool, err error)
-func (s *Store) SealRun(ctx context.Context, id, preKey, fullKey, envFingerprint string) error
+func (s *Store) SealRun(ctx context.Context, id, preKey, fullKey, envFingerprint, buildEnv string) error
 func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) error // 挂到根 leader
 func (s *Store) GetRun(ctx context.Context, id string) (*Run, error)
 func (s *Store) TransitionRun(ctx context.Context, id, from, to string, epoch int) (*Run, error)
@@ -228,41 +228,41 @@ func TestSessionRevocationPaths(t *testing.T) {
 	a, clk := newAuth(t); ctx := context.Background()
 	adminTok, _, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.5"); if err != nil { t.Fatal(err) }
 	clk.Advance(3 * time.Hour)
-	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, ErrUnauthenticated) { t.Fatal("idle expiry") }
+	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) { t.Fatal("idle expiry") }
 	adminTok, _, _ = a.Login(ctx, "admin", "pw", "ua", "192.0.2.5"); clk.Advance(13 * time.Hour)
-	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, ErrUnauthenticated) { t.Fatal("absolute expiry") }
+	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) { t.Fatal("absolute expiry") }
 	adminTok, _, _ = a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
 	bobID, _ := a.CreateUser(ctx, "bob", "pw2", "runner")
 	bobTok, _, err := a.Login(ctx, "bob", "pw2", "ua", "192.0.2.6"); if err != nil { t.Fatal(err) }
 	if err := a.DisableUser(ctx, bobID); err != nil { t.Fatal(err) }
-	if _, err := a.Authenticate(ctx, bobTok, ""); !errors.Is(err, ErrUnauthenticated) { t.Fatal("disabled user's session") }
+	if _, err := a.Authenticate(ctx, bobTok, ""); !errors.Is(err, auth.ErrUnauthenticated) { t.Fatal("disabled user's session") }
 	if _, err := a.Authenticate(ctx, adminTok, ""); err != nil { t.Fatal("admin must stay logged in") }
 	if err := a.ChangePassword(ctx, bobID, "pw3"); err == nil { t.Fatal("disabled user cannot change password") }
 	_ = a.Logout(ctx, adminTok)
-	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, ErrUnauthenticated) { t.Fatal("logout") }
+	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) { t.Fatal("logout") }
 }
 func TestPATCeilingDisableAndDualCreds(t *testing.T) {
 	a, _ := newAuth(t); ctx := context.Background()
 	runner := &auth.Subject{ID: "u_r", Name: "r", OrgRole: "runner"}
-	if _, _, err := a.CreateToken(ctx, runner, "p1", "admin", time.Hour); !errors.Is(err, ErrForbidden) { t.Fatal("ceiling") }
+	if _, _, err := a.CreateToken(ctx, runner, "p1", "admin", time.Hour); !errors.Is(err, auth.ErrForbidden) { t.Fatal("ceiling") }
 	admin := &auth.Subject{ID: "u_admin", Name: "admin", OrgRole: "admin"}
 	_, plain, err := a.CreateToken(ctx, admin, "p1", "runner", 90*24*time.Hour); if err != nil { t.Fatal(err) }
 	if _, err := a.Authenticate(ctx, "", plain); err != nil { t.Fatal(err) }
-	if _, _, err := a.CreateToken(ctx, &auth.Subject{ID: "u_x", Name: "x", OrgRole: "runner"}, "p2", "admin", time.Hour); !errors.Is(err, ErrForbidden) { t.Fatal("ceiling 2") }
-	if _, err := a.Authenticate(ctx, "sess", plain); !errors.Is(err, ErrAmbiguousCredentials) { t.Fatal("dual creds") }
+	if _, _, err := a.CreateToken(ctx, &auth.Subject{ID: "u_x", Name: "x", OrgRole: "runner"}, "p2", "admin", time.Hour); !errors.Is(err, auth.ErrForbidden) { t.Fatal("ceiling 2") }
+	if _, err := a.Authenticate(ctx, "sess", plain); !errors.Is(err, auth.ErrAmbiguousCredentials) { t.Fatal("dual creds") }
 	uid, _ := a.CreateUser(ctx, "carol", "pw", "runner")
 	ctok, _, _ := a.Login(ctx, "carol", "pw", "ua", "192.0.2.7")
 	if err := a.ChangePassword(ctx, uid, "pw2"); err != nil { t.Fatal(err) }
-	if _, err := a.Authenticate(ctx, ctok, ""); !errors.Is(err, ErrUnauthenticated) { t.Fatal("password change must revoke session") }
+	if _, err := a.Authenticate(ctx, ctok, ""); !errors.Is(err, auth.ErrUnauthenticated) { t.Fatal("password change must revoke session") }
 	cpat, _, _ := a.CreateToken(ctx, &auth.Subject{ID: uid, Name: "carol", OrgRole: "runner"}, "p1", "runner", time.Hour)
 	_ = cpat
 	_, cplain, _ := a.CreateToken(ctx, admin, "p1", "viewer", time.Hour)
 	_ = a.DisableUser(ctx, "u_admin")
-	if _, err := a.Authenticate(ctx, "", cplain); !errors.Is(err, ErrUnauthenticated) { t.Fatal("disabled PAT must 401") }
+	if _, err := a.Authenticate(ctx, "", cplain); !errors.Is(err, auth.ErrUnauthenticated) { t.Fatal("disabled PAT must 401") }
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: ValidProjectSlug`、`undefined: NewLocal`）。
-- [ ] **Step 3: 实现**：store 增补 users/sessions/tokens 的读写（CreateUser/GetUserByName/SetStatus/UpdatePasswordDigest、InsertSession/SessionByHash/TouchSession/DeleteUserSessions、InsertToken/TokenByHash/RevokeToken/ListTokens）；PBKDF2-SHA256 ≥600k；session 存 `sha256(token)`+`csrf_hash`，12h 绝对 + 2h 空闲；禁用/改密/移除成员删会话并吊销 token；PAT 32B、90 天、签发角色 ≤ 签发者（org 角色仅 org admin；项目角色仅 project admin 且 ≤ 自身）；登录限流 10/min、5 次锁 5 分钟；`Authenticate` 每请求查 `users.status` 与成员关系；禁用用户不允许改密（返回 `ErrForbidden`）。
+- [ ] **Step 3: 实现**：store 增补 users/sessions/tokens 的读写（CreateUser/GetUserByName/SetStatus/UpdatePasswordDigest、InsertSession/SessionByHash/TouchSession/DeleteUserSessions、InsertToken/TokenByHash/RevokeToken/ListTokens）；PBKDF2-SHA256 ≥600k；session 存 `sha256(token)`+`csrf_hash`，12h 绝对 + 2h 空闲；禁用/改密删会话并吊销 token；移除成员只重算角色（403），不吊销 token；PAT 32B、90 天、签发角色 ≤ 签发者（org 角色仅 org admin；项目角色仅 project admin 且 ≤ 自身）；登录限流 10/min、5 次锁 5 分钟；`Authenticate` 每请求查 `users.status` 与成员关系；禁用用户不允许改密（返回 `ErrForbidden`）。
 - [ ] **Step 4: 覆盖清单**：改密后旧会话 401；项目 admin 经 `CreateToken` 签 ≤ 自身成功、更高 403；非成员签项目 token 403；成员移除后 PAT 403；`Audit` 写失败返回错误。
 - [ ] **Step 5: 提交** `git add internal/schema internal/auth internal/store && git commit -m "feat: add identifier schema and local auth"`
 
@@ -285,8 +285,7 @@ func Validate(archivePath string, lim Limits) (*Manifest, error)
 func Unpack(archivePath, dst, wantTarSHA string, lim Limits) (*Manifest, error)
 func ContentSHA(m *Manifest) (string, error)
 var ErrPathEscape, ErrUnsupportedEntry, ErrArchiveTooLarge, ErrTarSHAMismatch, ErrSecretDetected error
-// 测试夹具：type entry struct{ name string; typ byte }；mkTar(t, entries) 返回 tar 文件路径；
-// mkTarBody(t, name, body string)、mkTarMode(t, name string, mode int64)、mkTarWithPax、mkTarWithGnuLongName、openSource(t)。
+// 测试夹具来自 internal/testutil：Entry{Name string; Type byte}、MkTar/MkTarBody/MkTarMode/MkTarWithPax/MkTarWithGnuLongName（均返回 tar 路径）；openSource(t) 在本包。
 ```
 校验顺序：归一化分隔符（`/` 与 `\`）→ 路径逃逸（绝对、`..`、修剪末尾点空格后变成 `..`）→ 名称规则（保留名按基名、非法字符、空分量、>255、大小写碰撞）→ 重复/前缀冲突 → 体积/条目数。
 - [ ] **Step 1: 失败测试**
@@ -304,27 +303,27 @@ func TestValidateMatrix(t *testing.T) {
 		{"dev", tar.TypeChar, ErrUnsupportedEntry}, {"fifo", tar.TypeFifo, ErrUnsupportedEntry},
 	}
 	for _, c := range cases {
-		if _, err := Validate(mkTar(t, []entry{{c.name, c.typ}}), DefaultLimits()); !errors.Is(err, c.want) {
+		if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{c.name, c.typ}}), DefaultLimits()); !errors.Is(err, c.want) {
 			t.Fatalf("%q: %v", c.name, err)
 		}
 	}
-	setuid := mkTarMode(t, "bin/x", 0o4755)
+	setuid := testutil.MkTarMode(t, "bin/x", 0o4755)
 	if _, err := Validate(setuid, DefaultLimits()); !errors.Is(err, ErrUnsupportedEntry) { t.Fatal("setuid") }
 }
 func TestValidateDuplicatesPrefixLimitsAndPax(t *testing.T) {
 	lim := Limits{MaxEntryBytes: 1 << 20, MaxTotalBytes: 1 << 20, MaxEntries: 2}
-	if _, err := Validate(mkTar(t, []entry{{"a.txt", tar.TypeReg}, {"a.txt", tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) { t.Fatal("dup") }
-	if _, err := Validate(mkTar(t, []entry{{"a", tar.TypeReg}, {"a/b", tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) { t.Fatal("prefix") }
-	if _, err := Validate(mkTar(t, []entry{{"a", tar.TypeReg}, {"b", tar.TypeReg}, {"c", tar.TypeReg}}), lim); !errors.Is(err, ErrArchiveTooLarge) { t.Fatal("count") }
-	if _, err := Validate(mkTarWithPax(t, "../../evil"), lim); !errors.Is(err, ErrPathEscape) { t.Fatal("pax") }
-	if _, err := Validate(mkTarWithGnuLongName(t, "../../evil"), lim); !errors.Is(err, ErrPathEscape) { t.Fatal("gnu longname") }
+	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{"a.txt", tar.TypeReg}, {"a.txt", tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) { t.Fatal("dup") }
+	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{"a", tar.TypeReg}, {"a/b", tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) { t.Fatal("prefix") }
+	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{"a", tar.TypeReg}, {"b", tar.TypeReg}, {"c", tar.TypeReg}}), lim); !errors.Is(err, ErrArchiveTooLarge) { t.Fatal("count") }
+	if _, err := Validate(testutil.MkTarWithPax(t, "../../evil"), lim); !errors.Is(err, ErrPathEscape) { t.Fatal("pax") }
+	if _, err := Validate(testutil.MkTarWithGnuLongName(t, "../../evil"), lim); !errors.Is(err, ErrPathEscape) { t.Fatal("gnu longname") }
 }
 func TestUnpackRevalidatesAndCleans(t *testing.T) {
 	ctx := context.Background(); _ = ctx
-	bad := mkTar(t, []entry{{"../x", tar.TypeReg}}); dst := t.TempDir()
+	bad := testutil.MkTar(t, []testutil.Entry{{"../x", tar.TypeReg}}); dst := t.TempDir()
 	if _, err := Unpack(bad, dst, "", DefaultLimits()); !errors.Is(err, ErrPathEscape) { t.Fatal(err) }
 	if ents, _ := os.ReadDir(dst); len(ents) != 0 { t.Fatal("dst must stay empty") }
-	good := mkTar(t, []entry{{"a.txt", tar.TypeReg}})
+	good := testutil.MkTar(t, []testutil.Entry{{"a.txt", tar.TypeReg}})
 	if _, err := Unpack(good, dst, testutil.Hex64("wrong"), DefaultLimits()); !errors.Is(err, ErrTarSHAMismatch) { t.Fatal("sha gate") }
 	if _, err := Unpack(good, dst, "", DefaultLimits()); err != nil { t.Fatal(err) }
 }
@@ -337,7 +336,7 @@ func TestSaveScansSecretsAndAudits(t *testing.T) {
 		"akia":   "AKIAABCDEFGHIJKLMNOP\n",
 	}
 	for name, body := range cases {
-		f, err := os.Open(mkTarBody(t, "s", body))
+		f, err := os.Open(testutil.MkTarBody(t, "s", body))
 		if err != nil { t.Fatal(err) }
 		if _, err := s.Save(ctx, "demo", "actor", f, 1<<20); !errors.Is(err, ErrSecretDetected) {
 			t.Fatalf("%s: %v", name, err)
@@ -385,7 +384,7 @@ func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
 	ex := &fakeExec{steps: []fakeStep{{stdout: "go1.27.5 windows/amd64"}, {stdout: "built"}, {stdout: testutil.Hex64("p") + "  hello-win.exe\n"}}}
 	b := newWindowsCI(WindowsCIConfig{Host: "h", Port: 22, User: "ci", RemoteRoot: `C:\ci\runs`,
 		IdentityFile: "/k", KnownHosts: "/kh", BuildTimeout: time.Minute}, ex.fn)
-	res, err := b.Build(ctx, Request{RunID: "20261216T010203-demo-abcd", Project: "demo", SourceTar: mkTarBody(t, "main.go", "package main\n"), CIJSON: []byte(`{"build":[]}`)})
+	res, err := b.Build(ctx, Request{RunID: "20261216T010203-demo-abcd", Project: "demo", SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"), CIJSON: []byte(`{"build":[]}`)})
 	if err != nil || res.EnvFingerprint == "" { t.Fatalf("%v %+v", err, res) }
 	if !ex.cleanedRunDir("20261216T010203-demo-abcd") { t.Fatal("cleanup") }
 	for _, argv := range ex.sshArgvs {
@@ -405,10 +404,10 @@ func TestWindowsBuildRejectsInjectionAndUnsafeTar(t *testing.T) {
 	ctx := context.Background()
 	for _, rid := range []string{"a;b", "a&&b", "a`b", "../a"} {
 		ex := &fakeExec{}
-		if _, err := newWindowsCI(WindowsCIConfig{Host: "h"}, ex.fn).Build(ctx, Request{RunID: rid, SourceTar: mkTarBody(t, "x", "y")}); err == nil || ex.calls != 0 { t.Fatalf("%q", rid) }
+		if _, err := newWindowsCI(WindowsCIConfig{Host: "h"}, ex.fn).Build(ctx, Request{RunID: rid, SourceTar: testutil.MkTarBody(t, "x", "y")}); err == nil || ex.calls != 0 { t.Fatalf("%q", rid) }
 	}
 	ex := &fakeExec{}
-	if _, err := newWindowsCI(WindowsCIConfig{Host: "h"}, ex.fn).Build(ctx, Request{RunID: "20261216T010203-demo-abcd", SourceTar: mkTar(t, []entry{{"../evil", tar.TypeReg}})}); err == nil || ex.calls != 0 { t.Fatal("unsafe tar") }
+	if _, err := newWindowsCI(WindowsCIConfig{Host: "h"}, ex.fn).Build(ctx, Request{RunID: "20261216T010203-demo-abcd", SourceTar: testutil.MkTar(t, []testutil.Entry{{"../evil", tar.TypeReg}})}); err == nil || ex.calls != 0 { t.Fatal("unsafe tar") }
 	if max := runTwoConcurrentBuilds(t); max > 1 { t.Fatalf("serial: %d", max) }
 }
 ```
@@ -496,7 +495,7 @@ func TestDefaultBuilderSelectionOnly(t *testing.T) {
 **Interfaces:**
 ```go
 // internal/journal
-// 适配：store.Event{At time.Time, Epoch int, Data []byte} ↔ ledger.Event{TS uint64, OwnerEpoch uint64, Data map[string]any}；
+// 适配：store.Event{At time.Time, Epoch int, Data []byte} ↔ ledger.Event{TS time.Time, MonoNS int64, OwnerEpoch uint64, Data map[string]any}；
 // epoch 统一 int，转换时校验范围。
 type View interface {
 	Append(ctx context.Context, typ string, data any) error
@@ -677,8 +676,8 @@ func TestReapOnlyHmacMarked(t *testing.T) {
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: New`）。
-- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + `config_sha` + guest 资产摘要 + 模板/契约版本；一期单构建环境，**buildEnv/EnvFingerprint 不进 preKey**，EnvFingerprint 在构建后由 `SealRun` 写入），校验快照归属，幂等，`ActiveRunByKey` 仅在 leader `queued` 时合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；worker 是唯一分配层：`AllocateVMID` 后把号注入 `runner.Request.VMID`，`pipeline.Deps.AllocVM` 只透传该号；失败必 `ReleaseVMID`；`runner.Request` 同带 `SourceDir`（`source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`）与 `SourceTar = source.Path(tarSHA)`（构建后端用），配置用 `store.GetCIConfig` 字节；领取前检查 `QueueDeadline`（`runs.deadline`）→ `queue_refused`；运行预算用 `RunDeadline`（worker.Config）另行计时；每个安全点（构建前、clone 前、步骤之间、teardown 前）查 `CancelRequested`，为真则走 teardown 并置 `done`+`cancelled`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 在写完 `verdict_candidate` 后 `os.Exit(137)`（模拟 owner 崩溃），重启后由 Reconcile 收敛；server 模式不再另设默认 Hook；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
-- [ ] **Step 4: 覆盖清单**：aging；candidate 后崩溃 → 重启 `aborted` 不 clone；Reconcile 四类；不同 content 串行；运行中 `RequestCancel` → 终态 `cancelled` 且 teardown 完成。
+- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + `config_sha` + guest 资产摘要 + 模板/契约版本；一期单构建环境，**buildEnv 不进 preKey**（常量），构建后 `SealRun` 写入 `BuildEnv` 与模板/PVE 的 `EnvFingerprint`；`fullKey = preKey + products_sha + EnvFingerprint + BuildEnv`），校验快照归属，幂等，`ActiveRunByKey` 仅在 leader `queued` 时合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；worker 是唯一分配层：`AllocateVMID` 后把号注入 `runner.Request.VMID`，`pipeline.Deps.AllocVM` 只透传该号；失败必 `ReleaseVMID`；`runner.Request` 同带 `SourceDir`（`source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`）与 `SourceTar = source.Path(tarSHA)`（构建后端用），配置用 `store.GetCIConfig` 字节；领取前检查 `QueueDeadline`（`runs.deadline`）→ `queue_refused`；运行预算用 `RunDeadline`（worker.Config）另行计时；每个安全点（构建前、clone 前、步骤之间、teardown 前）查 `CancelRequested`，为真则走 teardown 并置 `done`+`cancelled`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 在写完 `verdict_candidate` 后 `os.Exit(137)`（模拟 owner 崩溃），重启后由 Reconcile 收敛；server 模式不再另设默认 Hook；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
+- [ ] **Step 4: 覆盖清单**：aging；candidate 后崩溃 → VM 不存在则 `aborted`、存在则 `unreachable`→`lost`，均不 clone；Reconcile 四类；不同 content 串行；运行中 `RequestCancel` → 终态 `cancelled` 且 teardown 完成。
 - [ ] **Step 5: 提交** `git add internal/worker && git commit -m "feat: add worker, coalescing, reconcile and reaper"`
 
 ---
