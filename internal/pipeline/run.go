@@ -26,6 +26,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/guestassets"
+	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/qga"
@@ -118,6 +119,43 @@ type Deps struct {
 	HMACKey       *secrets.Key
 	Sleep         func(ctx context.Context, d time.Duration)
 	ProductsExist func(productsSHA string) bool
+	// J 是事件写入视界（v3 走 store，v1 走账本）；nil 时回退到 L。
+	J journal.View
+}
+
+// journalAppend 统一事件写入；faults/journal_fail 或存储失败都返回错误。
+func (d Deps) journalAppend(typ string, data map[string]any) error {
+	if d.J != nil {
+		return d.J.Append(context.Background(), typ, data)
+	}
+	if d.L == nil {
+		return nil
+	}
+	return d.L.Append(ledger.Event{Type: typ, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: data})
+}
+
+// firstJournal 取可选注入的 journal 视界。
+func firstJournal(js []journal.View) journal.View {
+	if len(js) > 0 {
+		return js[0]
+	}
+	return nil
+}
+
+// writeJournal 写一条事件；j 非 nil 时走 j（便于故障注入），否则回退账本。
+func writeJournal(l *ledger.Ledger, j journal.View, runID, typ string, data map[string]any) error {
+	if j != nil {
+		return j.Append(context.Background(), typ, data)
+	}
+	if l == nil {
+		return nil
+	}
+	return l.Append(ledger.Event{Type: typ, RunID: runID, OwnerEpoch: l.CurrentEpoch(), Data: data})
+}
+
+// JournalDeleteISO 写 ISO 删除意图；失败即拒绝删除。
+func (d Deps) JournalDeleteISO(_ context.Context, runID, path string) error {
+	return d.journalAppend(ledger.TypeISODeleteIssued, map[string]any{"runId": runID, "path": path})
 }
 
 func (d *Deps) now() time.Time {
@@ -182,8 +220,11 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	fullKeyUsed := ""
 	productsUsed := ""
 	epoch := d.L.CurrentEpoch()
-	ev := func(typ string, data map[string]any) {
-		_ = d.L.Append(ledger.Event{Type: typ, RunID: v.RunID, OwnerEpoch: epoch, Data: data})
+	ev := func(typ string, data map[string]any) error {
+		if d.J != nil {
+			return d.J.Append(ctx, typ, data)
+		}
+		return d.L.Append(ledger.Event{Type: typ, RunID: v.RunID, OwnerEpoch: epoch, Data: data})
 	}
 	progress := func(phase string, extra map[string]any) {
 		m := map[string]any{"runId": v.RunID, "phase": phase}
@@ -567,7 +608,7 @@ func (c clockAdapter) MonoNS() int64  { return c.d.now().UnixNano() }
 
 // prepareVM 分配 vmid 并完成 clone→start→QGA→见证→staged→prechecks。返回 (class, vmid)。
 func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdict, nonce string,
-	progress func(string, map[string]any), ev func(string, map[string]any)) (string, int, qga.Attestation, staging.ISOInfo, error) {
+	progress func(string, map[string]any), ev func(string, map[string]any) error) (string, int, qga.Attestation, staging.ISOInfo, error) {
 
 	// 每次尝试重新计 boot；失败的重试不把上一轮的 boot 留在最终 verdict 里
 	v.Timings.Boot = 0
@@ -630,14 +671,17 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	ev(ledger.TypeISOUploaded, map[string]any{"sha": iso.SHA256})
 
 	if !spareOK {
+		// 意图先写后执行：journal 失败时绝不 clone，避免"动作发生但账本不知道"。
+		if err := ev(ledger.TypeCloneStarted, map[string]any{"template": ci.VM.Template, "vmid": vmid}); err != nil {
+			return fail(fmt.Errorf("clone intent: %w", err))
+		}
 		if _, err := d.T.QmClone(ctx, pvetransport.CloneParams{
 			TemplateID: ci.VM.Template, VMID: vmid, Name: "ci-" + strings.ToLower(v.RunID),
 			Description: runMarker(d.HMACKey, v.RunID, d.now()),
 		}); err != nil {
 			return fail(fmt.Errorf("clone: %w", err))
 		}
-		ev(ledger.TypeCloneStarted, map[string]any{"template": ci.VM.Template})
-		ev(ledger.TypeCloneDone, map[string]any{"vmid": vmid})
+		_ = ev(ledger.TypeCloneDone, map[string]any{"vmid": vmid})
 		zero, tags := 0, "pve-ci"
 		if err := d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero, Tags: &tags}); err != nil {
 			return fail(fmt.Errorf("clear protection: %w", err))
@@ -647,6 +691,9 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	// 供给盘只能挂在停机的 VM 上：真机实测对运行中的 guest 热插 scsi1 会落到第二个
 	// VirtIO SCSI 控制器并报 Code 12（warm spare 因此先关机再挂载、挂完重新开机）。
 	if stOut, serr := d.T.QmStatus(ctx, vmid); serr == nil && strings.Contains(string(stOut), "running") {
+		if err := ev(ledger.TypeStopIssued, map[string]any{"vmid": vmid, "phase": "prepare"}); err != nil {
+			return fail(fmt.Errorf("stop intent: %w", err))
+		}
 		if _, err := d.T.QmStop(ctx, vmid); err != nil {
 			return fail(fmt.Errorf("stop for scsi1 attach: %w", err))
 		}
@@ -658,6 +705,9 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	ev(ledger.TypeCDAttached, map[string]any{"drive": "scsi1"})
 	bootStart := d.now()
+	if err := ev(ledger.TypeStartIssued, map[string]any{"vmid": vmid}); err != nil {
+		return fail(fmt.Errorf("start intent: %w", err))
+	}
 	if _, err := d.T.QmStart(ctx, vmid); err != nil {
 		return fail(fmt.Errorf("start: %w", err))
 	}
@@ -797,38 +847,55 @@ func launchGuestScript(ctx context.Context, t pvetransport.Transport, vmid int, 
 func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cleanup, error) {
 	cu := verdict.Cleanup{}
 	volids := vmVolids(ctx, d.T, vmid)
-	isoOK, isoErr := deleteISO(ctx, d, runID)
-	cu.ISODeleted = isoOK
-	if !isoOK {
-		return cu, fmt.Errorf("iso-delete:%v", isoErr)
-	}
-	if _, err := d.T.QmShutdown(ctx, vmid, 120, true); err != nil {
-		_, _ = d.T.QmStop(ctx, vmid)
-	}
-	// 克隆继承模板的 protection=1；prepare 可能没走到清保护位就失败，这里幂等清一次
-	zero := 0
-	_ = d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero})
-	evData := map[string]any{"vmid": vmid, "volids": toAny(volids)}
-	_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyIssued, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: evData})
-	if _, err := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); err != nil {
-		return cu, fmt.Errorf("destroy: %w", err)
-	}
-	if _, err := d.T.QmConfig(ctx, vmid); err == nil {
-		return cu, errors.New("config-still-present")
-	} else if !isConfigGone(err) {
-		// 传输错误 ≠ config 已消失（防伪证）
-		return cu, fmt.Errorf("config-verify-unresolved:%v", err)
-	}
-	content, err := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
-	if err == nil {
-		for _, vd := range volids {
-			if strings.Contains(string(content), vd) {
-				return cu, fmt.Errorf("residue:%s", vd)
+	var destroyErr error
+
+	// 第一段：停机 → 清保护位 → destroy（意图先写）→ 证明消失。
+	// 意图写失败时绝不 destroy；第二段 ISO 删除仍然执行（两段互不跳过）。
+	if err := d.journalAppend(ledger.TypeStopIssued, map[string]any{"vmid": vmid, "phase": "teardown"}); err != nil {
+		destroyErr = fmt.Errorf("stop intent: %w", err)
+	} else {
+		if _, err := d.T.QmShutdown(ctx, vmid, 120, true); err != nil {
+			_, _ = d.T.QmStop(ctx, vmid)
+		}
+		// 克隆继承模板的 protection=1；prepare 可能没走到清保护位就失败，这里幂等清一次
+		zero := 0
+		_ = d.T.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Protection: &zero})
+		evData := map[string]any{"vmid": vmid, "volids": toAny(volids)}
+		if err := d.journalAppend(ledger.TypeDestroyIssued, evData); err != nil {
+			destroyErr = fmt.Errorf("destroy intent: %w", err)
+		} else if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
+			destroyErr = fmt.Errorf("destroy: %w", derr)
+		} else if _, cerr := d.T.QmConfig(ctx, vmid); cerr == nil {
+			destroyErr = errors.New("config-still-present")
+		} else if !isConfigGone(cerr) {
+			// 传输错误 ≠ config 已消失（防伪证）
+			destroyErr = fmt.Errorf("config-verify-unresolved:%v", cerr)
+		} else {
+			content, err := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
+			if err == nil {
+				for _, vd := range volids {
+					if strings.Contains(string(content), vd) {
+						destroyErr = fmt.Errorf("residue:%s", vd)
+						break
+					}
+				}
+			}
+			if destroyErr == nil {
+				cu.Destroyed = true
+				_ = d.journalAppend(ledger.TypeDestroyed, map[string]any{"vmid": vmid})
 			}
 		}
 	}
-	cu.Destroyed = true
-	_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyed, RunID: runIDFrom(d), OwnerEpoch: d.L.CurrentEpoch(), Data: map[string]any{"vmid": vmid}})
+
+	// 第二段：ISO 删除（不受 destroy 失败影响）。
+	isoOK, isoErr := deleteISO(ctx, d, runID)
+	cu.ISODeleted = isoOK
+	if destroyErr != nil {
+		return cu, destroyErr
+	}
+	if isoErr != nil {
+		return cu, fmt.Errorf("iso-delete:%v", isoErr)
+	}
 	return cu, nil
 }
 
@@ -894,6 +961,9 @@ func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
 		return false, err
 	}
 	path := strings.TrimSpace(string(resolved))
+	if jerr := d.JournalDeleteISO(ctx, runID, path); jerr != nil {
+		return false, jerr
+	}
 	out, err := d.T.ISODelete(ctx, path)
 	if err != nil {
 		return false, err

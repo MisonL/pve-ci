@@ -207,3 +207,21 @@ func TestFreedVMIDAfterDestroyVerified(t *testing.T) {
 		t.Fatal("vmid 912 must be freed after verified destroy")
 	}
 }
+
+// adopt 意图失败时不得停机/销毁他人 run 的 VM。
+func TestReconcileAdoptIntentGate(t *testing.T) {
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+	f := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{{VMID: 912, Status: "running"}}, nil).
+		On("QmConfig", []byte("description: pve-ci run="+testRunID+" tok=x ts=1\n"), nil)
+	_, err := Reconcile(context.Background(), f, l, clk, testConfig(), failingJournal{typ: "adopt"})
+	if err == nil {
+		t.Fatal("failed adopt intent must abort reconcile")
+	}
+	if f.CallsOf("QmDestroy") != 0 {
+		t.Fatal("destroy must not run after a failed adopt intent")
+	}
+}

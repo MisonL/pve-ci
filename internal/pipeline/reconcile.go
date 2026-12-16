@@ -11,6 +11,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/clock"
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 )
@@ -96,7 +97,8 @@ func taskSettled(ctx context.Context, t pvetransport.Transport, node, upid strin
 	return st.Status != "running", nil
 }
 
-func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, clk clock.Clock, cfg *config.Config) (Report, error) {
+func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, clk clock.Clock, cfg *config.Config, js ...journal.View) (Report, error) {
+	j := firstJournal(js)
 	rep := Report{Residues: map[string][]string{}}
 	view, err := l.View()
 	if err != nil {
@@ -115,9 +117,8 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 		if rs.Terminal || !leaseStale(rs, clk) {
 			continue
 		}
-		epoch := l.CurrentEpoch()
 		appendEvent := func(typ string, data map[string]any) error {
-			return l.Append(ledger.Event{Type: typ, RunID: runID, OwnerEpoch: epoch, Data: data})
+			return writeJournal(l, j, runID, typ, data)
 		}
 		vmid := vmidOf(view, runID)
 

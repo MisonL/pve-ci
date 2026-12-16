@@ -21,15 +21,33 @@ const (
 var AllStatuses = []string{StatusPassed, StatusFailed, StatusNoChange}
 
 const (
-	FCTestFailed   = "test_failed"
-	FCTestTimeout  = "test_timeout"
-	FCInfraFailed  = "infra_failed"
-	FCInfraTimeout = "infra_timeout"
-	FCCancelled    = "cancelled"
-	FCAborted      = "aborted"
+	FCTestFailed       = "test_failed"
+	FCTestTimeout      = "test_timeout"
+	FCInfraFailed      = "infra_failed"
+	FCInfraTimeout     = "infra_timeout"
+	FCCancelled        = "cancelled"
+	FCAborted          = "aborted"
+	FCBuildFailed      = "build_failed"
+	FCBuildInfraFailed = "build_infra_failed"
+	FCQueueRefused     = "queue_refused"
+	FCConfigInvalid    = "config_invalid"
+	FCInternal         = "internal"
 )
 
-var AllFailureClasses = []string{FCTestFailed, FCTestTimeout, FCInfraFailed, FCInfraTimeout, FCCancelled, FCAborted}
+var AllFailureClasses = []string{FCTestFailed, FCTestTimeout, FCInfraFailed, FCInfraTimeout, FCCancelled, FCAborted,
+	FCBuildFailed, FCBuildInfraFailed, FCQueueRefused, FCConfigInvalid, FCInternal}
+
+// IsInfraClass 报告该类是否可重试的基础设施失败。
+func IsInfraClass(class string) bool {
+	switch class {
+	case FCInfraFailed, FCInfraTimeout, FCBuildInfraFailed, FCAborted, FCCancelled:
+		return true
+	}
+	return false
+}
+
+// IsRetryableClass 报告重试预算是否覆盖该类（一期只有 build_infra_failed）。
+func IsRetryableClass(class string) bool { return class == FCBuildInfraFailed }
 
 func ValidFailureClass(s string) bool {
 	for _, fc := range AllFailureClasses {
@@ -122,31 +140,31 @@ type Flags struct {
 }
 
 type Verdict struct {
-	SchemaVersion   int          `json:"schemaVersion"`
-	RunID           string       `json:"runId"`
-	Identity        string       `json:"identity"`
-	PreKey          string       `json:"preKey"`
-	Action          string       `json:"action"`
-	Status          string       `json:"status"`
-	Evidence        string       `json:"evidence"`
-	CachedFromRunID *string      `json:"cachedFromRunId"`
-	CachedAgeHours  *int         `json:"cachedAgeHours"`
-	FailureClass    *string      `json:"failureClass"`
-	ErrorKind       *string      `json:"errorKind"`
-	Retryable       bool         `json:"retryable"`
-	Source          Source       `json:"source"`
-	Template        Template     `json:"template"`
-	VM              VMInfo       `json:"vm"`
-	Attestation     Attestation  `json:"attestation"`
-	Steps           []StepResult `json:"steps"`
-	Attempts        []Attempt    `json:"attempts"`
-	Checks          Checks       `json:"checks"`
-	Timings         Timings      `json:"timings"`
-	Cleanup         Cleanup      `json:"cleanup"`
-	NextAction      *string      `json:"nextAction"`
+	SchemaVersion   int            `json:"schemaVersion"`
+	RunID           string         `json:"runId"`
+	Identity        string         `json:"identity"`
+	PreKey          string         `json:"preKey"`
+	Action          string         `json:"action"`
+	Status          string         `json:"status"`
+	Evidence        string         `json:"evidence"`
+	CachedFromRunID *string        `json:"cachedFromRunId"`
+	CachedAgeHours  *int           `json:"cachedAgeHours"`
+	FailureClass    *string        `json:"failureClass"`
+	ErrorKind       *string        `json:"errorKind"`
+	Retryable       bool           `json:"retryable"`
+	Source          Source         `json:"source"`
+	Template        Template       `json:"template"`
+	VM              VMInfo         `json:"vm"`
+	Attestation     Attestation    `json:"attestation"`
+	Steps           []StepResult   `json:"steps"`
+	Attempts        []Attempt      `json:"attempts"`
+	Checks          Checks         `json:"checks"`
+	Timings         Timings        `json:"timings"`
+	Cleanup         Cleanup        `json:"cleanup"`
+	NextAction      *string        `json:"nextAction"`
 	Archive         string         `json:"archive"`
 	Probe           map[string]any `json:"probe,omitempty"`
-	Flags           Flags        `json:"flags"`
+	Flags           Flags          `json:"flags"`
 }
 
 // Candidate 是 verdict 的候选态：只允许写入账本，没有任何到 stdout 的路径。

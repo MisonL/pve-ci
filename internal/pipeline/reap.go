@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/secrets"
@@ -123,7 +124,8 @@ type ExecReport struct {
 
 // ReapExecute 执行 destroy 类动作：dryRun 时零调用；否则先重读 config 复核标记，
 // 锁未清时先证明相关任务已收敛，才允许 unlock。
-func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, acts []Action, dryRun bool, key *secrets.Key, cfg *config.Config) (ExecReport, error) {
+func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, acts []Action, dryRun bool, key *secrets.Key, cfg *config.Config, js ...journal.View) (ExecReport, error) {
+	j := firstJournal(js)
 	var rep ExecReport
 	if dryRun {
 		for _, a := range acts {
@@ -173,6 +175,10 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: unlock: %v", a.VMID, err))
 				continue
 			}
+		}
+		// 意图先写后执行：journal 失败时不停机、不销毁。
+		if ierr := writeJournal(l, j, "", ledger.TypeDestroyIssued, map[string]any{"vmid": a.VMID, "by": "reap"}); ierr != nil {
+			return rep, fmt.Errorf("reap %d: destroy intent: %w", a.VMID, ierr)
 		}
 		// 保现场的 VM 仍在运行，qm destroy 会拒绝（真机：VM is running - destroy failed）；
 		// 保留窗口已过，先强制停机。已停机的 VM 这里可能报错，交给 destroy 兜底。
@@ -285,7 +291,8 @@ func PlanOrphanISOs(l *ledger.Ledger, contentJSON []byte) ([]string, error) {
 }
 
 // ReapOrphanISOs：对 PlanOrphanISOs 结果执行受控删除（三验证），返回已删文件名。
-func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, isoStorage string) ([]string, error) {
+func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, isoStorage string, js ...journal.View) ([]string, error) {
+	j := firstJournal(js)
 	content, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: isoStorage})
 	if err != nil {
 		return nil, err
@@ -300,6 +307,10 @@ func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 		resolved, rerr := t.ISOPath(ctx, isoStorage+":iso/"+base)
 		if rerr != nil {
 			perErrs = append(perErrs, fmt.Errorf("%s: resolve: %w", base, rerr))
+			continue
+		}
+		if ierr := writeJournal(l, j, "", ledger.TypeISODeleteIssued, map[string]any{"file": base, "by": "reap"}); ierr != nil {
+			perErrs = append(perErrs, fmt.Errorf("%s: delete intent: %w", base, ierr))
 			continue
 		}
 		out, derr := t.ISODelete(ctx, strings.TrimSpace(string(resolved)))

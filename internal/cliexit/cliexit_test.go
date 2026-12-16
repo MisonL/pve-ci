@@ -8,9 +8,9 @@ import (
 
 func TestCodeTableExhaustive(t *testing.T) {
 	cases := []struct {
-		status  string
-		class   string
-		want    int
+		status string
+		class  string
+		want   int
 	}{
 		{"passed", "", 0},
 		{"no_change", "", 5},
@@ -33,5 +33,21 @@ func TestCodeTableExhaustive(t *testing.T) {
 	// 语义类退出码常量不再重复测：22(queue)/30(schema)/40(preflight)/130(SIGINT)/4(逃生舱)
 	if QueueRefused != 22 || SchemaInvalid != 30 || PreflightNotReady != 40 || Interrupted != 130 || EscapeHatch != 4 {
 		t.Fatal("semantic exit codes drifted from spec")
+	}
+}
+
+func TestFailureClassExitCodes(t *testing.T) {
+	for _, c := range []struct {
+		c    string
+		code int
+	}{
+		{verdict.FCBuildFailed, 10}, {verdict.FCTestFailed, 10},
+		{verdict.FCBuildInfraFailed, 20}, {verdict.FCInfraFailed, 20},
+		{verdict.FCQueueRefused, 22}, {verdict.FCConfigInvalid, 30},
+		{verdict.FCInternal, 50},
+	} {
+		if CodeForClass(c.c) != c.code {
+			t.Fatalf("%s → %d, want %d", c.c, CodeForClass(c.c), c.code)
+		}
 	}
 }

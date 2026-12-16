@@ -202,3 +202,39 @@ func TestUnlockRequiresSettledTask(t *testing.T) {
 }
 
 var _ = config.Config{} // keep import
+
+// 意图先写后执行：reap 的 destroy 意图失败时不得停机/销毁。
+func TestReapDestroyIntentGate(t *testing.T) {
+	w := NewFakeWorld()
+	k := testKey(t)
+	ts := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	w.VMs[908] = &fwVM{status: "running", desc: markerDesc(k, "run", testRunID, ts)}
+	l, _, _ := newLedger(t)
+	purpose := "run=" + testRunID + ":" + strconv.FormatInt(ts.Unix(), 10)
+	acts := []Action{{VMID: 908, Class: "destroy", Purpose: purpose, Reason: "retain-until"}}
+	if _, err := ReapExecute(context.Background(), w, l, acts, false, k, testConfig(),
+		failingJournal{typ: "destroy_issued"}); err == nil {
+		t.Fatal("failed destroy intent must abort reap")
+	}
+	if w.index("destroy") >= 0 {
+		t.Fatalf("destroy must not run: %v", w.Calls)
+	}
+}
+
+// ISO 删除意图失败时不得删除归档 ISO。
+func TestReapISOIntentGate(t *testing.T) {
+	l, _, _ := newLedger(t)
+	_ = l.Append(ledger.Event{Type: ledger.TypeRunCreated, RunID: "20261214T000000-proj-efgh", OwnerEpoch: 1, Data: map[string]any{"ttl": "60s"}})
+	_ = l.Append(ledger.Event{Type: ledger.TypeVerdictFinal, RunID: "20261214T000000-proj-efgh", OwnerEpoch: 1})
+	content := []byte(`[{"volid":"hdd:iso/ci-20261214T000000-proj-efgh.iso"}]`)
+	f := pvetransport.NewFake().
+		On("PveshGet", content, nil).
+		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-20261214T000000-proj-efgh.iso\n"), nil)
+	_, err := ReapOrphanISOs(context.Background(), f, l, "hdd", failingJournal{typ: "iso_delete_issued"})
+	if err == nil {
+		t.Fatal("failed ISO delete intent must surface an error")
+	}
+	if f.CallsOf("ISODelete") != 0 {
+		t.Fatal("ISO must not be deleted after a failed intent")
+	}
+}

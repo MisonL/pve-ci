@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1048,5 +1049,54 @@ func TestVerdictTimingsMeasureBootAndTeardown(t *testing.T) {
 	}
 	if v.Timings.Steps <= 0 {
 		t.Fatalf("steps timing = %d, want > 0", v.Timings.Steps)
+	}
+}
+
+type failingJournal struct{ typ string }
+
+func (f failingJournal) Append(_ context.Context, typ string, _ any) error {
+	if typ == f.typ {
+		return errors.New("journal down")
+	}
+	return nil
+}
+func (f failingJournal) Events() ([]ledger.Event, error) { return nil, nil }
+func (f failingJournal) CurrentEpoch() int               { return 1 }
+func (f failingJournal) RetainUntil() time.Time          { return time.Time{} }
+
+// 意图先写后执行：journal 写入失败时，对应的破坏性动词一次都不能发生。
+func TestIntentFailureStopsEachDestructiveVerb(t *testing.T) {
+	cases := []struct{ name, typ, verb string }{
+		{"clone", "clone_started", "clone"},
+		{"start", "start_issued", "start"},
+		{"destroy", "destroy_issued", "destroy"},
+		{"iso", "iso_delete_issued", "iso-delete"},
+	}
+	for _, c := range cases {
+		fx := newRunFx(t)
+		fx.d.J = failingJournal{typ: c.typ}
+		v, _ := fx.run(t, RunOptions{})
+		if fx.w.index(c.verb) >= 0 {
+			t.Fatalf("%s: %s must not run after a failed intent write", c.name, c.verb)
+		}
+		if v.FailureClass == nil || *v.FailureClass != verdict.FCInfraFailed {
+			t.Fatalf("%s: class = %v, want infra_failed", c.name, v.FailureClass)
+		}
+	}
+}
+
+// 两段互不跳过：destroy 失败不影响 ISO 删除；正常路径先 destroy 后 ISO。
+func TestTeardownOrderAndNoSkip(t *testing.T) {
+	fx := newRunFx(t)
+	_, _ = fx.run(t, RunOptions{})
+	seq := fx.w.Calls
+	if i, j := fx.w.index("destroy"), fx.w.index("iso-delete"); i < 0 || j < 0 || i > j {
+		t.Fatalf("teardown must destroy before ISO delete: %v", seq)
+	}
+	fx2 := newRunFx(t)
+	fx2.w.DestroyErr = errors.New("busy")
+	_, _ = fx2.run(t, RunOptions{})
+	if fx2.w.index("iso-delete") < 0 {
+		t.Fatalf("ISO delete must still run when destroy fails: %v", fx2.w.Calls)
 	}
 }

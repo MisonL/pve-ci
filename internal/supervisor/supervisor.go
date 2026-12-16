@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/lock"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
@@ -23,6 +24,15 @@ type Deps struct {
 	Cfg      *config.Config
 	StateDir string
 	Now      func() time.Time
+	// J 是事件写入视界（v3 走 store）；nil 时回退到 L。
+	J journal.View
+}
+
+func (d *Deps) intent(typ, runID string, data map[string]any, epoch uint64) error {
+	if d.J != nil {
+		return d.J.Append(context.Background(), typ, data)
+	}
+	return d.L.Append(ledger.Event{Type: typ, RunID: runID, OwnerEpoch: epoch, Data: data})
 }
 
 type Report struct {
@@ -124,6 +134,9 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 				_ = d.L.Append(ledger.Event{Type: ledger.TypeAbandon, RunID: runID, OwnerEpoch: tok.Epoch(),
 					Data: map[string]any{"vmid": vmid, "by": "supervisor"}})
 				continue
+			}
+			if ierr := d.intent(ledger.TypeDestroyIssued, runID, map[string]any{"vmid": vmid}, tok.Epoch()); ierr != nil {
+				return rep, fmt.Errorf("destroy intent for %d: %w", vmid, ierr)
 			}
 			_, _ = d.T.QmStop(ctx, vmid)
 			if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {

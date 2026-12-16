@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/secrets"
@@ -117,12 +118,16 @@ func (c *Coalesce) Release(key string) {
 // ---------- warm spare ----------
 
 // ProvisionSpare 一次性短命令：克隆 spare、打 HMAC 标记、记账后返回（无后台常驻写者）。
-func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger,
-	key *secrets.Key, vmid, templateID int, now time.Time) error {
+func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, key *secrets.Key,
+	vmid, templateID int, now time.Time, js ...journal.View) error {
+	j := firstJournal(js)
 
 	sid := fmt.Sprintf("s%d", now.Unix())
 	ts := strconv.FormatInt(now.Unix(), 10)
 	desc := "pve-ci spare=" + sid + " tok=" + key.Sign("spare="+sid+":"+ts) + " ts=" + ts
+	if err := writeJournal(l, j, "", ledger.TypeSpareProvisionIssued, map[string]any{"vmid": vmid}); err != nil {
+		return fmt.Errorf("provision spare intent: %w", err)
+	}
 	if _, err := t.QmClone(ctx, pvetransport.CloneParams{
 		TemplateID: templateID, VMID: vmid, Name: "ci-spare-" + sid, Description: desc,
 	}); err != nil {
@@ -150,7 +155,11 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 
 // ConsumeSpare 以 PVE --digest CAS 抢占 spare：不符/读回失败 → 销毁弃用，返回 false 走冷启动。
 func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, key *secrets.Key,
-	runID string, vmid int, expectedDigest, runDesc string) (bool, error) {
+	runID string, vmid int, expectedDigest, runDesc string, js ...journal.View) (bool, error) {
+	j := firstJournal(js)
+	if err := writeJournal(l, j, "", ledger.TypeSpareConsumeIssued, map[string]any{"vmid": vmid, "runId": runID}); err != nil {
+		return false, fmt.Errorf("consume spare intent: %w", err)
+	}
 
 	discard := func(reason string) {
 		// 归属复核：标记必须仍是本 spare 的有效 HMAC，才允许销毁（与 reap 同一纪律）
@@ -163,6 +172,10 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 		}) {
 			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
 				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "ownership-unconfirmed"}})
+			return
+		}
+		if err := writeJournal(l, j, "", ledger.TypeSpareDiscardIssued, map[string]any{"vmid": vmid, "reason": reason}); err != nil {
+			_ = writeJournal(l, j, "", ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "spare_discard", "err": err.Error()})
 			return
 		}
 		// 销毁证明纪律：destroy 成功且 config 真消失才记 discarded/destroyed；否则记 unknown 保预留。

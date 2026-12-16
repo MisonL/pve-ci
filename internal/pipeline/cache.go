@@ -6,27 +6,27 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"sort"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
 
 type CacheEntry struct {
-	FullKey    string    `json:"fullKey"`
-	PreKey     string    `json:"preKey,omitempty"`
-	RunID      string    `json:"runId"`
-	Seq        uint64    `json:"seq"`
-	TerminalAt time.Time `json:"terminalAt"`
-	Status     string    `json:"status"`
-	Evidence   string    `json:"evidence"`
-	ProductsSHA string   `json:"productsSha,omitempty"`
+	FullKey     string    `json:"fullKey"`
+	PreKey      string    `json:"preKey,omitempty"`
+	RunID       string    `json:"runId"`
+	Seq         uint64    `json:"seq"`
+	TerminalAt  time.Time `json:"terminalAt"`
+	Status      string    `json:"status"`
+	Evidence    string    `json:"evidence"`
+	ProductsSHA string    `json:"productsSha,omitempty"`
 }
 
 type CacheHit struct {
-	RunID      string
-	AgeHours   int
+	RunID       string
+	AgeHours    int
 	ProductsSHA string
 }
 

@@ -15,6 +15,23 @@ const (
 	EscapeHatch       = 4
 )
 
+// CodeForClass 把 failureClass 映射为进程退出码（spec §5.11.3）。
+func CodeForClass(class string) int {
+	switch class {
+	case verdict.FCTestFailed, verdict.FCTestTimeout, verdict.FCBuildFailed:
+		return TestFailed
+	case verdict.FCInfraFailed, verdict.FCInfraTimeout, verdict.FCCancelled, verdict.FCAborted, verdict.FCBuildInfraFailed:
+		return Infra
+	case verdict.FCQueueRefused:
+		return QueueRefused
+	case verdict.FCConfigInvalid:
+		return SchemaInvalid
+	case verdict.FCInternal:
+		return 50
+	}
+	return Infra
+}
+
 // Code 把最终 verdict 映射为进程退出码。
 func Code(v verdict.Verdict) int {
 	switch v.Status {
@@ -24,10 +41,7 @@ func Code(v verdict.Verdict) int {
 		return NoChange
 	}
 	if v.FailureClass != nil {
-		switch *v.FailureClass {
-		case verdict.FCTestFailed, verdict.FCTestTimeout:
-			return TestFailed
-		}
+		return CodeForClass(*v.FailureClass)
 	}
 	return Infra
 }

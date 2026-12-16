@@ -41,7 +41,7 @@ func TestPreKeyBindsWorktreeNotHead(t *testing.T) {
 	// 任一字段变化 → 相应键必须变化（ProductsSHA 按设计只进 fullKey：
 	// preKey 构建前必可算，identity 的产物覆盖已由 StageManifestSHA 承担）
 	mutations := []struct {
-		mut          func(*IdentityInputs)
+		mut           func(*IdentityInputs)
 		pre, full, id bool
 	}{
 		{func(i *IdentityInputs) { i.GitHead = "x" }, true, true, true},

@@ -5,12 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/guestassets"
 	"github.com/MisonL/pve-ci/internal/ledger"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
@@ -219,5 +221,33 @@ func TestMarkerStillOursForms(t *testing.T) {
 	}
 	if markerStillOurs("", key, accept) {
 		t.Fatal("empty config must be rejected")
+	}
+}
+
+// consume 意图失败时不得对 spare 做任何 PVE 写。
+func TestSpareConsumeIntentGate(t *testing.T) {
+	l, _, _ := newLedger(t)
+	k := testKey(t)
+	f := pvetransport.NewFake()
+	if _, err := ConsumeSpare(context.Background(), f, l, k, testRunID, 950,
+		strings.Repeat("a", 40), "pve-ci run="+testRunID, failingJournal{typ: "spare_consume_issued"}); err == nil {
+		t.Fatal("failed consume intent must abort")
+	}
+	if len(f.Calls) != 0 {
+		t.Fatalf("no transport calls expected, got %d", len(f.Calls))
+	}
+}
+
+// provision 意图失败时不得 clone spare。
+func TestSpareProvisionIntentGate(t *testing.T) {
+	l, _, _ := newLedger(t)
+	k := testKey(t)
+	w := NewFakeWorld()
+	if err := ProvisionSpare(context.Background(), w, l, k, 950, 899, repoTNow(),
+		failingJournal{typ: "spare_provision_issued"}); err == nil {
+		t.Fatal("failed provision intent must abort")
+	}
+	if w.index("clone") >= 0 {
+		t.Fatalf("clone must not run: %v", w.Calls)
 	}
 }

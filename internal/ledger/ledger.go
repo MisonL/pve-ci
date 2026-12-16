@@ -42,7 +42,13 @@ const (
 	TypeVerdictCandidate = "verdict_candidate"
 	TypeTeardownStarted  = "teardown_started"
 	TypeVMStopped        = "vm_stopped"
+	TypeStartIssued      = "start_issued"
+	TypeStopIssued       = "stop_issued"
 	TypeDestroyIssued    = "destroy_issued"
+	TypeISODeleteIssued  = "iso_delete_issued"
+	TypeSpareProvisionIssued = "spare_provision_issued"
+	TypeSpareConsumeIssued   = "spare_consume_issued"
+	TypeSpareDiscardIssued   = "spare_discard_issued"
 	TypeDestroyed        = "destroyed"
 	TypeISODeleted       = "iso_deleted"
 	TypeVerdictFinal     = "verdict_final"
@@ -233,7 +239,13 @@ var statusByType = map[string]string{
 	TypeVerdictCandidate:  "candidate",
 	TypeTeardownStarted:   "tearing_down",
 	TypeVMStopped:         "vm_stopped",
+	TypeStartIssued:       "starting",
+	TypeStopIssued:        "stopping",
 	TypeDestroyIssued:     "destroying",
+	TypeISODeleteIssued:   "deleting_iso",
+	TypeSpareProvisionIssued: "spare_provisioning",
+	TypeSpareConsumeIssued:   "spare_consuming",
+	TypeSpareDiscardIssued:   "spare_discarding",
 	TypeDestroyed:         "destroyed",
 	TypeISODeleted:        "iso_deleted",
 	TypeVerdictFinal:      "finished",

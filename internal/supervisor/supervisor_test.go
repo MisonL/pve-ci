@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -172,5 +173,30 @@ func TestHeldLeaseFreshHeartbeatSilent(t *testing.T) {
 	}
 	if len(rep.Alerts) != 0 {
 		t.Fatalf("fresh heartbeat must silence stale alert, got %v", rep.Alerts)
+	}
+}
+
+type failJournal struct{ typ string }
+
+func (f failJournal) Append(_ context.Context, typ string, _ any) error {
+	if typ == f.typ {
+		return errors.New("journal down")
+	}
+	return nil
+}
+func (f failJournal) Events() ([]ledger.Event, error) { return nil, nil }
+func (f failJournal) CurrentEpoch() int               { return 1 }
+func (f failJournal) RetainUntil() time.Time          { return time.Time{} }
+
+func TestTickDestroyIntentGate(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}}
+	_, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now,
+		J: failJournal{typ: ledger.TypeDestroyIssued}})
+	if err == nil {
+		t.Fatal("a failed destroy intent must abort the tick")
+	}
+	if len(w.destroyed) != 0 {
+		t.Fatalf("destroyed = %v, want none", w.destroyed)
 	}
 }
