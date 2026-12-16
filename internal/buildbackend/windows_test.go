@@ -1,0 +1,235 @@
+package buildbackend
+
+import (
+	"archive/tar"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/testutil"
+)
+
+type fakeStep struct {
+	stdout string
+	err    error
+}
+
+// fakeExec records invocations and replays canned responses in order.
+type fakeExec struct {
+	mu    sync.Mutex
+	steps []fakeStep
+	err   error // applied to every call when set
+
+	calls         int
+	concurrent    int
+	maxConcurrent int
+	sshArgvs      [][]string
+	stdins        []string
+}
+
+func (f *fakeExec) fn(ctx context.Context, argv []string, stdin io.Reader) ([]byte, []byte, error) {
+	f.mu.Lock()
+	f.calls++
+	f.concurrent++
+	if f.concurrent > f.maxConcurrent {
+		f.maxConcurrent = f.concurrent
+	}
+	idx := f.calls - 1
+	f.sshArgvs = append(f.sshArgvs, append([]string(nil), argv...))
+	step := fakeStep{}
+	if idx < len(f.steps) {
+		step = f.steps[idx]
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.concurrent--
+		f.mu.Unlock()
+	}()
+
+	var stdinText string
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		stdinText = string(b)
+	}
+	f.mu.Lock()
+	f.stdins = append(f.stdins, stdinText)
+	f.mu.Unlock()
+
+	if f.err != nil {
+		return nil, nil, f.err
+	}
+	if step.err != nil {
+		return nil, nil, step.err
+	}
+	return []byte(step.stdout), nil, nil
+}
+
+// cleanedRunDir reports whether a remote cleanup of the run directory ran.
+func (f *fakeExec) cleanedRunDir(runID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, argv := range f.sshArgvs {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, runID) && (strings.Contains(joined, "rd /s /q") || strings.Contains(joined, "Remove-Item")) {
+			return true
+		}
+	}
+	return false
+}
+
+func okConfig() WindowsCIConfig {
+	return WindowsCIConfig{Host: "h", Port: 22, User: "ci", RemoteRoot: `C:\ci\runs`,
+		IdentityFile: "/k", KnownHosts: "/kh", BuildTimeout: time.Minute}
+}
+
+func okRequest(t *testing.T) Request {
+	t.Helper()
+	return Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
+		CIJSON:    []byte(`{"build":[]}`)}
+}
+
+func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeExec{steps: []fakeStep{
+		{stdout: "go1.27.5 windows/amd64"},
+		{stdout: "built"},
+		{stdout: testutil.Hex64("p") + "  hello-win.exe\n"},
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	res, err := b.Build(ctx, okRequest(t))
+	if err != nil || res.EnvFingerprint == "" {
+		t.Fatalf("%v %+v", err, res)
+	}
+	if !ex.cleanedRunDir("20261216T010203-demo-abcd") {
+		t.Fatal("cleanup")
+	}
+	for _, argv := range ex.sshArgvs {
+		for _, want := range []string{"-i", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes", "UserKnownHostsFile=/kh"} {
+			if !slices.Contains(argv, want) {
+				t.Fatalf("argv %v missing %s", argv, want)
+			}
+		}
+	}
+}
+
+func TestWindowsBuildClassification(t *testing.T) {
+	ctx := context.Background()
+	exit1Exec := &fakeExec{err: testutil.ExitErr(1)}
+	exit1 := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, exit1Exec.fn)
+	if _, err := exit1.Build(ctx, okRequest(t)); !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) {
+		t.Fatalf("exit1: %v", err)
+	}
+	if !exit1Exec.cleanedRunDir("20261216T010203-demo-abcd") {
+		t.Fatal("cleanup on build failure")
+	}
+	toExec := &fakeExec{err: context.DeadlineExceeded}
+	to := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, toExec.fn)
+	if _, err := to.Build(ctx, okRequest(t)); !errors.Is(err, ErrBuildInfra) || errors.Is(err, ErrBuildFailed) {
+		t.Fatalf("timeout: %v", err)
+	}
+	if !toExec.cleanedRunDir("20261216T010203-demo-abcd") {
+		t.Fatal("cleanup on timeout")
+	}
+}
+
+func TestWindowsBuildRejectsInjectionAndUnsafeTar(t *testing.T) {
+	ctx := context.Background()
+	for _, rid := range []string{"a;b", "a&&b", "a`b", "../a"} {
+		ex := &fakeExec{}
+		if _, err := newWindowsCI(WindowsCIConfig{Host: "h"}, ex.fn).Build(ctx, Request{RunID: rid, SourceTar: testutil.MkTarBody(t, "x", "y")}); err == nil || ex.calls != 0 {
+			t.Fatalf("%q", rid)
+		}
+	}
+	ex := &fakeExec{}
+	if _, err := newWindowsCI(WindowsCIConfig{Host: "h"}, ex.fn).Build(ctx, Request{RunID: "20261216T010203-demo-abcd", SourceTar: testutil.MkTar(t, []testutil.Entry{{Name: "../evil", Type: tar.TypeReg}})}); err == nil || ex.calls != 0 {
+		t.Fatal("unsafe tar")
+	}
+	if got := runTwoConcurrentBuilds(t); got > 1 {
+		t.Fatalf("serial: %d", got)
+	}
+}
+
+func runTwoConcurrentBuilds(t *testing.T) int {
+	t.Helper()
+	ex := &fakeExec{}
+	b := newWindowsCI(okConfig(), ex.fn)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			src := testutil.MkTarBody(t, "x", "y")
+			_, _ = b.Build(context.Background(), Request{
+				RunID:     fmt.Sprintf("20261216T010203-demo-%04d", i),
+				SourceTar: src,
+			})
+		}(i)
+	}
+	wg.Wait()
+	return ex.maxConcurrent
+}
+
+func productsTar(t *testing.T, name, body string) []byte {
+	t.Helper()
+	path := testutil.MkTarBody(t, name, body)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func shaOf(body string) string {
+	sum := sha256.Sum256([]byte(body))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestWindowsBuildProductsManifest(t *testing.T) {
+	ctx := context.Background()
+	body := "binary"
+	ex := &fakeExec{steps: []fakeStep{
+		{stdout: "go1.27.5 windows/amd64"},
+		{stdout: "built\n" + shaOf(body) + "  hello-win.exe\n"},
+		{stdout: string(productsTar(t, "hello-win.exe", body))},
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
+		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	res, err := b.Build(ctx, req)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(res.ProductsDir, "hello-win.exe"))
+	if err != nil || string(got) != body {
+		t.Fatalf("product: %q %v", got, err)
+	}
+}
+
+func TestWindowsBuildProductsShaMismatch(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeExec{steps: []fakeStep{
+		{stdout: "go1.27.5 windows/amd64"},
+		{stdout: shaOf("expected") + "  hello-win.exe\n"},
+		{stdout: string(productsTar(t, "hello-win.exe", "tampered"))},
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	req := Request{RunID: "20261216T010203-demo-abcd",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
+		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	if _, err := b.Build(ctx, req); !errors.Is(err, ErrBuildFailed) {
+		t.Fatalf("mismatch: %v", err)
+	}
+}

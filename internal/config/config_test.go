@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const fullJSON = `{
@@ -72,5 +73,52 @@ func TestLoadRejectsUnknownKeys(t *testing.T) {
 func TestLoadRejectsMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "absent.json")); err == nil {
 		t.Fatal("expected error for missing file, got nil")
+	}
+}
+
+const buildJSON = `{
+  "sshHost": "192.0.2.251",
+  "sshUser": "root",
+  "sshPort": 8164,
+  "node": "pve-node-1",
+  "vmid": { "template": 899, "ciStart": 900, "ciEnd": 999 },
+  "storage": { "thin": "local-lvm", "iso": "hdd" },
+  "thresholds": { "thinWarn": 70, "thinRefuse": 80, "thinStop": 90, "metaRefuse": 50 },
+  "reuse": { "resultCache": true, "maxCacheAgeHours": 72, "warmSpare": 1, "spareMaxAgeHours": 24 },
+  "build": { "windowsCI": { "host": "192.0.2.19", "port": 8165, "user": "ci",
+    "remoteRoot": "C:\\ci\\runs", "identityFile": "/etc/pve-ci/id",
+    "knownHosts": "/etc/pve-ci/known_hosts", "networkMode": "lan",
+    "firewallMode": "off", "buildTimeout": "20m" } }
+}`
+
+func TestLoadBuildBlockOptional(t *testing.T) {
+	cfg, err := Load(writeConfig(t, fullJSON))
+	if err != nil {
+		t.Fatalf("v1 config must still load: %v", err)
+	}
+	if cfg.Build.WindowsCI.Host != "" {
+		t.Fatalf("empty build block, got %+v", cfg.Build)
+	}
+}
+
+func TestLoadBuildBlock(t *testing.T) {
+	cfg, err := Load(writeConfig(t, buildJSON))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	w := cfg.Build.WindowsCI
+	if w.Host != "192.0.2.19" || w.Port != 8165 || w.User != "ci" || w.RemoteRoot != `C:\ci\runs` {
+		t.Errorf("windowsCI = %+v", w)
+	}
+	if w.NetworkMode != "lan" || w.FirewallMode != "off" || w.BuildTimeout != 20*time.Minute {
+		t.Errorf("windowsCI = %+v", w)
+	}
+}
+
+func TestLoadRejectsBadNetworkMode(t *testing.T) {
+	bad := strings.Replace(buildJSON, `"networkMode": "lan"`, `"networkMode": "wan"`, 1)
+	_, err := Load(writeConfig(t, bad))
+	if err == nil || !strings.Contains(err.Error(), "networkMode") {
+		t.Fatalf("err = %v", err)
 	}
 }

@@ -283,3 +283,13 @@ func Unpack(archivePath, dst, wantTarSHA string, lim Limits) (*Manifest, error) 
 	}
 	return m, nil
 }
+
+// CleanPath normalizes a member name with the same rules as Validate and
+// returns the "/"-joined relative path.
+func CleanPath(name string) (string, error) {
+	segs, err := cleanPath(name)
+	if err != nil {
+		return "", err
+	}
+	return joinSegs(segs), nil
+}

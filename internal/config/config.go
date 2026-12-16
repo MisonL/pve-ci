@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/buildbackend"
 )
 
 type Config struct {
-	SSHHost    string `json:"sshHost"`
-	SSHUser    string `json:"sshUser"`
-	SSHPort    int    `json:"sshPort"`
-	Node       string `json:"node"`
-	VMID       struct {
+	SSHHost string `json:"sshHost"`
+	SSHUser string `json:"sshUser"`
+	SSHPort int    `json:"sshPort"`
+	Node    string `json:"node"`
+	VMID    struct {
 		Template int `json:"template"`
 		CIStart  int `json:"ciStart"`
 		CIEnd    int `json:"ciEnd"`
@@ -24,10 +27,10 @@ type Config struct {
 		ISO  string `json:"iso"`
 	} `json:"storage"`
 	Thresholds struct {
-		ThinWarn    int `json:"thinWarn"`
-		ThinRefuse  int `json:"thinRefuse"`
-		ThinStop    int `json:"thinStop"`
-		MetaRefuse  int `json:"metaRefuse"`
+		ThinWarn   int `json:"thinWarn"`
+		ThinRefuse int `json:"thinRefuse"`
+		ThinStop   int `json:"thinStop"`
+		MetaRefuse int `json:"metaRefuse"`
 	} `json:"thresholds"`
 	Reuse struct {
 		ResultCache      bool `json:"resultCache"`
@@ -35,15 +38,20 @@ type Config struct {
 		WarmSpare        int  `json:"warmSpare"`
 		SpareMaxAgeHours int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
+	// Build is optional for CLI-only installs and required in server mode
+	// (enforced by the server wiring, not by Load).
+	Build struct {
+		WindowsCI buildbackend.WindowsCIConfig
+	} `json:"-"`
 }
 
 // jsonConfig 用指针区分“缺失”与零值，保证必填校验可命名到字段。
 type jsonConfig struct {
-	SSHHost    *string `json:"sshHost"`
-	SSHUser    *string `json:"sshUser"`
-	SSHPort    *int    `json:"sshPort"`
-	Node       *string `json:"node"`
-	VMID       *struct {
+	SSHHost *string `json:"sshHost"`
+	SSHUser *string `json:"sshUser"`
+	SSHPort *int    `json:"sshPort"`
+	Node    *string `json:"node"`
+	VMID    *struct {
 		Template *int `json:"template"`
 		CIStart  *int `json:"ciStart"`
 		CIEnd    *int `json:"ciEnd"`
@@ -64,6 +72,19 @@ type jsonConfig struct {
 		WarmSpare        *int  `json:"warmSpare"`
 		SpareMaxAgeHours *int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
+	Build *struct {
+		WindowsCI *struct {
+			Host         *string `json:"host"`
+			Port         *int    `json:"port"`
+			User         *string `json:"user"`
+			RemoteRoot   *string `json:"remoteRoot"`
+			IdentityFile *string `json:"identityFile"`
+			KnownHosts   *string `json:"knownHosts"`
+			NetworkMode  *string `json:"networkMode"`
+			FirewallMode *string `json:"firewallMode"`
+			BuildTimeout *string `json:"buildTimeout"`
+		} `json:"windowsCI"`
+	} `json:"build"`
 }
 
 func Load(path string) (*Config, error) {
@@ -170,6 +191,59 @@ func Load(path string) (*Config, error) {
 
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("config %s missing required fields: %s", path, strings.Join(missing, ", "))
+	}
+
+	if j.Build != nil && j.Build.WindowsCI != nil {
+		w := j.Build.WindowsCI
+		var bm []string
+		bu := func(name string, set bool) {
+			if !set {
+				bm = append(bm, "build.windowsCI."+name)
+			}
+		}
+		bu("host", w.Host != nil)
+		bu("port", w.Port != nil)
+		bu("user", w.User != nil)
+		bu("remoteRoot", w.RemoteRoot != nil)
+		if len(bm) > 0 {
+			return nil, fmt.Errorf("config %s missing required fields: %s", path, strings.Join(bm, ", "))
+		}
+		cfg.Build.WindowsCI = buildbackend.WindowsCIConfig{
+			Host:         *w.Host,
+			Port:         *w.Port,
+			User:         *w.User,
+			RemoteRoot:   *w.RemoteRoot,
+			BuildTimeout: 20 * time.Minute,
+		}
+		if w.IdentityFile != nil {
+			cfg.Build.WindowsCI.IdentityFile = *w.IdentityFile
+		}
+		if w.KnownHosts != nil {
+			cfg.Build.WindowsCI.KnownHosts = *w.KnownHosts
+		}
+		if w.NetworkMode != nil {
+			switch *w.NetworkMode {
+			case "lan", "nat":
+				cfg.Build.WindowsCI.NetworkMode = *w.NetworkMode
+			default:
+				return nil, fmt.Errorf("config %s: build.windowsCI.networkMode %q must be lan or nat", path, *w.NetworkMode)
+			}
+		}
+		if w.FirewallMode != nil {
+			switch *w.FirewallMode {
+			case "off", "allowlist":
+				cfg.Build.WindowsCI.FirewallMode = *w.FirewallMode
+			default:
+				return nil, fmt.Errorf("config %s: build.windowsCI.firewallMode %q must be off or allowlist", path, *w.FirewallMode)
+			}
+		}
+		if w.BuildTimeout != nil {
+			d, err := time.ParseDuration(*w.BuildTimeout)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("config %s: build.windowsCI.buildTimeout %q invalid", path, *w.BuildTimeout)
+			}
+			cfg.Build.WindowsCI.BuildTimeout = d
+		}
 	}
 	return cfg, nil
 }
