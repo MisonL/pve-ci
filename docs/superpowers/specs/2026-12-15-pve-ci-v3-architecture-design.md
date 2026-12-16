@@ -2,7 +2,7 @@
 
 日期：2026-12-15
 状态：draft v3.2（2026-12-15 轻量默认部署修订），待评审。本文只做架构设计，不进入实现。
-前序：`docs/superpowers/specs/2026-12-12-pve-ci-design.md`（v2.3，已实施并合并 main）
+前序：v1/v2.3（已实施并合并 main；其设计文档含内部环境细节，未随本仓库公开）
 
 2026-12-15 用户拍板（本版据此修订）：
 
@@ -362,7 +362,7 @@ submitted
   "id": "pve-a",
   "displayName": "研发 PVE A",
   "transport": {"api": "https://pve-a:8006", "hostSSH": "pve-a"},
-  "nodes": ["pve-node-1", "pvenode2"],
+  "nodes": ["pve-node-1", "pve-node-2"],
   "storage": {"vm": "local-lvm", "iso": "hdd", "shared": false},
   "vmidRange": {"start": 900, "end": 999},
   "templates": [{"name": "win11-26h2", "vmid": 899, "digest": "sha256:...", "machineType": "pc-q35-9.0"}],
