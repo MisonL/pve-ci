@@ -1341,7 +1341,7 @@ LXC 注意事项：
 - Journal 写入失败时**不得执行破坏性操作**（clone/destroy/ISO 删除/spare 复用/回收）：意图事件写成功才执行，出错即终止该阶段并判 `internal`。覆盖 `run.go` 的 clone/stop/start、`spare` 的 Provision/Consume/Discard、`supervisor` 的 destroy、`reconcile` 的 adopt、`reap` 的 destroy，每个动词都要有「Append 失败 → 远端调用 0 次」的故障注入测试。
 - `teardown` 顺序固定 shutdown → destroy → 销毁证明 → ISO 删除；两段各自记录，任一失败都不跳过另一段；ISO 删除前先写 `iso_delete_issued`。
 - 任何 destroy 之前（run teardown、supervisor、reconcile、reap）都要复核所有权标记的 HMAC，且标记绑定 vmid（`run=<id>:<vmid>:<ts>`）；坏标记只告警，不销毁。
-- 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM"（标 `aborted`）"PVE 有 VM、DB 无 run"（仅 HMAC 有效且绑定 vmid 对得上、且超期才回收）"ISO 残留"（按 runID 正则清理）三类；周期 reaper 复用 v1 的三级证据。
+- 进程内 reconcile：启动时与每 60 秒一次，收敛四类："DB 有 run、PVE 无 VM"（标 `aborted`）、"PVE 有 VM、DB 无 run"（仅 HMAC 有效且绑定 vmid 对得上、且超期才回收）、"ISO 残留"（按 runID 正则清理）、"lease 过期且 VM 仍在"（先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；周期 reaper 复用 v1 的三级证据。
 - `doTeardown` 顺序固定为 shutdown → destroy → 销毁证明 → ISO 删除；两段各自记事件，任一失败都不跳过另一段。
 
 ### 25.7 迁移割接与升级

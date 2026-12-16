@@ -95,8 +95,11 @@ func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) erro
 func (s *Store) GetRun(ctx context.Context, id string) (*Run, error)
 func (s *Store) TransitionRun(ctx context.Context, id, from, to string, epoch int) (*Run, error)
 func (s *Store) SetVerdict(ctx context.Context, id string, raw []byte) error
+func (s *Store) RequestCancel(ctx context.Context, id string) error
+func (s *Store) CancelRequested(ctx context.Context, id string) (bool, error)
+func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result string, detail map[string]any) error
 func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) // attached_to = ''
-func (s *Store) ActiveRunByKey(ctx context.Context, project, preKey, flagsJSON string) (*Run, error) // attached_to = ''，未终态
+func (s *Store) ActiveRunByKey(ctx context.Context, project, preKey, flagsJSON string) (*Run, error) // attached_to='' 且 state='queued'（已开跑不再合并）
 func (s *Store) FollowersOf(ctx context.Context, leaderID string) ([]*Run, error)
 func (s *Store) RecordAttempt(ctx context.Context, runID string, outcome, errText string) (int, error)
 func (s *Store) Attempts(ctx context.Context, runID string) (int, error)
@@ -246,6 +249,15 @@ func TestPATCeilingDisableAndDualCreds(t *testing.T) {
 	if _, err := a.Authenticate(ctx, "", plain); err != nil { t.Fatal(err) }
 	if _, _, err := a.CreateToken(ctx, &auth.Subject{ID: "u_x", Name: "x", OrgRole: "runner"}, "p2", "admin", time.Hour); !errors.Is(err, ErrForbidden) { t.Fatal("ceiling 2") }
 	if _, err := a.Authenticate(ctx, "sess", plain); !errors.Is(err, ErrAmbiguousCredentials) { t.Fatal("dual creds") }
+	uid, _ := a.CreateUser(ctx, "carol", "pw", "runner")
+	ctok, _, _ := a.Login(ctx, "carol", "pw", "ua", "192.0.2.7")
+	if err := a.ChangePassword(ctx, uid, "pw2"); err != nil { t.Fatal(err) }
+	if _, err := a.Authenticate(ctx, ctok, ""); !errors.Is(err, ErrUnauthenticated) { t.Fatal("password change must revoke session") }
+	cpat, _, _ := a.CreateToken(ctx, &auth.Subject{ID: uid, Name: "carol", OrgRole: "runner"}, "p1", "runner", time.Hour)
+	_ = cpat
+	_, cplain, _ := a.CreateToken(ctx, admin, "p1", "viewer", time.Hour)
+	_ = a.DisableUser(ctx, "u_admin")
+	if _, err := a.Authenticate(ctx, "", cplain); !errors.Is(err, ErrUnauthenticated) { t.Fatal("disabled PAT must 401") }
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: ValidProjectSlug`、`undefined: NewLocal`）。
@@ -491,7 +503,7 @@ func NewStore(st *store.Store, runID string, epoch int, now func() time.Time) Vi
 func Enabled(name string) bool // 需 PVE_CI_FAULT_ALLOW=1 且 PVE_CI_FAULT==name
 
 // internal/runner
-type Request struct{ RunID, Project, SourceDir string; CIConfig []byte; VMID, Epoch int; Flags pipeline.RunOptions }
+type Request struct{ RunID, Project, SourceDir, SourceTar string; CIConfig []byte; VMID, Epoch int; Flags pipeline.RunOptions }
 type Result struct{ RunID string; Verdict *verdict.Verdict; ArchivePath string }
 type Deps struct{ T pvetransport.Transport; J journal.View; Cache *pipeline.Cache; StateDir string
 	Cfg *config.Config; Backend buildbackend.Backend; ISOBuild func(staging.BuildRequest) (staging.ISOInfo, error)
@@ -540,7 +552,14 @@ func TestIntentFailureStopsEachDestructiveVerb(t *testing.T) {
 	}
 }
 func TestSupervisorReapGates(t *testing.T) {
-	// supervisor destroy、reconcile adopt、reap destroy 各一条：journal Append 失败 → 远端 0 次
+	ctx := context.Background()
+	sfx := newSupervisorFx(t, failingAtJournal{typ: "destroy_issued"})
+	if _, err := sfx.s.SuperviseOnce(ctx); err == nil || sfx.T.DestroyCalls != 0 { t.Fatalf("supervisor: %v", err) }
+	rfx := newReapFx(t, failingAtJournal{typ: "destroy_issued"})
+	if _, err := rfx.R.ReapExecute(ctx, false); err == nil || rfx.T.DestroyCalls != 0 { t.Fatalf("reap: %v", err) }
+	sfx2 := newSpareFx(t, failingAtJournal{typ: "spare_discard_issued"})
+	_, _ = sfx2.S.Discard(ctx)
+	if sfx2.T.DestroyCalls != 0 { t.Fatal("spare discard") }
 }
 func TestTeardownOrderAndNoSkip(t *testing.T) {
 	ctx := context.Background()
@@ -640,8 +659,8 @@ func TestReapOnlyHmacMarked(t *testing.T) {
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: New`）。
-- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + config 字节 + `Backend.EnvFingerprint` + 契约版本），校验快照归属，幂等，`ActiveRunByKey` 合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；`runner.Request` 用 `source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`，配置用 `store.GetCIConfig` 字节；领取前检查 `Deadline` → `queue_refused`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 触发 `Hooks.AfterCandidate`；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
-- [ ] **Step 4: 覆盖清单**：aging；candidate 后崩溃 → 重启 `aborted` 不 clone；Reconcile 四类；不同 content 串行。
+- [ ] **Step 3: 实现**：`Submit` 服务端算 `pre_key`（快照 Manifest + `config_sha` + 模板/契约版本，**不含 EnvFingerprint**，该字段在构建后由 `SealRun` 写入），校验快照归属，幂等，`ActiveRunByKey` 仅在 leader `queued` 时合并；`NextQueued`→`ClaimLease`→`RecordAttempt`；`AllocateVMID` 后把号注入 `runner.Request.VMID`（`pipeline.Deps.AllocVM` 返回该号），失败必 `ReleaseVMID`；`runner.Request` 同带 `SourceDir`（`source.Path`+`Unpack` 到 `<stateDir>/work/<runID>`）与 `SourceTar`（构建后端用），配置用 `store.GetCIConfig` 字节；领取前检查 `Deadline` → `queue_refused`；每个安全点（构建前、clone 前、步骤之间、teardown 前）查 `CancelRequested`，为真则走 teardown 并置 `done`+`cancelled`；leader 终态复制 verdict 给 followers（`state='done'`）；`faults.Enabled("after_candidate")` 触发 `Hooks.AfterCandidate`；`build_infra_failed` 重试 ≤2（`Sleep` 注入，复用 VMID）；`Reconcile` 四类（lease 过期 + VM 存在 → 先置 `unreachable`，证明 owner 死后 adopt teardown 并置 `done`+`lost`，否则保留现场）；`Reap` 三级证据 + HMAC/vmid。
+- [ ] **Step 4: 覆盖清单**：aging；candidate 后崩溃 → 重启 `aborted` 不 clone；Reconcile 四类；不同 content 串行；运行中 `RequestCancel` → 终态 `cancelled` 且 teardown 完成。
 - [ ] **Step 5: 提交** `git add internal/worker && git commit -m "feat: add worker, coalescing, reconcile and reaper"`
 
 ---
@@ -674,7 +693,7 @@ func (s *Server) Handler() http.Handler
 ```go
 func TestSubmitContract(t *testing.T) {
 	s := newServerFx(t); tok, csrf := s.login()
-	if s.do("POST", "/v1/runs", tok, "", "", `{}`).Code != 422 { t.Fatal("idempotency key required") }
+	if s.doWithCSRF("POST", "/v1/runs", tok, csrf, "", `{}`).Code != 422 { t.Fatal("idempotency key required") }
 	body := s.submitBody(false)
 	r1 := s.doWithCSRF("POST", "/v1/runs", tok, csrf, "idem-1", body)
 	r2 := s.doWithCSRF("POST", "/v1/runs", tok, csrf, "idem-1", body)
@@ -713,7 +732,7 @@ func TestTLSPolicy(t *testing.T) {
 }
 ```
 - [ ] **Step 2: 运行** → FAIL（`undefined: New`）。
-- [ ] **Step 3: 实现**：中间件 限流→认证（双凭据 400）→项目角色→CSRF（仅 cookie 写）→handler；401/403 与写操作写审计；`/events`/`/logs`/归档统一 redact；`server_cmd` 用 `lock.Acquire` 唯一持锁，再启 `worker.Run`，SIGTERM 先 cancel 再等 `StopGrace`；`user add --offline` 在无 admin 时直连 DB（持锁）。
+- [ ] **Step 3: 实现**：中间件 限流→认证（双凭据 400）→项目角色→CSRF（仅 cookie 写）→handler；401/403 与写操作写审计；`/events`/`/logs`/归档统一 redact；`server_cmd` 用 `lock.Acquire` 唯一持锁；`backend := buildbackend.NewWindowsCI(cfg.Build.WindowsCI)`；`runner.New` 注入 Backend/ISOBuild/StateDir/HMACKey；`worker.New` 注入 Store/Source/Runner/Transport/Key；再启 `worker.Run`，SIGTERM 先 cancel 再等 `StopGrace`；`user add --offline` 在无 admin 时直连 DB（持锁）。
 - [ ] **Step 4: 覆盖清单**：`--force`/`--config-sha`；`/wait` 408；logout 后 401；`DELETE /v1/projects/{id}` 仅 org admin。
 - [ ] **Step 5: 提交** `git add internal/server internal/client cmd && git commit -m "feat: add http api, client cli, bootstrap and worker wiring"`
 
@@ -807,7 +826,7 @@ func TestSecretsCreateIsExclusiveAndChecksMode(t *testing.T) {
 
 **Files:** `deploy/lxc/acceptance-phase1.md`、`scripts/acceptance/{gen-log.sh,run-phase1.sh}`、`scripts/acceptance/variants/{min-build.json,other-exe.json}`
 
-- [ ] **Step 1**：server 停止时 `pve-ci user add --offline --org admin`（bootstrap）；起 server（内网 + TLS）；`login`；建 project `hello-win`、注册集群、`config publish examples/hello-win/ci.json`（记 `config_sha`）。
+- [ ] **Step 1**：`pve-ci server migrate`（fresh stateDir 显式建库）；server 停止时 `pve-ci user add --offline --org admin`（bootstrap）；起 server（内网 + TLS）；`login`；建 project `hello-win`、注册集群、`config publish examples/hello-win/ci.json`（记 `config_sha`）。
 - [ ] **Step 2 正向**：`run submit --force --config-sha <sha>`，断言 `state=done`、`verdict=passed`、`cleanup.destroyed/isoDeleted=true`、events 含 `clone_started`、`artifacts/1` 的 `X-Archive-SHA256` == 本地 shasum、body 已脱敏。
 - [ ] **Step 3 负向（`run-phase1.sh` 按序执行；变体经 `config publish` 得新 `config_sha`；故障注入只经 faults 双门控）**
 ```text
