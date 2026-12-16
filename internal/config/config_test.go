@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,5 +152,29 @@ func TestLoadRejectsBadBackupWindow(t *testing.T) {
 }`, 1)
 	if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "backupWindow") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestConfigExampleAndUnknownFields(t *testing.T) {
+	p := filepath.Join("..", "..", "deploy", "lxc", "config.example.json")
+	if _, err := Load(p); err != nil {
+		t.Fatalf("example config: %v", err)
+	}
+	v1 := filepath.Join("..", "..", "testdata", "v1-default.json")
+	if _, err := Load(v1); err != nil {
+		t.Fatalf("v1 config: %v", err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base map[string]any
+	if err := json.Unmarshal(raw, &base); err != nil {
+		t.Fatal(err)
+	}
+	base["bogus"] = 1
+	b, _ := json.Marshal(base)
+	if _, err := Load(writeConfig(t, string(b))); err == nil {
+		t.Fatal("unknown field must be rejected")
 	}
 }

@@ -27,6 +27,7 @@ import (
 )
 
 func main() {
+	applyStateDirFlag(os.Args[1:])
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|artifacts|cancel] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
@@ -84,6 +85,20 @@ func main() {
 	default:
 		flag.Usage()
 		os.Exit(30)
+	}
+}
+
+// applyStateDirFlag 在解析命令前收口 --state-dir：优先于 PVE_CI_STATE_DIR。
+func applyStateDirFlag(args []string) {
+	for i, a := range args {
+		if a == "--state-dir" && i+1 < len(args) {
+			_ = os.Setenv("PVE_CI_STATE_DIR", args[i+1])
+			return
+		}
+		if v, ok := strings.CutPrefix(a, "--state-dir="); ok {
+			_ = os.Setenv("PVE_CI_STATE_DIR", v)
+			return
+		}
 	}
 }
 
@@ -222,7 +237,7 @@ func runReap(args []string) int {
 		fmt.Fprintf(os.Stderr, "reap: %v\n", err)
 		return 40
 	}
-	key, err := secrets.LoadOrCreate(filepath.Join(paths.ConfigDir(), "reap-hmac.key"))
+	key, err := secrets.LoadOrCreate(filepath.Join(paths.StateDir(), "reap-hmac.key"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "reap: key: %v\n", err)
 		return 20

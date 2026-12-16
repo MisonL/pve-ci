@@ -6,3 +6,8 @@ ci.local.json
 config.local.json
 *.local.json
 .env
+*.db
+*.db-wal
+*.db-shm
+/var/
+/backups/

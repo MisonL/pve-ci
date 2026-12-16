@@ -171,6 +171,22 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return nil
 }
 
+// SchemaVersion 返回当前库的 schema 版本（0 表示尚未 migrate）。
+func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
+	var n sql.NullInt64
+	err := s.db.QueryRowContext(ctx, "SELECT max(version) FROM schema_version").Scan(&n)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if !n.Valid {
+		return 0, nil
+	}
+	return int(n.Int64), nil
+}
+
 func (s *Store) timeToDB(t time.Time) int64 {
 	if t.IsZero() {
 		return 0

@@ -3,6 +3,7 @@ package secrets
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -47,5 +48,43 @@ func TestPersistedKeyStable(t *testing.T) {
 	fi, err := os.Stat(path)
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("key file must be 0600, got %v %v", fi, err)
+	}
+}
+
+func TestSecretsCreateIsExclusiveAndChecksMode(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "k")
+	var wg sync.WaitGroup
+	keys := make([]string, 2)
+	errs := make([]error, 2)
+	for i := range keys {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			k, err := LoadOrCreate(p)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			keys[i] = k.Fingerprint()
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("goroutine %d: %v", i, err)
+		}
+	}
+	if keys[0] == "" || keys[0] != keys[1] {
+		t.Fatalf("concurrent create must converge: %q %q", keys[0], keys[1])
+	}
+	if len(keys[0]) != 64 {
+		t.Fatalf("fingerprint = %q, want 64 hex chars", keys[0])
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreate(p); err == nil {
+		t.Fatal("world-readable key must be rejected")
 	}
 }

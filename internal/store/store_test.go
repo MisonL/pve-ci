@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -224,5 +225,26 @@ func TestSnapshotScopeSealAttemptsAndAllocations(t *testing.T) {
 	}
 	if ls, err := s.ActiveLeases(ctx, "worker"); err != nil || len(ls) != 1 {
 		t.Fatalf("leases: %v %v", ls, err)
+	}
+}
+
+// migrate 幂等；schema 版本可读（备份恢复后用它做一致性判断）。
+func TestMigrateIdempotentAndVersion(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "ci.db"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if v, err := st.SchemaVersion(ctx); err != nil || v != 0 {
+		t.Fatalf("fresh version = %d, %v", v, err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := st.Migrate(ctx); err != nil {
+			t.Fatalf("migrate %d: %v", i, err)
+		}
+	}
+	if v, err := st.SchemaVersion(ctx); err != nil || v != 1 {
+		t.Fatalf("version = %d, %v", v, err)
 	}
 }

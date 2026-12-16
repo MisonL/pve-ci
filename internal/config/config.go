@@ -40,14 +40,16 @@ type Config struct {
 		SpareMaxAgeHours int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
 	// 可选字段（v1 default.json 仍可 Load）：一期 server 与受限通道使用。
-	IdentityFile  string `json:"identityFile"`
-	KnownHosts    string `json:"knownHosts"`
-	MirrorRoot    string `json:"mirrorRoot"`
-	MinPVEVersion string `json:"minPVEVersion"`
-	BackupWindow  string `json:"backupWindow"`
-	Addr          string `json:"addr"`
-	TLSCert       string `json:"tlsCert"`
-	TLSKey        string `json:"tlsKey"`
+	IdentityFile   string        `json:"identityFile"`
+	KnownHosts     string        `json:"knownHosts"`
+	MirrorRoot     string        `json:"mirrorRoot"`
+	MinPVEVersion  string        `json:"minPVEVersion"`
+	BackupWindow   string        `json:"backupWindow"`
+	Addr           string        `json:"addr"`
+	TLSCert        string        `json:"tlsCert"`
+	TLSKey         string        `json:"tlsKey"`
+	QueueDeadline  time.Duration `json:"-"`
+	MaxSourceBytes int64         `json:"-"`
 	// Build is optional for CLI-only installs and required in server mode
 	// (enforced by the server wiring, not by Load).
 	Build struct {
@@ -87,15 +89,17 @@ type jsonConfig struct {
 		WarmSpare        *int  `json:"warmSpare"`
 		SpareMaxAgeHours *int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
-	IdentityFile  *string `json:"identityFile"`
-	KnownHosts    *string `json:"knownHosts"`
-	MirrorRoot    *string `json:"mirrorRoot"`
-	MinPVEVersion *string `json:"minPVEVersion"`
-	BackupWindow  *string `json:"backupWindow"`
-	Addr          *string `json:"addr"`
-	TLSCert       *string `json:"tlsCert"`
-	TLSKey        *string `json:"tlsKey"`
-	Build         *struct {
+	IdentityFile   *string `json:"identityFile"`
+	KnownHosts     *string `json:"knownHosts"`
+	MirrorRoot     *string `json:"mirrorRoot"`
+	MinPVEVersion  *string `json:"minPVEVersion"`
+	BackupWindow   *string `json:"backupWindow"`
+	Addr           *string `json:"addr"`
+	TLSCert        *string `json:"tlsCert"`
+	TLSKey         *string `json:"tlsKey"`
+	QueueDeadline  *string `json:"queueDeadline"`
+	MaxSourceBytes *int64  `json:"maxSourceBytes"`
+	Build          *struct {
 		WindowsCI *struct {
 			Host         *string `json:"host"`
 			Port         *int    `json:"port"`
@@ -254,6 +258,21 @@ func Load(path string) (*Config, error) {
 	}
 	if j.TLSKey != nil {
 		cfg.TLSKey = *j.TLSKey
+	}
+	cfg.QueueDeadline = 30 * time.Minute
+	if j.QueueDeadline != nil {
+		d, derr := time.ParseDuration(*j.QueueDeadline)
+		if derr != nil || d <= 0 {
+			return nil, fmt.Errorf("config %s: queueDeadline %q invalid", path, *j.QueueDeadline)
+		}
+		cfg.QueueDeadline = d
+	}
+	cfg.MaxSourceBytes = 256 << 20
+	if j.MaxSourceBytes != nil {
+		if *j.MaxSourceBytes < 1<<20 || *j.MaxSourceBytes > 4<<30 {
+			return nil, fmt.Errorf("config %s: maxSourceBytes %d out of range", path, *j.MaxSourceBytes)
+		}
+		cfg.MaxSourceBytes = *j.MaxSourceBytes
 	}
 
 	if j.Build != nil && j.Build.WindowsCI != nil {

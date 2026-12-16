@@ -31,6 +31,9 @@ import (
 )
 
 func runServer(args []string) int {
+	if len(args) > 0 && args[0] == "migrate" {
+		return runServerMigrate(args[1:])
+	}
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	stateDir := fs.String("state-dir", "", "state directory (default: pve-ci state dir)")
@@ -80,14 +83,18 @@ func runServer(args []string) int {
 		return 20
 	}
 	defer func() { _ = st.Close() }()
-	if err := st.Migrate(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "server: migrate:", err)
+	// 启动只校验 schema 版本；迁移必须显式 `pve-ci server migrate`。
+	if v, verr := st.SchemaVersion(ctx); verr != nil {
+		fmt.Fprintln(os.Stderr, "server: schema:", verr)
 		return 20
+	} else if v != 1 {
+		fmt.Fprintln(os.Stderr, "server: schema version", v, "unsupported; run `pve-ci server migrate` first")
+		return 30
 	}
 	authr := auth.NewLocal(st, nil)
 	src := source.NewStore(dir, st)
 	tr := pvetransport.New(cfg)
-	key, err := secrets.LoadOrCreate(filepath.Join(paths.ConfigDir(), "reap-hmac.key"))
+	key, err := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server: hmac key:", err)
 		return 30
@@ -97,10 +104,11 @@ func runServer(args []string) int {
 		fmt.Fprintln(os.Stderr, "server: cache:", err)
 		return 20
 	}
-	var backend buildbackend.Backend
-	if cfg.Build.WindowsCI.Host != "" {
-		backend = buildbackend.NewWindowsCI(cfg.Build.WindowsCI)
+	if cfg.Build.WindowsCI.Host == "" {
+		fmt.Fprintln(os.Stderr, "server: build.windowsCI is required in server mode")
+		return 30
 	}
+	backend := buildbackend.NewWindowsCI(cfg.Build.WindowsCI)
 	logW, err := logging.Open(filepath.Join(dir, "logs", "server.log"), 50<<20, 5, 14, time.Now)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server: log:", err)
@@ -200,4 +208,46 @@ func diskFree(dir string) (int64, error) {
 		return 0, err
 	}
 	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// runServerMigrate 显式建库/迁移（幂等），打印版本与密钥指纹供备份对账。
+func runServerMigrate(args []string) int {
+	fs := flag.NewFlagSet("server migrate", flag.ExitOnError)
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	stateDir := fs.String("state-dir", "", "state directory")
+	fs.Parse(args)
+	dir := *stateDir
+	if dir == "" {
+		dir = paths.StateDir()
+	}
+	tok, err := lock.Acquire(dir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server migrate: writer lock:", err)
+		return 22
+	}
+	defer func() { _ = tok.Release() }()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server migrate:", err)
+		return 20
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "server migrate:", err)
+		return 20
+	}
+	v, err := st.SchemaVersion(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server migrate:", err)
+		return 20
+	}
+	key, err := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server migrate: hmac key:", err)
+		return 20
+	}
+	fmt.Printf("schema=%d stateDir=%s hmacFingerprint=%s\n", v, dir, key.Fingerprint())
+	_ = *cfgPath
+	return 0
 }

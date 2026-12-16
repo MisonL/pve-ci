@@ -137,3 +137,26 @@ func TestArchiveRelativePath(t *testing.T) {
 		t.Fatalf("RelPath = %q", p)
 	}
 }
+
+func TestSealAndReadSealedRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Seal(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !Sealed(dir) {
+		t.Fatal("sealed marker missing")
+	}
+	b, err := ReadSealed(dir, "a.txt")
+	if err != nil || string(b) != "payload" {
+		t.Fatalf("read: %q %v", b, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("tampered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSealed(dir, "a.txt"); err == nil {
+		t.Fatal("tampered archive must fail checksum verification")
+	}
+}

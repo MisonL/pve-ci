@@ -1,0 +1,14 @@
+[Unit]
+Description=pve-ci state backup
+Documentation=https://github.com/MisonL/pve-ci
+Requires=pve-ci.service
+
+[Service]
+Type=oneshot
+User=pve-ci
+Group=pve-ci
+Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
+ExecStart=/usr/local/lib/pve-ci/backup.sh /var/lib/pve-ci /var/backups/pve-ci
+OnFailure=pve-ci-alert@backup.service
+NoNewPrivileges=yes
+PrivateTmp=yes

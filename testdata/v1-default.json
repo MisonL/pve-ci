@@ -1,0 +1,10 @@
+{
+  "sshHost": "192.0.2.10",
+  "sshUser": "root",
+  "sshPort": 8164,
+  "node": "pve-node-a",
+  "vmid": { "template": 899, "ciStart": 900, "ciEnd": 999 },
+  "storage": { "thin": "local-lvm", "iso": "hdd" },
+  "thresholds": { "thinWarn": 70, "thinRefuse": 80, "thinStop": 90, "metaRefuse": 50 },
+  "reuse": { "resultCache": true, "maxCacheAgeHours": 72, "warmSpare": 1, "spareMaxAgeHours": 24 }
+}

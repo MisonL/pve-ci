@@ -1,0 +1,6 @@
+[Unit]
+Description=pve-ci failure alert for %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t pve-ci -p user.err "unit %i failed; check journalctl -u pve-ci"

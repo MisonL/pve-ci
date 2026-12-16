@@ -383,7 +383,7 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 	// 12 hmac-key：run 与 reap 共用的所有权签名 key（缺失时在线创建；offline-safe 下 fail）
 	keyFile := opts.KeyFile
 	if keyFile == "" {
-		keyFile = filepath.Join(paths.ConfigDir(), "reap-hmac.key")
+		keyFile = filepath.Join(paths.StateDir(), "reap-hmac.key")
 	}
 	add(CheckHMACKey(keyFile, opts.OfflineSafe))
 

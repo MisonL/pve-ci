@@ -1,0 +1,25 @@
+[Unit]
+Description=pve-ci controller
+Documentation=https://github.com/MisonL/pve-ci
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pve-ci
+Group=pve-ci
+StateDirectory=pve-ci
+StateDirectoryMode=0700
+Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
+ExecStart=/usr/local/bin/pve-ci server --config /etc/pve-ci/default.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=600
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/pve-ci
+
+[Install]
+WantedBy=multi-user.target
