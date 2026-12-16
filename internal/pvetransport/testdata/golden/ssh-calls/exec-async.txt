@@ -1,1 +1,0 @@
-IFS= read -r V0; IFS= read -r V1; IFS= read -r V2; exec qm guest exec "$V0" --synchronous 0 -- "$V1" "$V2"

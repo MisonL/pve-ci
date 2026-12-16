@@ -31,7 +31,7 @@ func waterState(pct string, warn, refuse, stop, metaRefuse int) (string, string)
 
 // probeWater 取当前水位；失败按 refuse（fail-closed，不新建）。
 func probeWater(ctx context.Context, d Deps) (string, string) {
-	out, err := d.T.HostSh(ctx, pvetransport.SProbeThinWater, nil)
+	out, err := d.T.ThinWater(ctx)
 	if err != nil {
 		return "refuse", "probe error: " + err.Error()
 	}

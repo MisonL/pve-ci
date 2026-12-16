@@ -1,1 +1,0 @@
-IFS= read -r V0; exec qm destroy "$V0" --purge --skiplock

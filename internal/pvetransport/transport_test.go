@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,8 @@ import (
 )
 
 func testConfig() *config.Config {
-	cfg := &config.Config{SSHHost: "192.0.2.251", SSHUser: "root", SSHPort: 8164, Node: "pve-node-1"}
+	cfg := &config.Config{SSHHost: "192.0.2.251", SSHUser: "root", SSHPort: 8164, Node: "pve-node-1",
+		IdentityFile: "/etc/pve-ci/id", KnownHosts: "/etc/pve-ci/known_hosts"}
 	cfg.VMID.Template = 899
 	cfg.VMID.CIStart = 900
 	cfg.VMID.CIEnd = 999
@@ -41,8 +43,13 @@ type recorder struct {
 	scripts []script
 }
 
-func (r *recorder) exec(_ context.Context, name string, argv []string, stdin string) ([]byte, []byte, error) {
-	r.calls = append(r.calls, captured{name: name, argv: argv, stdin: stdin})
+func (r *recorder) exec(_ context.Context, name string, argv []string, stdin io.Reader) ([]byte, []byte, error) {
+	body := ""
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		body = string(b)
+	}
+	r.calls = append(r.calls, captured{name: name, argv: argv, stdin: body})
 	if len(r.scripts) == 0 {
 		return nil, nil, fmt.Errorf("unscripted exec call %d: %s %v", len(r.calls), name, argv)
 	}
@@ -51,20 +58,54 @@ func (r *recorder) exec(_ context.Context, name string, argv []string, stdin str
 	return []byte(s.stdout), []byte(s.stderr), s.err
 }
 
-const validUPID = "UPID:pve-node-1:00001234:00005678:65E00000:qmclone:912:root@pam:\n"
+// lastVerb 返回一次调用里 ssh destination 之后的裸动词。
+func lastVerb(c captured) string { return c.argv[len(c.argv)-1] }
 
-func golden(t *testing.T, name string) string {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "golden", "ssh-calls", name))
-	if err != nil {
-		t.Fatalf("read golden %s: %v", name, err)
-	}
-	return string(b)
-}
+const validUPID = "UPID:pve-node-1:00001234:00005678:65E00000:qmclone:912:root@pam:\n"
 
 const testRunID = "20261213T023000-demoapp-e5f6"
 
-func TestSSHCallShapeUsesStdinOnly(t *testing.T) {
+func TestHostVerbProtocol(t *testing.T) {
+	var got [][]string
+	fn := func(_ context.Context, name string, argv []string, stdin io.Reader) ([]byte, []byte, error) {
+		got = append(got, append([]string{name}, argv...))
+		return []byte("ok"), nil, nil
+	}
+	tr := newWithExec(testConfig(), fn)
+	bctx := context.Background()
+	if _, err := tr.HostVerb(bctx, "qm;rm", nil); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("bare verb: %v", err)
+	}
+	if _, err := tr.HostVerb(bctx, "qm-clone", strings.NewReader("../x\n")); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("arg escape: %v", err)
+	}
+	if _, err := tr.HostVerb(bctx, "qm-clone", strings.NewReader("899\n")); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("target 899: %v", err)
+	}
+	if _, err := tr.HostVerb(bctx, "qm-clone", strings.NewReader("950\n")); err != nil {
+		t.Fatalf("950: %v", err)
+	}
+	argv := got[len(got)-1]
+	if argv[len(argv)-1] != "qm-clone" || argv[len(argv)-2] == "--" {
+		t.Fatalf("argv=%v", argv)
+	}
+	for _, want := range []string{"-i", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=30"} {
+		if !contains(argv, want) {
+			t.Fatalf("argv %v missing %s", argv, want)
+		}
+	}
+}
+
+func contains(argv []string, want string) bool {
+	for _, a := range argv {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCloneUsesBareVerbAndTuple(t *testing.T) {
 	rec := &recorder{scripts: []script{{stdout: validUPID}}}
 	tr := newWithExec(testConfig(), rec.exec)
 	desc := "pve-ci run=" + testRunID + " tok=" + strings.Repeat("ab", 32)
@@ -73,19 +114,15 @@ func TestSSHCallShapeUsesStdinOnly(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("QmClone: %v", err)
 	}
-	if len(rec.calls) != 1 {
-		t.Fatalf("calls = %d, want 1", len(rec.calls))
-	}
 	c := rec.calls[0]
-	if want := golden(t, "clone.txt"); c.stdin == "" || strings.TrimSpace(c.argv[len(c.argv)-1]) != want {
-		t.Errorf("remote command = %q, want golden %q", strings.TrimSpace(c.argv[len(c.argv)-1]), want)
+	if got := lastVerb(c); got != "qm-clone" {
+		t.Fatalf("verb = %q", got)
 	}
-	remote := c.argv[len(c.argv)-1]
-	if strings.Contains(remote, "912") || strings.Contains(remote, testRunID) {
-		t.Errorf("remote command must not contain business values, got %q", remote)
+	if strings.Contains(strings.Join(c.argv, " "), "912") {
+		t.Fatalf("business values must travel on stdin, argv = %v", c.argv)
 	}
-	if wantStdin := "899\n912\nci-" + testRunID + "\n" + desc + "\n"; c.stdin != wantStdin {
-		t.Errorf("stdin = %q, want %q", c.stdin, wantStdin)
+	if want := "912\nci-" + testRunID + "\n" + desc + "\n"; c.stdin != want {
+		t.Errorf("stdin = %q, want %q", c.stdin, want)
 	}
 }
 
@@ -114,57 +151,58 @@ func TestStartStopTolerateMissingUPID(t *testing.T) {
 	}}
 	tr := newWithExec(testConfig(), rec.exec)
 	if upid, err := tr.QmStart(context.Background(), 912); err != nil || upid != "" {
-		t.Fatalf("QmStart sync output: upid=%q err=%v, want empty upid and nil error", upid, err)
+		t.Fatalf("QmStart sync output: upid=%q err=%v", upid, err)
 	}
 	if upid, err := tr.QmStop(context.Background(), 912); err != nil || upid != "" {
-		t.Fatalf("QmStop sync output: upid=%q err=%v, want empty upid and nil error", upid, err)
+		t.Fatalf("QmStop sync output: upid=%q err=%v", upid, err)
 	}
 	if upid, err := tr.QmShutdown(context.Background(), 912, 60, true); err != nil || upid != "" {
-		t.Fatalf("QmShutdown empty output: upid=%q err=%v, want empty upid and nil error", upid, err)
+		t.Fatalf("QmShutdown empty output: upid=%q err=%v", upid, err)
+	}
+	if rec.calls[2].stdin != "912\n60\n1\n" {
+		t.Errorf("shutdown tuple = %q", rec.calls[2].stdin)
 	}
 }
 
-func TestCloneParamsHaveNoTags(t *testing.T) {
-	rec := &recorder{scripts: []script{{stdout: validUPID}, {stdout: ""}}}
+// QmSet 按用途拆分：每个选项一个固定动词，键集合不接受自由组合。
+func TestQmSetSplitsPerPurpose(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: ""}, {stdout: ""}, {stdout: ""}}}
 	tr := newWithExec(testConfig(), rec.exec)
-	if _, err := tr.QmClone(context.Background(), CloneParams{TemplateID: 899, VMID: 912, Name: "ci-x", Description: "pve-ci run=" + testRunID}); err != nil {
-		t.Fatalf("QmClone: %v", err)
-	}
-	if remote := rec.calls[0].argv[len(rec.calls[0].argv)-1]; strings.Contains(remote, "--tags") {
-		t.Errorf("clone must not carry --tags (qm clone rejects it), got %q", remote)
-	}
-	prot, tags := 1, "pve-ci"
-	if err := tr.QmSet(context.Background(), SetParams{VMID: 912, Protection: &prot, Tags: &tags}); err != nil {
+	prot, tags, digest := 1, "pve-ci", strings.Repeat("a", 40)
+	if err := tr.QmSet(context.Background(), SetParams{VMID: 912, Protection: &prot, Tags: &tags, Digest: &digest}); err != nil {
 		t.Fatalf("QmSet: %v", err)
 	}
-	if got := strings.TrimSpace(rec.calls[1].argv[len(rec.calls[1].argv)-1]); got != golden(t, "set-protection-tags.txt") {
-		t.Errorf("QmSet remote = %q, want golden", got)
+	if len(rec.calls) != 3 {
+		t.Fatalf("calls = %d, want 3", len(rec.calls))
 	}
-	if rec.calls[1].stdin != "912\n1\npve-ci\n" {
-		t.Errorf("QmSet stdin = %q", rec.calls[1].stdin)
+	want := []struct{ verb, stdin string }{
+		{"qm-set-protection", "912\n1\n"},
+		{"qm-set-tags", "912\npve-ci\n"},
+		{"qm-set-digest", "912\n" + digest + "\n"},
+	}
+	for i, w := range want {
+		if lastVerb(rec.calls[i]) != w.verb || rec.calls[i].stdin != w.stdin {
+			t.Errorf("call %d = %q %q, want %q %q", i, lastVerb(rec.calls[i]), rec.calls[i].stdin, w.verb, w.stdin)
+		}
 	}
 }
 
-func TestExecAsyncRejectsTimeout(t *testing.T) {
-	rec := &recorder{scripts: []script{{stdout: `{"pid": 4242}`}}}
+func TestGuestExecTuples(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: `{"pid": 4242}`}, {stdout: `{"pid":7,"exited":1,"exitcode":0,"out-data":"hi"}`}}}
 	tr := newWithExec(testConfig(), rec.exec)
 	pid, err := tr.GuestExecAsync(context.Background(), 912, []string{"cmd.exe", "/c", "whoami"})
-	if err != nil {
-		t.Fatalf("GuestExecAsync: %v", err)
+	if err != nil || pid != 4242 {
+		t.Fatalf("GuestExecAsync: %d %v", pid, err)
 	}
-	if pid != 4242 {
-		t.Errorf("pid = %d, want 4242", pid)
+	if got, want := rec.calls[0].stdin, "912\n0\n0\n3\ncmd.exe\n/c\nwhoami\n"; got != want {
+		t.Errorf("async tuple = %q, want %q", got, want)
 	}
-	remote := rec.calls[0].argv[len(rec.calls[0].argv)-1]
-	if strings.Contains(remote, "--timeout") {
-		t.Errorf("async template must not carry --timeout (qm.pm raises), got %q", remote)
+	res, err := tr.GuestExecSync(context.Background(), 912, 60, []string{"ping", "-n", "1", "127.0.0.1"})
+	if err != nil || !res.Exited || string(res.OutData) != "hi" {
+		t.Fatalf("GuestExecSync: %+v %v", res, err)
 	}
-	if !strings.Contains(remote, "--synchronous 0") {
-		t.Errorf("async template must pin --synchronous 0, got %q", remote)
-	}
-	// argv 长度=3 的 golden 形态校验（V0=vmid，argv 从 V1 起）
-	if !strings.Contains(remote, `"$V1" "$V2" "$V3"`) {
-		t.Errorf("argv placeholders missing, got %q", remote)
+	if got, want := rec.calls[1].stdin, "912\n60\n1\n4\nping\n-n\n1\n127.0.0.1\n"; got != want {
+		t.Errorf("sync tuple = %q, want %q", got, want)
 	}
 }
 
@@ -186,8 +224,8 @@ func TestFileReadDecodeZero(t *testing.T) {
 	if want := append(append([]byte{}, seg1...), seg2...); string(data) != string(want) {
 		t.Errorf("data = %x, want %x", data, want)
 	}
-	if got := strings.TrimSpace(rec.calls[0].argv[len(rec.calls[0].argv)-1]); got != golden(t, "file-read.txt") {
-		t.Errorf("file-read remote = %q, want golden", got)
+	if lastVerb(rec.calls[0]) != "pvesh-get" {
+		t.Errorf("verb = %q", lastVerb(rec.calls[0]))
 	}
 	// 分页推进：第二段 offset 必须 = 首段 bytes-read
 	if rec.calls[1].stdin != "/nodes/pve-node-1/qemu/912/agent/file-read\nC:\\ci\\logs\\r1.log\n1048576\n8\n" {
@@ -217,14 +255,14 @@ func TestDestroySkiplockNeedsProof(t *testing.T) {
 	if _, err := tr.QmDestroy(context.Background(), QmDestroyParams{VMID: 912}); err != nil {
 		t.Fatalf("destroy: %v", err)
 	}
-	if got := strings.TrimSpace(rec.calls[0].argv[len(rec.calls[0].argv)-1]); got != golden(t, "destroy.txt") {
-		t.Errorf("destroy remote = %q, want golden", got)
+	if rec.calls[0].stdin != "912\n0\n" {
+		t.Errorf("plain destroy tuple = %q", rec.calls[0].stdin)
 	}
 	if _, err := tr.QmDestroy(context.Background(), QmDestroyParams{VMID: 912, SkiplockProof: &TaskSettled{UPID: "UPID:x:1:2:3:qmstop:912:root@pam:", Status: "stopped"}}); err != nil {
 		t.Fatalf("destroy skiplock: %v", err)
 	}
-	if got, want := strings.TrimSpace(rec.calls[1].argv[len(rec.calls[1].argv)-1]), golden(t, "destroy-skiplock.txt"); got != want {
-		t.Errorf("destroy skiplock remote = %q, want golden", got)
+	if rec.calls[1].stdin != "912\n1\n" {
+		t.Errorf("skiplock tuple = %q", rec.calls[1].stdin)
 	}
 }
 
@@ -248,8 +286,6 @@ func TestInjectCorpusRejected(t *testing.T) {
 			}
 		}
 	}
-	// validGuestArg 走 argv 通道（无 shell 参与），只需拒绝 shell 元字符；
-	// `..\`、`/etc/passwd`、`C:\..\Windows` 这类路径语义由 ValidGuestPath 管辖。
 	for _, bad := range []string{"a;reboot;", `"q"`, "'s'", "line\nbreak", "a b", "*", ">x", "a|b", "a&b", "`t`", "$(id)"} {
 		if err := validGuestArg(bad); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("validGuestArg(%q) err = %v, want ErrTokenInvalid", bad, err)
@@ -289,6 +325,9 @@ func TestPveshPathEnumGates(t *testing.T) {
 	if got := rec.calls[0].stdin; got != "/nodes/pve-node-1/storage/local-lvm/content\n" {
 		t.Errorf("pvesh path stdin = %q", got)
 	}
+	if got := lastVerb(rec.calls[0]); got != "pvesh-get" {
+		t.Errorf("verb = %q", got)
+	}
 }
 
 func TestPveshConfigPathCarriesDigest(t *testing.T) {
@@ -319,28 +358,29 @@ func TestFileReadGuestPathGate(t *testing.T) {
 	}
 }
 
-func TestScpUploadGolden(t *testing.T) {
-	rec := &recorder{scripts: []script{{stdout: "/mnt/pve-data/template/iso/ci-x.iso\n"}, {stdout: ""}}}
+func TestIsoPutFramedUpload(t *testing.T) {
+	dir := t.TempDir()
+	isoPath := filepath.Join(dir, "ci-x.iso")
+	body := []byte("fake iso bytes")
+	if err := os.WriteFile(isoPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{scripts: []script{{stdout: "/mnt/pve-data/template/iso/ci-x.iso\n"}}}
 	tr := newWithExec(testConfig(), rec.exec)
-	if err := tr.ScpUpload(context.Background(), "/tmp/ci-x.iso", "hdd:iso/ci-x.iso"); err != nil {
-		t.Fatalf("ScpUpload: %v", err)
+	if err := tr.IsoPut(context.Background(), isoPath, "hdd:iso/ci-x.iso"); err != nil {
+		t.Fatalf("IsoPut: %v", err)
 	}
-	if len(rec.calls) != 2 {
-		t.Fatalf("calls = %d, want 2 (resolve + scp)", len(rec.calls))
+	c := rec.calls[0]
+	if lastVerb(c) != "iso-put" {
+		t.Fatalf("verb = %q", lastVerb(c))
 	}
-	scp := rec.calls[1]
-	wantArgv := []string{"-O", "-P", "8164", "--", "/tmp/ci-x.iso", "root@192.0.2.251:/mnt/pve-data/template/iso/ci-x.iso"}
-	if strings.Join(scp.argv, "\x00") != strings.Join(wantArgv, "\x00") {
-		t.Errorf("scp argv = %v, want %v", scp.argv, wantArgv)
+	params := fmt.Sprintf("hdd:iso/ci-x.iso %d\n", len(body))
+	if !strings.HasPrefix(c.stdin, params) || strings.TrimPrefix(c.stdin, params) != string(body) {
+		t.Errorf("stdin = %q, want params %q + body", c.stdin, params)
 	}
-	// 解析结果不在 /template/iso 时拒绝
-	rec2 := &recorder{scripts: []script{{stdout: "/etc/passwd\n"}}}
-	tr2 := newWithExec(testConfig(), rec2.exec)
-	if err := tr2.ScpUpload(context.Background(), "/tmp/ci-x.iso", "hdd:iso/ci-x.iso"); err == nil {
-		t.Fatal("expected error for resolved path outside /template/iso")
-	}
-	if len(rec2.calls) != 1 {
-		t.Fatal("scp must not run after failed path validation")
+	// volid 必须解析为 ci-*.iso
+	if err := tr.IsoPut(context.Background(), isoPath, "hdd:iso/evil.iso"); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("bad volid err = %v", err)
 	}
 }
 
@@ -368,11 +408,13 @@ func TestGuestCmdEnum(t *testing.T) {
 	if _, err := tr.GuestCmd(context.Background(), 912, "ping"); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
+	if rec.calls[0].stdin != "912\nping\n" {
+		t.Errorf("guest cmd tuple = %q", rec.calls[0].stdin)
+	}
 }
 
 // PVE 的 `qm guest exec` 把 GA 的 exited 布尔值改写成 0/1 数字；两种形态都要能解析。
 func TestParseExecResultAcceptsBoolOrNumericExited(t *testing.T) {
-	// qm guest exec 的输出是纯文本；"aGk=" 这种看起来像 base64 的内容也不能被再解码
 	numeric := []byte(`{"exitcode":0,"exited":1,"out-data":"hi\r\naGk=","err-data":""}`)
 	res, err := parseExecResult(numeric)
 	if err != nil {

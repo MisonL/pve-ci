@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,29 +35,30 @@ type fwVM struct {
 }
 
 type FakeWorld struct {
-	Calls          []string
-	VMs            map[int]*fwVM
-	Digests        map[int]string
-	Storage        map[string]bool
-	StageExit      int
-	PreExit        int
-	PrechecksJSON  string
+	Calls            []string
+	VMs              map[int]*fwVM
+	Digests          map[int]string
+	Storage          map[string]bool
+	StageExit        int
+	PreExit          int
+	PrechecksJSON    string
 	PrechecksReadErr error
 	ExposedProbeOut  string
 	PendingScsi      bool
 	PendingScsiPolls int
 	PendingScsiStuck bool
-	KeepResidue    bool
-	WaterPct       string
-	DestroyErr     error
-	PingFail       bool
-	ISOSha         string
-	ISODeleteStuck bool
-	LastCloneDesc  string
-	MirrorPayload  string
-	Clones         []string
-	IPTmpRemoved   bool
-	DestroyCtxErr  string
+	KeepResidue      bool
+	WaterPct         string
+	DestroyErr       error
+	PingFail         bool
+	ISOSha           string
+	ISODeleteStuck   bool
+	LastCloneDesc    string
+	MirrorPayload    string
+	Clones           []string
+	IPTmpRemoved     bool
+	DestroyCtxErr    string
+	TaskStatusJSON   string
 }
 
 func NewFakeWorld() *FakeWorld {
@@ -321,44 +323,64 @@ func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byt
 	return []byte("{}"), nil
 }
 
-func (w *FakeWorld) HostSh(_ context.Context, id pvetransport.ScriptID, vars map[string]string) ([]byte, error) {
-	switch id {
-	case pvetransport.SISOVerifyDelete:
-		w.rec("iso-delete")
-		if w.ISODeleteStuck {
-			return []byte("STILL_THERE\n"), nil
-		}
-		return []byte("GONE\n"), nil
-	case pvetransport.SProbeThinWater:
-		if w.WaterPct == "" {
-			return []byte("15.08,1.06\n"), nil
-		}
-		return []byte(w.WaterPct + "\n"), nil
-	case pvetransport.SExposureProbe:
-		w.rec("exposure-probe")
-		return []byte(w.ExposedProbeOut), nil
-	case pvetransport.SLogMirrorPut:
-		w.rec("mirror")
-		return nil, nil
-	case pvetransport.SISOPathResolve:
-		volid := vars["volid"]
-		base := volid
-		if i := strings.Index(volid, ":"); i >= 0 {
-			base = volid[i+1:]
-		}
-		name := base[strings.LastIndex(base, "/")+1:]
-		return []byte("/mnt/pve-data/template/iso/" + name + "\n"), nil
-	case pvetransport.SSha256:
-		return []byte(w.ISOSha + "  x\n"), nil
+func (w *FakeWorld) ISODelete(_ context.Context, _ string) ([]byte, error) {
+	w.rec("iso-delete")
+	if w.ISODeleteStuck {
+		return []byte("STILL_THERE\n"), nil
 	}
-	return nil, nil
+	return []byte("GONE\n"), nil
 }
 
-func (w *FakeWorld) ScpUpload(context.Context, string, string) error {
+func (w *FakeWorld) ThinWater(_ context.Context) ([]byte, error) {
+	if w.WaterPct == "" {
+		return []byte("15.08,1.06\n"), nil
+	}
+	return []byte(w.WaterPct + "\n"), nil
+}
+
+func (w *FakeWorld) Vgs(_ context.Context) ([]byte, error) { return []byte(""), nil }
+
+func (w *FakeWorld) ExposureProbe(_ context.Context, _ string) ([]byte, error) {
+	w.rec("exposure-probe")
+	return []byte(w.ExposedProbeOut), nil
+}
+
+func (w *FakeWorld) ISOPath(_ context.Context, volid string) ([]byte, error) {
+	base := volid
+	if i := strings.Index(volid, ":"); i >= 0 {
+		base = volid[i+1:]
+	}
+	name := base[strings.LastIndex(base, "/")+1:]
+	return []byte("/mnt/pve-data/template/iso/" + name + "\n"), nil
+}
+
+func (w *FakeWorld) Sha256(_ context.Context, _ string) ([]byte, error) {
+	return []byte(w.ISOSha + "  x\n"), nil
+}
+
+func (w *FakeWorld) SSHAudit(_ context.Context, _ string) ([]byte, error) { return nil, nil }
+
+func (w *FakeWorld) TaskStatus(_ context.Context, _ string) ([]byte, error) {
+	if w.TaskStatusJSON != "" {
+		return []byte(w.TaskStatusJSON), nil
+	}
+	return []byte(`{"status":"stopped"}`), nil
+}
+
+func (w *FakeWorld) TaskLog(_ context.Context, _ string) ([]byte, error) { return nil, nil }
+
+func (w *FakeWorld) IsoAlloc(_ context.Context, _ string, _ int64) ([]byte, error) { return nil, nil }
+
+func (w *FakeWorld) IsoPut(context.Context, string, string) error {
 	w.rec("scp")
 	return nil
 }
 
+func (w *FakeWorld) LogMirrorProbeDelete(context.Context, string) ([]byte, error) {
+	return []byte("GONE\n"), nil
+}
+
+func (w *FakeWorld) HostVerb(context.Context, string, io.Reader) ([]byte, error) { return nil, nil }
 func (w *FakeWorld) LogMirrorPut(_ context.Context, path string, content []byte) error {
 	w.rec("mirror")
 	w.MirrorPayload = string(content)

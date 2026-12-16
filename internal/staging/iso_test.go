@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -33,7 +35,7 @@ func fixtureRequest(t *testing.T) BuildRequest {
 		"pre-checks.ps1": &fstest.MapFile{Data: []byte("write-host pre")},
 	}
 	return BuildRequest{
-		RunID:  "20261213T023000-demoapp-e5f6",
+		RunID:   "20261213T023000-demoapp-e5f6",
 		RepoDir: repo,
 		StageEntries: []StageEntry{
 			{From: "bin/app.exe", To: `C:\ci\app.exe`},
@@ -144,18 +146,31 @@ func TestGuestScriptsLayout(t *testing.T) {
 func TestUploadAndVerifyHostSHA(t *testing.T) {
 	iso := ISOInfo{Path: "/tmp/ci-x.iso", SHA256: strings.Repeat("ab", 32)}
 	f := pvetransport.NewFake().
-		On("HostSh", []byte("/mnt/pve-data/template/iso/ci-x.iso\n"), nil). // SISOPathResolve
-		On("ScpUpload", nil, nil).
-		On("HostSh", []byte(strings.Repeat("ab", 32)+"  /mnt/pve-data/template/iso/ci-x.iso\n"), nil)
+		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-x.iso\n"), nil).
+		On("IsoPut", nil, nil).
+		On("Sha256", []byte(strings.Repeat("ab", 32)+"  /mnt/pve-data/template/iso/ci-x.iso\n"), nil)
 	if err := UploadAndVerify(context.Background(), f, "hdd", iso); err != nil {
 		t.Fatalf("UploadAndVerify: %v", err)
 	}
 	// 宿主哈希不符 → 拒收（三向第一环）
 	f2 := pvetransport.NewFake().
-		On("HostSh", []byte("/mnt/pve-data/template/iso/ci-x.iso\n"), nil).
-		On("ScpUpload", nil, nil).
-		On("HostSh", []byte(strings.Repeat("cd", 32)+"  /mnt/pve-data/template/iso/ci-x.iso\n"), nil)
+		On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-x.iso\n"), nil).
+		On("IsoPut", nil, nil).
+		On("Sha256", []byte(strings.Repeat("cd", 32)+"  /mnt/pve-data/template/iso/ci-x.iso\n"), nil)
 	if err := UploadAndVerify(context.Background(), f2, "hdd", iso); err == nil {
 		t.Fatal("host sha mismatch must be rejected")
+	}
+}
+
+func TestDefaultBuilderSelectionOnly(t *testing.T) {
+	if reflect.ValueOf(DefaultBuilder()).IsNil() {
+		t.Fatal("default builder")
+	}
+	if runtime.GOOS == "linux" {
+		got := reflect.ValueOf(DefaultBuilder()).Pointer()
+		want := reflect.ValueOf(LinuxBuilder).Pointer()
+		if got != want {
+			t.Fatal("linux default must be LinuxBuilder")
+		}
 	}
 }

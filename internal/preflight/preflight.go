@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -45,19 +46,44 @@ type Options struct {
 	Lookup      func(string) (string, error)
 }
 
-func CheckBackupWindow(now time.Time) Item {
-	if now.Weekday() != time.Sunday {
+// CheckBackupWindow：配置格式 "Sun 05:00-06:00[,Sat 05:00-06:00]"；空配置表示不限制。
+func CheckBackupWindow(cfg *config.Config, now time.Time) Item {
+	if cfg == nil || strings.TrimSpace(cfg.BackupWindow) == "" {
 		return Item{ID: "backup-window", State: "ok"}
 	}
 	mins := now.Hour()*60 + now.Minute()
-	if mins >= 4*60+30 && mins <= 5*60+30 {
-		return Item{ID: "backup-window", State: "fail", Reason: "within vzdump window (Sun 05:00 ±30m)"}
+	for _, spec := range strings.Split(cfg.BackupWindow, ",") {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		day, win, ok := strings.Cut(spec, " ")
+		if !ok {
+			return Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec}
+		}
+		if now.Weekday().String()[:3] != day {
+			continue
+		}
+		start, end, ok := strings.Cut(win, "-")
+		if !ok {
+			return Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec}
+		}
+		s, err1 := time.Parse("15:04", start)
+		e, err2 := time.Parse("15:04", end)
+		if err1 != nil || err2 != nil {
+			return Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec}
+		}
+		smin := s.Hour()*60 + s.Minute()
+		emin := e.Hour()*60 + e.Minute()
+		if mins >= smin && mins <= emin {
+			return Item{ID: "backup-window", State: "fail", Reason: "within vzdump window (" + spec + ")"}
+		}
 	}
 	return Item{ID: "backup-window", State: "ok"}
 }
 
 func CheckThinWater(ctx context.Context, t pvetransport.Transport, cfg *config.Config) Item {
-	out, err := t.HostSh(ctx, pvetransport.SProbeThinWater, nil)
+	out, err := t.ThinWater(ctx)
 	if err != nil {
 		return Item{ID: "thin-water", State: "fail", Reason: err.Error()}
 	}
@@ -115,14 +141,14 @@ func CheckStorageISO(ctx context.Context, t pvetransport.Transport, cfg *config.
 		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
 	}
 	defer os.Remove(local)
-	if err := t.ScpUpload(ctx, local, cfg.Storage.ISO+":iso/"+name); err != nil {
+	if err := t.IsoPut(ctx, local, cfg.Storage.ISO+":iso/"+name); err != nil {
 		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
 	}
-	resolved, rerr := t.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{"volid": cfg.Storage.ISO + ":iso/" + name})
+	resolved, rerr := t.ISOPath(ctx, cfg.Storage.ISO+":iso/"+name)
 	if rerr != nil {
 		return Item{ID: "storage-iso", State: "fail", Reason: "probe resolve: " + rerr.Error()}
 	}
-	if _, err := t.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": strings.TrimSpace(string(resolved))}); err != nil {
+	if _, err := t.ISODelete(ctx, strings.TrimSpace(string(resolved))); err != nil {
 		return Item{ID: "storage-iso", State: "fail", Reason: "probe cleanup: " + err.Error()}
 	}
 	return Item{ID: "storage-iso", State: "ok"}
@@ -141,11 +167,32 @@ func CheckLockLease(stateDir string) Item {
 	return Item{ID: "lock-lease", State: "ok"}
 }
 
-func CheckBuildChain(lookup func(string) (string, error)) Item {
+// CheckBuildChain：控制器侧只需 bash/ssh/go 与平台 ISO 工具（构建本身走
+// windows-ci 后端；Linux 用 xorriso 或 genisoimage，macOS 用 hdiutil）。
+func CheckBuildChain(lookup func(string) (string, error), goos string) Item {
 	var missing []string
-	for _, bin := range []string{"bash", "go", "python3", "go-winres", "shasum", "hdiutil", "ssh", "scp"} {
+	need := []string{"bash", "go", "ssh"}
+	var isoBins []string
+	if goos == "linux" {
+		isoBins = []string{"xorriso", "genisoimage"}
+	} else {
+		need = append(need, "hdiutil")
+	}
+	for _, bin := range need {
 		if _, err := lookup(bin); err != nil {
 			missing = append(missing, bin)
+		}
+	}
+	if len(isoBins) > 0 {
+		found := false
+		for _, bin := range isoBins {
+			if _, err := lookup(bin); err == nil {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, strings.Join(isoBins, " or "))
 		}
 	}
 	if len(missing) > 0 {
@@ -175,17 +222,18 @@ func CheckHMACKey(keyFile string, offlineSafe bool) Item {
 }
 
 // CheckLogMirror：镜像通道真实 put/get 往返（挂载根不符或不可写时显性失败）。
-func CheckLogMirror(ctx context.Context, t pvetransport.Transport, offlineSafe bool) Item {
+func CheckLogMirror(ctx context.Context, t pvetransport.Transport, cfg *config.Config, offlineSafe bool) Item {
 	if offlineSafe {
 		return Item{ID: "log-mirror", State: "skipped", Reason: "offline-safe"}
 	}
-	probe := fmt.Sprintf("/mnt/pve-data/ci-log-probe-%d.jsonl", time.Now().Unix())
+	root := pvetransport.MirrorRoot(cfg)
+	probe := fmt.Sprintf("%s/ci-log-probe-%d.jsonl", root, time.Now().Unix())
 	payload := []byte("pve-ci mirror probe\n")
 	if err := t.LogMirrorPut(ctx, probe, payload); err != nil {
 		return Item{ID: "log-mirror", State: "fail", Reason: err.Error()}
 	}
 	cleanup := func() string {
-		if out, cerr := t.HostSh(ctx, pvetransport.SLogMirrorProbeDelete, map[string]string{"path": probe}); cerr != nil || strings.TrimSpace(string(out)) != "GONE" {
+		if out, cerr := t.LogMirrorProbeDelete(ctx, probe); cerr != nil || strings.TrimSpace(string(out)) != "GONE" {
 			if cerr != nil {
 				return "probe cleanup failed: " + cerr.Error()
 			}
@@ -234,7 +282,11 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 		_ = json.Unmarshal(out, &st)
 		add(Item{ID: "ssh", State: "ok"})
 		nodeOK = true
-		if strings.HasPrefix(st.PVEVersion, "pve-manager/9.3.") {
+		minVer := cfg.MinPVEVersion
+		if minVer == "" {
+			minVer = "9.3"
+		}
+		if strings.HasPrefix(st.PVEVersion, "pve-manager/"+minVer+".") {
 			add(Item{ID: "pve-version", State: "ok", Reason: st.PVEVersion})
 		} else {
 			add(Item{ID: "pve-version", State: "fail", Reason: st.PVEVersion})
@@ -307,7 +359,7 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 	add(CheckVMIDFree(ctx, t, cfg, view))
 
 	// 9 build-chain
-	add(CheckBuildChain(opts.Lookup))
+	add(CheckBuildChain(opts.Lookup, runtime.GOOS))
 
 	// 10 repo：ci.json 存在且为合法 JSON（schema 校验在 Task 15 接线 LoadCIJSON）
 	if b, err := os.ReadFile(opts.CIJSONPath); err != nil {
@@ -335,10 +387,10 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 	}
 	add(CheckHMACKey(keyFile, opts.OfflineSafe))
 
-	add(CheckLogMirror(ctx, t, opts.OfflineSafe))
+	add(CheckLogMirror(ctx, t, cfg, opts.OfflineSafe))
 
 	// 夹具附加
-	add(CheckBackupWindow(opts.Now))
+	add(CheckBackupWindow(cfg, opts.Now))
 	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PTasksList}); err != nil {
 		add(Item{ID: "backup-lock", State: "skipped", Reason: err.Error()})
 	} else if strings.Contains(string(out), `"status":"running"`) && strings.Contains(string(out), "vzdump") {

@@ -3,6 +3,7 @@ package pvetransport
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync"
 )
 
@@ -199,14 +200,73 @@ func (f *Fake) PveshGet(_ context.Context, p PveshPath) ([]byte, error) {
 	return asBytes(v), err
 }
 
-func (f *Fake) HostSh(_ context.Context, id ScriptID, vars map[string]string) ([]byte, error) {
-	v, err := f.next("HostSh", []any{id, vars})
+func (f *Fake) HostVerb(_ context.Context, verb string, stdin io.Reader) ([]byte, error) {
+	var payload []byte
+	if stdin != nil {
+		payload, _ = io.ReadAll(stdin)
+	}
+	v, err := f.next("HostVerb", []any{verb, string(payload)})
 	return asBytes(v), err
 }
 
-func (f *Fake) ScpUpload(_ context.Context, localPath, volid string) error {
-	_, err := f.next("ScpUpload", []any{localPath, volid})
+func (f *Fake) ThinWater(_ context.Context) ([]byte, error) {
+	v, err := f.next("ThinWater", nil)
+	return asBytes(v), err
+}
+
+func (f *Fake) Vgs(_ context.Context) ([]byte, error) {
+	v, err := f.next("Vgs", nil)
+	return asBytes(v), err
+}
+
+func (f *Fake) Sha256(_ context.Context, path string) ([]byte, error) {
+	v, err := f.next("Sha256", path)
+	return asBytes(v), err
+}
+
+func (f *Fake) ISOPath(_ context.Context, volid string) ([]byte, error) {
+	v, err := f.next("ISOPath", volid)
+	return asBytes(v), err
+}
+
+func (f *Fake) ISODelete(_ context.Context, path string) ([]byte, error) {
+	v, err := f.next("ISODelete", path)
+	return asBytes(v), err
+}
+
+func (f *Fake) SSHAudit(_ context.Context, since string) ([]byte, error) {
+	v, err := f.next("SSHAudit", since)
+	return asBytes(v), err
+}
+
+func (f *Fake) TaskStatus(_ context.Context, upid string) ([]byte, error) {
+	v, err := f.next("TaskStatus", upid)
+	return asBytes(v), err
+}
+
+func (f *Fake) TaskLog(_ context.Context, upid string) ([]byte, error) {
+	v, err := f.next("TaskLog", upid)
+	return asBytes(v), err
+}
+
+func (f *Fake) ExposureProbe(_ context.Context, ip string) ([]byte, error) {
+	v, err := f.next("ExposureProbe", ip)
+	return asBytes(v), err
+}
+
+func (f *Fake) IsoAlloc(_ context.Context, volid string, size int64) ([]byte, error) {
+	v, err := f.next("IsoAlloc", []any{volid, size})
+	return asBytes(v), err
+}
+
+func (f *Fake) IsoPut(_ context.Context, localPath, volid string) error {
+	_, err := f.next("IsoPut", []any{localPath, volid})
 	return err
+}
+
+func (f *Fake) LogMirrorProbeDelete(_ context.Context, path string) ([]byte, error) {
+	v, err := f.next("LogMirrorProbeDelete", path)
+	return asBytes(v), err
 }
 
 func (f *Fake) LogMirrorPut(_ context.Context, path string, content []byte) error {

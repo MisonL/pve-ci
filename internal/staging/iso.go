@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -48,6 +49,43 @@ type ISOInfo struct {
 
 // ISOBuilder 默认为 hdiutil；测试可注入。
 type ISOBuilder func(srcDir, outPath string) error
+
+// LinuxBuilder 用 xorriso（缺省时退 genisoimage）产出 UDF+Joliet ISO。
+func LinuxBuilder(srcDir, outPath string) error {
+	kind, _, err := linuxISOBuilder()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	var cmd *exec.Cmd
+	if kind == "xorriso" {
+		cmd = exec.CommandContext(ctx, "xorriso", "-as", "mkisofs", "-udf", "-joliet", "-o", outPath, srcDir)
+	} else {
+		cmd = exec.CommandContext(ctx, "genisoimage", "-udf", "-joliet", "-o", outPath, srcDir)
+	}
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w (%s)", kind, err, tailStr(string(b), 400))
+	}
+	return nil
+}
+
+func linuxISOBuilder() (string, string, error) {
+	for _, bin := range []string{"xorriso", "genisoimage"} {
+		if p, err := exec.LookPath(bin); err == nil {
+			return bin, p, nil
+		}
+	}
+	return "", "", fmt.Errorf("no ISO builder: need xorriso or genisoimage")
+}
+
+// DefaultBuilder 按宿主平台选 ISO 实现；控制器不再假定 macOS。
+func DefaultBuilder() ISOBuilder {
+	if runtime.GOOS == "linux" {
+		return LinuxBuilder
+	}
+	return HdiutilBuilder
+}
 
 func HdiutilBuilder(srcDir, outPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -257,10 +295,10 @@ func CheckInvariant(tree *StagingTree) error {
 	return nil
 }
 
-// Build 组装 + 打包 ISO；builder 为 nil 时用 hdiutil。返回 ISO 的 SHA-256 与大小。
+// Build 组装 + 打包 ISO；builder 为 nil 时用平台默认实现。返回 ISO 的 SHA-256 与大小。
 func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
 	if builder == nil {
-		builder = HdiutilBuilder
+		builder = DefaultBuilder()
 	}
 	tree, err := AssembleTree(req)
 	if err != nil {
@@ -293,15 +331,15 @@ func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
 func UploadAndVerify(ctx context.Context, t pvetransport.Transport, isoStorage string, iso ISOInfo) error {
 	base := path.Base(filepath.ToSlash(iso.Path))
 	volid := isoStorage + ":iso/" + base
-	resolvedOut, err := t.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{"volid": volid})
+	resolvedOut, err := t.ISOPath(ctx, volid)
 	if err != nil {
 		return fmt.Errorf("upload resolve: %w", err)
 	}
 	resolved := strings.TrimSpace(string(resolvedOut))
-	if err := t.ScpUpload(ctx, iso.Path, volid); err != nil {
+	if err := t.IsoPut(ctx, iso.Path, volid); err != nil {
 		return err
 	}
-	hostOut, err := t.HostSh(ctx, pvetransport.SSha256, map[string]string{"path": resolved})
+	hostOut, err := t.Sha256(ctx, resolved)
 	if err != nil {
 		return fmt.Errorf("host sha256: %w", err)
 	}

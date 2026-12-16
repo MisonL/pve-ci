@@ -1,0 +1,5 @@
+# Install as /etc/sudoers.d/pve-ci (root:root 0440). One rule, one command.
+# env_keep is required: sudo's default env_reset drops SSH_ORIGINAL_COMMAND,
+# and the wrapper would never see the verb.
+Defaults:pve-ci env_keep += "SSH_ORIGINAL_COMMAND"
+pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host

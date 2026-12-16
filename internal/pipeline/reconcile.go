@@ -83,7 +83,7 @@ func taskSettled(ctx context.Context, t pvetransport.Transport, node, upid strin
 	if upid == "" {
 		return true, nil
 	}
-	out, err := t.HostSh(ctx, pvetransport.STaskStatus, map[string]string{"node": node, "upid": upid})
+	out, err := t.TaskStatus(ctx, upid)
 	if err != nil {
 		return false, err
 	}

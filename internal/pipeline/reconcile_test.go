@@ -101,7 +101,7 @@ func TestResidueVolumesBlockLedgerRelease(t *testing.T) {
 
 	f := pvetransport.NewFake().
 		On("QmList", []pvetransport.VMRow{}, nil).
-		On("HostSh", []byte(`{"status":"stopped"}`), nil).
+		On("TaskStatus", []byte(`{"status":"stopped"}`), nil).
 		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
 	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
 	if err != nil {
@@ -168,7 +168,7 @@ func TestTaskNotSettledKeepsLockPending(t *testing.T) {
 
 	f := pvetransport.NewFake().
 		On("QmList", []pvetransport.VMRow{}, nil).
-		On("HostSh", []byte(`{"status":"running"}`), nil)
+		On("TaskStatus", []byte(`{"status":"running"}`), nil)
 	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -193,7 +193,7 @@ func TestFreedVMIDAfterDestroyVerified(t *testing.T) {
 
 	f := pvetransport.NewFake().
 		On("QmList", []pvetransport.VMRow{}, nil).
-		On("HostSh", []byte(`{"status":"stopped"}`), nil).
+		On("TaskStatus", []byte(`{"status":"stopped"}`), nil).
 		On("PveshGet", storageJSON("local-lvm:vm-100-disk-0"), nil) // 本轮卷已消失
 	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
 	if err != nil {

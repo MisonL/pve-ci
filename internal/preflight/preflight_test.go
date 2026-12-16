@@ -32,28 +32,60 @@ func testConfig() *config.Config {
 	return cfg
 }
 
-func TestBackupWindowRefusesWithin30min(t *testing.T) {
-	// 周日 05:00 前后 ±30 分钟拒跑（vzdump cron `0 5 * * 0`）
+func TestBackupWindowFromConfig(t *testing.T) {
+	// 窗口由配置给出（默认不配置 = 不拦）；示例：周日 04:30-05:30。
+	cfg := testConfig()
+	cfg.BackupWindow = "Sun 04:30-05:30"
 	sun := func(h, m int) time.Time { return time.Date(2026, 12, 13, h, m, 0, 0, time.Local) } // 2026-12-13 是周日
 	cases := []struct {
 		at   time.Time
+		cfg  *config.Config
 		fail bool
 	}{
-		{sun(4, 45), true},
-		{sun(5, 0), true},
-		{sun(5, 29), true},
-		{sun(5, 31), false},
-		{sun(12, 0), false},
-		{time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local), false}, // 周一凌晨不拦
+		{sun(4, 45), cfg, true},
+		{sun(5, 0), cfg, true},
+		{sun(5, 29), cfg, true},
+		{sun(5, 31), cfg, false},
+		{sun(12, 0), cfg, false},
+		{time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local), cfg, false},
+		{sun(5, 0), testConfig(), false},
 	}
 	for _, tc := range cases {
-		item := CheckBackupWindow(tc.at)
+		item := CheckBackupWindow(tc.cfg, tc.at)
 		if tc.fail && item.State != "fail" {
 			t.Errorf("%v: state=%s, want fail", tc.at, item.State)
 		}
 		if !tc.fail && item.State == "fail" {
 			t.Errorf("%v: state=fail (%s), want pass", tc.at, item.Reason)
 		}
+	}
+}
+
+func TestBuildChainPerPlatform(t *testing.T) {
+	have := map[string]bool{"bash": true, "go": true, "ssh": true, "xorriso": true, "hdiutil": true}
+	lookup := func(bin string) (string, error) {
+		if have[bin] {
+			return "/bin/" + bin, nil
+		}
+		return "", errors.New("missing")
+	}
+	if it := CheckBuildChain(lookup, "linux"); it.State != "ok" {
+		t.Fatalf("linux: %s %s", it.State, it.Reason)
+	}
+	if it := CheckBuildChain(lookup, "darwin"); it.State != "ok" {
+		t.Fatalf("darwin: %s %s", it.State, it.Reason)
+	}
+	if it := CheckBuildChain(lookup, "linux"); it.State != "ok" || strings.Contains(it.Reason, "hdiutil") {
+		t.Fatalf("linux must not require hdiutil: %s", it.Reason)
+	}
+	noISO := func(bin string) (string, error) {
+		if bin == "xorriso" || bin == "genisoimage" || bin == "hdiutil" {
+			return "", errors.New("missing")
+		}
+		return "/bin/" + bin, nil
+	}
+	if it := CheckBuildChain(noISO, "linux"); it.State != "fail" || !strings.Contains(it.Reason, "xorriso") {
+		t.Fatalf("linux without ISO tool must fail: %+v", it)
 	}
 }
 
@@ -72,7 +104,7 @@ func TestThinWaterGrading(t *testing.T) {
 		{" 15.08  1.06", "ok"},      // 单空格
 	}
 	for _, tc := range cases {
-		f := pvetransport.NewFake().On("HostSh", []byte(tc.out+"\n"), nil)
+		f := pvetransport.NewFake().On("ThinWater", []byte(tc.out+"\n"), nil)
 		item := CheckThinWater(context.Background(), f, cfg)
 		if item.State != tc.want {
 			t.Errorf("thin %q: state=%s(%s), want %s", tc.out, item.State, item.Reason, tc.want)
@@ -142,7 +174,7 @@ func TestRunHappyBootstrap(t *testing.T) {
 		On("PveshGet", []byte(`{"active":1}`), nil). // PStorageStatus
 		On("PveshGet", []byte(`[]`), nil).           // PTasksList
 		On("QmList", []pvetransport.VMRow{{VMID: 100, Status: "running"}}, nil).
-		On("HostSh", []byte("15.08,1.06\n"), nil) // thin water
+		On("ThinWater", []byte("15.08,1.06\n"), nil) // thin water
 	opts := Options{
 		Phase: "bootstrap", OfflineSafe: true,
 		Now:      now,
@@ -181,26 +213,26 @@ func TestLogMirrorProbe(t *testing.T) {
 	f := pvetransport.NewFake().
 		On("LogMirrorPut", nil, nil).
 		On("LogMirrorGet", []byte("pve-ci mirror probe\n"), nil).
-		On("HostSh", []byte("GONE\n"), nil) // SLogMirrorProbeDelete
-	if it := CheckLogMirror(context.Background(), f, false); it.State != "ok" {
+		On("LogMirrorProbeDelete", []byte("GONE\n"), nil)
+	if it := CheckLogMirror(context.Background(), f, testConfig(), false); it.State != "ok" {
 		t.Fatalf("mirror probe: %+v", it)
 	}
-	if f.CallsOf("HostSh") != 1 {
-		t.Fatalf("probe cleanup must be invoked exactly once, got %d", f.CallsOf("HostSh"))
+	if f.CallsOf("LogMirrorProbeDelete") != 1 {
+		t.Fatalf("probe cleanup must be invoked exactly once, got %d", f.CallsOf("LogMirrorProbeDelete"))
 	}
 	f2 := pvetransport.NewFake().On("LogMirrorPut", nil, errors.New("mount missing"))
-	if it := CheckLogMirror(context.Background(), f2, false); it.State != "fail" {
+	if it := CheckLogMirror(context.Background(), f2, testConfig(), false); it.State != "fail" {
 		t.Fatalf("mirror mount failure must be visible: %+v", it)
 	}
 	// 清理失败必须体现在 Reason（不再静默残留）
 	f3 := pvetransport.NewFake().
 		On("LogMirrorPut", nil, nil).
 		On("LogMirrorGet", []byte("pve-ci mirror probe\n"), nil).
-		On("HostSh", nil, errors.New("rm failed"))
-	if it := CheckLogMirror(context.Background(), f3, false); it.State != "ok" || !strings.Contains(it.Reason, "cleanup") {
+		On("LogMirrorProbeDelete", nil, errors.New("rm failed"))
+	if it := CheckLogMirror(context.Background(), f3, testConfig(), false); it.State != "ok" || !strings.Contains(it.Reason, "cleanup") {
 		t.Fatalf("cleanup failure must be visible in Reason: %+v", it)
 	}
-	if it := CheckLogMirror(context.Background(), pvetransport.NewFake(), true); it.State != "skipped" {
+	if it := CheckLogMirror(context.Background(), pvetransport.NewFake(), testConfig(), true); it.State != "skipped" {
 		t.Fatalf("offline-safe must skip: %+v", it)
 	}
 }

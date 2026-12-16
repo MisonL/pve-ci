@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -38,12 +39,26 @@ type Config struct {
 		WarmSpare        int  `json:"warmSpare"`
 		SpareMaxAgeHours int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
+	// 可选字段（v1 default.json 仍可 Load）：一期 server 与受限通道使用。
+	IdentityFile  string `json:"identityFile"`
+	KnownHosts    string `json:"knownHosts"`
+	MirrorRoot    string `json:"mirrorRoot"`
+	MinPVEVersion string `json:"minPVEVersion"`
+	BackupWindow  string `json:"backupWindow"`
+	Addr          string `json:"addr"`
+	TLSCert       string `json:"tlsCert"`
+	TLSKey        string `json:"tlsKey"`
 	// Build is optional for CLI-only installs and required in server mode
 	// (enforced by the server wiring, not by Load).
 	Build struct {
 		WindowsCI buildbackend.WindowsCIConfig
 	} `json:"-"`
 }
+
+var (
+	reBackupWindow = regexp.MustCompile(`^[A-Z][a-z]{2} [0-2][0-9]:[0-5][0-9]-[0-2][0-9]:[0-5][0-9]$`)
+	rePVEVersion   = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
+)
 
 // jsonConfig 用指针区分“缺失”与零值，保证必填校验可命名到字段。
 type jsonConfig struct {
@@ -72,7 +87,15 @@ type jsonConfig struct {
 		WarmSpare        *int  `json:"warmSpare"`
 		SpareMaxAgeHours *int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
-	Build *struct {
+	IdentityFile  *string `json:"identityFile"`
+	KnownHosts    *string `json:"knownHosts"`
+	MirrorRoot    *string `json:"mirrorRoot"`
+	MinPVEVersion *string `json:"minPVEVersion"`
+	BackupWindow  *string `json:"backupWindow"`
+	Addr          *string `json:"addr"`
+	TLSCert       *string `json:"tlsCert"`
+	TLSKey        *string `json:"tlsKey"`
+	Build         *struct {
 		WindowsCI *struct {
 			Host         *string `json:"host"`
 			Port         *int    `json:"port"`
@@ -191,6 +214,46 @@ func Load(path string) (*Config, error) {
 
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("config %s missing required fields: %s", path, strings.Join(missing, ", "))
+	}
+
+	if j.BackupWindow != nil {
+		for _, spec := range strings.Split(*j.BackupWindow, ",") {
+			spec = strings.TrimSpace(spec)
+			if spec == "" {
+				continue
+			}
+			if !reBackupWindow.MatchString(spec) {
+				return nil, fmt.Errorf("config %s: backupWindow entry %q must look like \"Sun 04:30-05:30\"", path, spec)
+			}
+		}
+	}
+	if j.MinPVEVersion != nil && !rePVEVersion.MatchString(*j.MinPVEVersion) {
+		return nil, fmt.Errorf("config %s: minPVEVersion %q must look like \"9.3\"", path, *j.MinPVEVersion)
+	}
+
+	if j.IdentityFile != nil {
+		cfg.IdentityFile = *j.IdentityFile
+	}
+	if j.KnownHosts != nil {
+		cfg.KnownHosts = *j.KnownHosts
+	}
+	if j.MirrorRoot != nil {
+		cfg.MirrorRoot = *j.MirrorRoot
+	}
+	if j.MinPVEVersion != nil {
+		cfg.MinPVEVersion = *j.MinPVEVersion
+	}
+	if j.BackupWindow != nil {
+		cfg.BackupWindow = *j.BackupWindow
+	}
+	if j.Addr != nil {
+		cfg.Addr = *j.Addr
+	}
+	if j.TLSCert != nil {
+		cfg.TLSCert = *j.TLSCert
+	}
+	if j.TLSKey != nil {
+		cfg.TLSKey = *j.TLSKey
 	}
 
 	if j.Build != nil && j.Build.WindowsCI != nil {

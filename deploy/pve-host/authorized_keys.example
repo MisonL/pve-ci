@@ -1,0 +1,4 @@
+# ~pve-ci/.ssh/authorized_keys on the PVE host. Replace the source address
+# with the controller LXC's fixed address, and the key with the controller's
+# dedicated ed25519 public key (never a personal key).
+command="sudo /usr/local/sbin/pve-ci-host",restrict,from="192.0.2.10" ssh-ed25519 AAAA... pve-ci-controller

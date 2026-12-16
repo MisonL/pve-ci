@@ -7,6 +7,7 @@ package pvetransport
 import (
 	"context"
 	"errors"
+	"io"
 )
 
 var (
@@ -91,23 +92,6 @@ type PveshPath struct {
 	VMID    int
 }
 
-type ScriptID int
-
-const (
-	SProbeThinWater ScriptID = iota
-	SProbeVgs
-	SSha256
-	SISOPathResolve
-	SISOVerifyDelete
-	SLogMirrorPut
-	SLogMirrorGet
-	SSHSessionAudit
-	STaskStatus
-	STaskLog
-	SLogMirrorProbeDelete
-	SExposureProbe
-)
-
 // AuditRecord 记录一次远端调用（供 manifest/audit 使用；不含业务变量值）。
 type AuditRecord struct {
 	Method string
@@ -137,10 +121,23 @@ type Transport interface {
 	FileReadAll(ctx context.Context, vmid int, path string) ([]byte, error)
 
 	PveshGet(ctx context.Context, p PveshPath) ([]byte, error)
-	HostSh(ctx context.Context, id ScriptID, vars map[string]string) ([]byte, error)
+
+	// HostVerb 是通用出口：裸动词 + stdin 参数元组（封闭集校验）。
+	HostVerb(ctx context.Context, verb string, stdin io.Reader) ([]byte, error)
+	ThinWater(ctx context.Context) ([]byte, error)
+	Vgs(ctx context.Context) ([]byte, error)
+	Sha256(ctx context.Context, path string) ([]byte, error)
+	ISOPath(ctx context.Context, volid string) ([]byte, error)
+	ISODelete(ctx context.Context, path string) ([]byte, error)
+	SSHAudit(ctx context.Context, since string) ([]byte, error)
+	TaskStatus(ctx context.Context, upid string) ([]byte, error)
+	TaskLog(ctx context.Context, upid string) ([]byte, error)
+	ExposureProbe(ctx context.Context, ip string) ([]byte, error)
+	IsoAlloc(ctx context.Context, volid string, size int64) ([]byte, error)
+	IsoPut(ctx context.Context, localPath, volid string) error
 	LogMirrorPut(ctx context.Context, path string, content []byte) error
 	LogMirrorGet(ctx context.Context, path string) ([]byte, error)
-	ScpUpload(ctx context.Context, localPath, volid string) error
+	LogMirrorProbeDelete(ctx context.Context, path string) ([]byte, error)
 
 	Audit() []AuditRecord
 }

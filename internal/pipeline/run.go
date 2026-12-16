@@ -725,7 +725,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	if ip == "" {
 		return fail(errors.New("prechecks evidence: no guest ip, cannot verify network exposure"))
 	}
-	probeOut, perr := d.T.HostSh(ctx, pvetransport.SExposureProbe, map[string]string{"ip": ip})
+	probeOut, perr := d.T.ExposureProbe(ctx, ip)
 	if perr != nil {
 		return fail(fmt.Errorf("prechecks: exposure probe: %w", perr))
 	}
@@ -889,12 +889,12 @@ func isConfigGone(err error) bool {
 // deleteISO：volid 经 pvesm path 解析（不硬编码挂载根）→ 受控删除 + 三验证。
 func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
 	volid := d.Cfg.Storage.ISO + ":iso/ci-" + runID + ".iso"
-	resolved, err := d.T.HostSh(ctx, pvetransport.SISOPathResolve, map[string]string{"volid": volid})
+	resolved, err := d.T.ISOPath(ctx, volid)
 	if err != nil {
 		return false, err
 	}
 	path := strings.TrimSpace(string(resolved))
-	out, err := d.T.HostSh(ctx, pvetransport.SISOVerifyDelete, map[string]string{"path": path})
+	out, err := d.T.ISODelete(ctx, path)
 	if err != nil {
 		return false, err
 	}

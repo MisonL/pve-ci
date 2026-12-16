@@ -1,98 +1,91 @@
 package pvetransport
 
 import (
-	"go/ast"
-	"go/importer"
-	"go/parser"
-	"go/token"
-	"go/types"
+	"os"
 	"path/filepath"
-	"strconv"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-// 穷举契约（AST + go/types 自动枚举，非手工清单）：**包级**扫描全部非测试 .go 文件中
-// 类型为 ScriptID 的常量，必须各有 scriptDefs 条目，且不得含未声明常量——防"加常量忘加脚本"复发。
-func TestAllScriptIDsDefined(t *testing.T) {
-	fset := token.NewFileSet()
-	var files []*ast.File
-	pkgFiles, err := filepath.Glob("*.go")
+// wrapperScriptPath 指向部署脚本；契约测试保证 Go 动词表与宿主脚本同源。
+const wrapperScriptPath = "../../deploy/pve-host/pve-ci-host"
+
+func wrapperVerbsFromScript(t *testing.T) map[string]bool {
+	t.Helper()
+	b, err := os.ReadFile(wrapperScriptPath)
+	if err != nil {
+		t.Fatalf("read wrapper: %v", err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "VERBS=") {
+			continue
+		}
+		raw := strings.TrimSuffix(strings.TrimPrefix(line, "VERBS="), `"`)
+		raw = strings.TrimPrefix(raw, `"`)
+		set := map[string]bool{}
+		for _, v := range strings.Fields(raw) {
+			set[v] = true
+		}
+		return set
+	}
+	t.Fatalf("VERBS= line not found in %s", wrapperScriptPath)
+	return nil
+}
+
+func TestWrapperVerbTablesMatch(t *testing.T) {
+	script := wrapperVerbsFromScript(t)
+	if len(script) == 0 {
+		t.Fatal("empty VERBS table in wrapper")
+	}
+	for verb := range wrapperVerbs {
+		if !script[verb] {
+			t.Errorf("Go verb %q missing from wrapper VERBS", verb)
+		}
+	}
+	for verb := range script {
+		if _, ok := wrapperVerbs[verb]; !ok {
+			t.Errorf("wrapper verb %q missing from Go table", verb)
+		}
+	}
+}
+
+// 参数只能走 stdin：wrapper 里不得出现 shell 求值或内联 sh -c。
+func TestWrapperNeverEvaluatesPayload(t *testing.T) {
+	b, err := os.ReadFile(wrapperScriptPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range pkgFiles {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, perr := parser.ParseFile(fset, name, nil, 0)
-		if perr != nil {
-			t.Fatalf("parse %s: %v", name, perr)
-		}
-		files = append(files, f)
-	}
-	if len(files) == 0 {
-		t.Fatal("no package files found")
-	}
-	// 空桩 importer：ScriptID 常量不依赖外部包类型；本地模块 import 无法被 importer.Default
-	// 解析（模块模式），桩返回空包并吞掉由此产生的类型错误，仅用于枚举常量值。
-	std := importer.Default()
-	imp := importerFunc(func(path string) (*types.Package, error) {
-		if strings.HasPrefix(path, "github.com/MisonL/pve-ci/") { // 模块内包 → 空桩
-			p := types.NewPackage(path, path[strings.LastIndex(path, "/")+1:])
-			p.MarkComplete()
-			return p, nil
-		}
-		return std.Import(path) // 标准库走真 importer
-	})
-	conf := types.Config{Importer: imp, Error: func(error) {}}
-	// 桩包导致的外部符号“未定义”类型错误可忽略：常量值已在作用域内，枚举不依赖它们。
-	pkg, _ := conf.Check("github.com/MisonL/pve-ci/internal/pvetransport", fset, files, nil)
-	if pkg == nil {
-		t.Fatal("typecheck produced no package scope")
-	}
-	declared := map[ScriptID]string{}
-	for _, name := range pkg.Scope().Names() {
-		c, ok := pkg.Scope().Lookup(name).(*types.Const)
-		if !ok {
-			continue
-		}
-		named, ok := c.Type().(*types.Named)
-		if !ok || named.Obj().Name() != "ScriptID" {
-			continue
-		}
-		v, err := strconv.ParseInt(c.Val().ExactString(), 0, 64)
-		if err != nil {
-			t.Fatalf("const %s value unparsable: %v", name, err)
-		}
-		declared[ScriptID(v)] = name
-	}
-	if len(declared) == 0 {
-		t.Fatal("AST enumeration found no ScriptID constants (test broken)")
-	}
-	for id, name := range declared {
-		if _, ok := scriptDefs[id]; !ok {
-			t.Errorf("ScriptID %s(%d) has no scriptDefs entry (HostSh would fail before touching network)", name, id)
+	body := string(b)
+	for _, bad := range []string{"eval ", `bash -c "`, "$(echo "} {
+		if strings.Contains(body, bad) {
+			t.Errorf("wrapper must not contain %q", bad)
 		}
 	}
-	for id := range scriptDefs {
-		if _, ok := declared[id]; !ok {
-			t.Errorf("scriptDefs has entry for undeclared ScriptID %d", id)
+	if regexp.MustCompile(`(^|[^A-Za-z])sh -c`).MatchString(body) {
+		t.Error("wrapper must not contain a bare sh -c")
+	}
+	for verb := range wrapperVerbs {
+		if strings.ContainsAny(verb, " ;&|") {
+			t.Errorf("verb %q has forbidden characters", verb)
 		}
+	}
+	// The only permitted bash -c is the exposure probe: a constant script
+	// that only reads validated positional parameters.
+	if strings.Count(body, "bash -c '") != 1 {
+		t.Errorf("exactly one constant bash -c call expected (exposure probe)")
 	}
 }
 
-// 探针删除脚本的受控白名单：只匹配 ci-log-probe-*.jsonl。
+// 探针删除的受控白名单：只匹配 ci-log-probe-*.jsonl。
 func TestMirrorProbeDeleteGuarded(t *testing.T) {
-	def := scriptDefs[SLogMirrorProbeDelete]
-	if def.body == "" {
-		t.Fatal("no body for SLogMirrorProbeDelete")
+	b, err := os.ReadFile(filepath.Clean(wrapperScriptPath))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(def.body, "/mnt/pve-data/ci-log-probe-*.jsonl") || !strings.Contains(def.body, "exit 66") {
-		t.Fatalf("probe delete must be path-guarded: %s", def.body)
+	body := string(b)
+	if !strings.Contains(body, "ci-log-probe-*.jsonl") || !strings.Contains(body, "bad probe path") {
+		t.Fatal("probe delete must be path-guarded in the wrapper")
 	}
 }
-
-type importerFunc func(path string) (*types.Package, error)
-
-func (f importerFunc) Import(path string) (*types.Package, error) { return f(path) }

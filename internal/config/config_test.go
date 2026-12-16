@@ -122,3 +122,34 @@ func TestLoadRejectsBadNetworkMode(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestLoadOptionalTransportFields(t *testing.T) {
+	extra := strings.Replace(fullJSON, `"spareMaxAgeHours": 24 }
+}`,
+		`"spareMaxAgeHours": 24 },
+  "identityFile": "/etc/pve-ci/id", "knownHosts": "/etc/pve-ci/kh",
+  "mirrorRoot": "/mnt/pve-data", "minPVEVersion": "9.3",
+  "backupWindow": "Sun 04:30-05:30", "addr": "127.0.0.1:8443",
+  "tlsCert": "/etc/pve-ci/tls.crt", "tlsKey": "/etc/pve-ci/tls.key"
+}`, 1)
+	cfg, err := Load(writeConfig(t, extra))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.IdentityFile != "/etc/pve-ci/id" || cfg.KnownHosts != "/etc/pve-ci/kh" ||
+		cfg.MirrorRoot != "/mnt/pve-data" || cfg.MinPVEVersion != "9.3" ||
+		cfg.BackupWindow != "Sun 04:30-05:30" || cfg.Addr != "127.0.0.1:8443" ||
+		cfg.TLSCert != "/etc/pve-ci/tls.crt" || cfg.TLSKey != "/etc/pve-ci/tls.key" {
+		t.Fatalf("optional fields = %+v", cfg)
+	}
+}
+
+func TestLoadRejectsBadBackupWindow(t *testing.T) {
+	bad := strings.Replace(fullJSON, `"spareMaxAgeHours": 24 }
+}`,
+		`"spareMaxAgeHours": 24 }, "backupWindow": "Sunday 5-6"
+}`, 1)
+	if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "backupWindow") {
+		t.Fatalf("err = %v", err)
+	}
+}
