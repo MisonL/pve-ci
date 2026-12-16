@@ -120,6 +120,10 @@ func removeNonSteps(dir string) error {
 		if strings.HasPrefix(slashed, "steps/") && strings.HasSuffix(slashed, ".log") {
 			return nil
 		}
+		// verdict.json 是失败判据本身：留着，下轮 GC 才不会把失败归档当成功删掉。
+		if slashed == "verdict.json" {
+			return nil
+		}
 		victims = append(victims, p)
 		return nil
 	})

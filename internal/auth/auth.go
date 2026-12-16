@@ -385,8 +385,8 @@ func isProjectRole(role string) bool {
 }
 
 // RevokeToken revokes one PAT.
-func (a *Authenticator) RevokeToken(ctx context.Context, id string) error {
-	if err := a.st.RevokeToken(ctx, id); err != nil {
+func (a *Authenticator) RevokeToken(ctx context.Context, projectID, id string) error {
+	if err := a.st.RevokeToken(ctx, projectID, id); err != nil {
 		return err
 	}
 	return a.st.AppendAudit(ctx, "system", "token_revoked", id, "ok", nil)

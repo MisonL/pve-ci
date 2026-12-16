@@ -63,6 +63,31 @@ func TestGCKeepsFailureAndReclaimsByWatermark(t *testing.T) {
 	}
 }
 
+func TestGCReclaimedFailureStaysFailure(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	failedDir := mkArchive(t, dir, "failed-1", old, true)
+
+	// 第一轮低水位：只回收非 steps 文件。
+	if _, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(failedDir, "verdict.json")); err != nil {
+		t.Fatal("verdict.json must survive pressure reclaim")
+	}
+
+	// 第二轮：回收过的失败归档不能被当成成功归档整份删除。
+	gone, err := Collect(dir, 30*24*time.Hour, time.Now().Add(40*24*time.Hour), map[string]bool{},
+		func() (int64, error) { return 1 << 30, nil }, 0)
+	if err != nil || slices.Contains(gone, "failed-1") {
+		t.Fatalf("reclaimed failure archive deleted as success: %v %v", gone, err)
+	}
+	if _, err := os.Stat(filepath.Join(failedDir, "steps", "s1.log")); err != nil {
+		t.Fatal("failure logs must survive")
+	}
+}
+
 func TestGCRespectsReferenced(t *testing.T) {
 	dir := t.TempDir()
 	old := time.Now().Add(-40 * 24 * time.Hour)

@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/runner"
 	"github.com/MisonL/pve-ci/internal/schema"
@@ -41,7 +43,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	if snap.Actor != p.Actor && !w.isOrgAdmin(ctx, p.Actor) {
+	if snap.Actor != p.Actor && !w.canUseSnapshot(ctx, p.Actor, p.Project) {
 		return nil, false, ErrSnapshotForbidden
 	}
 	cfgRow, err := w.d.Store.GetCIConfig(ctx, p.Project, p.ConfigSHA)
@@ -53,7 +55,9 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 		return nil, false, err
 	}
 	now := w.d.Now()
-	runID := fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405"), p.Project, randHex(2))
+	// run id 语法只允许 [a-z0-9]+ 的项目段；项目 slug 里的连字符在这里去掉。
+	slug := strings.ReplaceAll(p.Project, "-", "")
+	runID := fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405"), slug, randHex(2))
 	deadline := time.Time{}
 	if w.cfg.QueueDeadline > 0 {
 		deadline = now.Add(w.cfg.QueueDeadline)
@@ -96,6 +100,22 @@ func (w *Worker) preKey(ctx context.Context, contentSHA string, cfgRaw []byte) (
 	}
 	pre, _, _ := pipeline.Compute(in)
 	return pre, nil
+}
+
+// canUseSnapshot 判定提交者能否使用该项目的快照（上传者本人另有直通）。
+// 快照按项目共享：同项目的 runner 及以上成员都能用，不限上传者本人。
+func (w *Worker) canUseSnapshot(ctx context.Context, actor, project string) bool {
+	if actor == "" {
+		return false
+	}
+	if w.isOrgAdmin(ctx, actor) {
+		return true
+	}
+	role, err := w.d.Store.ProjectRole(ctx, actor, project)
+	if err != nil {
+		return false
+	}
+	return auth.RoleRank(role) >= auth.RoleRank("runner")
 }
 
 func (w *Worker) isOrgAdmin(ctx context.Context, actor string) bool {

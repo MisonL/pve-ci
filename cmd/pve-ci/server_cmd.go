@@ -150,7 +150,7 @@ func runServer(args []string) int {
 		fmt.Fprintln(os.Stderr, "server:", err)
 		return 30
 	}
-	httpSrv := &http.Server{Addr: listen, Handler: srv.Handler()}
+	httpSrv := server.NewHTTPServer(listen, srv.Handler())
 
 	go gcLoop(ctx, dir, logW)
 	go func() {

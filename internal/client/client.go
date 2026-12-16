@@ -137,7 +137,8 @@ func (c *Client) json(ctx context.Context, method, path string, v any, extra map
 
 // Login 建立 cookie 会话并更新客户端凭据。
 func (c *Client) Login(ctx context.Context, name, password string) (string, string, error) {
-	data, err := c.json(ctx, http.MethodPost, "/v1/login", map[string]string{"name": name, "password": password}, nil)
+	data, err := c.json(ctx, http.MethodPost, "/v1/login", map[string]string{"name": name, "password": password},
+		map[string]string{"X-PVE-CI-Client": "cli"})
 	if err != nil {
 		return "", "", err
 	}

@@ -1,8 +1,12 @@
 package worker
 
 import (
+	"archive/tar"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,8 +17,11 @@ import (
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/runner"
+	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/testutil"
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
@@ -25,7 +32,9 @@ type fastTransport struct {
 	vms                     []pvetransport.VMRow
 	configs                 map[int]string
 	destroyed               map[int]bool
+	destroyErr              error
 	destroyCalls, stopCalls int
+	listCalls               int
 }
 
 func newFastTransport() *fastTransport {
@@ -33,6 +42,7 @@ func newFastTransport() *fastTransport {
 }
 
 func (f *fastTransport) QmList(context.Context) ([]pvetransport.VMRow, error) {
+	f.listCalls++
 	return f.vms, nil
 }
 
@@ -58,6 +68,9 @@ func (f *fastTransport) QmStop(context.Context, int) (pvetransport.TaskUPID, err
 
 func (f *fastTransport) QmDestroy(_ context.Context, p pvetransport.QmDestroyParams) (pvetransport.TaskUPID, error) {
 	f.destroyCalls++
+	if f.destroyErr != nil {
+		return "", f.destroyErr
+	}
 	f.destroyed[p.VMID] = true
 	return pvetransport.TaskUPID("UPID:test:qmdestroy"), nil
 }
@@ -77,6 +90,15 @@ func (f *fakeRunner) Run(ctx context.Context, req runner.Request) (runner.Result
 	}
 	return runner.Result{RunID: req.RunID, Verdict: &verdict.Verdict{Status: verdict.StatusPassed},
 		FullKey: "fk", EnvFingerprint: "env", BuildEnv: "go1+gitbash"}, nil
+}
+
+func (f *fakeRunner) last() runner.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) == 0 {
+		return runner.Request{}
+	}
+	return f.calls[len(f.calls)-1]
 }
 
 func (f *fakeRunner) count() int {
@@ -346,7 +368,7 @@ func TestReconcileAdoptsDeadOwnerVM(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
 	run := fx.seedRunning(t, "20261216T010101-p1-cccc")
-	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 900, 999)
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +401,7 @@ func TestReconcileAbortsWhenVMGone(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
 	run := fx.seedRunning(t, "20261216T010101-p1-dddd")
-	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 900, 999); err != nil {
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
 		t.Fatal(err)
 	}
 	rep, err := fx.w.Reconcile(ctx)
@@ -439,5 +461,261 @@ func TestLeaderVerdictCopiedToFollowers(t *testing.T) {
 	}
 	if string(fb.VerdictJSON) != string(la.VerdictJSON) {
 		t.Fatalf("follower verdict %s != leader %s", fb.VerdictJSON, la.VerdictJSON)
+	}
+}
+
+// run id 语法不接受连字符项目名（一期项目就叫 hello-win）。
+func TestRunIDValidForDashedProject(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+	if err := fx.st.CreateProject(ctx, "hello-win", "hello-win"); err != nil {
+		t.Fatal(err)
+	}
+	_ = fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: "hello-win", TarSHA: "tar9", ContentSHA: "c9", Actor: "u1", CreatedAt: fx.now})
+	_ = fx.st.PutCIConfig(ctx, "hello-win", "cfg9", "2", []byte(`{"schemaVersion":2}`))
+	run, _, err := fx.w.Submit(ctx, SubmitParams{
+		Project: "hello-win", Actor: "u1", TarSHA: "tar9", ConfigSHA: "cfg9",
+		FlagsJSON: "{}", IdempotencyKey: "k9", RequestHash: "rh-k9",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !schema.ValidRunID(run.ID) {
+		t.Fatalf("run id %q must match schema.ValidRunID", run.ID)
+	}
+}
+
+// keep-on-failure：保留期内的 VM 不得被 Reap 回收，vmid 预留也必须保持。
+func TestRetainedRunKeepsVMAndAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	until := fx.now.Add(time.Hour)
+	fx.fr.fn = func(context.Context, runner.Request) (runner.Result, error) {
+		fail := verdict.StatusFailed
+		class := verdict.FCTestFailed
+		return runner.Result{RunID: "x", Verdict: &verdict.Verdict{
+			Status: fail, FailureClass: &class,
+			Cleanup: verdict.Cleanup{RetainUntil: &until},
+		}}, nil
+	}
+	run := fx.submitSameSource("k1")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil || len(allocs) != 1 {
+		t.Fatalf("retained run must keep vmid: %+v %v", allocs, err)
+	}
+	vmid := allocs[0].VMID
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now) + "\n"
+	acts, err := fx.w.Reap(ctx, true)
+	if err != nil || len(acts) != 0 {
+		t.Fatalf("retained VM must not be reaped: %+v %v", acts, err)
+	}
+	fx.advance(2 * time.Hour)
+	acts, err = fx.w.Reap(ctx, true)
+	if err != nil || len(acts) != 1 || acts[0].VMID != vmid {
+		t.Fatalf("after retain window VM must be reapable: %+v %v", acts, err)
+	}
+}
+
+// 同项目其他成员上传的快照可以被当前成员使用，不必是上传者本人。
+func TestSubmitAcceptsSameProjectSnapshot(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	if err := fx.st.CreateUserRow(ctx, "u2", "U2", "h", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(ctx, "p1", "u2", "runner"); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := fx.w.Submit(ctx, SubmitParams{
+		Project: "p1", Actor: "u2", TarSHA: "tar1", ConfigSHA: "cfg1",
+		FlagsJSON: "{}", IdempotencyKey: "ko", RequestHash: "rh-ko",
+	})
+	if err != nil {
+		t.Fatalf("same-project snapshot must be usable: %v", err)
+	}
+	if run.Actor != "u2" {
+		t.Fatalf("actor = %q", run.Actor)
+	}
+}
+
+// 与项目无关的人仍不能用别人的快照。
+func TestSubmitRejectsForeignSnapshot(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	if err := fx.st.CreateUserRow(ctx, "u3", "U3", "h", "user"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := fx.w.Submit(ctx, SubmitParams{
+		Project: "p1", Actor: "u3", TarSHA: "tar1", ConfigSHA: "cfg1",
+		FlagsJSON: "{}", IdempotencyKey: "kf", RequestHash: "rh-kf",
+	})
+	if !errors.Is(err, ErrSnapshotForbidden) {
+		t.Fatalf("foreign snapshot must be rejected: %v", err)
+	}
+}
+
+// reap 销毁必须先写 intent 事件，再 stop/destroy，最后写 destroyed 证据。
+func TestReapWritesDestroyEvidenceInOrder(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kr")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: 950, Status: "stopped"}}
+	fx.tr.configs[950] = "description: " + pipeline.RunMarker(fx.key, run.ID, 950, fx.now) + "\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil || len(acts) != 1 || acts[0].Err != "" {
+		t.Fatalf("acts=%+v err=%v", acts, err)
+	}
+	evs, err := fx.st.Events(ctx, run.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, e := range evs {
+		if e.Type == "destroy_issued" || e.Type == "destroyed" {
+			order = append(order, e.Type)
+		}
+	}
+	if len(order) != 2 || order[0] != "destroy_issued" || order[1] != "destroyed" {
+		t.Fatalf("destroy evidence order = %v", order)
+	}
+}
+
+// 销毁失败不能吞：记入 action，且不写 destroyed、不释放分配。
+func TestReapReportsDestroyFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kf")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: 950, Status: "stopped"}}
+	fx.tr.configs[950] = "description: " + pipeline.RunMarker(fx.key, run.ID, 950, fx.now) + "\n"
+	fx.tr.destroyErr = errors.New("cluster unreachable")
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil || len(acts) != 1 {
+		t.Fatalf("acts=%+v err=%v", acts, err)
+	}
+	if acts[0].Err == "" {
+		t.Fatal("destroy failure must be reported in the action")
+	}
+	evs, _ := fx.st.Events(ctx, run.ID, 0)
+	for _, e := range evs {
+		if e.Type == "destroyed" {
+			t.Fatal("must not claim destroyed after a failed destroy")
+		}
+	}
+	allocs, _ := fx.st.Allocations(ctx, "c1")
+	if len(allocs) != 1 {
+		t.Fatalf("allocation must be retained: %+v", allocs)
+	}
+}
+
+// worker 必须把 run 的快照内容 sha 传给 runner，identity 才与服务端 pre_key 同源。
+func TestRunnerReceivesContentSHA(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.submitSameSource("kc")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fx.fr.last().ContentSHA; got != "content1" {
+		t.Fatalf("ContentSHA = %q, want content1", got)
+	}
+}
+
+// run 结束后必须清掉 stateDir/work/<runID>（解包的工作区不能越积越多）。
+func TestWorkDirCleanupAfterRun(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	tarPath := testutil.MkTar(t, []testutil.Entry{{Name: "a.txt", Type: tar.TypeReg}})
+	blob, err := os.ReadFile(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(blob)
+	tarSHA := hex.EncodeToString(sum[:])
+	srcRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcRoot, "sources"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRoot, "sources", tarSHA+".tar"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: tarSHA, ContentSHA: "content-w", Actor: "u1", CreatedAt: fx.now}); err != nil {
+		t.Fatal(err)
+	}
+	fx.w.d.Source = source.NewStore(srcRoot, fx.st)
+	fx.w.d.StateDir = t.TempDir()
+
+	run, _, err := fx.w.Submit(ctx, SubmitParams{
+		Project: "p1", Actor: "u1", TarSHA: tarSHA, ConfigSHA: "cfg1",
+		FlagsJSON: "{}", IdempotencyKey: "kw", RequestHash: "rh-kw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(fx.w.d.StateDir, "work", run.ID)); !os.IsNotExist(err) {
+		t.Fatalf("work dir must be removed after run: %v", err)
+	}
+}
+
+// 一次收敛只列一次 VM：Reconcile 把列表传给 Reap，不重复调 QmList。
+func TestReconcileListsVMsOnce(t *testing.T) {
+	fx := newWorkerFx(t)
+	if _, err := fx.w.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fx.tr.listCalls != 1 {
+		t.Fatalf("QmList calls = %d, want 1", fx.tr.listCalls)
+	}
+}
+
+// 常驻循环每个间隔内只收敛一次，不因 Run 与 RunOnce 各调一次而重复列表。
+func TestTicksThrottleReconcile(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.submitSameSource("kt")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fx.tr.listCalls != 1 {
+		t.Fatalf("QmList calls = %d, want 1 within one reconcile interval", fx.tr.listCalls)
+	}
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fx.tr.listCalls != 2 {
+		t.Fatalf("after interval QmList calls = %d, want 2", fx.tr.listCalls)
 	}
 }

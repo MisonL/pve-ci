@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -63,6 +64,8 @@ type Outcome struct {
 type Worker struct {
 	d   Deps
 	cfg Config
+	// nextReconcile 是下一次收敛的时间点（RunOnce 内部节流）。
+	nextReconcile time.Time
 }
 
 func New(d Deps, cfg Config) *Worker {
@@ -94,15 +97,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.cfg.ReconcileInterval <= 0 {
 		w.cfg.ReconcileInterval = time.Minute
 	}
-	nextReconcile := time.Time{}
 	for {
-		// 每一轮先收敛一次（ReconcileInterval 到点才做，避免空转）。
-		if !w.d.Now().Before(nextReconcile) {
-			if _, err := w.Reconcile(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				return fmt.Errorf("worker reconcile: %w", err)
-			}
-			nextReconcile = w.d.Now().Add(w.cfg.ReconcileInterval)
-		}
+		// 收敛由 RunOnce 负责（内部按 ReconcileInterval 节流），这里不再重复调用。
 		if _, err := w.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -114,10 +110,13 @@ func (w *Worker) Run(ctx context.Context) error {
 
 // RunOnce 处理一个排队 run（含每次 tick 的收敛）。没有可跑的 run 时返回空 Outcome。
 func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
-	if _, err := w.Reconcile(ctx); err != nil {
-		return Outcome{}, err
-	}
 	now := w.d.Now()
+	if !now.Before(w.nextReconcile) {
+		if _, err := w.Reconcile(ctx); err != nil {
+			return Outcome{}, err
+		}
+		w.nextReconcile = now.Add(w.reconcileEvery())
+	}
 	run, err := w.d.Store.NextQueued(ctx, w.cfg.Cluster, now)
 	if errors.Is(err, store.ErrNoSlot) {
 		return Outcome{}, nil
@@ -148,6 +147,14 @@ func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
 }
 
 // leaseTTL：租约要覆盖整个运行预算，owner 死后 Reconcile 才能接管。
+// reconcileEvery 归一化收敛间隔（未配置时一分钟）。
+func (w *Worker) reconcileEvery() time.Duration {
+	if w.cfg.ReconcileInterval <= 0 {
+		return time.Minute
+	}
+	return w.cfg.ReconcileInterval
+}
+
 func (w *Worker) leaseTTL() time.Duration {
 	ttl := w.cfg.RunDeadline + w.cfg.StopGrace
 	if ttl < 2*time.Minute {
@@ -170,14 +177,19 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		return w.finalizeRunning(ctx, run, classVerdict(verdict.FCInfraFailed, "alloc vmid: "+err.Error()))
 	}
 	released := false
+	keepAllocation := false
 	defer func() {
-		if !released {
+		if !released && !keepAllocation {
 			_ = w.d.Store.ReleaseVMID(context.WithoutCancel(ctx), w.cfg.Cluster, vmid, run.ID)
 		}
 	}()
 	srcTar, srcDir, err := w.prepareSource(ctx, run)
 	if err != nil {
 		return w.finalizeRunning(ctx, run, classVerdict(verdict.FCInfraFailed, "source: "+err.Error()))
+	}
+	if srcDir != "" {
+		// 解包的工作区是临时物：归档/证据另存，run 结束即清理。
+		defer os.RemoveAll(srcDir)
 	}
 	cfgRow, err := w.d.Store.GetCIConfig(ctx, run.Project, run.ConfigSHA)
 	if err != nil {
@@ -234,6 +246,11 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 	if err != nil {
 		return out, err
 	}
+	// 保留现场的 run：VM 还在，vmid 预留必须一起保留，直到 Reap 真正销毁。
+	if until, keep := retainedUntil(outcomeRaw); keep && until.After(w.d.Now()) {
+		keepAllocation = true
+		return out, nil
+	}
 	released = w.releaseVMID(ctx, run.ID, vmid) || released
 	return out, nil
 }
@@ -245,7 +262,7 @@ func (w *Worker) attempt(ctx context.Context, run *store.Run, vmid int, srcDir, 
 	defer stop()
 	return w.d.Runner.Run(rctx, runner.Request{
 		RunID: run.ID, Project: run.Project, SourceDir: srcDir, SourceTar: srcTar,
-		CIConfig: cfgRaw, VMID: vmid, Epoch: run.Epoch, Flags: flags,
+		ContentSHA: run.ContentSHA, CIConfig: cfgRaw, VMID: vmid, Epoch: run.Epoch, Flags: flags,
 	})
 }
 
@@ -335,6 +352,19 @@ func (w *Worker) copyToFollowers(ctx context.Context, leaderID string, raw []byt
 		_ = w.d.Store.SetVerdict(ctx, f.ID, raw)
 		_, _ = w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch)
 	}
+}
+
+// retainedUntil 读取 verdict.cleanup.retainUntil；返回是否仍在保留期内。
+func retainedUntil(raw []byte) (time.Time, bool) {
+	var v struct {
+		Cleanup struct {
+			RetainUntil *time.Time `json:"retainUntil"`
+		} `json:"cleanup"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || v.Cleanup.RetainUntil == nil {
+		return time.Time{}, false
+	}
+	return *v.Cleanup.RetainUntil, true
 }
 
 func classOf(v *verdict.Verdict) string {

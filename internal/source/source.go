@@ -1,7 +1,6 @@
 package source
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -61,23 +60,53 @@ var secretPatterns = []string{
 	"akia",
 }
 
+// scanSecrets 按块扫描整个 tar 流。二进制快照可能整份没有换行，
+// 不能按行切分；块之间保留最长模式长度的重叠，避免模式跨块漏检。
 func scanSecrets(path string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		line := strings.ToLower(sc.Text())
-		for _, p := range secretPatterns {
-			if strings.Contains(line, p) {
-				return true, nil
-			}
+	longest := 0
+	for _, p := range secretPatterns {
+		if len(p) > longest {
+			longest = len(p)
 		}
 	}
-	return false, sc.Err()
+	const chunk = 1 << 20
+	buf := make([]byte, chunk)
+	lower := make([]byte, chunk+longest)
+	win := make([]byte, 0, chunk+longest)
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			win = append(win, buf[:n]...)
+			for i, c := range win {
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				lower[i] = c
+			}
+			hay := string(lower[:len(win)])
+			for _, p := range secretPatterns {
+				if strings.Contains(hay, p) {
+					return true, nil
+				}
+			}
+			keep := longest - 1
+			if keep > len(win) {
+				keep = len(win)
+			}
+			win = win[len(win)-keep:]
+		}
+		if errors.Is(rerr, io.EOF) {
+			return false, nil
+		}
+		if rerr != nil {
+			return false, rerr
+		}
+	}
 }
 
 // Save validates, deduplicates and stores a tar snapshot.

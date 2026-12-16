@@ -152,7 +152,7 @@ func runUser(args []string) int {
 	offline := fs.Bool("offline", false, "write directly to the local state DB (server must be stopped)")
 	stateDir := fs.String("state-dir", "", "state directory for --offline")
 	server := fs.String("server", "", "server base URL")
-	pat := fs.String("token", "", "admin PAT")
+	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "CA certificate")
 	fs.Parse(args[1:])
 	if *name == "" {
@@ -215,7 +215,7 @@ func runProject(args []string) int {
 		id := fs.String("id", "", "project id")
 		name := fs.String("name", "", "display name")
 		server := fs.String("server", "", "")
-		pat := fs.String("token", "", "")
+		pat := patFlag(fs)
 		cacert := fs.String("cacert", "", "")
 		fs.Parse(args[1:])
 		c, _, err := newClient(server, cacert, pat)
@@ -233,7 +233,7 @@ func runProject(args []string) int {
 		fs := flag.NewFlagSet("project delete", flag.ExitOnError)
 		id := fs.String("id", "", "project id")
 		server := fs.String("server", "", "")
-		pat := fs.String("token", "", "")
+		pat := patFlag(fs)
 		cacert := fs.String("cacert", "", "")
 		fs.Parse(args[1:])
 		c, _, err := newClient(server, cacert, pat)
@@ -262,7 +262,7 @@ func runCluster(args []string) int {
 	id := fs.String("id", "", "cluster id")
 	node := fs.String("node", "", "PVE node")
 	server := fs.String("server", "", "")
-	pat := fs.String("token", "", "")
+	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(args[1:])
 	c, _, err := newClient(server, cacert, pat)
@@ -283,7 +283,7 @@ func runConfigPublish(args []string) int {
 	project := fs.String("project", "", "project id")
 	file := fs.String("file", "ci.json", "ci.json path")
 	server := fs.String("server", "", "")
-	pat := fs.String("token", "", "")
+	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(args)
 	raw, err := os.ReadFile(*file)
@@ -311,7 +311,7 @@ func runSnapshotUpload(args []string) int {
 	project := fs.String("project", "", "project id")
 	file := fs.String("file", "-", "tar path or - for stdin")
 	server := fs.String("server", "", "")
-	pat := fs.String("token", "", "")
+	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(args)
 	var r io.Reader = os.Stdin
@@ -346,7 +346,7 @@ func runRemoteRun(args []string) int {
 	verb, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("run "+verb, flag.ExitOnError)
 	server := fs.String("server", "", "")
-	pat := fs.String("token", "", "")
+	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	runID := fs.String("run-id", "", "run id")
 	project := fs.String("project", "", "project id")
@@ -431,7 +431,7 @@ func runToken(args []string) int {
 	role := fs.String("role", "runner", "token role")
 	id := fs.String("id", "", "token id (revoke)")
 	server := fs.String("server", "", "")
-	pat := fs.String("token", "", "")
+	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(rest)
 	c, _, err := newClient(server, cacert, pat)
@@ -468,6 +468,13 @@ func runToken(args []string) int {
 		return 30
 	}
 }
+
+// patFlag 注册 --token；未给时回落到 PVE_CI_TOKEN。
+// CI 里从环境注入，凭据不进命令行（ps 可见）也不进 shell 历史。
+func patFlag(fs *flag.FlagSet) *string {
+	return fs.String("token", os.Getenv("PVE_CI_TOKEN"), "admin PAT (default $PVE_CI_TOKEN)")
+}
+
 func remoteRunVerb(v string) bool {
 	switch v {
 	case "submit", "wait", "logs", "artifacts", "cancel":

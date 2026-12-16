@@ -14,7 +14,10 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\bbearer\s+[^\s]+`), `Bearer [REDACTED]`},          // Authorization: bearer ...
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`},    // user:pass@host
 	{regexp.MustCompile(`(?i)\b(LTAI[0-9A-Za-z]{8,}|AKIA[0-9A-Z]{12,})\b`), `[REDACTED-AK]`},
-	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)\s*[=:]\s*\S+`), `$1=[REDACTED]`},
+	// 引号值（JSON/CSV）：只替换引号内的内容，结构保持完整。
+	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)("\s*[=:]\s*)"[^"\n]*"`), `$1$2"[REDACTED]"`},
+	// 裸值：止于空白和 JSON/CSV 分隔符，避免吃掉后面的字段。
+	{regexp.MustCompile(`(?i)\b(token|password|passwd|secret)(\s*[=:]\s*)[^\s"',}\]]+`), `${1}${2}[REDACTED]`},
 	{regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`), `[REDACTED-IP]`},
 	{regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5}\b`), `[REDACTED-MAC]`},
 	{regexp.MustCompile(`\bS-1-5-21(?:-\d+){2,4}\b`), `[REDACTED-SID]`},

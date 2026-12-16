@@ -81,14 +81,37 @@ func checkTLS(addr, cert, key string) error {
 	if cert != "" && key != "" {
 		return nil
 	}
-	if host == "" || host == "127.0.0.1" || host == "::1" || host == "localhost" {
+	// 空 host（如 ":8080"）就是通配所有网卡，和 0.0.0.0 一样，必须配 TLS。
+	if host == "127.0.0.1" || host == "::1" || host == "localhost" {
 		return nil
 	}
 	return fmt.Errorf("server: plaintext listener on non-loopback address %q refused; set TLSCert/TLSKey", addr)
 }
 
 // Handler 返回带中间件的完整 handler。
-func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
+func (s *Server) Handler() http.Handler { return securityHeaders(http.HandlerFunc(s.serve)) }
+
+// NewHTTPServer 返回配置了超时的监听器；不设 WriteTimeout（wait/events 是长连接）。
+// 上传走流式读取，也不设整体 ReadTimeout，只挡慢速请求头。
+func NewHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+// securityHeaders 给所有响应加基础安全头；CSP 由页面自身模板控制。
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		h.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if isUIPath(r.URL.Path) {
@@ -119,7 +142,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	sub, err := s.cfg.Auth.Authenticate(ctx, tok, bearer)
 	if err != nil {
-		s.auditDenied(r, "", "authenticate", "")
+		// 未认证请求不写审计行：匿名流量不该能无限写库，暴力尝试由 rate limit 挡。
 		writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
 		return
 	}
@@ -236,7 +259,20 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 		if project != sub.TokenProject {
 			return "", false
 		}
-		return sub.TokenRole, true
+		// 每次请求重算成员角色：成员被移除或降级后 token 立即失效/降权。
+		// 组织管理员不因“不是项目成员”而降权，他们本就拥有全部项目权限。
+		cur, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
+		if err != nil {
+			if effectiveOrgRole(sub) == "admin" {
+				return sub.TokenRole, true
+			}
+			return "", false
+		}
+		role := sub.TokenRole
+		if auth.RoleRank(cur) < auth.RoleRank(role) {
+			role = cur
+		}
+		return role, true
 	}
 	if sub.TokenRole != "" && sub.TokenProject == "" {
 		return sub.TokenRole, true // 组织级 PAT
@@ -248,25 +284,37 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 	return role, true
 }
 
+// effectiveOrgRole：组织级 PAT 的使用角色是签发时登记的角色，而不是用户的真实 OrgRole。
+func effectiveOrgRole(sub *auth.Subject) string {
+	if sub == nil {
+		return ""
+	}
+	if sub.TokenProject == "" && sub.TokenRole != "" {
+		return sub.TokenRole
+	}
+	return sub.OrgRole
+}
+
 func (s *Server) can(ctx context.Context, sub *auth.Subject, project string, a auth.Action) bool {
 	if sub == nil {
 		return false
 	}
-	if sub.OrgRole == "admin" && sub.TokenProject == "" {
+	role := effectiveOrgRole(sub)
+	if role == "admin" && sub.TokenProject == "" {
 		return true
 	}
-	role, ok := s.projectRole(ctx, sub, project)
+	pr, ok := s.projectRole(ctx, sub, project)
 	if !ok {
 		return false
 	}
-	if auth.ProjectAllowed(role, a) {
+	if auth.ProjectAllowed(pr, a) {
 		return true
 	}
-	return auth.Allowed(sub.OrgRole, a)
+	return auth.Allowed(role, a)
 }
 
 func (s *Server) isOrgAdmin(sub *auth.Subject) bool {
-	return sub != nil && sub.OrgRole == "admin" && sub.TokenProject == ""
+	return sub != nil && effectiveOrgRole(sub) == "admin" && sub.TokenProject == ""
 }
 
 // ---------- responses ----------
@@ -339,7 +387,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode, MaxAge: int((12 * time.Hour).Seconds()),
 	})
 	sub, _ := s.cfg.Auth.Authenticate(r.Context(), tok, "")
-	resp := map[string]any{"token": tok, "csrf": csrf}
+	// 浏览器用 cookie 会话，响应体不再回显令牌；命令行客户端通过请求头声明。
+	resp := map[string]any{"csrf": csrf}
+	if r.Header.Get("X-PVE-CI-Client") == "cli" {
+		resp["token"] = tok
+	}
 	if sub != nil {
 		resp["user"] = map[string]string{"id": sub.ID, "name": sub.Name, "orgRole": sub.OrgRole}
 	}
@@ -416,7 +468,8 @@ func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return
 	}
-	if _, err := s.cfg.Auth.Authenticate(r.Context(), c.Value, ""); err != nil {
+	sub, err := s.cfg.Auth.Authenticate(r.Context(), c.Value, "")
+	if err != nil {
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return
 	}
@@ -436,18 +489,21 @@ func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// 服务端预渲染首屏（JS 随后刷新），保证未执行 JS 的只读客户端也能看到 run 清单。
-	rows := s.renderRunRows(r.Context())
+	rows := s.renderRunRows(r.Context(), sub)
 	html := strings.Replace(string(b), "  <tbody></tbody>", "  <tbody>"+rows+"</tbody>", 1)
 	_, _ = w.Write([]byte(html))
 }
 
-func (s *Server) renderRunRows(ctx context.Context) string {
+func (s *Server) renderRunRows(ctx context.Context, sub *auth.Subject) string {
 	projects, err := s.cfg.Store.ListProjects(ctx)
 	if err != nil {
 		return ""
 	}
 	var b strings.Builder
 	for _, p := range projects {
+		if !s.can(ctx, sub, p.ID, auth.ActionReadRun) {
+			continue
+		}
 		runs, err := s.cfg.Store.ListRuns(ctx, p.ID, 50)
 		if err != nil {
 			continue

@@ -73,7 +73,7 @@ func (w *Worker) Reconcile(ctx context.Context) (Report, error) {
 		}
 	}
 	// 终态 run 的残留 VM / 分配由 Reap 收口；这里只汇总。
-	acts, aerr := w.Reap(ctx, false)
+	acts, aerr := w.reapListed(ctx, false, vms)
 	if aerr != nil {
 		return rep, aerr
 	}

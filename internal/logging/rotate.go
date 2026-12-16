@@ -80,6 +80,11 @@ func (w *Writer) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, os.ErrClosed
 	}
+	if w.f == nil {
+		if err := w.reopen(); err != nil {
+			return 0, err
+		}
+	}
 	if w.max > 0 && w.size+int64(len(p)) > w.max && w.size > 0 {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
@@ -104,6 +109,12 @@ func (w *Writer) rotateLocked() error {
 		dst = strings.TrimSuffix(w.path, ".log") + fmt.Sprintf("-%s-%d.log.gz", ts, i)
 	}
 	if err := gzipFile(w.path, dst); err != nil {
+		// 压缩失败不能把写器留在「无句柄」状态：重开原文件继续追加，
+		// 清掉半截归档，下一轮再试。
+		_ = os.Remove(dst)
+		if rerr := w.reopen(); rerr != nil {
+			return fmt.Errorf("rotate: gzip: %v; reopen: %w", err, rerr)
+		}
 		return err
 	}
 	if err := os.Remove(w.path); err != nil && !os.IsNotExist(err) {
@@ -179,5 +190,8 @@ func (w *Writer) Close() error {
 		return nil
 	}
 	w.closed = true
+	if w.f == nil {
+		return nil
+	}
 	return w.f.Close()
 }

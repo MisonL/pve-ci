@@ -151,8 +151,11 @@ func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 	return &v, nil
 }
 
-func (s *Store) RevokeToken(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE id=? AND revoked_at=0`, s.now().UnixNano(), id)
+// RevokeToken 撤销指定项目下的 token；项目不匹配即 ErrNotFound，不能跨项目撤销。
+func (s *Store) RevokeToken(ctx context.Context, projectID, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tokens SET revoked_at=? WHERE id=? AND project_id=? AND revoked_at=0`,
+		s.now().UnixNano(), id, projectID)
 	if err != nil {
 		return err
 	}

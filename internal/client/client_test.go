@@ -13,10 +13,11 @@ import (
 )
 
 func TestLoginSubmitAndHeaders(t *testing.T) {
-	var sawCSRF, sawIdem, sawCookie string
+	var sawCSRF, sawIdem, sawCookie, sawClient string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/login":
+			sawClient = r.Header.Get("X-PVE-CI-Client")
 			_ = json.NewEncoder(w).Encode(map[string]string{"token": "tok1", "csrf": "csrf1"})
 		case "/v1/runs":
 			sawCSRF = r.Header.Get("X-CSRF-Token")
@@ -45,6 +46,9 @@ func TestLoginSubmitAndHeaders(t *testing.T) {
 	}
 	if ref.RunID != "20261216T010101-p1-abcd" || !ref.Created {
 		t.Fatalf("ref = %+v", ref)
+	}
+	if sawClient != "cli" {
+		t.Fatalf("login must identify itself as CLI, got %q", sawClient)
 	}
 	if sawCSRF != "csrf1" || sawIdem != "idem-1" || sawCookie != "tok1" {
 		t.Fatalf("headers csrf=%q idem=%q cookie=%q", sawCSRF, sawIdem, sawCookie)

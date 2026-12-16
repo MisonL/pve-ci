@@ -40,6 +40,8 @@ if [ -n "${PVE_CI_BACKUP_AGE_RECIPIENT:-}" ] && command -v age >/dev/null 2>&1; 
   chmod 600 "$DEST/pve-ci-$STAMP.tar.gz.age"
   echo "backup: $DEST/pve-ci-$STAMP.tar.gz.age"
 else
+  # 先清掉上一份镜像：目标已存在时 mv 会把 state.tmp 塞进去，套成 state/state.tmp。
+  rm -rf -- "$DEST/state"
   mv "$RSYNC_TMP" "$DEST/state"
   chmod 700 "$DEST/state"
   echo "backup: $DB_OUT + $DEST/state"

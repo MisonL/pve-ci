@@ -3,8 +3,11 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/auth"
@@ -24,7 +27,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		if sub.TokenProject != "" && p.ID != sub.TokenProject {
 			continue
 		}
-		if sub.TokenProject == "" && sub.OrgRole != "admin" {
+		if sub.TokenProject == "" && effectiveOrgRole(sub) != "admin" {
 			if _, err := s.cfg.Store.ProjectRole(r.Context(), sub.ID, p.ID); err != nil {
 				continue
 			}
@@ -147,12 +150,27 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "empty ci.json")
 		return
 	}
+	if _, perr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(perr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if perr != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", perr.Error())
+		return
+	}
 	sha := sha256Hex(raw)
 	var probe struct {
 		SchemaVersion int `json:"schemaVersion"`
 	}
-	_ = json.Unmarshal(raw, &probe)
-	if err := s.cfg.Store.PutCIConfig(r.Context(), id, sha, "2", raw); err != nil {
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		writeErr(w, http.StatusBadRequest, "config_rejected", "invalid ci.json: "+err.Error())
+		return
+	}
+	if probe.SchemaVersion != 2 {
+		writeErr(w, http.StatusBadRequest, "config_rejected",
+			fmt.Sprintf("unsupported schemaVersion %d (want 2)", probe.SchemaVersion))
+		return
+	}
+	if err := s.cfg.Store.PutCIConfig(r.Context(), id, sha, strconv.Itoa(probe.SchemaVersion), raw); err != nil {
 		writeErr(w, http.StatusBadRequest, "config_rejected", err.Error())
 		return
 	}
@@ -217,7 +235,7 @@ func (s *Server) revokeProjectToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
 		return
 	}
-	if err := s.cfg.Store.RevokeToken(r.Context(), r.PathValue("tid")); err != nil {
+	if err := s.cfg.Store.RevokeToken(r.Context(), id, r.PathValue("tid")); err != nil {
 		writeErr(w, http.StatusNotFound, "not_found", "token not found")
 		return
 	}
@@ -282,8 +300,9 @@ func (s *Server) adminReap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
-	if sub == nil {
-		writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
+	// 全集群分配视图含各项目 run 信息：只对组织管理员开放。
+	if !s.isOrgAdmin(sub) {
+		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
@@ -305,7 +324,7 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
-	if sub.OrgRole != "admin" || sub.TokenProject != "" {
+	if effectiveOrgRole(sub) != "admin" || sub.TokenProject != "" {
 		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}

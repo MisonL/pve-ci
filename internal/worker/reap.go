@@ -15,6 +15,8 @@ type Action struct {
 	RunID  string
 	Kind   string
 	Reason string
+	// Err 非空表示执行失败（保留分配、未写 destroyed），由调用方展示。
+	Err string
 }
 
 // Reap 列出可回收的 VM；dryRun 只判定不执行（零 PVE 写）。
@@ -24,6 +26,11 @@ func (w *Worker) Reap(ctx context.Context, dryRun bool) ([]Action, error) {
 	if err != nil {
 		return nil, err
 	}
+	return w.reapListed(ctx, dryRun, rows)
+}
+
+// reapListed 用调用方已经取到的 VM 列表回收，避免同一轮重复列 VM。
+func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetransport.VMRow) ([]Action, error) {
 	var acts []Action
 	for _, vm := range rows {
 		if vm.VMID < 900 || vm.VMID > 999 {
@@ -44,6 +51,11 @@ func (w *Worker) Reap(ctx context.Context, dryRun bool) ([]Action, error) {
 		if rerr == nil && run.State != "done" {
 			continue // 活跃 run 的 VM 留给 Reconcile/RunOnce
 		}
+		if rerr == nil {
+			if until, keep := retainedUntil(run.VerdictJSON); keep && until.After(w.d.Now()) {
+				continue // 保留现场：保留期内绝不回收
+			}
+		}
 		reason := "terminal-run"
 		if errors.Is(rerr, store.ErrNotFound) {
 			reason = "orphan-run"
@@ -53,30 +65,60 @@ func (w *Worker) Reap(ctx context.Context, dryRun bool) ([]Action, error) {
 	if dryRun || len(acts) == 0 {
 		return acts, nil
 	}
-	for _, a := range acts {
+	for i := range acts {
+		a := &acts[i]
 		// 执行前复核：config 仍带同一有效标记，才允许销毁。
 		cfg, cerr := w.d.Transport.QmConfig(ctx, a.VMID)
 		if cerr != nil {
+			a.Err = "pre-destroy config check: " + cerr.Error()
 			continue
 		}
 		if kind, id, ok := pipeline.VerifyMarker(w.d.Key, descOf(cfg), a.VMID); !ok || kind != "run" || id != a.RunID {
+			a.Err = "marker changed before destroy"
 			continue
+		}
+		// intent 先落证据：写不下去就不销毁。孤儿 run 没有事件流，记审计。
+		run, rerr := w.d.Store.GetRun(ctx, a.RunID)
+		if rerr == nil {
+			if _, err := w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroy_issued",
+				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})}); err != nil {
+				a.Err = "destroy_issued event: " + err.Error()
+				continue
+			}
+		} else {
+			_ = w.d.Store.AppendAudit(ctx, "system", "reap_destroy_issued", a.RunID, "ok",
+				map[string]any{"vmid": a.VMID, "reason": a.Reason})
 		}
 		if _, serr := w.d.Transport.QmStop(ctx, a.VMID); serr != nil {
 			// 已停机时 stop 也会报错；销毁尝试继续，由 destroy 结果定论。
 			_ = serr
 		}
 		if _, derr := w.d.Transport.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: a.VMID}); derr != nil {
+			a.Err = "destroy: " + derr.Error()
+			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
 		if _, cerr := w.d.Transport.QmConfig(ctx, a.VMID); cerr == nil {
+			a.Err = "destroy unverified: VM still present"
+			w.reapFailed(ctx, a, a.Err)
 			continue // 销毁未证实，保留分配
 		}
-		if _, rerr := w.d.Store.GetRun(ctx, a.RunID); rerr == nil {
-			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Type: "destroyed",
+		if rerr == nil {
+			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroyed",
 				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})})
 		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, a.VMID, a.RunID)
 	}
 	return acts, nil
+}
+
+// reapFailed 把回收失败留在证据里：有 run 行写事件，孤儿写审计。
+func (w *Worker) reapFailed(ctx context.Context, a *Action, msg string) {
+	if run, err := w.d.Store.GetRun(ctx, a.RunID); err == nil {
+		_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroy_failed",
+			Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap", "error": msg})})
+		return
+	}
+	_ = w.d.Store.AppendAudit(ctx, "system", "reap_destroy_failed", a.RunID, "failed",
+		map[string]any{"vmid": a.VMID, "error": msg})
 }

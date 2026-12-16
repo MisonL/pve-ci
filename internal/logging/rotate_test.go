@@ -93,3 +93,37 @@ func TestRotateOnOpenWhenOversized(t *testing.T) {
 		t.Fatalf("active log must restart empty: %v size=%d", err, fi.Size())
 	}
 }
+
+func TestRotateFailureKeepsWriterUsable(t *testing.T) {
+	dir := t.TempDir()
+	clk := &testClock{t: time.Unix(1781000000, 0)}
+	w, err := Open(filepath.Join(dir, "server.log"), 64, 5, 14, clk.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(strings.Repeat("a", 64))); err != nil {
+		t.Fatal(err)
+	}
+	// 目录只读：压缩归档写不出去，轮转必然失败。
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("boom\n")); err == nil {
+		t.Fatal("rotate failure must be reported")
+	}
+	// 失败后写器仍可用：不能 panic，也不能丢后续日志。
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clk.t = clk.t.Add(time.Hour)
+	if _, err := w.Write([]byte("after\n")); err != nil {
+		t.Fatalf("writer unusable after failed rotate: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close after failed rotate: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "server.log"))
+	if err != nil || !strings.Contains(string(b), "after") {
+		t.Fatalf("log=%q err=%v", b, err)
+	}
+}

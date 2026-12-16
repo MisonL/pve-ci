@@ -143,3 +143,34 @@ func TestContentSHAIsDeterministic(t *testing.T) {
 		t.Fatalf("%q %q", s1, s2)
 	}
 }
+
+func TestSaveAcceptsBinaryWithoutNewlines(t *testing.T) {
+	ctx := context.Background()
+	s := openSource(t)
+	// 单行 3MiB 的二进制形态内容：不能因为“行太长”被拒。
+	body := "MZ\x00\x01" + strings.Repeat("\x00", 3<<20)
+	f, err := os.Open(testutil.MkTarBody(t, "bin/app.exe", body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := s.Save(ctx, "demo", "actor", f, 64<<20); err != nil {
+		t.Fatalf("binary snapshot must upload: %v", err)
+	}
+}
+
+func TestScanSecretsAcrossChunkBoundary(t *testing.T) {
+	ctx := context.Background()
+	s := openSource(t)
+	// 让 "bearer " 正好跨过 1MiB 扫描块边界（tar 头 512 字节）。
+	idx := (1 << 20) - 512 - 3
+	body := strings.Repeat("x", idx) + "bearer leaked\n"
+	f, err := os.Open(testutil.MkTarBody(t, "s", body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := s.Save(ctx, "demo", "actor", f, 64<<20); !errors.Is(err, ErrSecretDetected) {
+		t.Fatalf("secret across chunk boundary must be detected: %v", err)
+	}
+}

@@ -33,10 +33,13 @@ import (
 )
 
 type Request struct {
-	RunID       string
-	Project     string
-	SourceDir   string
-	SourceTar   string
+	RunID     string
+	Project   string
+	SourceDir string
+	SourceTar string
+	// ContentSHA 是服务端解包清单的内容摘要（与 pre_key 同源）。
+	// 为空时才回退到对 tar 字节做 sha（本地 CLI 路径）。
+	ContentSHA  string
 	CIConfig    []byte
 	VMID, Epoch int
 	Flags       pipeline.RunOptions
@@ -100,12 +103,12 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	stateDir := r.d.StateDir
 
 	// 账本只用于 pipeline 的回读投影（reconcile/mirror）；事件真相写 store 视界 J。
-	ledgerPath := filepath.Join(stateDir, "runner-"+req.RunID+".jsonl")
-	tempL, err := ledger.Open(ledgerPath, runnerEpoch{}, clockFn(now))
+	// 它是 run 的临时物，放系统临时目录并随 run 一起回收，不落在状态卷里。
+	tempL, cleanupLedger, err := openTempLedger(req.RunID, clockFn(now))
 	if err != nil {
 		return Result{}, fmt.Errorf("runner ledger: %w", err)
 	}
-	defer tempL.Close()
+	defer cleanupLedger()
 	primary := r.d.J
 	if r.d.Store != nil {
 		primary = journal.NewStore(r.d.Store, req.RunID, req.Epoch, now)
@@ -188,9 +191,13 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 }
 
 func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Request) (pipeline.IdentityInputs, error) {
-	srcSHA, err := fileSHA(req.SourceTar)
-	if err != nil {
-		return pipeline.IdentityInputs{}, fmt.Errorf("source sha: %w", err)
+	srcSHA := req.ContentSHA
+	if srcSHA == "" {
+		var err error
+		srcSHA, err = fileSHA(req.SourceTar)
+		if err != nil {
+			return pipeline.IdentityInputs{}, fmt.Errorf("source sha: %w", err)
+		}
 	}
 	tplCfg, err := r.d.T.QmConfig(ctx, r.d.Cfg.VMID.Template)
 	if err != nil {
@@ -300,3 +307,20 @@ func (d *dualJournal) Append(ctx context.Context, typ string, data any) error {
 func (d *dualJournal) Events() ([]ledger.Event, error) { return d.shadow.Events() }
 func (d *dualJournal) CurrentEpoch() int               { return d.shadow.CurrentEpoch() }
 func (d *dualJournal) RetainUntil() time.Time          { return d.shadow.RetainUntil() }
+
+// openTempLedger 在临时目录里开一份 run 账本，返回的 cleanup 关闭并删除它。
+func openTempLedger(runID string, clk nowClock) (*ledger.Ledger, func(), error) {
+	dir, err := os.MkdirTemp("", "pve-ci-run-")
+	if err != nil {
+		return nil, nil, err
+	}
+	l, err := ledger.Open(filepath.Join(dir, "runner-"+runID+".jsonl"), runnerEpoch{}, clk)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, err
+	}
+	return l, func() {
+		_ = l.Close()
+		_ = os.RemoveAll(dir)
+	}, nil
+}

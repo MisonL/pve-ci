@@ -743,6 +743,19 @@ func (s *Store) CreateProject(ctx context.Context, id, name string) error {
 	return err
 }
 
+// GetProject 取单个项目；不存在返回 ErrNotFound。
+func (s *Store) GetProject(ctx context.Context, id string) (*Project, error) {
+	var p Project
+	err := s.db.QueryRowContext(ctx, `SELECT id, name FROM projects WHERE id=?`, id).Scan(&p.ID, &p.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM projects ORDER BY id`)
 	if err != nil {

@@ -113,7 +113,10 @@ func newServerFx(t *testing.T) *serverFx {
 func (fx *serverFx) login(name, pw string) (string, string) {
 	fx.t.Helper()
 	body := fmt.Sprintf(`{"name":%q,"password":%q}`, name, pw)
-	rec := fx.raw("POST", "/v1/login", "", "", "", body)
+	req := httptest.NewRequest("POST", "/v1/login", strings.NewReader(body))
+	req.Header.Set("X-PVE-CI-Client", "cli")
+	rec := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		fx.t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
 	}
@@ -378,6 +381,32 @@ func TestProjectScopedReadsAuditTokensAndSecondInstance(t *testing.T) {
 	}
 }
 
+func TestRevokeTokenScopedToProject(t *testing.T) {
+	fx := newServerFx(t)
+	rec := fx.do("POST", "/v1/projects/p1/tokens", "", fx.projectAdminPAT("p1"), "", `{"role":"runner"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var tok struct{ ID, Token string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &tok); err != nil {
+		t.Fatal(err)
+	}
+	// 别的项目管理员不能撤销它。
+	if got := fx.do("DELETE", "/v1/projects/p2/tokens/"+tok.ID, "", fx.projectAdminPAT("p2"), "", "").Code; got != http.StatusNotFound {
+		t.Fatalf("cross-project revoke must 404, got %d", got)
+	}
+	if got := fx.do("GET", "/v1/runs?project=p1", "", tok.Token, "", "").Code; got != http.StatusOK {
+		t.Fatalf("token must stay usable, got %d", got)
+	}
+	// 本项目管理员可以撤销。
+	if got := fx.do("DELETE", "/v1/projects/p1/tokens/"+tok.ID, "", fx.projectAdminPAT("p1"), "", "").Code; got != http.StatusNoContent {
+		t.Fatalf("own-project revoke: %d", got)
+	}
+	if got := fx.do("GET", "/v1/runs?project=p1", "", tok.Token, "", "").Code; got != http.StatusUnauthorized {
+		t.Fatalf("revoked token must 401, got %d", got)
+	}
+}
+
 func TestArtifactsHeaderAndRedaction(t *testing.T) {
 	fx := newServerFx(t)
 	r := fx.completedRunWithArchive("PVEAPIToken=root@pam!t=s3cr3t")
@@ -410,8 +439,15 @@ func TestTLSPolicy(t *testing.T) {
 	if _, err := New(Config{Addr: "0.0.0.0:8080", Store: st, Auth: a}); err == nil {
 		t.Fatal("non-loopback plaintext must fail")
 	}
-	if _, err := New(Config{Addr: "127.0.0.1:8080", Store: st, Auth: a}); err != nil {
-		t.Fatal(err)
+	for _, plain := range []string{":8080", "0.0.0.0:8080", "[::]:8080"} {
+		if _, err := New(Config{Addr: plain, Store: st, Auth: a}); err == nil {
+			t.Fatalf("plaintext wildcard listener %q must fail", plain)
+		}
+	}
+	for _, loop := range []string{"127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
+		if _, err := New(Config{Addr: loop, Store: st, Auth: a}); err != nil {
+			t.Fatalf("loopback %q: %v", loop, err)
+		}
 	}
 }
 
@@ -489,5 +525,191 @@ func TestUIRequiresSessionAndShowsRuns(t *testing.T) {
 	body := fx.uiBody(fx.loginCookie())
 	if !strings.Contains(body, id) || !strings.Contains(body, "passed") {
 		t.Fatalf("missing %s or passed in UI body", id)
+	}
+}
+
+// 组织级 PAT 必须受签发角色上限约束：签发者即使是 admin，viewer token 也只能只读。
+func TestOrgPATRoleCeiling(t *testing.T) {
+	fx := newServerFx(t)
+	_, viewerPAT, err := fx.auth.CreateToken(context.Background(), fx.adminSubject(), "", "viewer", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("POST", "/v1/admin/users", "", viewerPAT, "", `{"name":"x","password":"pw12345678","orgRole":"runner"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer org PAT must not create users, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/audit", "", viewerPAT, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer org PAT must not read audit, got %d", rec.Code)
+	}
+}
+
+// 项目成员被移除后，其已签发的项目 PAT 立即失效。
+func TestProjectPATRevokedWhenMemberRemoved(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	uid, err := fx.auth.CreateUser(ctx, "dev", "pw-dev-1234", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(ctx, "p1", uid, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	devSub := &auth.Subject{ID: uid, Name: "dev", OrgRole: "runner"}
+	_, pat, err := fx.auth.CreateToken(ctx, devSub, "p1", "runner", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/runs?project=p1", "", pat, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("member token must work, got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := fx.st.RemoveMember(ctx, "p1", uid); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/runs?project=p1", "", pat, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("token must die with membership, got %d", rec.Code)
+	}
+}
+
+// UI 预渲染必须按项目过滤：viewer(p1) 不得看到 p2 的 run。
+func TestUIPrerenderScopedToMembership(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	uid, err := fx.auth.CreateUser(ctx, "viewer1", "pw-viewer1", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(ctx, "p1", uid, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	p1Run := "20261216T010203-p1-iiii"
+	p2Run := "20261216T010203-p2-jjjj"
+	fx.seedRunSimple(p1Run, "done", "passed")
+	// p2 run: seedRunSimple always uses p1; create directly.
+	run, _, err := fx.st.CreateRun(ctx, store.CreateRunParams{ID: p2Run, Project: "p2", Actor: fx.adminID,
+		Cluster: "c1", PreKey: "pk2", TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}",
+		IdempotencyKey: p2Run, RequestHash: "rh2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = run
+	_ = fx.st.SetVerdict(ctx, p2Run, []byte(`{"status":"passed"}`))
+	tok, _ := fx.login("viewer1", "pw-viewer1")
+	body := fx.uiBody(tok)
+	if !strings.Contains(body, p1Run) {
+		t.Fatal("viewer must see own project run")
+	}
+	if strings.Contains(body, p2Run) {
+		t.Fatal("viewer must not see other project run")
+	}
+}
+
+// 匿名请求不能往审计表里写行：未认证流量不该有能力撑大数据库。
+func TestUnauthenticatedRequestsWriteNoAudit(t *testing.T) {
+	fx := newServerFx(t)
+	for i := 0; i < 5; i++ {
+		if rec := fx.do("GET", "/v1/runs?project=p1", "", "", "", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("want 401, got %d", rec.Code)
+		}
+	}
+	if n, err := fx.st.CountAudit(context.Background(), "authenticate"); err != nil || n != 0 {
+		t.Fatalf("audit rows for anonymous traffic: %d %v", n, err)
+	}
+}
+
+// 发布 ci.json 必须校验内容：schemaVersion 不合法、项目不存在都要明确拒绝。
+func TestPublishConfigValidates(t *testing.T) {
+	fx := newServerFx(t)
+	post := func(project, body string) *httptest.ResponseRecorder {
+		return fx.do("POST", "/v1/projects/"+project+"/ci-configs", "", fx.projectAdminPAT(project), "", body)
+	}
+	if rec := post("p1", `{"schemaVersion":1}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad schemaVersion must 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("p1", `not json`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid json must 400, got %d", rec.Code)
+	}
+	if rec := post("nope", `{"schemaVersion":2}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown project must 404, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("p1", `{"schemaVersion":2}`); rec.Code != http.StatusCreated {
+		t.Fatalf("valid config: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 容量快照是全集群视角，只有组织管理员能看。
+func TestCapacityRequiresOrgAdmin(t *testing.T) {
+	fx := newServerFx(t)
+	if rec := fx.do("GET", "/v1/capacity", "", fx.patFor("p1", "admin"), "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("project token must not read capacity, got %d", rec.Code)
+	}
+	if rec := fx.do("GET", "/v1/capacity", "", fx.adminPAT(), "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("org admin capacity: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHTTPServerTimeoutsAndHeaders(t *testing.T) {
+	srv := NewHTTPServer("127.0.0.1:0", http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("timeouts unset: %+v", srv)
+	}
+	fx := newServerFx(t)
+	rec := fx.do("GET", "/healthz", "", "", "", "")
+	for _, h := range []string{"X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"} {
+		if rec.Header().Get(h) == "" {
+			t.Fatalf("missing security header %s", h)
+		}
+	}
+}
+
+// 浏览器登录只拿 HttpOnly cookie；会话令牌不回显到响应体，CLI 通过请求头声明才给。
+func TestLoginBodyTokenOnlyForCLI(t *testing.T) {
+	fx := newServerFx(t)
+	body := `{"name":"admin","password":"pw-admin-1"}`
+	rec := fx.raw("POST", "/v1/login", "", "", "", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct{ Token, CSRF string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Token != "" {
+		t.Fatal("browser login must not echo the session token in the body")
+	}
+	if out.CSRF == "" {
+		t.Fatal("csrf still required in body")
+	}
+	req := httptest.NewRequest("POST", "/v1/login", strings.NewReader(body))
+	req.Header.Set("X-PVE-CI-Client", "cli")
+	rec2 := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec2, req)
+	var out2 struct{ Token string }
+	_ = json.Unmarshal(rec2.Body.Bytes(), &out2)
+	if out2.Token == "" {
+		t.Fatalf("CLI login needs the token: %d %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+// 事件出口脱敏后仍必须是合法 JSON（Redact 不能吃掉结构字符）。
+func TestEventsStayValidJSONAfterRedaction(t *testing.T) {
+	fx := newServerFx(t)
+	run := fx.seedRun("p1", "20261216T010101-p1-hhhh", "queued")
+	if _, err := fx.st.AppendEvent(context.Background(), store.Event{
+		RunID: run.ID, Epoch: run.Epoch, Type: "step",
+		Data: []byte(`{"password":"x y","token":"t0k","note":"ok"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := fx.do("GET", "/v1/runs/"+run.ID+"/events", "", fx.adminPAT(), "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("events: %d %s", rec.Code, rec.Body.String())
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("events body is not valid JSON: %v\n%s", err, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "x y") || strings.Contains(body, "t0k") {
+		t.Fatalf("secret leaked: %s", body)
 	}
 }
