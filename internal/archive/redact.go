@@ -12,10 +12,11 @@ import (
 
 // pemRe 跨行匹配私钥块；它在分派到 JSON/逐行/文本路径之前先整段套用，
 // 否则含 JSON 行的混合日志按行处理时跨行规则失效。
-var pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+// 匹配体不允许含引号：真 PEM 的 base64 不含引号，跨过引号的匹配是跨 JSON 字段的伪标记；
+// 正则本身排除引号，假 BEGIN 处失败后引擎会继续前进到后面的真 BEGIN。
+var pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?-----END [A-Z ]*PRIVATE KEY-----`)
 
-// redactPEM 替换真实私钥块；匹配跨过引号说明是跨 JSON 字段的伪标记（真 PEM 的 base64 不含引号），
-// 跳过交给结构化路径，避免吃掉中间字段。
+// redactPEM 替换真实私钥块；引号判断是双保险（pemRe 已排除含引号的匹配）。
 func redactPEM(b []byte) []byte {
 	return pemRe.ReplaceAllFunc(b, func(m []byte) []byte {
 		if bytes.IndexByte(m, '"') >= 0 {

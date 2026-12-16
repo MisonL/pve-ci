@@ -311,3 +311,20 @@ func TestRedactPEMFakeMarkersAcrossQuotes(t *testing.T) {
 		t.Fatalf("nested real PEM: %s", out2)
 	}
 }
+
+// 带引号的假 BEGIN 标记后面跟着真 PEM 时，真私钥仍要脱敏（匹配不能跨引号，但也不能因此放弃后续扫描）。
+func TestRedactPEMAfterQuotedFakeMarker(t *testing.T) {
+	body := "err: unexpected \"-----BEGIN PRIVATE KEY-----\" header\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----\n"
+	for _, tc := range map[string]string{
+		"text":  body,
+		"jsonl": "{\"a\":1}\n" + body,
+	} {
+		out := string(Redact([]byte(tc)))
+		if strings.Contains(out, "MIIEvQIBADANBgkq") {
+			t.Fatalf("%s: real PEM leaked after quoted fake marker: %q", tc, out)
+		}
+		if !strings.Contains(out, "header") {
+			t.Fatalf("%s: surrounding text lost: %q", tc, out)
+		}
+	}
+}
