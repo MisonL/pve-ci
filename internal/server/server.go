@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/worker"
+	"github.com/MisonL/pve-ci/web"
 )
 
 const (
@@ -89,6 +91,10 @@ func checkTLS(addr, cert, key string) error {
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	if isUIPath(r.URL.Path) {
+		s.serveUI(w, r)
+		return
+	}
 	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 		s.health(w, r)
 		return
@@ -385,4 +391,84 @@ func (s *Server) archiveDir(run *store.Run) (string, bool) {
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// ---------- embedded UI ----------
+
+func isUIPath(p string) bool {
+	return p == "/" || p == "/login" || strings.HasPrefix(p, "/static/")
+}
+
+func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/login" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>pve-ci login</title>
+<form id="f"><input name="name" placeholder="name"><input name="password" type="password" placeholder="password"><button>login</button></form>
+<script>document.querySelector('#f').onsubmit=async e=>{e.preventDefault();const b=await fetch('/v1/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:f.name.value,password:f.password.value})});if(b.ok)location.href='/';else alert('login failed');};</script></html>`))
+		return
+	}
+	if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/static/") {
+		http.NotFound(w, r)
+		return
+	}
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	if _, err := s.cfg.Auth.Authenticate(r.Context(), c.Value, ""); err != nil {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	asset := "index.html"
+	if strings.HasPrefix(r.URL.Path, "/static/") {
+		asset = strings.TrimPrefix(r.URL.Path, "/")
+	}
+	b, err := web.FS.ReadFile(asset)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasSuffix(asset, ".css") {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		_, _ = w.Write(b)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// 服务端预渲染首屏（JS 随后刷新），保证未执行 JS 的只读客户端也能看到 run 清单。
+	rows := s.renderRunRows(r.Context())
+	html := strings.Replace(string(b), "  <tbody></tbody>", "  <tbody>"+rows+"</tbody>", 1)
+	_, _ = w.Write([]byte(html))
+}
+
+func (s *Server) renderRunRows(ctx context.Context) string {
+	projects, err := s.cfg.Store.ListProjects(ctx)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range projects {
+		runs, err := s.cfg.Store.ListRuns(ctx, p.ID, 50)
+		if err != nil {
+			continue
+		}
+		for _, run := range runs {
+			var v struct {
+				Status string `json:"status"`
+			}
+			_ = json.Unmarshal(run.VerdictJSON, &v)
+			status := v.Status
+			if status == "" {
+				status = "-"
+			}
+			b.WriteString("<tr>")
+			for _, cell := range []string{run.ID, run.Project, run.State, status, run.CreatedAt.Format(time.RFC3339)} {
+				b.WriteString("<td>")
+				b.WriteString(html.EscapeString(cell))
+				b.WriteString("</td>")
+			}
+			b.WriteString("</tr>")
+		}
+	}
+	return b.String()
 }

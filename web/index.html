@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pve-ci runs</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main>
+  <h1>pve-ci</h1>
+  <p class="sub">最近运行（只读视图）</p>
+  <table id="runs">
+    <thead><tr><th>run</th><th>project</th><th>state</th><th>result</th><th>started</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p id="empty" hidden>暂无运行记录。</p>
+</main>
+<script>
+(async () => {
+  const projects = await (await fetch('/v1/projects', {credentials:'same-origin'})).json();
+  const rows = [];
+  for (const p of projects) {
+    const runs = await (await fetch('/v1/runs?project=' + encodeURIComponent(p.id), {credentials:'same-origin'})).json();
+    for (const r of runs) rows.push(r);
+  }
+  rows.sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const tb = document.querySelector('#runs tbody');
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    for (const v of [r.runId, r.project, r.state, r.verdict?.status || '-', r.createdAt || '-']) {
+      const td = document.createElement('td');
+      td.textContent = String(v);
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  if (!rows.length) document.querySelector('#empty').hidden = false;
+})();
+</script>
+</body>
+</html>

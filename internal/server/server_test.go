@@ -437,3 +437,57 @@ func TestWaitTimeoutLogoutAndProjectDeleteGate(t *testing.T) {
 		t.Fatalf("org admin delete: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func (fx *serverFx) loginCookie() string {
+	fx.t.Helper()
+	tok, _ := fx.login("admin", "pw-admin-1")
+	return tok
+}
+
+func (fx *serverFx) seedRunSimple(id, state, status string) {
+	fx.t.Helper()
+	ctx := context.Background()
+	run, _, err := fx.st.CreateRun(ctx, store.CreateRunParams{
+		ID: id, Project: "p1", Actor: fx.adminID, Cluster: "c1", PreKey: "pk-" + id,
+		TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}", IdempotencyKey: id, RequestHash: "rh-" + id,
+	})
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	if state != "queued" {
+		if _, err := fx.st.TransitionRun(ctx, id, "queued", state, run.Epoch); err != nil {
+			fx.t.Fatal(err)
+		}
+	}
+	if status != "" {
+		_ = fx.st.SetVerdict(ctx, id, []byte(`{"status":"`+status+`"}`))
+	}
+}
+
+func (fx *serverFx) uiBody(tok string) string {
+	fx.t.Helper()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
+	rec := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		fx.t.Fatalf("ui: %d %s", rec.Code, rec.Body.String())
+	}
+	return rec.Body.String()
+}
+
+func TestUIRequiresSessionAndShowsRuns(t *testing.T) {
+	fx := newServerFx(t)
+	id := "20261216T010203-p1-abcd"
+	fx.seedRunSimple(id, "done", "passed")
+	if rec := fx.do("GET", "/", "", "", "", ""); rec.Code != http.StatusFound {
+		t.Fatalf("anon / must redirect, got %d", rec.Code)
+	}
+	if rec := fx.do("GET", "/static/app.css", "", "", "", ""); rec.Code != http.StatusFound {
+		t.Fatalf("anon static must redirect, got %d", rec.Code)
+	}
+	body := fx.uiBody(fx.loginCookie())
+	if !strings.Contains(body, id) || !strings.Contains(body, "passed") {
+		t.Fatalf("missing %s or passed in UI body", id)
+	}
+}
