@@ -37,6 +37,7 @@ func TestErrorsTableMatchesCLIExit(t *testing.T) {
 		"| 0 | (passed) |", "| 5 | no_change |", "| 10 | test_failed |", "| 10 | test_timeout |",
 		"| 20 | infra_failed |", "| 20 | infra_timeout |", "| 20 | cancelled |", "| 20 | aborted |",
 		"| 22 |", "| 30 |", "| 40 |", "| 130 |", "| 4 |",
+		"| 10 | build_failed |", "| 20 | build_infra_failed | true |", "| 30 | config_invalid |", "| 50 | internal |",
 	} {
 		if !strings.Contains(body, must) {
 			t.Errorf("errors.md missing row marker %q", must)

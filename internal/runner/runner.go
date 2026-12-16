@@ -70,6 +70,11 @@ func New(d Deps) *Runner { return &Runner{d: d} }
 
 func strp(s string) *string { return &s }
 
+// applyPhase1Policy 强制一期策略：不做 warm spare，每个 run 自己冷启动（spec D8 二期再说）。
+func applyPhase1Policy(ci *ciproj.Project) {
+	ci.Policy.Reuse.WarmSpare = 0
+}
+
 // Run 执行一次构建+VM 回归。ci.json 解析失败直接产出 config_invalid，不占 VM。
 func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	ci, err := ciproj.Parse(req.CIConfig, "upload")
@@ -78,8 +83,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 			ErrorKind: strp("ci.json: " + err.Error())}
 		return Result{RunID: req.RunID, Verdict: v}, nil
 	}
-	// 一期不做 warm spare：v3 每个 run 自己冷启动。
-	ci.Policy.Reuse.WarmSpare = 0
+	applyPhase1Policy(ci)
 
 	now := r.d.Now
 	if now == nil {
@@ -96,14 +100,16 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	defer tempL.Close()
 	j := newDualJournal(r.d.J, journal.NewLedger(tempL))
 
+	// 单 run 取证读取预算：pipeline 与 guest step 共享同一个累计额度。
+	tr := pvetransport.NewReadBudget(r.d.T, pvetransport.RunReadBudget)
 	var idIn pipeline.IdentityInputs
 	deps := pipeline.Deps{
-		T: r.d.T, L: tempL, J: j, Cache: r.d.Cache,
+		T: tr, L: tempL, J: j, Cache: r.d.Cache,
 		Emit: verdict.NewEmitter(r.d.Emit, r.d.Emit),
 		Cfg:  r.d.Cfg, Now: now, Loc: r.d.Loc, StateDir: stateDir,
 		RunID: req.RunID, HMACKey: r.d.HMACKey, ISOBuild: r.d.ISOBuild,
 		StepRunner: func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
-			return RunGuestStep(ctx, r.d.T, vmid, st, w)
+			return RunGuestStep(ctx, tr, vmid, st, w)
 		},
 	}
 	deps.IdentityFn = func(ctx context.Context) (pipeline.IdentityResult, error) {

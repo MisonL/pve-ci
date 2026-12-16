@@ -85,7 +85,7 @@ func TestSpareConsumeDigestMismatchFallsBackCold(t *testing.T) {
 	key := testKey(t)
 	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 	w := NewFakeWorld()
-	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", ts)}
+	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", 903, ts)}
 	w.Digests[903] = "dig-good"
 	l, _, _ := newLedger(t)
 	ok, err := ConsumeSpare(context.Background(), w, l, key, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
@@ -105,7 +105,7 @@ func TestSpareConsumeDigestMismatchFallsBackCold(t *testing.T) {
 	// 相符路径（第二个 world）
 	key2 := testKey(t)
 	w2 := NewFakeWorld()
-	w2.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key2, "spare", "s1", ts)}
+	w2.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key2, "spare", "s1", 903, ts)}
 	w2.Digests[903] = "dig-good"
 	l2, _, _ := newLedger(t)
 	ok2, err := ConsumeSpare(context.Background(), w2, l2, key2, "run-2", 903, "dig-good", "pve-ci run=run-2 tok=x ts=2")
@@ -207,19 +207,19 @@ func TestSpareFlagBlocksLeaseWatchdog(t *testing.T) {
 func TestMarkerStillOursForms(t *testing.T) {
 	key := testKey(t)
 	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
-	runCfg := "description: " + markerDesc(key, "run", "run-9", ts) + "\n"
+	runCfg := "description: " + markerDesc(key, "run", "run-9", 903, ts) + "\n"
 	accept := func(kind, id string) bool { return kind == "spare" || (kind == "run" && id == "run-9") }
-	if !markerStillOurs(runCfg, key, accept) {
+	if !markerStillOurs(runCfg, key, 903, accept) {
 		t.Fatal("own run marker must be accepted")
 	}
-	if markerStillOurs(runCfg, key, func(kind, id string) bool { return kind == "spare" }) {
+	if markerStillOurs(runCfg, key, 903, func(kind, id string) bool { return kind == "spare" }) {
 		t.Fatal("run marker must be rejected when only spare accepted")
 	}
-	other := "description: " + markerDesc(key, "run", "run-other", ts) + "\n"
-	if markerStillOurs(other, key, accept) {
+	other := "description: " + markerDesc(key, "run", "run-other", 903, ts) + "\n"
+	if markerStillOurs(other, key, 903, accept) {
 		t.Fatal("foreign run marker must be rejected")
 	}
-	if markerStillOurs("", key, accept) {
+	if markerStillOurs("", key, 903, accept) {
 		t.Fatal("empty config must be rejected")
 	}
 }

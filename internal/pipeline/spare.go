@@ -23,7 +23,7 @@ import (
 )
 
 // markerStillOurs：config 的 description 标记 HMAC 有效且 accept(kind,id) 认可。
-func markerStillOurs(cfgText string, key *secrets.Key, accept func(kind, id string) bool) bool {
+func markerStillOurs(cfgText string, key *secrets.Key, vmid int, accept func(kind, id string) bool) bool {
 	for _, line := range strings.Split(cfgText, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "description:") {
@@ -38,7 +38,7 @@ func markerStillOurs(cfgText string, key *secrets.Key, accept func(kind, id stri
 		if err != nil {
 			return false
 		}
-		purpose := m[1] + "=" + m[2] + ":" + strconv.FormatInt(unix, 10)
+		purpose := m[1] + "=" + m[2] + ":" + strconv.Itoa(vmid) + ":" + strconv.FormatInt(unix, 10)
 		return key.Verify(purpose, m[3])
 	}
 	return false
@@ -124,7 +124,7 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 
 	sid := fmt.Sprintf("s%d", now.Unix())
 	ts := strconv.FormatInt(now.Unix(), 10)
-	desc := "pve-ci spare=" + sid + " tok=" + key.Sign("spare="+sid+":"+ts) + " ts=" + ts
+	desc := "pve-ci spare=" + sid + " tok=" + key.Sign("spare="+sid+":"+strconv.Itoa(vmid)+":"+ts) + " ts=" + ts
 	if err := writeJournal(l, j, "", ledger.TypeSpareProvisionIssued, map[string]any{"vmid": vmid}); err != nil {
 		return fmt.Errorf("provision spare intent: %w", err)
 	}
@@ -167,7 +167,7 @@ func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledge
 		if cfg, cerr := t.QmConfig(ctx, vmid); cerr == nil {
 			cfgText = string(cfg)
 		}
-		if !markerStillOurs(cfgText, key, func(kind, id string) bool {
+		if !markerStillOurs(cfgText, key, vmid, func(kind, id string) bool {
 			return kind == "spare" || (kind == "run" && id == runID)
 		}) {
 			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),

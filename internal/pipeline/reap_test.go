@@ -23,10 +23,13 @@ func testKey(t *testing.T) *secrets.Key {
 	return k
 }
 
-func markerDesc(k *secrets.Key, kind, id string, ts time.Time) string {
+func markerPurpose(kind, id string, vmid int, ts time.Time) string {
+	return kind + "=" + id + ":" + strconv.Itoa(vmid) + ":" + strconv.FormatInt(ts.Unix(), 10)
+}
+
+func markerDesc(k *secrets.Key, kind, id string, vmid int, ts time.Time) string {
 	unix := ts.Unix()
-	p := kind + "=" + id + ":" + strconv.FormatInt(unix, 10)
-	return "pve-ci " + kind + "=" + id + " tok=" + k.Sign(p) + " ts=" + strconv.FormatInt(unix, 10)
+	return "pve-ci " + kind + "=" + id + " tok=" + k.Sign(markerPurpose(kind, id, vmid, ts)) + " ts=" + strconv.FormatInt(unix, 10)
 }
 
 func repoTNow() time.Time { return time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC) }
@@ -45,8 +48,8 @@ func TestReapNeverTouchesBelow900(t *testing.T) {
 	view, _ := v.View()
 	acts := ReapPlan(ReapInput{
 		VMs: []VMInfo{
-			{VMID: 100, Description: markerDesc(k, "run", testRunID, repoTNow().Add(-time.Hour))},
-			{VMID: 899, Description: markerDesc(k, "run", testRunID, repoTNow().Add(-time.Hour))},
+			{VMID: 100, Description: markerDesc(k, "run", testRunID, 100, repoTNow().Add(-time.Hour))},
+			{VMID: 899, Description: markerDesc(k, "run", testRunID, 899, repoTNow().Add(-time.Hour))},
 		},
 		View: view, Now: repoTNow(), Key: k, SpareMaxAge: 24 * time.Hour,
 	})
@@ -80,9 +83,9 @@ func TestReapStopsRunningRetainedVM(t *testing.T) {
 	w := NewFakeWorld()
 	k := testKey(t)
 	ts := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
-	w.VMs[908] = &fwVM{status: "running", desc: markerDesc(k, "run", testRunID, ts)}
+	w.VMs[908] = &fwVM{status: "running", desc: markerDesc(k, "run", testRunID, 908, ts)}
 	l, _, _ := newLedger(t)
-	purpose := "run=" + testRunID + ":" + strconv.FormatInt(ts.Unix(), 10)
+	purpose := markerPurpose("run", testRunID, 908, ts)
 	acts := []Action{{VMID: 908, Class: "destroy", Purpose: purpose, Reason: "retain-until"}}
 	rep, err := ReapExecute(context.Background(), w, l, acts, false, k, testConfig())
 	if err != nil {
@@ -93,14 +96,30 @@ func TestReapStopsRunningRetainedVM(t *testing.T) {
 	}
 }
 
+// 标记绑定 vmid：同一段标记挪到别的 VM 上 HMAC 不再成立（防复制标记逃逸回收）。
+func TestMarkerBindsVMID(t *testing.T) {
+	k := testKey(t)
+	dl, _, _ := newLedger(t)
+	view, _ := dl.View()
+	desc := markerDesc(k, "run", testRunID, 912, repoTNow().Add(-time.Hour))
+	own := replanOne(t, VMInfo{VMID: 912, Description: desc}, view, k)
+	if len(own) != 1 || own[0].Reason == "bad-hmac" {
+		t.Fatalf("own marker must verify on its own vmid, acts=%+v", own)
+	}
+	moved := replanOne(t, VMInfo{VMID: 913, Description: desc}, view, k)
+	if len(moved) != 1 || moved[0].Reason != "bad-hmac" {
+		t.Fatalf("marker moved to another vmid must fail HMAC, acts=%+v", moved)
+	}
+}
+
 func TestGraceWindow15m(t *testing.T) {
 	k := testKey(t)
 	dl, _, _ := newLedger(t)
 	view, _ := dl.View()
 	// 5 分钟前创建、账本无记录 → skip
-	young := VMInfo{VMID: 913, Description: markerDesc(k, "run", "20261213T090000-demoapp-aaaa", repoTNow().Add(-5*time.Minute))}
+	young := VMInfo{VMID: 913, Description: markerDesc(k, "run", "20261213T090000-demoapp-aaaa", 913, repoTNow().Add(-5*time.Minute))}
 	// 16 分钟前 → destroy
-	old := VMInfo{VMID: 914, Description: markerDesc(k, "run", "20261213T090000-demoapp-bbbb", repoTNow().Add(-16*time.Minute))}
+	old := VMInfo{VMID: 914, Description: markerDesc(k, "run", "20261213T090000-demoapp-bbbb", 914, repoTNow().Add(-16*time.Minute))}
 	acts := ReapPlan(ReapInput{VMs: []VMInfo{young, old}, View: view, Now: repoTNow(), Key: k, SpareMaxAge: 24 * time.Hour})
 	var destroy914 bool
 	for _, a := range acts {
@@ -127,7 +146,7 @@ func TestConsumedSpareDefersToRunRetain(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, _ := dl.View()
-	vm := VMInfo{VMID: 912, Description: markerDesc(k, "run", testRunID, repoTNow().Add(-time.Hour))}
+	vm := VMInfo{VMID: 912, Description: markerDesc(k, "run", testRunID, 912, repoTNow().Add(-time.Hour))}
 	acts := replanOne(t, vm, view, k)
 	for _, a := range acts {
 		if a.Class == "destroy" {
@@ -154,8 +173,8 @@ func descLine(desc string) []byte { return []byte("description: " + desc + "\n")
 func TestUnlockRequiresSettledTask(t *testing.T) {
 	k := testKey(t)
 	ts := repoTNow().Add(-time.Hour)
-	desc := markerDesc(k, "run", testRunID, ts)
-	purpose := "run=" + testRunID + ":" + strconv.FormatInt(ts.Unix(), 10)
+	desc := markerDesc(k, "run", testRunID, 912, ts)
+	purpose := markerPurpose("run", testRunID, 912, ts)
 	acts := []Action{{VMID: 912, Class: "destroy", Reason: "test", Purpose: purpose}}
 
 	// 有运行中的任务 → 等待，不得 unlock/destroy
@@ -208,9 +227,9 @@ func TestReapDestroyIntentGate(t *testing.T) {
 	w := NewFakeWorld()
 	k := testKey(t)
 	ts := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
-	w.VMs[908] = &fwVM{status: "running", desc: markerDesc(k, "run", testRunID, ts)}
+	w.VMs[908] = &fwVM{status: "running", desc: markerDesc(k, "run", testRunID, 908, ts)}
 	l, _, _ := newLedger(t)
-	purpose := "run=" + testRunID + ":" + strconv.FormatInt(ts.Unix(), 10)
+	purpose := markerPurpose("run", testRunID, 908, ts)
 	acts := []Action{{VMID: 908, Class: "destroy", Purpose: purpose, Reason: "retain-until"}}
 	if _, err := ReapExecute(context.Background(), w, l, acts, false, k, testConfig(),
 		failingJournal{typ: "destroy_issued"}); err == nil {

@@ -137,7 +137,7 @@ func runMain(args []string) int {
 		RandomNonce:   func() string { return nonce },
 		RunID:         runID,
 		HMACKey:       hmacKey,
-		ProductsExist: productsExist,
+		ProductsExist: func(sha string) bool { return pipeline.ProductsExist(paths.StateDir(), sha) },
 	}
 	// 租约心跳：每 30s 刷新 leader.json（design §5.4：run 进程持有者更新心跳）
 	hbStop := make(chan struct{})
@@ -379,7 +379,7 @@ func runBuild(ctx context.Context, ci *ciproj.Project) (string, error) {
 		}
 	}
 	// 产物写入内容寻址存储（缓存 no_change 的第三道门在生产真实生效）
-	return storeProducts(ci)
+	return pipeline.StoreProducts(paths.StateDir(), ci, ci.RepoDir)
 }
 
 // runGuestStep：经 run-step.ps1 异步执行；读回 stdout/appLog；fileExists 探测。

@@ -62,8 +62,9 @@ func parseMarker(desc string) (marker, bool) {
 	return marker{kind: m[1], id: m[2], tok: m[3], ts: time.Unix(unix, 0).UTC()}, true
 }
 
-func (m marker) purpose() string {
-	return m.kind + "=" + m.id + ":" + strconv.FormatInt(m.ts.Unix(), 10)
+// purpose 把标记绑定到具体 vmid：复制到别的 VM 上 HMAC 即失效。
+func (m marker) purpose(vmid int) string {
+	return m.kind + "=" + m.id + ":" + strconv.Itoa(vmid) + ":" + strconv.FormatInt(m.ts.Unix(), 10)
 }
 
 const reapGrace = 15 * time.Minute
@@ -80,7 +81,7 @@ func ReapPlan(in ReapInput) []Action {
 			acts = append(acts, Action{VMID: vm.VMID, Class: "warn", Reason: "unmarked-900-vm"})
 			continue
 		}
-		if !in.Key.Verify(m.purpose(), m.tok) {
+		if !in.Key.Verify(m.purpose(vm.VMID), m.tok) {
 			acts = append(acts, Action{VMID: vm.VMID, Class: "warn", Reason: "bad-hmac"})
 			continue
 		}
@@ -90,7 +91,7 @@ func ReapPlan(in ReapInput) []Action {
 			rs := in.View.Runs[m.id]
 			if rs == nil {
 				if age > reapGrace {
-					acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "orphan-grace-passed", Purpose: m.purpose()})
+					acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "orphan-grace-passed", Purpose: m.purpose(vm.VMID)})
 				} else {
 					acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "grace-window"})
 				}
@@ -104,10 +105,10 @@ func ReapPlan(in ReapInput) []Action {
 				acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "retain-until"})
 				continue
 			}
-			acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "terminal-run", Purpose: m.purpose()})
+			acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "terminal-run", Purpose: m.purpose(vm.VMID)})
 		case "spare":
 			if age > in.SpareMaxAge {
-				acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "spare-max-age", Purpose: m.purpose()})
+				acts = append(acts, Action{VMID: vm.VMID, Class: "destroy", Reason: "spare-max-age", Purpose: m.purpose(vm.VMID)})
 			} else {
 				acts = append(acts, Action{VMID: vm.VMID, Class: "skip", Reason: "spare-fresh"})
 			}
@@ -157,7 +158,7 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 			}
 		}
 		m, ok := parseMarker(desc)
-		if !ok || m.purpose() != a.Purpose || !key.Verify(m.purpose(), m.tok) {
+		if !ok || m.purpose(a.VMID) != a.Purpose || !key.Verify(m.purpose(a.VMID), m.tok) {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: marker changed since plan", a.VMID))
 			continue
 		}

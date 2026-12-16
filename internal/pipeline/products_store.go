@@ -89,7 +89,16 @@ func StoreProducts(root string, p *ciproj.Project, srcDir string) (string, error
 }
 
 // ProductsExist 报告产物束存在且每个文件哈希与 manifest 一致。
+// key 必须是 64 位小写 hex：拒绝越目录路径，磁盘访问前先校验。
 func ProductsExist(root, key string) bool {
+	if len(key) != 64 {
+		return false
+	}
+	for _, c := range key {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
 	dir := filepath.Join(root, "products", key)
 	b, err := os.ReadFile(filepath.Join(dir, "manifest.sha256"))
 	if err != nil {

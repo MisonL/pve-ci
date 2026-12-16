@@ -54,9 +54,10 @@ type stepEvidence struct {
 }
 
 // runMarker 构造可被 reaper 验证的 run 标记：pve-ci run=<id> tok=<hmac> ts=<unix>。
-func runMarker(key *secrets.Key, runID string, now time.Time) string {
+// HMAC 覆盖 vmid，标记挪到别的 VM 上即失效。
+func runMarker(key *secrets.Key, runID string, vmid int, now time.Time) string {
 	ts := strconv.FormatInt(now.Unix(), 10)
-	purpose := "run=" + runID + ":" + ts
+	purpose := "run=" + runID + ":" + strconv.Itoa(vmid) + ":" + ts
 	tok := strings.Repeat("0", 64)
 	if key != nil {
 		tok = key.Sign(purpose)
@@ -685,7 +686,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 		}
 		if _, err := d.T.QmClone(ctx, pvetransport.CloneParams{
 			TemplateID: ci.VM.Template, VMID: vmid, Name: "ci-" + strings.ToLower(v.RunID),
-			Description: runMarker(d.HMACKey, v.RunID, d.now()),
+			Description: runMarker(d.HMACKey, v.RunID, vmid, d.now()),
 		}); err != nil {
 			return fail(fmt.Errorf("clone: %w", err))
 		}
@@ -933,12 +934,10 @@ func toAny(in []string) []any {
 	return out
 }
 
-// mirrorRoot 是宿主 log 镜像目录（环境事实，挂载根 /mnt/pve-data；preflight log-mirror 项
-// 会做真实 put/get 探针暴露不匹配，失败事件 log_mirror 也会记账）。
-const mirrorRoot = "/mnt/pve-data"
-
 func mirrorEvidence(ctx context.Context, d Deps, runID string) {
-	path := mirrorRoot + "/ci-log-" + runID + ".jsonl"
+	// 镜像目录来自配置（preflight log-mirror 项会做真实 put/get 探针暴露不匹配，
+	// 失败事件 log_mirror 也会记账）。
+	path := pvetransport.MirrorRoot(d.Cfg) + "/ci-log-" + runID + ".jsonl"
 	var payload []byte
 	if evs, err := d.L.Events(); err == nil {
 		for _, e := range evs {
@@ -950,7 +949,8 @@ func mirrorEvidence(ctx context.Context, d Deps, runID string) {
 			payload = append(payload, '\n')
 		}
 	}
-	if err := d.T.LogMirrorPut(ctx, path, payload); err != nil {
+	// 镜像出口脱敏：影子账本存的是原文，上传前统一走 Redact。
+	if err := d.T.LogMirrorPut(ctx, path, archive.Redact(payload)); err != nil {
 		_ = d.L.Append(ledger.Event{Type: ledger.TypeUnknownOp, RunID: runID, OwnerEpoch: d.L.CurrentEpoch(),
 			Data: map[string]any{"op": "log_mirror", "err": err.Error()}})
 	}
@@ -999,12 +999,13 @@ func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, collected [
 	if err := os.MkdirAll(filepath.Join(dir, "steps"), 0o700); err != nil {
 		return err
 	}
+	// 归档唯一写入口：guest 输出先脱敏再落盘（controller 自产的 attestation 不经过这里）。
 	write := func(relPath string, b []byte) error {
 		p := filepath.Join(dir, filepath.FromSlash(relPath))
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			return err
 		}
-		return os.WriteFile(p, b, 0o600)
+		return os.WriteFile(p, archive.Redact(b), 0o600)
 	}
 	var assertPaths []string
 	for _, se := range collected {
@@ -1017,7 +1018,8 @@ func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, collected [
 		assertPaths = append(assertPaths, relPath)
 	}
 	att, _ := json.MarshalIndent(v.Attestation, "", "  ")
-	if err := write("attestation.json", att); err != nil {
+	attPath := filepath.Join(dir, "attestation.json")
+	if err := os.WriteFile(attPath, att, 0o600); err != nil {
 		return err
 	}
 	if err := archive.TruncateNonAssert(dir, assertPaths, 500<<20); err != nil {
@@ -1089,7 +1091,7 @@ func tryConsumeReadySpare(ctx context.Context, d Deps, v *verdict.Verdict, ci *c
 		if gerr != nil || cur == "" || cur != ready[vmid] {
 			continue
 		}
-		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, cur, runMarker(d.HMACKey, v.RunID, d.now()))
+		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, cur, runMarker(d.HMACKey, v.RunID, vmid, d.now()))
 		if err == nil && ok {
 			return vmid, true
 		}

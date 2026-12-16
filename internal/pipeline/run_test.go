@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/buildbackend"
 	"github.com/MisonL/pve-ci/internal/ciproj"
@@ -56,6 +57,7 @@ type FakeWorld struct {
 	ISOSha           string
 	ISODeleteStuck   bool
 	LastCloneDesc    string
+	LastCloneVMID    int
 	MirrorPayload    string
 	Clones           []string
 	IPTmpRemoved     bool
@@ -90,6 +92,7 @@ func (w *FakeWorld) QmClone(_ context.Context, p pvetransport.CloneParams) (pvet
 	w.Clones = append(w.Clones, p.Name)
 	if w.LastCloneDesc == "" {
 		w.LastCloneDesc = p.Description
+		w.LastCloneVMID = p.VMID
 	}
 	w.VMs[p.VMID] = &fwVM{status: "stopped", protection: 1, desc: p.Description}
 	for i := 0; i <= 2; i++ {
@@ -1118,5 +1121,51 @@ func TestBuildErrorMappingAndNoSpare(t *testing.T) {
 	v2, _ := fx2.run(t, RunOptions{})
 	if v2.FailureClass == nil || *v2.FailureClass != verdict.FCBuildInfraFailed || !v2.Retryable {
 		t.Fatalf("build_infra_failed: %+v retryable=%v", v2.FailureClass, v2.Retryable)
+	}
+}
+
+// 归档写入即脱敏：guest 输出里的 token/密钥/私钥块不得以原文落盘。
+func TestArchiveWrittenRedacted(t *testing.T) {
+	fx := newRunFx(t)
+	v := &verdict.Verdict{RunID: "20261213T023000-testproj-abcd"}
+	collected := []stepEvidence{{
+		id:     "s1",
+		stdout: []byte("ok\nPVEAPIToken=PVE:ci@pam!t=8f3a-secret token=abc123\n"),
+		appLog: []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"),
+	}}
+	if err := writeRunArchive(fx.d, fx.ci, v, collected); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(fx.d.StateDir, filepath.FromSlash(v.Archive), "steps", "s1.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, bad := range []string{"8f3a-secret", "abc123", "AAAA\n-----END"} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("archive log leaked %q: %s", bad, s)
+		}
+	}
+	for _, want := range []string{"PVEAPIToken=[REDACTED]", "[REDACTED-PRIVATE-KEY]"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("archive log missing %q: %s", want, s)
+		}
+	}
+	if !archive.Sealed(filepath.Join(fx.d.StateDir, filepath.FromSlash(v.Archive))) {
+		t.Fatal("archive must stay sealed (checksums over redacted content)")
+	}
+}
+
+// 镜像出口脱敏：影子账本里的 token/私钥不得以原文上传到宿主镜像。
+func TestMirrorPayloadRedacted(t *testing.T) {
+	fx := newRunFx(t)
+	_ = fx.d.L.Append(ledger.Event{Type: ledger.TypeUnknownOp, RunID: fx.d.RunID, OwnerEpoch: 1,
+		Data: map[string]any{"err": "PVEAPIToken=PVE:ci@pam!t=deadbeef token=topsecret"}})
+	mirrorEvidence(context.Background(), fx.d, fx.d.RunID)
+	if strings.Contains(fx.w.MirrorPayload, "topsecret") || strings.Contains(fx.w.MirrorPayload, "deadbeef") {
+		t.Fatalf("mirror payload leaked secrets: %s", fx.w.MirrorPayload)
+	}
+	if !strings.Contains(fx.w.MirrorPayload, "[REDACTED]") {
+		t.Fatalf("mirror payload must show redaction: %s", fx.w.MirrorPayload)
 	}
 }

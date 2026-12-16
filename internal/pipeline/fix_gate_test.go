@@ -105,7 +105,7 @@ func TestRunVMMarkerReapable(t *testing.T) {
 		t.Fatal("no clone description captured")
 	}
 	view, _ := fx.l.View()
-	acts := ReapPlan(ReapInput{VMs: []VMInfo{{VMID: 903, Description: desc}}, View: view,
+	acts := ReapPlan(ReapInput{VMs: []VMInfo{{VMID: fx.w.LastCloneVMID, Description: desc}}, View: view,
 		Now: fx.clk.Now().Add(time.Hour), Key: fx.hmacKey, SpareMaxAge: 24 * time.Hour})
 	destroyOK := false
 	for _, a := range acts {

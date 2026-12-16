@@ -3,7 +3,6 @@ package pipeline
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,8 +46,8 @@ func TestReapWritesDestroyed(t *testing.T) {
 	l, _, _ := newLedger(t)
 	key := testKey(t)
 	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
-	desc := markerDesc(key, "run", "r1", ts)
-	purpose := "run=r1:" + strconv.FormatInt(ts.Unix(), 10)
+	desc := markerDesc(key, "run", "r1", 912, ts)
+	purpose := markerPurpose("run", "r1", 912, ts)
 	f := pvetransport.NewFake().
 		On("QmConfig", []byte("description: "+desc+"\n"), nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
@@ -70,7 +69,7 @@ func TestSpareDiscardVerifiesDestroy(t *testing.T) {
 	w := NewFakeWorld()
 	key := testKey(t)
 	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
-	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", ts)}
+	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", 903, ts)}
 	w.Digests[903] = "dig-good"
 	w.DestroyErr = errors.New("qmp timeout")
 	l, _, _ := newLedger(t)
