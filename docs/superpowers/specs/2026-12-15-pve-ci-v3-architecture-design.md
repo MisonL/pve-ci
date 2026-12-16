@@ -245,7 +245,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 
 - 构建后端做成 `BuildBackend` 接口，一期支持三种：`local`（控制器主机）、`windows-ci`（已搭建的 Windows CI 实例）、`linux-container`（后续可选）。一期用 hello-win 走 `windows-ci`（它的构建只要 Go，但仍必须经构建后端，避免把构建塞回控制器）。
 - 一期实例：现有 **windows-build-host**（`192.0.2.19:8165`，共享开发机），6 vCPU/10 GiB；已装 Go、Git Bash、Python、`shasum`。后端必须显式设置 PATH（至少含 Git Bash 的 `/usr/bin` 与 `core_perl`、构建工具目录），不能依赖交互式会话的 PATH。冷构建与热构建耗时按项目实测，超时统一按 20 分钟配置。
-- `windows-ci` 形态：控制器把源码快照和构建参数送进去，实例在**每轮独立工作目录**（`C:\ci\runs\<runId>`）里构建，产物回传后做哈希校验。工作目录用完清理，不跨轮复用；实例不持有 PVE 凭据。共享开发机只串行跑构建步骤，不并发；构建超时 20 分钟。控制器用专用 SSH key（不复用开发者私钥），公钥只放 `administrators_authorized_keys` 并收紧 ACL。构建机网络模式可配置：`lan`（默认，局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）或 `nat`（专用 runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式防火墙默认都关闭；一期 hello-win 用 `lan` + 防火墙关闭；残余风险记录在验收文档，专用 runner 按需切换。
+- `windows-ci` 形态：控制器把源码快照和构建参数送进去，实例在**每轮独立工作目录**（`C:\ci\runs\<runId>`）里构建，产物回传后做哈希校验。工作目录用完清理，不跨轮复用；实例不持有 PVE 凭据。共享开发机只串行跑构建步骤，不并发；构建超时 20 分钟。控制器用专用 SSH key（不复用开发者私钥），构建账号是专用非管理员账户，公钥放该账户的 `%USERPROFILE%\.ssh\authorized_keys` 并收紧 ACL（`administrators_authorized_keys` 只对 Administrators 组成员生效，非管理员账户用它登录不成立）。构建机网络模式可配置：`lan`（默认，局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）或 `nat`（专用 runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式防火墙默认都关闭；一期 hello-win 用 `lan` + 防火墙关闭；残余风险记录在验收文档，专用 runner 按需切换。
 - 实例未就绪时：hello-win 的构建接入和全链路验收暂缓，不为了赶进度把构建强行改到 Linux；控制面/队列/权限等用 fake transport 和离线测试验证，不临时接入第二个项目，也不算 hello-win 全链路通过。
 - 默认在控制器主机执行构建（或按项目用本机容器）；需要隔离/扩容时再拆独立 build runner 池。
 - hello-win 仓库没有远端：一期源码由客户端 CLI 打包工作树快照（含 `.git` 与 `testdata/`，排除 `bin/`、大二进制和已知密钥）并经 `POST /v1/source-snapshots` 上传；服务端按 sha256 存 `sources/<sha>/`，不依赖 git clone。专用 build runner 才用受控 git clone + 只读 deploy key。
@@ -633,7 +633,7 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 - 邀请/加入：project admin 邀请，成员接受后生效；离职/转岗由管理员禁用账号并撤销项目成员关系。
 - 最后一名 project admin 不能直接移除，必须先转移；org admin 可强制接管。
 - 角色变更、令牌签发/吊销、审批、登录失败、越权尝试全部写审计；审计可导出，保留期独立于 run 归档。
-- 会话 cookie 只携带随机 token（库里存 sha256），属性 `HttpOnly; Secure; SameSite=Strict`；所有写请求校验 `X-CSRF-Token`。
+- 会话 cookie 只携带随机 token（库里存 sha256），属性 `HttpOnly; Secure; SameSite=Strict`；写请求**只有以 cookie 认证成功时**才校验 `X-CSRF-Token`（Bearer/PAT 没有 cookie 语义，不校验）；cookie 与 Bearer 同时出现按 §25.3 拒绝。
 - `audit_log` 用 SQLite trigger 禁止 UPDATE/DELETE，应用层没有改删路径。
 - break-glass 管理员账号单独审计、单独告警；日常不用。
 
@@ -782,19 +782,26 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 16.2 PVE 凭据
 
-- 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 登录；`authorized_keys` 用 `command="sudo /usr/local/sbin/pve-ci-host"`，sudoers 里只放一条 `pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host`。wrapper 从 `SSH_ORIGINAL_COMMAND` 取动词（客户端命令被 `command=` 吞掉后只留在这里），按固定表校验，参数一律走 stdin。
-- wrapper 动词表：`qm-clone|qm-start|qm-stop|qm-shutdown|qm-destroy|qm-set|qm-config|qm-list|qm-agent`、`pvesm-list|pvesm-path|pvesm-alloc|pvesm-free`、`lvs|vgs`、`sha256 <受控路径>`、`iso-put`/`iso-delete`/`iso-path`（volid 必须解析到 `<iso-storage>/template/iso/ci-*.iso`）、`mirror-put|mirror-get`（根是 host 侧常量，不接受调用方传根）、`task-status|task-log`、`ssh-audit`、`exposure-probe`（IP 必须在 host 侧配置的 CI 网段内）、`thin-water`。
-- wrapper 自己校验：`..`、绝对路径、VMID 900–999（含只读 `qm config/status`）、volid 前缀、镜像路径前缀；不执行任意 shell。控制器不能传镜像根或校验基准。
-- 一期不用 PVE API：QGA 仍走 `qm agent`，ISO 经 wrapper 的 `iso-alloc/iso-put` 写入，VM 生命周期走 wrapper 的 `qm` 动词。API token + API transport 排到二期。
-- **不要把 PVE ACL 当作宿主命令的兜底**：`qm`/`pvesh` 在宿主本地以 root 执行，不经过 PVE ACL；真正的边界是 wrapper 动词白名单、参数校验与 VMID 段限制。ACL/池是二期的 API 方案才生效。
+- 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 登录；`authorized_keys` 用 `command="sudo /usr/local/sbin/pve-ci-host",restrict,from="<控制器 LXC 固定地址>"`；sudoers 用一个 drop-in，含两行：`Defaults:pve-ci env_keep += "SSH_ORIGINAL_COMMAND"` 与 `pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host`。**`env_keep` 那行不能省**：sudo 默认 `env_reset` 只保留 TERM/PATH/HOME/MAIL/SHELL/LOGNAME/USER/SUDO_* 与 `env_keep` 白名单，`SSH_ORIGINAL_COMMAND` 会被清掉，wrapper 拿不到动词（sudoers(5) 已核）。
+- wrapper 协议：客户端**只发裸动词**（`^[a-z0-9-]+$`，不带参数、不带 sudo 前缀），sshd 把整行放进 `SSH_ORIGINAL_COMMAND`；wrapper 对整行精确匹配，多词、引号、分号、换行一律拒绝；参数全部走 stdin（每行一个值），wrapper 不做 shell 求值。
+- wrapper 动词表（一期 transport 的每个远端调用都必须映射到表内动词，不允许保留内联远端命令）：
+  - VM 生命周期：`qm-clone|qm-set|qm-start|qm-stop|qm-shutdown|qm-destroy|qm-unlock|qm-agent|qm-config|qm-status|qm-list|qm-pending|qm-listsnapshot`。
+  - 存储：`pvesm-list|pvesm-path|pvesm-alloc|pvesm-free|storage-status`、`lvs|vgs|thin-water`。
+  - 只读 PVE 查询：`pvesh-get <path>`，path 只允许固定模板：`/nodes/<node>/status`、`/nodes/<node>/storage`、`/nodes/<node>/storage/<id>/status`、`/nodes/<node>/storage/<id>/content`、`/nodes/<node>/tasks/<upid>/status|log`、`/nodes/<node>/qemu/<vmid>/config|status|pending|agent/file-read`；`<vmid>` 必须在 900–999 或部署期登记的模板 VMID（模板只读）。
+  - ISO：`iso-alloc|iso-put|iso-path|iso-delete`（volid 必须解析到 `<iso-storage>:iso/ci-*.iso`；`iso-put` 有大小上限，超限清理）；`sha256`/`iso-delete` 先 `realpath`+`lstat` 校验，拒绝指向允许前缀之外的 symlink。
+  - 日志镜像：`mirror-put|mirror-get`（根是 host 侧常量，不接受调用方传根）。
+  - 任务与审计：`task-status|task-log`、`ssh-audit`、`exposure-probe`（IP 必须在 host 侧配置的 CI 网段内）。
+- wrapper 自己校验：`..`、绝对路径、VMID 段（**写动词**只允许 900–999；**只读动词**允许 900–999 ∪ 部署期登记的模板 VMID）、volid 前缀、镜像路径前缀；不执行任意 shell。`restrict` 下 scp/sftp 不可用，ISO 一律经 `iso-put` 流式写入。控制器不能传镜像根或校验基准。
+- 一期不用 PVE API：QGA 仍走 `qm agent` 与 `pvesh-get .../agent/file-read`，ISO 经 wrapper 的 `iso-alloc/iso-put` 写入，VM 生命周期走 wrapper 的 `qm` 动词。API token + API transport 排到二期。
+- **不要把 PVE ACL 当作宿主命令的兜底**：`qm`/`pvesh` 在宿主本地以 root 执行，不经过 PVE ACL；真正的边界是 wrapper 动词白名单、参数校验、VMID/模板段限制与来源地址。一期不建池/ACL（对 root 路径无效），池与 ACL 只随二期 API token 方案出现。
 - 特殊集群（旧版本、无法装 wrapper）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
 - 凭据轮换：双凭据窗口；worker 热加载；旧凭据到期前告警。
 
 一期受限 SSH 账号（一期前置，开工时执行）：
 
 - 账号：PVE 宿主上的专用用户 `pve-ci`（无交互 shell 风险由 SSH 强制命令/白名单约束），只允许 `pve-ci` 控制器 LXC 的来源地址登录；控制器侧专用 ed25519 key，不复用任何人的私钥。
-- sudo 白名单（只列 transport 实际用到的命令，参数由命令模板固定、变量走 stdin，不用 shell 拼接）：`qm`（clone/start/stop/shutdown/destroy/set/config/list/agent）、`pvesm`（list/path/free/alloc）、`lvs`、`journalctl -u pvedaemon`（只看 PVE 任务/错误）、ISO 清理用 `pvesm free` 而不是 `rm`。不授 `sudo ALL`、不授 shell。
-- PVE 侧 ACL（对象层面兜底，即使 sudo 白名单被绕过也限制在池内）：池 `pve-ci` 收模板 899 与 900–999 的 CI VM；角色 `PVECI` 只含 VM.*、Datastore.Audit/AllocateSpace、Sys.Audit；ACL 作用域 `/pool/pve-ci`、模板与 ISO 存储。不给 Datastore.Allocate、不给 datacenter 写、不给 `/etc/pve` 写。
+- sudo 规则：唯一一条命令规则 `pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host`，加上面那行 `env_keep`；`qm`/`pvesm`/`lvs`/`journalctl` 由 wrapper 内部以 root 调用，不单独授权。不授 `sudo ALL`、不授 shell、不授 `SETENV`/`-E`。
+- 来源与取值：`authorized_keys` 用 `restrict,from="<控制器 LXC 固定地址>"`；来源不在名单内直接拒绝，不靠 PVE ACL 兜底（对 root 路径无效）。
 - 验证：只读盘点现有 user/pool/ACL；再用一次性 VM 在 900–999 做 clone/start/stop/destroy 隔离验证；显式验证该用户不能改 100/899、不能改 datacenter。
 - 存储：控制器侧 SSH key 只写 LXC 上 0600 文件；不进 git/日志/聊天/Web。记录权限清单与 key fingerprint，便于轮换。
 - 回滚：撤 sudo 白名单 → 撤 ACL → 删池/用户；模板与 VM 不动。
@@ -1160,7 +1167,7 @@ LXC 注意事项：
 2. Windows CI：构建机支持 `lan`/`nat` 两种模式；一期 hello-win 用现有共享开发机 `windows-build-host`（`192.0.2.19:8165`，6 vCPU/10 GiB）的 `lan` 模式，局域网允许远程 SSH/RDP 登录，防火墙默认关闭（可选 allowlist）；用专用 SSH key、`C:\ci\runs\<runId>` 独立目录、无 PVE 凭据、串行构建，超时 20 分钟。`nat` 模式留给专用 runner，远程登录可经管理口/端口映射按需开放；共享开发机的 LAN 可达性作为已知边界记录。
 3. 测试网络：`vmbr-ci` + `198.51.100.0/24`，双网卡网关 CT（`192.0.2.11` / `198.51.100.1`）提供 DHCP/DNS，默认无出站；CI 测试 VM 不桥到办公网。
 4. 归档保留：本地目录 30 天；磁盘到 thin 水位时先清最旧成功归档，不删仍被 run 引用的产物；服务日志 14 天。
-5. PVE API token：按本设计权限清单创建，开工时先只读盘点，再建用户/池/角色/token，secret 放 0600 文件；已授权。
+5. PVE API token：**一期不建**（一期走 §16.2 的受限主机通道，宿主 root 路径不受 PVE ACL 约束）。二期接 API transport 时再按权限清单建用户/池/角色/token，secret 放 0600 文件。
 6. 认证/TLS：一期内置 TLS（自签证书 + `--cacert`）；`pve-ci user add` 建首个 admin，`pve-ci token create` 发 PAT；UI 用 session。
 7. 并发：一期 `maxParallel=1`；两个 agent 同源码合并/attach，不同源码排队；二期再验收 2。
 8. 源码：hello-win 无远端，客户端 CLI 打包工作树 tar（含 `.git`/`testdata`，排除 `bin`/大二进制）上传 `POST /v1/source-snapshots`；服务端按 sha256 存 `sources/<sha>/`。
@@ -1278,11 +1285,13 @@ LXC 注意事项：
 
 ### 25.1 源码快照：上传与解包
 
-- 上传：`POST /v1/source-snapshots` 只接受 `application/x-tar`，流式计算 `tar_sha`，超过 `MaxSourceBytes`（默认 256 MiB）返回 413；**上传时即用同一套校验规则检查结构**（路径、条目类型、体积、条目数），不通过返回 400 `path_escape`/`unsupported_entry`/`archive_too_large`，不落 `sources/`、不建 run。
+- 上传：`POST /v1/source-snapshots` 只接受 `application/x-tar`，流式计算 `tar_sha`，超过 `MaxSourceBytes`（默认 256 MiB）返回 413；**上传时即用同一套校验规则检查结构**（路径、条目类型、体积、条目数），不通过返回 400 `path_escape`/`unsupported_entry`/`archive_too_large`，不落 `sources/`、不建 run。同一时机做**固定模式密钥扫描**（PEM 私钥块、`PVEAPIToken=`、`Bearer `、`AKIA` 前缀），命中返回 400 `secret_detected` 并审计；一期不做通用熵检测与逐项目豁免。
 - 两个摘要：`tar_sha` = tar 字节流的 sha256（寻址与去重）；`content_sha` = 解包后文件清单规范化序列化的 sha256（身份与缓存键）。二者不可混用。
 - 解包（`internal/source/Unpack`）：**运行时重新执行与上传期完全相同的结构校验**（不信任上传期结论），任何一条不满足即整体失败且不落盘到工作树——
   - 只接受普通文件与目录，放行 PAX/GNU 长名扩展头；拒绝 symlink、hardlink、char/block/FIFO、setuid 位。
-  - 因解包发生在 Windows 构建机：拒绝 `\`、盘符冒号、控制字符、Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）与大小写碰撞。
+  - 因解包发生在 Windows 构建机：`/` 与 `\` 都按分隔符处理，先归一化再逐段校验；拒绝盘符冒号、控制字符、`<>:"|?*`、分量长度 >255、分量末尾的点和空格（Windows 会吃掉，`.. ` 会别名成 `..`）、清洗后为空的分量、`.`/`..` 段。
+  - Windows 保留名按**去扩展名后的基名**逐分量判断（`CON`、`CON.txt`、`dir/NUL/x` 都拒绝），再做清洗后的大小写碰撞检查；PAX/GNU 长名扩展头解析出的名字必须再过同一套规则。
+  - 同一个 tar 内拒绝重复路径（后者静默覆盖前者会造成"同 sha 不同结果"）与文件/目录前缀冲突（既有 `a` 又有 `a/b`）。
   - 拒绝绝对路径与含 `..` 段的路径；清洗后必须以目标根为前缀（`filepath.Rel` 不以 `..` 开头）。
   - 单条目 ≤ 64 MiB、解包总量 ≤ 512 MiB、条目数 ≤ 20000；超限返回 `ErrArchiveTooLarge`。
   - 归属按 `(project, tar_sha)` 唯一；同一 tar 被两个项目上传时各自独立一行。
@@ -1306,6 +1315,9 @@ LXC 注意事项：
 - 撤销：改密、禁用账号、角色变更时删除该用户全部会话；logout 删除当条。三条都要有测试（过期 401、禁用后 401、改密后 401）。
 - 令牌（PAT）：`tokens(id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at, last_used)`；默认 90 天过期；`token create` 只打印一次明文；`token revoke/list` 必须有；认证中间件校验过期与吊销。
 - 角色：组织级 `viewer|runner|admin`；项目级 `viewer|runner|maintainer|admin` 存在 `project_members`。一期只发放这三个组织级角色，但表结构按多角色写；`Allowed(action)` 与项目成员检查都要做（跨项目读取 403）。
+- PAT 授权不冻结：token 行只记 scope 与项目绑定，**每次请求按 `users.status` 与 `project_members` 重算当前角色**；账号禁用→401，角色降级/成员移除→403。禁用账号与移除成员同时吊销该用户全部 token。
+- 签发上限：组织角色只能 org admin 签发；项目角色只能 project admin 签发且不得高于自己当前角色。越级签发 403 并写审计。
+- 会话表含 `csrf_hash`；同一请求同时带 cookie 与 Bearer → 400，Bearer 请求不读 cookie 身份；logout 删除当条会话，旧 token 立即 401。
 
 ### 25.4 审计
 
@@ -1323,8 +1335,11 @@ LXC 注意事项：
 
 - 一期只有一个状态目录：`--state-dir` 同时喂给 SQLite、`pipeline.Deps.StateDir`、cache、归档、HMAC key（`<stateDir>/reap-hmac.key`，0600，创建用 `O_CREAT|O_EXCL` 并校验已有文件权限/属主）；systemd 里用 `Environment=PVE_CI_STATE_DIR=...` 固定。
 - `pve-ci server` 启动即持有单写者锁（`internal/lock`）；CLI 的 `status/reap/logs` 只读，`reap --execute` 由 admin 角色或 scheduler 调用。
-- 账本/事件写入失败时，**不得执行破坏性操作**（clone/destroy/ISO 删除）：`Append` 出错即终止该阶段并判 `internal`；`teardown` 先 destroy 并证明、再删 ISO，两段各自记录，任一失败都不跳过另一段。
-- 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM"（标 `aborted`）"PVE 有 VM、DB 无 run"（仅 HMAC 有效且超期才回收）"ISO 残留"（按 runID 正则清理）三类；周期 reaper 复用 v1 的三级证据。
+- 事件只有一个事实源：引入 `Journal` 接口（`Append(ctx, type string, data any) error`），v3 server 用 store 事件实现、v1 CLI 用 ledger 适配器；run 内所有阶段事件经 Journal 落盘，不再出现"账本写一份、事件表写另一份"。
+- Journal 写入失败时**不得执行破坏性操作**（clone/destroy/ISO 删除/spare 复用/回收）：意图事件写成功才执行，出错即终止该阶段并判 `internal`。覆盖 `run.go` 的 clone/stop/start、`spare` 的 Provision/Consume/Discard、`supervisor` 的 destroy、`reconcile` 的 adopt、`reap` 的 destroy，每个动词都要有「Append 失败 → 远端调用 0 次」的故障注入测试。
+- `teardown` 顺序固定 shutdown → destroy → 销毁证明 → ISO 删除；两段各自记录，任一失败都不跳过另一段；ISO 删除前先写 `iso_delete_issued`。
+- 任何 destroy 之前（run teardown、supervisor、reconcile、reap）都要复核所有权标记的 HMAC，且标记绑定 vmid（`run=<id>:<vmid>:<ts>`）；坏标记只告警，不销毁。
+- 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM"（标 `aborted`）"PVE 有 VM、DB 无 run"（仅 HMAC 有效且绑定 vmid 对得上、且超期才回收）"ISO 残留"（按 runID 正则清理）三类；周期 reaper 复用 v1 的三级证据。
 - `doTeardown` 顺序固定为 shutdown → destroy → 销毁证明 → ISO 删除；两段各自记事件，任一失败都不跳过另一段。
 
 ### 25.7 迁移割接与升级
@@ -1334,3 +1349,13 @@ LXC 注意事项：
 - 归档 GC：保留期 30 天 + 磁盘水位，超限先删最旧成功归档；被引用/失败现场的 `steps/*.log` 不删。
 - 升级：`schema_version` 表 + `pve-ci server migrate`；升级顺序为停服 → 打 LXC 快照 → 换二进制 → migrate → 起服 → 健康检查；失败回滚到快照与上一版二进制。一期发布前必须演练一次。
 
+### 25.8 一期范围外（明确不做）
+
+- 进程内/HA 调度器、定时触发与 nightly 计划：二期；一期只有手工提交与队列。
+- `local` 构建后端：一期只有 `windows-ci`，控制器不执行项目构建。
+- PVE API token/API transport、池/ACL、多集群、Postgres/对象存储/远程 worker 扩展 profile：二期。
+- 模板自动创建/升级、非 Windows guest、MCP server、v1 历史强制导入：非目标。
+- 预热的 spare VM：v3 一期不做（v1 CLI 保留）；首次 clone 冷启动计入 run 时长。
+- 通知/审批、自定义角色、外部 IdP：接口预留，不实现。
+- 快照密钥扫描只做 §25.1 的固定模式集，不做通用熵检测、不做豁免开关。
+- DHCP 池探针：一期验收只验 thin 水位与 VMID 空闲；网关 CT 的 DHCP 由部署演练覆盖，控制器不内置探针。
