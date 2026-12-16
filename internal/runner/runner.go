@@ -182,7 +182,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	res := Result{RunID: req.RunID, Verdict: v,
 		PreKey: idPre, FullKey: idFull, EnvFingerprint: idEnvFP, BuildEnv: idBuild}
 	if v != nil && v.Archive != "" {
-		res.ArchivePath = filepath.Join(stateDir, "archive", filepath.FromSlash(v.Archive))
+		res.ArchivePath = filepath.Join(stateDir, filepath.FromSlash(v.Archive))
 	}
 	return res, nil
 }

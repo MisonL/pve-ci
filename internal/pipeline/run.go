@@ -1049,6 +1049,14 @@ func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, collected [
 	if err := os.WriteFile(attPath, att, 0o600); err != nil {
 		return err
 	}
+	// 归档自带 verdict（GC 用 status 区分失败归档，失败按天保留）。
+	vb, _ := json.MarshalIndent(struct {
+		Status       string `json:"status"`
+		FailureClass string `json:"failureClass,omitempty"`
+	}{Status: v.Status, FailureClass: classOfVerdict(v)}, "", "  ")
+	if err := write("verdict.json", vb); err != nil {
+		return err
+	}
 	if err := archive.TruncateNonAssert(dir, assertPaths, 500<<20); err != nil {
 		return fmt.Errorf("truncate: %w", err)
 	}
@@ -1181,4 +1189,11 @@ func trimCLIXML(s string) string {
 		return strings.TrimSpace(s[:i])
 	}
 	return s
+}
+
+func classOfVerdict(v *verdict.Verdict) string {
+	if v == nil || v.FailureClass == nil {
+		return ""
+	}
+	return *v.FailureClass
 }

@@ -13,10 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/buildbackend"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/logging"
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
@@ -99,9 +101,15 @@ func runServer(args []string) int {
 	if cfg.Build.WindowsCI.Host != "" {
 		backend = buildbackend.NewWindowsCI(cfg.Build.WindowsCI)
 	}
+	logW, err := logging.Open(filepath.Join(dir, "logs", "server.log"), 50<<20, 5, 14, time.Now)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server: log:", err)
+		return 20
+	}
+	defer func() { _ = logW.Close() }()
 	r := runner.New(runner.Deps{
 		T: tr, Store: st, Cache: cache, StateDir: dir, Cfg: cfg, Backend: backend,
-		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: os.Stderr,
+		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: logW,
 	})
 	wk := worker.New(worker.Deps{
 		Store: st, Source: src, Runner: r, Transport: tr, Key: key, Cfg: cfg,
@@ -136,6 +144,7 @@ func runServer(args []string) int {
 	}
 	httpSrv := &http.Server{Addr: listen, Handler: srv.Handler()}
 
+	go gcLoop(ctx, dir, logW)
 	go func() {
 		if werr := wk.Run(ctx); werr != nil {
 			fmt.Fprintln(os.Stderr, "server: worker:", werr)
@@ -163,4 +172,32 @@ func runServer(args []string) int {
 	defer shcancel()
 	_ = httpSrv.Shutdown(shutCtx)
 	return 0
+}
+
+// gcLoop 每 6 小时跑一次归档 GC（保留 14 天；失败归档按天保留，2GiB 水位才回收非 steps）。
+func gcLoop(ctx context.Context, stateDir string, logW *logging.Writer) {
+	t := time.NewTicker(6 * time.Hour)
+	defer t.Stop()
+	for {
+		gone, err := archive.Collect(stateDir, 14*24*time.Hour, time.Now(), map[string]bool{},
+			func() (int64, error) { return diskFree(stateDir) }, 2<<30)
+		if err != nil {
+			fmt.Fprintf(logW, "archive gc: %v\n", err)
+		} else if len(gone) > 0 {
+			fmt.Fprintf(logW, "archive gc: reclaimed %d archives\n", len(gone))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func diskFree(dir string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
 }
