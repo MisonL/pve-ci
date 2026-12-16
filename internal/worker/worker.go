@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
@@ -66,6 +67,8 @@ type Worker struct {
 	cfg Config
 	// nextReconcile 是下一次收敛的时间点（RunOnce 内部节流）。
 	nextReconcile time.Time
+	// opMu 串行化 Reconcile 与 Reap（含管理员手动 Reap），避免并发销毁同一 VM。
+	opMu sync.Mutex
 }
 
 func New(d Deps, cfg Config) *Worker {

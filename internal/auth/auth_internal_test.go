@@ -54,18 +54,19 @@ func TestAuthLockoutNotBypassedByFlood(t *testing.T) {
 	now := time.Unix(1781000000, 0)
 	a := NewLocal(st, func() time.Time { return now })
 	a.mu.Lock()
-	for i := 0; i < 10000; i++ {
-		name := fmt.Sprintf("junk%d", i)
-		for j := 0; j < maxFailures; j++ {
-			a.recordFailure(ctx, name, "192.0.2.9")
-		}
-	}
+	// 先锁上真实账户，再用垃圾用户名刷量：已有锁定不能被洗掉。
 	for j := 0; j < maxFailures; j++ {
 		a.recordFailure(ctx, "admin", "192.0.2.9")
 	}
+	if _, locked := a.lockedAt["admin"]; !locked {
+		t.Fatal("admin must lock after maxFailures")
+	}
+	for i := 0; i < 5000; i++ {
+		a.recordFailure(ctx, fmt.Sprintf("junk%d", i), "192.0.2.9")
+	}
 	a.mu.Unlock()
 	if _, locked := a.lockedAt["admin"]; !locked {
-		t.Fatalf("admin must still get locked after flood: fails=%d locked=%d", len(a.fails), len(a.lockedAt))
+		t.Fatalf("flood evicted admin's lock: fails=%d locked=%d", len(a.fails), len(a.lockedAt))
 	}
 	if n := len(a.fails) + len(a.lockedAt); n > 4096 {
 		t.Fatalf("maps grew to %d, want <= 4096", n)

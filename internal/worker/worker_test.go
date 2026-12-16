@@ -33,6 +33,7 @@ type fastTransport struct {
 	configs                 map[int]string
 	destroyed               map[int]bool
 	destroyErr              error
+	destroyHook             func()
 	destroyCalls, stopCalls int
 	listCalls               int
 	configCalls             int
@@ -74,6 +75,9 @@ func (f *fastTransport) QmStop(context.Context, int) (pvetransport.TaskUPID, err
 
 func (f *fastTransport) QmDestroy(_ context.Context, p pvetransport.QmDestroyParams) (pvetransport.TaskUPID, error) {
 	f.destroyCalls++
+	if f.destroyHook != nil {
+		f.destroyHook()
+	}
 	if f.destroyErr != nil {
 		return "", f.destroyErr
 	}
@@ -886,5 +890,73 @@ func TestReapConvergesUnreachableRun(t *testing.T) {
 	allocs, err := fx.st.Allocations(ctx, "c1")
 	if err != nil || len(allocs) != 0 {
 		t.Fatalf("allocation must be released after reap: %+v %v", allocs, err)
+	}
+}
+
+// VM 已不在场的 unreachable run 也要由 Reconcile 收敛：aborted 终态 + 释放分配。
+func TestReconcileFinalizesUnreachableRunWithoutVM(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kua")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "done" || !strings.Contains(string(got.VerdictJSON), "aborted") {
+		t.Fatalf("unreachable run without VM must converge: state=%s verdict=%s", got.State, got.VerdictJSON)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 0 {
+		t.Fatalf("allocation must be released: %+v", allocs)
+	}
+}
+
+// 管理员 Reap 与进行中的 Reconcile 必须串行：不能在 adoptOrAbort 销毁中途并发销毁同一 VM。
+func TestAdminReapSerializesWithReconcile(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.seedRunning(t, "20261216T010101-p1-eeee")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) + "\n"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	fx.tr.destroyHook = func() { once.Do(func() { close(entered); <-release }) }
+	recDone := make(chan error, 1)
+	go func() { _, rerr := fx.w.Reconcile(ctx); recDone <- rerr }()
+	<-entered
+	reapDone := make(chan struct{})
+	go func() { _, _ = fx.w.Reap(ctx, false); close(reapDone) }()
+	select {
+	case <-reapDone:
+		t.Fatal("admin Reap must wait for the in-flight Reconcile")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if rerr := <-recDone; rerr != nil {
+		t.Fatal(rerr)
+	}
+	<-reapDone
+	if fx.tr.destroyCalls != 1 {
+		t.Fatalf("destroy calls = %d, want 1", fx.tr.destroyCalls)
 	}
 }

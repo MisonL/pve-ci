@@ -47,7 +47,12 @@ var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret)$`)
 //   - 多行内容：逐行处理，单行是合法 JSON 就结构化重写，其余行走文本规则（JSONL 不会跨行误伤）；
 //   - 其余：文本规则。
 func Redact(b []byte) []byte {
-	b = pemRe.ReplaceAll(b, []byte(`[REDACTED-PRIVATE-KEY]`))
+	b = pemRe.ReplaceAllFunc(b, func(m []byte) []byte {
+		if bytes.IndexByte(m, '"') >= 0 {
+			return m // 跨过引号的匹配多半是跨 JSON 字段的伪标记，交给结构化路径
+		}
+		return []byte(`[REDACTED-PRIVATE-KEY]`)
+	})
 	if out, ok := redactWholeJSON(b); ok {
 		return out
 	}
@@ -424,6 +429,8 @@ func (r *jsonRewriter) value(sensitive bool) bool {
 // redactStringValue 处理 JSON 字符串值：内容本身是合法 JSON（对象/数组/字符串）时递归结构化脱敏，
 // 否则走文本规则。深度有上限，避免病态嵌套。
 func (r *jsonRewriter) redactStringValue(s string) string {
+	// 解码后的字符串里才看得到真实的换行，PEM 块在这里脱敏。
+	s = string(pemRe.ReplaceAll([]byte(s), []byte(`[REDACTED-PRIVATE-KEY]`)))
 	trim := strings.TrimSpace(s)
 	if r.depth < maxJSONDepth && len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"') && json.Valid([]byte(trim)) {
 		if out := redactJSONValueDepth([]byte(s), r.depth+1); out != nil {

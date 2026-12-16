@@ -27,6 +27,13 @@ type Report struct {
 //  3. running + 租约过期/缺失 + VM 不存在 → aborted（不再 clone）；
 //  4. queued + 截止时间已过 → queue_refused。
 func (w *Worker) Reconcile(ctx context.Context) (Report, error) {
+	// 与管理员 Reap 串行：避免两边同时对同一 VM 做销毁（后到的 QmDestroy 报错会把服务带崩）。
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	return w.reconcile(ctx)
+}
+
+func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 	var rep Report
 	now := w.d.Now()
 	vms, err := w.d.Transport.QmList(ctx)
@@ -69,6 +76,30 @@ func (w *Worker) Reconcile(ctx context.Context) (Report, error) {
 				} else {
 					rep.Aborted = append(rep.Aborted, rid)
 				}
+			case "unreachable":
+				// 崩溃遗留在 unreachable（adoptOrAbort/Reap 中途退出）：VM 不在场时直接收口；
+				// VM 还在的交给本轮后面的 reapListed 销毁并收敛。
+				if w.leaseAlive(ctx, run.ID, now) {
+					continue
+				}
+				alloc, ok := allocOf[run.ID]
+				if ok {
+					if _, exists := present[alloc.VMID]; exists {
+						continue
+					}
+				}
+				raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)")
+				if serr := w.d.Store.SetVerdict(ctx, run.ID, raw); serr != nil {
+					return rep, serr
+				}
+				if _, terr := w.d.Store.TransitionRun(ctx, run.ID, "unreachable", "done", run.Epoch); terr != nil && !errors.Is(terr, store.ErrStateConflict) {
+					return rep, terr
+				}
+				w.copyToFollowers(ctx, run.ID, raw)
+				if ok {
+					_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
+				}
+				rep.Aborted = append(rep.Aborted, run.ID)
 			}
 		}
 	}

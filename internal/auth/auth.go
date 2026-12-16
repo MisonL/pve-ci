@@ -287,16 +287,17 @@ func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 	now := a.now()
 	// 失败计数/锁定表按攻击者可控用户名增长：超限先清过期项，
 	// 再按最早到期/最旧淘汰，绝不清空整表（否则真实账户的失败计数被洗掉、锁定被绕过）。
-	if len(a.fails)+len(a.lockedAt) >= 4096 {
-		a.pruneAuthState(now)
-		for len(a.fails)+len(a.lockedAt) >= 4096 {
-			if a.evictEarliestLock() {
-				continue
+	if _, exists := a.fails[name]; !exists {
+		if len(a.fails)+len(a.lockedAt) >= 4096 {
+			a.pruneAuthState(now)
+			// 只淘汰最旧的失败计数，绝不驱逐未过期的锁定（否则刷量能解掉真实账户的锁）。
+			for len(a.fails)+len(a.lockedAt) >= 4096 && a.evictOldestFail() {
 			}
-			if a.evictOldestFail() {
-				continue
-			}
-			break
+		}
+		if _, locked := a.lockedAt[name]; !locked && len(a.fails)+len(a.lockedAt) >= 4096 {
+			// 表满且全是未过期锁定：本窗口不再为新用户名记计数（等锁定过期自然腾出）。
+			a.auditLogin(ctx, ip, name, "login_failed")
+			return
 		}
 	}
 	rec := a.fails[name]
@@ -325,21 +326,6 @@ func (a *Authenticator) pruneAuthState(now time.Time) {
 			delete(a.fails, k)
 		}
 	}
-}
-
-func (a *Authenticator) evictEarliestLock() bool {
-	key := ""
-	var earliest time.Time
-	for k, until := range a.lockedAt {
-		if key == "" || until.Before(earliest) {
-			key, earliest = k, until
-		}
-	}
-	if key == "" {
-		return false
-	}
-	delete(a.lockedAt, key)
-	return true
 }
 
 func (a *Authenticator) evictOldestFail() bool {

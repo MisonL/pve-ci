@@ -23,6 +23,8 @@ type Action struct {
 // Reap 列出可回收的 VM；dryRun 只判定不执行（零 PVE 写）。
 // 三期证据：HMAC 有效 → 标记绑定本 vmid → 重读 config 复核（执行前）。
 func (w *Worker) Reap(ctx context.Context, dryRun bool) ([]Action, error) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	rows, err := w.d.Transport.QmList(ctx)
 	if err != nil {
 		return nil, err

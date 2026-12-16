@@ -226,9 +226,35 @@ func TestRedactJSONInJSONStrings(t *testing.T) {
 		if !json.Valid(out) {
 			t.Fatalf("invalid JSON: %s", out)
 		}
-		if strings.Contains(string(out), "zzz") || strings.Contains(string(out), `"y"`) {
-			t.Fatalf("nested secret leaked: %s", out)
+		var outer map[string]string
+		if err := json.Unmarshal(out, &outer); err != nil {
+			t.Fatal(err)
 		}
+		body := outer["body"]
+		if !json.Valid([]byte(body)) {
+			t.Fatalf("nested body invalid: %s", body)
+		}
+		if strings.Contains(body, "zzz") || strings.Contains(body, `"y"`) {
+			t.Fatalf("nested secret leaked: %s", body)
+		}
+	}
+}
+
+// JSON 字符串里的伪 PEM 标记不能跨字段匹配吃掉中间字段；真正的 PEM 块仍要脱敏。
+func TestRedactPEMInsideJSONStrings(t *testing.T) {
+	in := `{"a":"-----BEGIN PRIVATE KEY-----","b":"important","c":"-----END PRIVATE KEY-----","d":"kept"}`
+	out := Redact([]byte(in))
+	var v map[string]string
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if v["b"] != "important" || v["d"] != "kept" {
+		t.Fatalf("fields dropped by PEM pre-pass: %s", out)
+	}
+	in2 := `{"key":"-----BEGIN PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END PRIVATE KEY-----"}`
+	out2 := Redact([]byte(in2))
+	if !json.Valid(out2) || strings.Contains(string(out2), "AAAAB3NzaC1yc2E") {
+		t.Fatalf("PEM in JSON must be redacted and valid: %s", out2)
 	}
 }
 
