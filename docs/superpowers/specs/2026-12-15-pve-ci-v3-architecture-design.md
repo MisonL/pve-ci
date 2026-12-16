@@ -633,6 +633,8 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 - 邀请/加入：project admin 邀请，成员接受后生效；离职/转岗由管理员禁用账号并撤销项目成员关系。
 - 最后一名 project admin 不能直接移除，必须先转移；org admin 可强制接管。
 - 角色变更、令牌签发/吊销、审批、登录失败、越权尝试全部写审计；审计可导出，保留期独立于 run 归档。
+- 会话 cookie 只携带随机 token（库里存 sha256），属性 `HttpOnly; Secure; SameSite=Strict`；所有写请求校验 `X-CSRF-Token`。
+- `audit_log` 用 SQLite trigger 禁止 UPDATE/DELETE，应用层没有改删路径。
 - break-glass 管理员账号单独审计、单独告警；日常不用。
 
 ### 12.5 控制台
@@ -780,10 +782,10 @@ identity      = sha256(preKey + products_sha + envFingerprint + stage manifest)
 
 ### 16.2 PVE 凭据
 
-- 一期定案（2026-12-16 评审）：**继续用 SSH 通道，但换成专用受限用户 + sudo 白名单**，不建 API token。原因：v1 transport 的 clone/start/stop/config/agent exec/file/a`lvs` 等能力全部建立在命令模板上，一期改用 API 会重写整层并引入新风险，而专用用户 + 白名单能把权限收到同等范围。API token + API transport 排到二期，届时二期完成后再回收 sudo 权限。
-- QGA 操作走 PVE API agent 端点；ISO 上传走 storage upload API；VM 生命周期走 qemu API。
-- 仍需主机通道的少数操作（thin 水位 `lvs`、ISO 哈希/清理、任务日志）用受限 SSH 用户 + sudo 白名单，或专用 host agent；不使用 root 全权。
-- 只有特殊集群（旧版本、ACL 受限、无法建 token）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
+- 一期定案（2026-12-16 评审）：**SSH 通道 + root 侧白名单 wrapper**，不建 API token、不用 root 登录。controller 以 `pve-ci` 用户登录，`authorized_keys` 里固定 `command="/usr/local/sbin/pve-ci-host"`；wrapper 是 root:root 0755，只接受固定动词（`qm` 子集、`pvesm`、`lvs`、`sha256`、`iso-alloc/put/delete`、`mirror-put/get`、`task-status/log`、`ssh-audit`、`exposure-probe`、`thin-water`），每个动词自己校验参数（`..`、绝对路径、VMID 900–999、volid 前缀），变量走 stdin，不执行任意 shell。
+- 一期不用 PVE API：QGA 仍走 `qm agent`，ISO 经 wrapper 的 `iso-alloc/iso-put` 写入，VM 生命周期走 wrapper 的 `qm` 动词。API token + API transport 排到二期。
+- **不要把 PVE ACL 当作宿主命令的兜底**：`qm`/`pvesh` 在宿主本地以 root 执行，不经过 PVE ACL；真正的边界是 wrapper 动词白名单、参数校验与 VMID 段限制。ACL/池是二期的 API 方案才生效。
+- 特殊集群（旧版本、无法装 wrapper）才回退 v1 的 root SSH + 命令模板 + 每集群独立 key；该回退在集群能力里显式标注，安全等级降级并在审计中记录。
 - 凭据轮换：双凭据窗口；worker 热加载；旧凭据到期前告警。
 
 一期受限 SSH 账号（一期前置，开工时执行）：
@@ -928,7 +930,7 @@ LXC 注意事项：
 - 构建机网络：支持 `lan` 和 `nat` 两种模式。`lan` 为默认：共享开发机留在管理网，局域网可远程 SSH/RDP 登录，Windows 防火墙默认关闭；需要时切 allowlist，只放行控制器/管理员。`nat`：专用 build runner 放独立网段，网关默认拒绝；远程登录可经管理口/端口映射按需开放，Windows 防火墙仍默认关闭。一期 hello-win 用 `lan` + 防火墙关闭；构建机不持有 PVE 凭据，与测试 VM 二层隔离。
 - NAT 不是网桥自带的：PVE 不会因为新建网桥就提供 NAT；必须显式部署双网卡网关 CT 或宿主防火墙，并用默认拒绝验证。NAT 只隐藏入站，出站仍要靠转发规则限制到办公网。
 - 备份：SQLite 热备/停服复制 + 归档目录；LXC/VM 快照；每季度恢复演练。最小 profile 接受 RPO ≤24 小时；扩展 profile 用 PITR。
-- 升级：替换二进制 → 重启 systemd → 自动 DB 迁移（expand/contract）；归档格式向后兼容；升级前打快照。
+- 升级：停服 → 打 LXC 快照 → 替换二进制 → **显式 `pve-ci server migrate`** → 起服；server 启动只校验 `schema_version`，不匹配就拒绝启动（不做隐式自动迁移）。归档格式向后兼容。
 - 监控：默认看 `/healthz`、状态页、日志告警；扩展接 Prometheus/OpenTelemetry。
 - 凭据：默认本机 0600 文件/systemd credentials；不要写进命令行参数、日志、Web 页面。密钥轮换后重启或热加载。
 
@@ -1274,13 +1276,14 @@ LXC 注意事项：
 
 ### 25.1 源码快照：上传与解包
 
-- 上传：`POST /v1/source-snapshots` 只接受 `application/x-tar`，流式计算 sha256，超过 `MaxSourceBytes`（默认 256 MiB）返回 413，写临时文件后原子 rename 到 `sources/<sha>/source.tar`；失败要删除临时文件。
+- 上传：`POST /v1/source-snapshots` 只接受 `application/x-tar`，流式计算 `tar_sha`，超过 `MaxSourceBytes`（默认 256 MiB）返回 413；**上传时即用同一套校验规则检查结构**（路径、条目类型、体积、条目数），不通过返回 400 `path_escape`/`unsupported_entry`/`archive_too_large`，不落 `sources/`、不建 run。
+- 两个摘要：`tar_sha` = tar 字节流的 sha256（寻址与去重）；`content_sha` = 解包后文件清单规范化序列化的 sha256（身份与缓存键）。二者不可混用。
 - 解包（`internal/source/Unpack`）：逐条目校验，任何一条不满足即整体失败且不落盘到工作树——
   - 只接受普通文件与目录；拒绝 symlink、hardlink、char/block/FIFO、setuid 位。
   - 拒绝绝对路径与含 `..` 段的路径；清洗后必须以目标根为前缀（`filepath.Rel` 不以 `..` 开头）。
   - 单条目 ≤ 64 MiB、解包总量 ≤ 512 MiB、条目数 ≤ 20000；超限返回 `ErrArchiveTooLarge`。
-  - 解包完成后重算文件清单 sha256，必须等于上传时的 `source_sha`，否则 `config_invalid` 且不建 VM。
-- 归属：`source_snapshots` 记 `project_id/actor/size/sha/created_at`；提交时校验快照属于该项目（或提交者对该项目有 runner 权限），跨项目引用直接 403。
+  - 运行时 `Unpack` 只校验 `tar_sha`（字节摘要），返回文件清单 `Manifest`；caller 用清单算 `content_sha` 放进身份与缓存键。
+- 归属：`source_snapshots` 记 `project_id/actor/size/tar_sha/content_sha/created_at`；提交时校验快照属于该项目（或提交者对该项目有 runner 权限），跨项目引用直接 403。
 - 快照里的 `ci.json` **永不执行**：执行配置只来自 `ci_configs` 注册表（`config_sha`），runner 只读注册表物化出的配置；快照内同名文件被忽略并有单测钉死。
 
 ### 25.2 标识符 schema
@@ -1309,11 +1312,12 @@ LXC 注意事项：
 
 - verdict 闭集在一期补齐：`build_failed`（编译/守卫失败，不重试，退出码 10）、`build_infra_failed`（构建机离线/超时/传输失败，可重试，退出码 20）、`queue_refused`、`config_invalid`、`internal`。
 - 退出码映射与 `internal/cliexit` 同源并有表驱动测试；`build_failed` 与 `build_infra_failed` 不得互相冒充。
+- 重试预算：只有 `build_infra_failed` 可重试（最多 2 次，退避 30s/2m，仅限 SSH/传输/超时类错误）；`build_failed`/`test_failed` 永不重试。预算耗尽即终态。
 - `buildEnv` 由构建后端采集（`Backend.EnvFingerprint`），不再由控制器探测本地工具链；Windows 后端至少纳入远端 `go version` 与 Git Bash 版本。
 
 ### 25.6 状态、账本与单写者
 
-- 一期只有一个状态目录：`--state-dir` 同时喂给 SQLite、`pipeline.Deps.StateDir`、cache、归档、HMAC key；systemd 里用 `Environment=PVE_CI_STATE_DIR=...` 固定。
+- 一期只有一个状态目录：`--state-dir` 同时喂给 SQLite、`pipeline.Deps.StateDir`、cache、归档、HMAC key（`<stateDir>/reap-hmac.key`，0600，创建用 `O_CREAT|O_EXCL` 并校验已有文件权限/属主）；systemd 里用 `Environment=PVE_CI_STATE_DIR=...` 固定。
 - `pve-ci server` 启动即持有单写者锁（`internal/lock`）；CLI 的 `status/reap/logs` 只读，`reap --execute` 由 admin 角色或 scheduler 调用。
 - 账本/事件写入失败时，**不得执行破坏性操作**（clone/destroy/ISO 删除）：`Append` 出错即终止该阶段并判 `internal`；`teardown` 先 destroy 并证明、再删 ISO，两段各自记录，任一失败都不跳过另一段。
 - 进程内 reconcile：启动时与每 60 秒一次，收敛"DB 有 run、PVE 无 VM""PVE 有 VM、DB 无 run""ISO 残留"三类；周期 reaper 复用 v1 的三级证据（HMAC 标记 + 分配表 + PVE 任务收敛）。
@@ -1321,6 +1325,7 @@ LXC 注意事项：
 ### 25.7 迁移割接与升级
 
 - 割接顺序固定：先停用 v1 的 launchd/cron/supervisor → 隔离状态目录与 HMAC key（v3 用新 key）→ 清空/确认 900–999 无 v1 遗留 VM → 起 v3 server。v1 与 v3 不得共享同一状态目录或同一把 key（否则旧 reap 会把 v3 正在跑的 VM 当孤儿销毁）。
-- 备份：`deploy/lxc` 提供 systemd timer，每天 `sqlite3 .backup` + 归档/账本 rsync，保留 30 天，权限 0700/0600；恢复演练必须包含"写事务进行中备份 → 恢复后 `PRAGMA integrity_check` 通过"。
+- 备份：`deploy/lxc` 提供 systemd timer，每天 `sqlite3 .backup` + 归档/账本/HMAC key rsync，保留 30 天，权限 0700/0600，失败必须 `OnFailure` 告警；恢复演练必须包含"写事务进行中备份 → 恢复后 `PRAGMA integrity_check` 通过 → key fingerprint 一致"。
+- 归档 GC：保留期 30 天 + 磁盘水位，超限先删最旧成功归档；被引用/失败现场的 `steps/*.log` 不删。
 - 升级：`schema_version` 表 + `pve-ci server migrate`；升级顺序为停服 → 打 LXC 快照 → 换二进制 → migrate → 起服 → 健康检查；失败回滚到快照与上一版二进制。一期发布前必须演练一次。
 
