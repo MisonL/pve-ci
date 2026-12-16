@@ -262,12 +262,21 @@ func TestValidateMatrix(t *testing.T) {
 	cases := []struct{ name string; typ byte; want error }{
 		{"../evil", tar.TypeReg, ErrPathEscape}, {"/abs", tar.TypeReg, ErrPathEscape},
 		{"a\\..\\..\\x", tar.TypeReg, ErrPathEscape}, {"a/../../x", tar.TypeReg, ErrPathEscape},
-		{".. ", tar.TypeReg, ErrPathEscape},
-		{"dir/x. ", tar.TypeReg, ErrUnsupportedEntry}, {"CON": false}, {"CON.txt", tar.TypeReg, ErrUnsupportedEntry},
+		{".. ", tar.TypeReg, ErrPathEscape}, {"dir/x. ", tar.TypeReg, ErrUnsupportedEntry},
+		{"CON", tar.TypeReg, ErrUnsupportedEntry}, {"CON.txt", tar.TypeReg, ErrUnsupportedEntry},
+		{"dir/NUL/x", tar.TypeReg, ErrUnsupportedEntry}, {"a\u0001b", tar.TypeReg, ErrUnsupportedEntry},
+		{"C:x", tar.TypeReg, ErrUnsupportedEntry}, {"a<b", tar.TypeReg, ErrUnsupportedEntry},
+		{"a//b", tar.TypeReg, ErrUnsupportedEntry}, {strings.Repeat("a", 256), tar.TypeReg, ErrUnsupportedEntry},
+		{"link", tar.TypeSymlink, ErrUnsupportedEntry}, {"hard", tar.TypeLink, ErrUnsupportedEntry},
+		{"dev", tar.TypeChar, ErrUnsupportedEntry}, {"fifo", tar.TypeFifo, ErrUnsupportedEntry},
+	}
+	for _, c := range cases {
+		if _, err := Validate(mkTar(t, []entry{{c.name, c.typ}}), DefaultLimits()); !errors.Is(err, c.want) {
+			t.Fatalf("%q: %v", c.name, err)
+		}
 	}
 }
 ```
-（实际写成完整表：`CON`、`CON.txt`、`dir/NUL/x` → `ErrUnsupportedEntry`；`a\u0001b`、`C:x`、`a<b`、`a/b` 空分量、`strings.Repeat("a",256)` → `ErrUnsupportedEntry`；symlink/char/hardlink/FIFO → `ErrUnsupportedEntry`。）
 ```go
 func TestValidateDuplicatesPrefixLimitsAndPax(t *testing.T) {
 	lim := Limits{MaxEntryBytes: 1 << 20, MaxTotalBytes: 1 << 20, MaxEntries: 2}
@@ -453,6 +462,7 @@ type Deps struct{ T pvetransport.Transport; J journal.View; Cache *pipeline.Cach
 	Now func() time.Time; Loc *time.Location; Emit io.Writer }
 func New(d Deps) *Runner
 func (r *Runner) Run(ctx, Request) (Result, error) // 正常终态返回 (Result,nil)；journal/internal 事件失败返回 error 且 Result.Verdict 尽量填充
+func (k *secrets.Key) MarkRun(runID string, vmid int, now time.Time) string // purpose 含 <id>:<vmid>:<ts>
 
 // internal/pipeline
 type Deps struct{ ...; L journal.View; ISOBuild func(staging.BuildRequest) (staging.ISOInfo, error); Backend buildbackend.Backend }
