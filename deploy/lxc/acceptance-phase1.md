@@ -99,6 +99,8 @@ P0–P3 未清或回滚不可用时，不开 go/no-go。
 | 构建机不可达 | `20261217T044223-hellowin-04f6` | `build_infra_failed` / 20 | 3 次 attempt（重试 ≤2），无 `clone_started` |
 | 队列超时 | `20261217T043856-hellowin-127b` | `queue_refused` / 22 | 未占 VM，`retryable=false` |
 | 配置非法 | `20261217T042812-hellowin-2af4` | `config_invalid` / 30 | 无 VM 事件，`retryable=false` |
+| 编译失败（真语法错，平铺快照） | `20261217T134139-hellowin-5306` | `build_failed` / —（客户端 wait 不映码） | verdict errorKind 含编译诊断 `.\main.go:3:13: syntax error`（stderr 进 verdict，§6.6-2），无 `clone_started`，不重试 |
+| 步骤超时（ping 120s，timeout 60s） | `20261217T133647-hellowin-cf01` | `test_timeout` / —（客户端 wait 不映码） | step state=timeout、durationMs≈64s、`wrapped process exited via taskkill`（taskkill /PID 修复后真机终止证据成立），`retryable=false`，cleanup destroyed+isoDeleted |
 | candidate 后崩溃 | `20261217T050536-hellowin-e1a5`（修复前）/ `20261217T062304-hellowin-a15a`（修复后） | `aborted` / 20 | 单次 `clone_started`（vmid 901），无二次 clone；接管后 `destroy_issued{by:reconcile}`→`destroyed`→`iso_delete_issued`→`iso_deleted` |
 | 取消（运行中） | `20261217T043742-hellowin-6721` | `cancelled` / 20 | teardown 完成，destroyed+isoDeleted true |
 | 日志写入失败 | `20261217T044319-hellowin-167a` | `infra_failed`（err `vm_prepare: clone intent: journal: injected failure`） | 无 `clone_started`/`destroy` |
@@ -123,7 +125,67 @@ P0–P3 未清或回滚不可用时，不开 go/no-go。
 
 修复后重演（`20261217T062304-hellowin-a15a`）：`done/aborted`、`cleanup={destroyed:true,isoDeleted:true}`、事件含 `iso_delete_issued`→`iso_deleted`；首轮卡住的 `20261217T044354-hellowin-27dd` 也自然收敛为同样结果。
 
-### 6.4 运维项演练（2026-12-17，控制器 LXC 110）
+接管还暴露第三处残留，位置在控制器本地而不是 PVE 存储：三个崩溃 run 各留下
+`<stateDir>/ci-<runID>.iso`、`<stateDir>/staging-<随机>`、`<stateDir>/work/<runID>`（约 4.5MiB/run），
+`Reconcile` 从不回头扫这些目录——`staging` 目录名里不带 runID，归属根本无从判断。
+
+修复（commit `b775eeb`）：`staging.AssembleTree` 的目录前缀改为 `staging-<runID>-<随机>`；
+`Reconcile` 增加 `sweepLocalArtifacts`，只删「run 行已终态且保留期已过」的
+`ci-<runID>.iso` / `staging-<runID>-*` / `work/<runID>`，认不出归属的名字一律不动。
+TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalStagingArtifacts`（RED→GREEN）。
+
+部署 `b775eeb` 后核对状态目录：`ci-*.iso` 与 `work/` 条目已被扫掉；
+崩溃时留下的三个**旧格式** `staging-<随机>` 目录（04:44 / 05:05 / 06:23）仍在，
+这正是设计如此——名字里没有 runID，程序不会去猜它属于谁。它们是一次性的历史残留，
+由验收收尾手工删除（见 §6.5）；此后任何崩溃都会留下可归属的名字，由 `Reconcile` 自动回收。
+
+### 6.4 补测两行矩阵暴露的三个缺陷（2026-12-17 下午）
+
+负向矩阵里「步骤超时」与「编译失败」两行在首轮验收未跑到；补跑时各暴露一个真缺陷、
+外加一个证据缺口（服务端本地模式 `pve-ci run` 的退出码映射本身有测试，未受影响；
+客户端 `run wait` 以 JSON verdict 为准、不映码，属设计）。
+
+1. **taskkill 参数用错，超时全被误判 poisoned**（commit `7694817`）。
+   `killAndVerify` 发的是 `taskkill /T /F <pid>`——裸位置参数不是 taskkill 的语法
+   （微软文档：PID 必须走 `/PID`），命令报 `Invalid argument/option` 直接退出，
+   进程一个没杀；复核窗口跑满后把一次普通 `test_timeout` 判成 poisoned →
+   可重试的 `infra_failed`，白克隆一台 VM（首轮 `20261217T112053-hellowin-e1a3`、
+   加宽窗口后 `20261217T125150-hellowin-aa91` 仍复现——窗口不是根因，参数才是）。
+   修复：argv 改 `taskkill /T /F /PID <pid>`；taskkill 非零退出码与其 stderr
+   进入 poisoned 信息（分得清「杀不掉」「参数错」「transport 挂」）。
+   RED 测试断言完整 argv；旧测试从未检查 taskkill 参数，这正是漏网点。
+   复测 `20261217T133647-hellowin-cf01`：`test_timeout` / 不重试 /
+   `wrapped process exited via taskkill`（真机终止证据成立），teardown 完成。
+
+2. **build_failed 的 verdict 丢编译诊断**（commit `35b6c1a`）。
+   `classify` 与 `PVECI-BUILDFAIL` 分支只 tail stdout——编译器把诊断写在 stderr
+   （Go：`.\main.go:3:13: syntax error`），而 build-failed run 不产生归档，
+   这条信息是唯一证据（首轮 `20261217T124844-hellowin-4812` 的 verdict 只有 marker）。
+   修复：两处错误信息拼接 stderr 并剥 PowerShell CLIXML 序列化块。
+   RED 测试用带 CLIXML 的 stderr 夹具。
+   复测同快照 `20261217T134139-hellowin-5306`：verdict errorKind 含
+   `| stderr: # example.com/hello-win\n.\main.go:3:13: syntax error: unexpected name syntax`。
+
+3. **源码快照校验拒合法平铺 tar**（commit `570e8f2`，见 §6.5）。
+   `tar -C . -cf src.tar examples/hello-win` 产生的 `./` 前缀与目录项被
+   validator 误判为非法/冲突，首次上传 `unsupported_entry`。
+
+### 6.5 源码快照校验缺陷（commit 570e8f2）
+
+文档里给的打包命令 `tar -C . -cf src.tar examples/hello-win` 打出来的 tar 带
+`./` 前缀和目录项（`./examples/`、`./examples/hello-win/`），上传时被
+`internal/source` validator 拒为 `unsupported_entry`。两处缺陷：
+
+- `cleanPath` 不认 `.` 段，`./examples/x` 被判非法路径；
+- 文件/目录冲突检查把目录项和文件混在同一个 `seen` 集合里，任何递归 tar 都
+  会被判「同一路径既是文件又是目录」。
+
+修复：`cleanPath` 丢弃 `.` 段（空段列表只算归档根的目录项，普通文件落根仍拒）；
+冲突检查只看普通文件集合。RED 测试：`TestValidateAcceptsRecursiveDirectoryEntries`、
+`TestValidateAcceptsDotRelativePaths`、`TestValidateStillRejectsFileUsedAsDirectory`、
+`TestValidateRejectsRegularFileAtArchiveRoot`。
+
+### 6.6 运维项演练（2026-12-17，控制器 LXC 110）
 
 **日志轮转**：`gen-log.sh /var/lib/pve-ci 60` 写出 61MiB → `systemctl restart pve-ci.service`：
 `logs/server-20261217T071612.log.gz`（230558 字节，0600）+ 新的 0 字节 `server.log`；留存份数 ≤5。
@@ -139,7 +201,7 @@ P0–P3 未清或回滚不可用时，不开 go/no-go。
 
 演练后已清理 `/tmp/pve-ci-restore`、临时二进制、`/usr/local/lib/pve-ci/pve-ci.prev`，无遗留 drop-in。
 
-### 6.5 已删除的临时对象
+### 6.7 已删除的临时对象
 
 - 临时项目 `p2`（用于跨项目/取消他人 run 测试）及其 runner token 已删除。
 - 所有注入用 systemd drop-in `/etc/systemd/system/pve-ci.service.d/accept.conf` 已移除，服务器已恢复默认配置并重启（`readyz=200`）。

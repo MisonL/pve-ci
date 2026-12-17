@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 2,
+  "project": "hello-win",
+  "repoDir": "examples/hello-win",
+  "source": {
+    "requireClean": false
+  },
+  "build": [
+    {
+      "id": "build",
+      "cmd": "go build -trimpath -ldflags '-s -w' -o bin/hello-win.exe .",
+      "cwd": ".",
+      "shell": "bash",
+      "timeout": "3m",
+      "env": {
+        "GOOS": "windows",
+        "GOARCH": "amd64",
+        "CGO_ENABLED": "0"
+      }
+    }
+  ],
+  "buildGuards": [
+    {
+      "type": "filesExist",
+      "paths": [
+        "bin/hello-win.exe"
+      ]
+    },
+    {
+      "type": "peSubsystem",
+      "file": "bin/hello-win.exe",
+      "expect": 3
+    },
+    {
+      "type": "stringsContains",
+      "file": "bin/hello-win.exe",
+      "patterns": [
+        "hello-win ok:"
+      ]
+    }
+  ],
+  "stage": [
+    {
+      "from": "bin/hello-win.exe",
+      "to": "C:\\ci\\hello-win.exe"
+    }
+  ],
+  "vm": {
+    "template": 899,
+    "clone": "linked",
+    "network": "default-dhcp",
+    "cpu": 2,
+    "memoryMiB": 4096,
+    "startupTimeout": "8m",
+    "stabilityWindow": "60s",
+    "vmAgeDeadline": "90m"
+  },
+  "policy": {
+    "maxParallel": 1,
+    "keepOnFailure": false,
+    "failureRetain": {
+      "workWindow": "08:00-22:00",
+      "workRetain": "60m",
+      "idleRetain": "30m"
+    },
+    "retainHardTtl": "2h",
+    "runDeadline": "90m",
+    "artifactsDir": "~/.local/state/pve-ci",
+    "reuse": {
+      "resultCache": true,
+      "maxCacheAgeHours": 72,
+      "warmSpare": 1,
+      "spareMaxAgeHours": 24
+    }
+  },
+  "steps": [
+    {
+      "id": "pre-checks",
+      "kind": "builtin",
+      "run": "C:\\ci\\pre-checks.ps1",
+      "timeout": "2m"
+    },
+    {
+      "id": "run-exe",
+      "needs": [
+        "pre-checks"
+      ],
+      "run": {
+        "shell": "cmd",
+        "command": "ping -n 120 127.0.0.1"
+      },
+      "timeout": "60s",
+      "expectedExitCodes": [
+        0
+      ]
+    }
+  ]
+}

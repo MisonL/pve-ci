@@ -51,3 +51,10 @@
   准备阶段失败不再泄漏本地 staging ISO/临时目录。
 - 崩溃接管的 teardown 补上 ISO 删除（`iso_delete_issued`→`iso_deleted`），接管 verdict 的
   `cleanup.destroyed/isoDeleted` 写实；Reconcile 增加终态 run 的 ISO 残留巡检（保留期/活跃 run 不动）。
+- 步骤超时：`taskkill` 的 PID 改走 `/PID` 开关——裸位置参数不是合法语法（真机实测
+  `Invalid argument/option`），进程一个没杀，复核窗口跑满后把 `test_timeout` 误判成
+  可重试的 `infra_failed`；taskkill 非零退出码与其 stderr 现在进入 poisoned 信息，
+  超时终态补记 `durationMs` 与失败原因。
+- `build_failed` 的 verdict 带上构建命令的 stderr（编译器诊断在 stderr），并剥掉
+  PowerShell CLIXML 序列化块——build-failed run 不产生归档，这是唯一可查的编译错误。
+- 源码快照校验接受文档给出的递归 tar（`./` 相对路径与目录项）；普通文件落归档根仍拒。
