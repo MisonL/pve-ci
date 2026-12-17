@@ -131,6 +131,24 @@ func TestPATCeilingDisableAndDualCreds(t *testing.T) {
 	}
 }
 
+// spec：PAT 必须支持过期。过期后 Authenticate 必须当未认证处理（吊销另有测试）。
+func TestExpiredPATTreatedUnauthenticated(t *testing.T) {
+	a, clk := newAuth(t)
+	ctx := context.Background()
+	admin := &auth.Subject{ID: "u_admin", Name: "admin", OrgRole: "admin"}
+	_, plain, err := a.CreateToken(ctx, admin, "p1", "runner", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, "", plain); err != nil {
+		t.Fatalf("fresh PAT must authenticate: %v", err)
+	}
+	clk.Advance(2 * time.Hour)
+	if _, err := a.Authenticate(ctx, "", plain); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("expired PAT must be unauthenticated, got %v", err)
+	}
+}
+
 func TestCheckCSRFMatchesSession(t *testing.T) {
 	a, _ := newAuth(t)
 	ctx := context.Background()
