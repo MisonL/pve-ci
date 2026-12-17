@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MisonL/pve-ci/internal/config"
@@ -130,4 +131,21 @@ func hasFailed(res Result, id string) bool {
 		}
 	}
 	return false
+}
+
+func TestVerifyBridgeFromConfig(t *testing.T) {
+	seedArchive(t, `{"ok": true}`)
+	cfg := testConfig()
+	cfg.Network.Bridge = "vmbr-ci"
+	res, err := Run(context.Background(), happyFake(strings.Replace(goodConfig, "bridge=vmbr0", "bridge=vmbr-ci", 1), goodStorage), cfg)
+	if err != nil || !res.OK() {
+		t.Fatalf("configured bridge must pass: %v %+v", err, res.Checks)
+	}
+	res2, err := Run(context.Background(), happyFake(goodConfig, goodStorage), cfg)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res2.OK() || !hasFailed(res2, "net0") {
+		t.Fatalf("vmbr0 must fail when bridge=vmbr-ci is configured: %+v", res2.Checks)
+	}
 }

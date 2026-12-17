@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,10 @@ type WindowsCIConfig struct {
 	NetworkMode  string
 	FirewallMode string
 	BuildTimeout time.Duration
+	// GitBashDir is the Git for Windows install root; its bin, usr/bin and
+	// usr/bin/core_perl are prepended to PATH explicitly (never rely on the
+	// interactive session PATH).
+	GitBashDir string
 }
 
 // NewWindowsCI builds the production backend.
@@ -58,6 +63,9 @@ func newWindowsCI(cfg WindowsCIConfig, exec ExecFn) Backend {
 	}
 	if cfg.BuildTimeout <= 0 {
 		cfg.BuildTimeout = defaultBuildTimeout
+	}
+	if cfg.GitBashDir == "" {
+		cfg.GitBashDir = `C:\Program Files\Git`
 	}
 	return &windowsCI{cfg: cfg, exec: exec, sem: make(chan struct{}, 1)}
 }
@@ -127,6 +135,15 @@ func (w *windowsCI) sshArgv(remote ...string) []string {
 
 func psQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
 
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// pathPrelude prepends Git Bash's bin, /usr/bin and core_perl to PATH so the
+// remote build never depends on the session PATH.
+func (w *windowsCI) pathPrelude() string {
+	g := psQuote(w.cfg.GitBashDir)
+	return "$env:Path = '" + g + `\bin;` + g + `\usr\bin;` + g + `\usr\bin\core_perl;' + $env:Path` + "\n"
+}
+
 // psCommand encodes a script so no quoting crosses the ssh boundary.
 func psCommand(script string) []string {
 	u := utf16.Encode([]rune(script))
@@ -143,7 +160,8 @@ func (w *windowsCI) runDir(runID string) string {
 }
 
 func (w *windowsCI) EnvFingerprint(ctx context.Context) (string, error) {
-	out, errOut, err := w.exec(ctx, w.sshArgv("bash", "-lc", "go version; bash --version | head -1"), nil)
+	script := w.pathPrelude() + "& bash -lc '" + psQuote("go version && bash --version | head -1") + "'\nexit $LASTEXITCODE\n"
+	out, errOut, err := w.exec(ctx, w.sshArgv(psCommand(script)...), nil)
 	if err != nil {
 		return "", w.classify(ctx, err, out, errOut)
 	}
@@ -206,11 +224,25 @@ func buildScript(doc *ciDoc) (string, error) {
 		if cwd == "" {
 			cwd = "."
 		}
+		keys := make([]string, 0, len(st.Env))
+		for k := range st.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		envPrefix := ""
+		for _, k := range keys {
+			if !envNameRE.MatchString(k) {
+				return "", fmt.Errorf("build step %s: invalid env name %q", st.ID, k)
+			}
+			envPrefix += "export " + k + "=" + shQuote(st.Env[k]) + "; "
+		}
 		b.WriteString("# step " + st.ID + "\n")
-		b.WriteString("( cd '" + strings.ReplaceAll(cwd, "'", `'\''`) + "' && " + st.Cmd + " )\n")
+		b.WriteString("( cd " + shQuote(cwd) + " && " + envPrefix + st.Cmd + " )\n")
 	}
 	return b.String(), nil
 }
+
+var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // products lists the stage sources as the product set.
 func products(doc *ciDoc) []string {
@@ -341,6 +373,7 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string) []string {
 	q := psQuote
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
+	b.WriteString(w.pathPrelude())
 	fmt.Fprintf(&b, "$rd = '%s'\n", q(runDir))
 	fmt.Fprintf(&b, "$src = '%s'\n", q(src))
 	b.WriteString("if (Test-Path -LiteralPath $rd) { Remove-Item -LiteralPath $rd -Recurse -Force }\n")

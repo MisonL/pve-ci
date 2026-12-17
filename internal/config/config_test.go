@@ -178,3 +178,21 @@ func TestConfigExampleAndUnknownFields(t *testing.T) {
 		t.Fatal("unknown field must be rejected")
 	}
 }
+
+func TestLoadNetworkBridgeAndGitBashDir(t *testing.T) {
+	extra := strings.Replace(buildJSON, `"firewallMode": "off", "buildTimeout": "20m" }`,
+		`"firewallMode": "off", "buildTimeout": "20m", "gitBashDir": "D:\\Tools\\Git" }`, 1)
+	extra = strings.Replace(extra, `"sshHost": "192.0.2.251",`,
+		`"sshHost": "192.0.2.251",
+  "network": { "bridge": "vmbr-ci" },`, 1)
+	cfg, err := Load(writeConfig(t, extra))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Network.Bridge != "vmbr-ci" {
+		t.Errorf("network.bridge = %q", cfg.Network.Bridge)
+	}
+	if cfg.Build.WindowsCI.GitBashDir != `D:\Tools\Git` {
+		t.Errorf("gitBashDir = %q", cfg.Build.WindowsCI.GitBashDir)
+	}
+}

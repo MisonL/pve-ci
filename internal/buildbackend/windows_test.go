@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/MisonL/pve-ci/internal/testutil"
 )
@@ -231,5 +233,77 @@ func TestWindowsBuildProductsShaMismatch(t *testing.T) {
 		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
 	if _, err := b.Build(ctx, req); !errors.Is(err, ErrBuildFailed) {
 		t.Fatalf("mismatch: %v", err)
+	}
+}
+
+func decodePSCommand(t *testing.T, argv []string) string {
+	t.Helper()
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "-EncodedCommand" {
+			raw, err := base64.StdEncoding.DecodeString(argv[i+1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := make([]uint16, len(raw)/2)
+			for j := range u {
+				u[j] = uint16(raw[2*j]) | uint16(raw[2*j+1])<<8
+			}
+			return string(utf16.Decode(u))
+		}
+	}
+	t.Fatalf("no -EncodedCommand in argv %v", argv)
+	return ""
+}
+
+// PATH 必须由后端显式设置（Git Bash /usr/bin 与 core_perl），不能依赖会话 PATH；build[].env 必须生效。
+func TestWindowsBuildExplicitPathAndStepEnv(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeExec{steps: []fakeStep{
+		{stdout: "go version go1.27.5 windows/amd64\nGNU bash, version 5.3\n"},
+		{stdout: "PVECI-DONE\n"},
+	}}
+	cfg := okConfig()
+	cfg.GitBashDir = `D:\Tools\Git`
+	b := newWindowsCI(cfg, ex.fn)
+	ci := `{"build":[{"id":"build","cmd":"go build -o bin/x.exe .","cwd":".","shell":"bash","timeout":"3m","env":{"GOOS":"windows","GOARCH":"amd64","CGO_ENABLED":"0"}}]}`
+	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"), CIJSON: []byte(ci)}
+	if _, err := b.Build(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.sshArgvs) < 2 {
+		t.Fatalf("ssh calls = %d, want >= 2", len(ex.sshArgvs))
+	}
+	fp := decodePSCommand(t, ex.sshArgvs[0])
+	for _, want := range []string{`D:\Tools\Git\bin`, `D:\Tools\Git\usr\bin`, `D:\Tools\Git\usr\bin\core_perl`, `$env:Path`, `bash -lc`} {
+		if !strings.Contains(fp, want) {
+			t.Errorf("EnvFingerprint script missing %q:\n%s", want, fp)
+		}
+	}
+	build := decodePSCommand(t, ex.sshArgvs[1])
+	for _, want := range []string{`D:\Tools\Git\bin`, `D:\Tools\Git\usr\bin\core_perl`} {
+		if !strings.Contains(build, want) {
+			t.Errorf("build script missing %q:\n%s", want, build)
+		}
+	}
+	const marker = "[Convert]::FromBase64String('"
+	i := strings.Index(build, marker)
+	if i < 0 {
+		t.Fatalf("no embedded build.sh:\n%s", build)
+	}
+	rest := build[i+len(marker):]
+	j := strings.Index(rest, "')")
+	if j < 0 {
+		t.Fatalf("unterminated embedded build.sh")
+	}
+	raw, err := base64.StdEncoding.DecodeString(rest[:j])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := string(raw)
+	for _, want := range []string{`export GOOS='windows'`, `export GOARCH='amd64'`, `export CGO_ENABLED='0'`, `go build -o bin/x.exe .`} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("build.sh missing %q:\n%s", want, sh)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package ciproj
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,5 +149,12 @@ func TestStageFromDotDotSegmentOnly(t *testing.T) {
 	bad := replaceOnce(t, validJSON, `"from": "bin/a.exe", "to": "C:\\ci\\a.exe"`, `"from": "bin/../etc/passwd", "to": "C:\\ci\\x"`)
 	if _, err := load(t, bad); err == nil {
 		t.Fatal("dotdot segment must be rejected")
+	}
+}
+
+func TestBuildEnvNameRejected(t *testing.T) {
+	bad := strings.Replace(validJSON, `"timeout": "5m" }`, `"timeout": "5m", "env": {"GOOD": "1", "BAD-NAME": "2"} }`, 1)
+	if _, err := load(t, bad); err == nil || !strings.Contains(err.Error(), "env") {
+		t.Fatalf("err = %v, want invalid env name", err)
 	}
 }

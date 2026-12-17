@@ -186,6 +186,7 @@ func (p PolicySpec) RetainHardTTLDuration() time.Duration {
 }
 
 var reStepID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+var reEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // hasDotDotSegment：只把 ".." 作为完整路径段拒绝（a..b.exe 合法）。
 func hasDotDotSegment(p string) bool {
@@ -225,6 +226,11 @@ func Parse(raw []byte, source string) (*Project, error) {
 		}
 		if _, err := parseDurationField("build."+b.ID+".timeout", b.TimeoutStr); err != nil {
 			return nil, err
+		}
+		for k := range b.Env {
+			if !reEnvName.MatchString(k) {
+				return nil, fmt.Errorf("build step %s: invalid env name %q", b.ID, k)
+			}
 		}
 	}
 	if _, err := parseDurationField("vm.startupTimeout", p.VM.StartupTimeout); err != nil {

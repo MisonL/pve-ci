@@ -40,6 +40,9 @@ type Config struct {
 		SpareMaxAgeHours int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
 	// 可选字段（v1 default.json 仍可 Load）：一期 server 与受限通道使用。
+	Network struct {
+		Bridge string `json:"bridge"`
+	} `json:"network"`
 	IdentityFile   string        `json:"identityFile"`
 	KnownHosts     string        `json:"knownHosts"`
 	MirrorRoot     string        `json:"mirrorRoot"`
@@ -89,6 +92,9 @@ type jsonConfig struct {
 		WarmSpare        *int  `json:"warmSpare"`
 		SpareMaxAgeHours *int  `json:"spareMaxAgeHours"`
 	} `json:"reuse"`
+	Network *struct {
+		Bridge *string `json:"bridge"`
+	} `json:"network"`
 	IdentityFile   *string `json:"identityFile"`
 	KnownHosts     *string `json:"knownHosts"`
 	MirrorRoot     *string `json:"mirrorRoot"`
@@ -110,6 +116,7 @@ type jsonConfig struct {
 			NetworkMode  *string `json:"networkMode"`
 			FirewallMode *string `json:"firewallMode"`
 			BuildTimeout *string `json:"buildTimeout"`
+			GitBashDir   *string `json:"gitBashDir"`
 		} `json:"windowsCI"`
 	} `json:"build"`
 }
@@ -235,6 +242,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("config %s: minPVEVersion %q must look like \"9.3\"", path, *j.MinPVEVersion)
 	}
 
+	if j.Network != nil && j.Network.Bridge != nil {
+		cfg.Network.Bridge = *j.Network.Bridge
+	}
 	if j.IdentityFile != nil {
 		cfg.IdentityFile = *j.IdentityFile
 	}
@@ -325,6 +335,9 @@ func Load(path string) (*Config, error) {
 				return nil, fmt.Errorf("config %s: build.windowsCI.buildTimeout %q invalid", path, *w.BuildTimeout)
 			}
 			cfg.Build.WindowsCI.BuildTimeout = d
+		}
+		if w.GitBashDir != nil {
+			cfg.Build.WindowsCI.GitBashDir = *w.GitBashDir
 		}
 	}
 	return cfg, nil
