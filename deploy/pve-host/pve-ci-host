@@ -25,7 +25,7 @@ VERBS="qm-clone qm-set-tags qm-set-digest qm-set-description qm-set-scsi-iso qm-
 
 # Regexes live in variables: bash treats a quoted RHS of =~ as a literal string.
 RE_VERB='^[a-z0-9-]+$'
-RE_VOLID='^[a-z0-9-]+:iso/ci-[a-z0-9-]+\.iso$'
+RE_VOLID='^[a-z0-9-]{1,32}:iso/ci-[A-Za-z0-9._-]{1,128}\.iso$'
 RE_GUEST_ARG='^[A-Za-z0-9 _./:=+-]*$'
 RE_CLONE_NAME='^ci-[a-z0-9-]+$'
 RE_TAGS='^[a-z0-9._;-]{1,128}$'
