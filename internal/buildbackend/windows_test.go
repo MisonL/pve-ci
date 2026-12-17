@@ -381,3 +381,28 @@ func TestGitBashDirNormalized(t *testing.T) {
 		t.Fatalf("pathPrelude = %q", pre)
 	}
 }
+
+// 显式 PATH 把 Git 的 usr/bin 放到前面后，裸 tar.exe 会解析到 GNU tar，
+// 把 C:\... 当成远端主机（Cannot connect to C: resolve failed）；必须用系统 tar。
+func TestWindowsBuildUsesSystemTar(t *testing.T) {
+	ex := &fakeExec{}
+	b := newWindowsCI(okConfig(), ex.fn).(*windowsCI)
+	script := decodePSCommand(t, b.mainScript(`C:\ci\runs\x`, "#!/bin/bash\n", []string{"bin/x.exe"}))
+	const wantExtract = `& "$env:SystemRoot\System32\tar.exe" -xf $tar -C $src`
+	if !strings.Contains(script, wantExtract) {
+		t.Errorf("main script must use system tar (%s):\n%s", wantExtract, script)
+	}
+	if strings.Contains(script, "& tar.exe") {
+		t.Errorf("main script must not call bare tar.exe:\n%s", script)
+	}
+	dir := t.TempDir()
+	manifest := []byte(strings.Repeat("a", 64) + "  bin/x.exe\n")
+	_ = b.downloadProducts(context.Background(), `C:\ci\runs\x`, manifest, dir)
+	if len(ex.sshArgvs) != 1 {
+		t.Fatalf("download calls = %d, want 1", len(ex.sshArgvs))
+	}
+	joined := strings.Join(ex.sshArgvs[0], " ")
+	if !strings.Contains(joined, `%SystemRoot%\System32\tar.exe`) {
+		t.Errorf("download must use system tar, argv: %s", joined)
+	}
+}

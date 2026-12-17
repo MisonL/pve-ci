@@ -390,7 +390,8 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string) []string {
 	b.WriteString("$fs.Close()\n")
 	b.WriteString("$sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash.ToLowerInvariant()\n")
 	b.WriteString("Write-Output \"PVECI-SHA $sha\"\n")
-	b.WriteString("& tar.exe -xf $tar -C $src\n")
+	// PATH 前置了 Git 的 usr/bin，裸 tar.exe 会命中 GNU tar 并把 C:\ 当远端主机。
+	b.WriteString("& \"$env:SystemRoot\\System32\\tar.exe\" -xf $tar -C $src\n")
 	b.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output 'PVECI-INFRA tar extract failed'; exit 20 }\n")
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
 	fmt.Fprintf(&b, "[IO.File]::WriteAllBytes((Join-Path $rd 'build.sh'), [Convert]::FromBase64String('%s'))\n", encoded)
@@ -416,7 +417,7 @@ func (w *windowsCI) downloadProducts(ctx context.Context, runDir string, manifes
 		return nil
 	}
 	quoted := make([]string, 0, len(names)+4)
-	quoted = append(quoted, "cmd", "/c", "tar.exe", "-cf", "-", "-C", `"`+runDir+`\src"`, "--")
+	quoted = append(quoted, "cmd", "/c", `%SystemRoot%\System32\tar.exe`, "-cf", "-", "-C", `"`+runDir+`\src"`, "--")
 	for _, n := range names {
 		if strings.ContainsAny(n, "\"|<>?\r\n") {
 			return fmt.Errorf("%w: product name %q", ErrBuildFailed, n)
