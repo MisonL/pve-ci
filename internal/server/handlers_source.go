@@ -36,8 +36,12 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "too_large"})
 		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large", "snapshot exceeds limits")
 		return
-	case errors.Is(err, source.ErrPathEscape), errors.Is(err, source.ErrUnsupportedEntry):
-		writeErr(w, http.StatusBadRequest, "invalid_snapshot", err.Error())
+	case errors.Is(err, source.ErrPathEscape):
+		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "path_escape"})
+		writeErr(w, http.StatusBadRequest, "path_escape", err.Error())
+		return
+	case errors.Is(err, source.ErrUnsupportedEntry):
+		writeErr(w, http.StatusBadRequest, "unsupported_entry", err.Error())
 		return
 	case err != nil:
 		writeErr(w, http.StatusBadRequest, "invalid_snapshot", err.Error())

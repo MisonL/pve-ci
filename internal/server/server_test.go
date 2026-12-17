@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -840,5 +841,24 @@ func TestOrgPATRoleCappedByCurrentOrgRole(t *testing.T) {
 	}
 	if rec := fx.do("POST", "/v1/projects/p1/members", "", plain, "", `{"userId":"x","role":"admin"}`); rec.Code != http.StatusForbidden {
 		t.Fatalf("demoted org PAT must not manage members, got %d", rec.Code)
+	}
+}
+
+func TestSnapshotPathEscapeCode(t *testing.T) {
+	fx := newServerFx(t)
+	tok, csrf := fx.login("admin", "pw-admin-1")
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "../evil.txt", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("x"))
+	_ = tw.Close()
+	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader(buf.Bytes()))
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.Header.Set("X-Project", "p1")
+	rec := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"path_escape"`) {
+		t.Fatalf("path escape: %d %s", rec.Code, rec.Body.String())
 	}
 }
