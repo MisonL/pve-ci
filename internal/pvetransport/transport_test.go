@@ -456,3 +456,24 @@ func TestFileReadParsesContentField(t *testing.T) {
 		t.Fatalf("bytes-read = %d", res.BytesRead)
 	}
 }
+
+// 无参数动词必须发空 stdin：wrapper 的 expect_eof 会拒绝任何多余行（含一个空行）。
+func TestZeroArgVerbsSendNoStdin(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: ""}, {stdout: ""}, {stdout: ""}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	ctx := context.Background()
+	if _, err := tr.QmList(ctx); err != nil {
+		t.Fatalf("QmList: %v", err)
+	}
+	if _, err := tr.ThinWater(ctx); err != nil {
+		t.Fatalf("ThinWater: %v", err)
+	}
+	if _, err := tr.Vgs(ctx); err != nil {
+		t.Fatalf("Vgs: %v", err)
+	}
+	for i, c := range rec.calls {
+		if c.stdin != "" {
+			t.Errorf("call %d (%s) stdin = %q, want empty", i, lastVerb(c), c.stdin)
+		}
+	}
+}

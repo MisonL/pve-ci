@@ -315,7 +315,11 @@ func (t *SSHTransport) hostVerb(ctx context.Context, method, verb string, stdin 
 			}
 		}
 	}
-	return t.call(ctx, method, verb, strings.NewReader(strings.Join(lines, "\n")+"\n"))
+	payload := ""
+	if len(lines) > 0 {
+		payload = strings.Join(lines, "\n") + "\n"
+	}
+	return t.call(ctx, method, verb, strings.NewReader(payload))
 }
 
 func (t *SSHTransport) validateFramed(verb, params string) error {
