@@ -458,6 +458,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				ev(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "retry_teardown", "err": rerr.Error()})
 			}
 			vmid = 0
+			// 本次尝试的 staging 产物随尝试结束；下一次尝试会重新构建。
+			cleanupLocalISO(isoInfo)
+			isoInfo = staging.ISOInfo{}
 		}
 		rd, _ := time.ParseDuration(ci.Policy.RunDeadline)
 		if attempt >= 2 || rd-d.now().Sub(runStart) < vmPhaseWorst {
@@ -466,6 +469,8 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		progress("retry_infra", map[string]any{"attempt": attempt})
 	}
 	if !preparedOK {
+		// vmid==0 时 finalize 的默认 teardown 分支不会执行，这里兜底清 staging。
+		cleanupLocalISO(isoInfo)
 		return finalize()
 	}
 
@@ -593,7 +598,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	v.Timings.Steps = int64(d.now().Sub(stepsStart).Seconds())
 
 	// 7. 本地归档封存（先归档再 teardown；脱敏在读回层由 logs 命令执行）
-	if aerr := writeRunArchive(d, ci, &v, collected); aerr != nil {
+	if aerr := writeRunArchive(d, ci, &v, class, collected); aerr != nil {
 		ev(ledger.TypeUnknownOp, map[string]any{"op": "archive", "err": aerr.Error()})
 		if class == "" {
 			class = verdict.FCInfraFailed
@@ -1017,7 +1022,7 @@ func heartbeatLease(ctx context.Context, d Deps, vmid int) {
 }
 
 // writeRunArchive：steps 日志/prechecks/attestation 落盘 → TruncateNonAssert → Seal。
-func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, collected []stepEvidence) error {
+func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, failureClass string, collected []stepEvidence) error {
 	if d.StateDir == "" {
 		return fmt.Errorf("state dir unset")
 	}
@@ -1050,10 +1055,15 @@ func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, collected [
 		return err
 	}
 	// 归档自带 verdict（GC 用 status 区分失败归档，失败按天保留）。
+	// 本函数在 finalize 之前运行，v.Status 还没赋值，必须从 class/checks 推出。
+	status := verdict.StatusPassed
+	if failureClass != "" || !(v.Checks.HashReconcile && v.Checks.PreChecks) {
+		status = verdict.StatusFailed
+	}
 	vb, _ := json.MarshalIndent(struct {
 		Status       string `json:"status"`
 		FailureClass string `json:"failureClass,omitempty"`
-	}{Status: v.Status, FailureClass: classOfVerdict(v)}, "", "  ")
+	}{Status: status, FailureClass: failureClass}, "", "  ")
 	if err := write("verdict.json", vb); err != nil {
 		return err
 	}

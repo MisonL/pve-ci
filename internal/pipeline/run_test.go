@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1133,7 +1134,7 @@ func TestArchiveWrittenRedacted(t *testing.T) {
 		stdout: []byte("ok\nPVEAPIToken=PVE:ci@pam!t=8f3a-secret token=abc123\n"),
 		appLog: []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"),
 	}}
-	if err := writeRunArchive(fx.d, fx.ci, v, collected); err != nil {
+	if err := writeRunArchive(fx.d, fx.ci, v, "", collected); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(fx.d.StateDir, filepath.FromSlash(v.Archive), "steps", "s1.log"))
@@ -1184,5 +1185,73 @@ func TestAllocVMInjectionSkipsScan(t *testing.T) {
 	}
 	if fx.w.LastCloneVMID != 950 {
 		t.Fatalf("clone vmid = %d, want injected 950", fx.w.LastCloneVMID)
+	}
+}
+
+// 归档在 finalize 前写入，verdict.json 必须自己带上 status/failureClass，
+// 否则 GC 会把失败归档当成功归档到期删除。
+func TestArchiveVerdictRecordsStatus(t *testing.T) {
+	fx := newRunFx(t)
+	checks := verdict.Checks{HashReconcile: true, PreChecks: true}
+	failed := &verdict.Verdict{RunID: "20261213T023000-testproj-abcd", Checks: checks}
+	if err := writeRunArchive(fx.d, fx.ci, failed, verdict.FCTestFailed, nil); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(fx.d.StateDir, filepath.FromSlash(failed.Archive), "verdict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Status       string `json:"status"`
+		FailureClass string `json:"failureClass"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "failed" || got.FailureClass != verdict.FCTestFailed {
+		t.Fatalf("failed archive verdict = %+v", got)
+	}
+	passed := &verdict.Verdict{RunID: "20261213T023001-testproj-abcd", Checks: checks}
+	if err := writeRunArchive(fx.d, fx.ci, passed, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(filepath.Join(fx.d.StateDir, filepath.FromSlash(passed.Archive), "verdict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = struct {
+		Status       string `json:"status"`
+		FailureClass string `json:"failureClass"`
+	}{}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "passed" || got.FailureClass != "" {
+		t.Fatalf("passed archive verdict = %+v", got)
+	}
+}
+
+// VM 未建成（vmid 归零）时 finalize 走不到默认 teardown 分支，本地 ISO/staging 也必须清。
+func TestLocalArtifactsCleanedWhenPrepareFails(t *testing.T) {
+	fx := newRunFx(t)
+	var isoPath, tmpDir string
+	fx.d.ISOBuild = func(staging.BuildRequest) (staging.ISOInfo, error) {
+		tmpDir = t.TempDir()
+		isoPath = filepath.Join(t.TempDir(), "ci.iso")
+		if err := os.WriteFile(isoPath, []byte("iso"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return staging.ISOInfo{Path: isoPath, SHA256: fx.w.ISOSha, Size: 3, TempDir: tmpDir}, nil
+	}
+	fx.w.StageExit = 5
+	v, code := fx.run(t, RunOptions{})
+	if code != 20 || v.Status != verdict.StatusFailed {
+		t.Fatalf("code=%d status=%s", code, v.Status)
+	}
+	if _, err := os.Stat(isoPath); !os.IsNotExist(err) {
+		t.Fatalf("local iso must be cleaned after prepare failure (stat err=%v)", err)
+	}
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("staging temp dir must be cleaned after prepare failure (stat err=%v)", err)
 	}
 }
