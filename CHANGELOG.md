@@ -30,8 +30,24 @@
 ### Changed
 
 - 端到端在真实 PVE + Windows 模板上跑通：verdict `passed`、teardown 销毁与 ISO 删除均在账本留痕。
-
+- v3 一期真机验收（hello-win）：正向链路、负向矩阵（`test_failed`/`build_failed`/`build_infra_failed`/
+  `queue_refused`/`config_invalid`/`cancelled`/journal 注入失败）、崩溃接管、同内容合并与不同内容串行、
+  快照路径越界/超限拒绝、跨项目 403 与审计、CSRF/双凭据防护；记录见 `deploy/lxc/acceptance-phase1.md`。
 - launchd 任务现在显式渲染工具链 PATH，并在无 tty 的调度会话里
   通过 `ssh-agent.sh` 用口令文件载入密钥；此前最小 PATH 与空 agent 会让 precheck 或 reap 在后台失败。
 - verdict 的 `timings.boot`（`qm start` → QGA 就绪）与 `timings.teardown`（`teardown_started` →
   销毁证明，含重试前清理）不再恒为 0。
+
+### Fixed
+
+- 真机验收驱动修复：host wrapper 的引号正则、`dd` 短读截断（`fullblock`）、零参数动词空 stdin、
+  ISO volid 大小写与 `,media=cdrom`、guest 参数 Windows 路径、Linux ISO 构建器优先 `genisoimage`
+  （Debian 12 xorriso 无 UDF）；Windows 构建机改用 `%SystemRoot%\System32\tar.exe`，
+  Git Bash 的 GNU tar 会把 `C:\` 当远端主机。
+- `run wait` 改为在总超时内轮询（服务端单次等待上限 2 分钟）。
+- 快照越界统一返回 400 `path_escape`；超限上传按 `Content-Length` 判 413 `snapshot_too_large`
+  （客户端对普通文件显式发送长度，并解码错误 code）。
+- 归档 `verdict.json` 写入真实失败状态（此前恒为空，GC 会把失败归档当成功处理）；
+  准备阶段失败不再泄漏本地 staging ISO/临时目录。
+- 崩溃接管的 teardown 补上 ISO 删除（`iso_delete_issued`→`iso_deleted`），接管 verdict 的
+  `cleanup.destroyed/isoDeleted` 写实；Reconcile 增加终态 run 的 ISO 残留巡检（保留期/活跃 run 不动）。

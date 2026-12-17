@@ -91,9 +91,13 @@ docs/superpowers/   设计与实施计划
 ## 状态
 
 - v1（CLI + 单机账本 + 调度链）已实现并合并 `main`，在真实 PVE + Windows 模板上跑通端到端。
-- v3（`pve-ci server` 单进程、SQLite、本地账号、多项目/多 agent）只有设计与一期计划，尚未实现：
+- v3 一期（`pve-ci server` 单进程、SQLite、本地账号、多项目/多 agent、`windows-ci` 构建后端）
+  已实现并在真实 PVE + LXC 控制器 + Windows 构建机上完成全链路验收（正向、负向矩阵、崩溃接管、
+  备份恢复与升级回滚演练）：
   - 设计：`docs/superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md`
   - 计划：`docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`
+  - 部署：`deploy/lxc/README.md`、`deploy/lxc/install.md`
+  - 验收记录：`deploy/lxc/acceptance-phase1.md`
 
 ## 约定
 
