@@ -49,6 +49,10 @@ var reservedNames = map[string]bool{
 }
 
 // cleanPath normalizes a tar member name for Windows and returns its segments.
+//
+// "." 段（`tar -C dir -cf x.tar .` 产出的 "./file"）是常见的相对根写法，
+// 归一化后丢弃而不是报错：它不改变落盘路径，也不带任何越权含义。
+// 空结果表示成员指向归档根目录本身（"./"），只对目录成员合法。
 func cleanPath(name string) ([]string, error) {
 	if name == "" {
 		return nil, ErrUnsupportedEntry
@@ -63,16 +67,20 @@ func cleanPath(name string) ([]string, error) {
 	if i := strings.LastIndex(s, "/"); i == len(s)-1 {
 		s = s[:i]
 	}
-	segs := strings.Split(s, "/")
+	raw := strings.Split(s, "/")
+	segs := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "." {
+			continue
+		}
+		segs = append(segs, seg)
+	}
 	for _, seg := range segs {
 		if seg == "" {
 			return nil, ErrUnsupportedEntry
 		}
 		if seg == ".." {
 			return nil, ErrPathEscape
-		}
-		if seg == "." {
-			return nil, ErrUnsupportedEntry
 		}
 		// Win32 strips trailing spaces and dots, so a segment that trims to
 		// ".." is still a traversal, and any other trailing dot or space
@@ -135,6 +143,9 @@ func Validate(archivePath string, lim Limits) (*Manifest, error) {
 		p := joinSegs(segs)
 		switch hdr.Typeflag {
 		case tar.TypeReg:
+			if p == "" {
+				return nil, ErrUnsupportedEntry
+			}
 			if hdr.Mode&0o4000 != 0 || hdr.Mode&0o2000 != 0 {
 				return nil, ErrUnsupportedEntry
 			}
@@ -165,11 +176,18 @@ func Validate(archivePath string, lim Limits) (*Manifest, error) {
 		}
 		seen[p] = true
 	}
-	// A file may not also be a directory prefix, and vice versa.
+	// A file may not also be used as a directory: "a" as a regular file and
+	// "a/b" as anything else is ambiguous and, once unpacked, collides.
+	// A *directory* entry that is a prefix of a file is the ordinary shape of
+	// a recursive tar and is allowed.
+	filePaths := make(map[string]bool, len(m.Files))
+	for p := range m.Files {
+		filePaths[p] = true
+	}
 	for p := range m.Files {
 		parts := strings.Split(p, "/")
 		for i := 1; i < len(parts); i++ {
-			if seen[joinSegs(parts[:i])] {
+			if filePaths[joinSegs(parts[:i])] {
 				return nil, ErrUnsupportedEntry
 			}
 		}
@@ -177,7 +195,7 @@ func Validate(archivePath string, lim Limits) (*Manifest, error) {
 	for _, d := range dirs {
 		parts := strings.Split(d, "/")
 		for i := 1; i < len(parts); i++ {
-			if seen[joinSegs(parts[:i])] {
+			if filePaths[joinSegs(parts[:i])] {
 				return nil, ErrUnsupportedEntry
 			}
 		}

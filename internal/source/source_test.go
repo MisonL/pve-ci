@@ -52,6 +52,59 @@ func TestValidateMatrix(t *testing.T) {
 	}
 }
 
+func TestValidateAcceptsRecursiveDirectoryEntries(t *testing.T) {
+	// The documented packaging command is `tar -C . -cf src.tar examples/hello-win`,
+	// which emits TypeDir headers for each directory. Those are legal and must
+	// be accepted, including the implied prefix relationship with their files.
+	p := testutil.MkTar(t, []testutil.Entry{
+		{Name: "examples/", Type: tar.TypeDir},
+		{Name: "examples/hello-win/", Type: tar.TypeDir},
+		{Name: "examples/hello-win/go.mod", Type: tar.TypeReg},
+		{Name: "examples/hello-win/main.go", Type: tar.TypeReg},
+	})
+	m, err := Validate(p, DefaultLimits())
+	if err != nil {
+		t.Fatalf("recursive tar rejected: %v", err)
+	}
+	if len(m.Files) != 2 {
+		t.Fatalf("want 2 files, got %d", len(m.Files))
+	}
+}
+
+func TestValidateAcceptsDotRelativePaths(t *testing.T) {
+	// `tar -C <dir> -cf src.tar .` emits "./" and "./file" member names.
+	p := testutil.MkTar(t, []testutil.Entry{
+		{Name: "./", Type: tar.TypeDir},
+		{Name: "./go.mod", Type: tar.TypeReg},
+	})
+	m, err := Validate(p, DefaultLimits())
+	if err != nil {
+		t.Fatalf("dot-relative tar rejected: %v", err)
+	}
+	if _, ok := m.Files["go.mod"]; !ok {
+		t.Fatalf("dot path not normalized: %+v", m.Files)
+	}
+}
+
+func TestValidateRejectsRegularFileAtArchiveRoot(t *testing.T) {
+	// A regular file whose name normalizes to the archive root has no
+	// place to land; it must be rejected rather than mapped to "".
+	p := testutil.MkTar(t, []testutil.Entry{{Name: ".", Type: tar.TypeReg}})
+	if _, err := Validate(p, DefaultLimits()); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("root regular file: %v", err)
+	}
+}
+
+func TestValidateStillRejectsFileUsedAsDirectory(t *testing.T) {
+	p := testutil.MkTar(t, []testutil.Entry{
+		{Name: "a", Type: tar.TypeReg},
+		{Name: "a/b", Type: tar.TypeReg},
+	})
+	if _, err := Validate(p, DefaultLimits()); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("file-as-directory: %v", err)
+	}
+}
+
 func TestValidateDuplicatesPrefixLimitsAndPax(t *testing.T) {
 	lim := Limits{MaxEntryBytes: 1 << 20, MaxTotalBytes: 1 << 20, MaxEntries: 2}
 	if _, err := Validate(testutil.MkTar(t, []testutil.Entry{{Name: "a.txt", Type: tar.TypeReg}, {Name: "a.txt", Type: tar.TypeReg}}), lim); !errors.Is(err, ErrUnsupportedEntry) {
