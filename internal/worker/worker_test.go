@@ -1026,7 +1026,7 @@ func TestReconcileAdoptDeletesRunISO(t *testing.T) {
 	ctx := context.Background()
 	runID := "20261216T010101-p1-aaaa"
 	fx, _ := adoptFixture(t, runID)
-	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-"+runID+".iso\n"), nil)
+	fx.tr.On("ISOPath", []byte("/srv/iso/ci-"+runID+".iso\n"), nil)
 	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
 	fx.tr.On("PveshGet", []byte("[]"), nil)
 	if _, err := fx.w.Reconcile(ctx); err != nil {
@@ -1048,7 +1048,7 @@ func TestReconcileAdoptRecordsCleanupEvidence(t *testing.T) {
 	ctx := context.Background()
 	runID := "20261216T010101-p1-aaaa"
 	fx, _ := adoptFixture(t, runID)
-	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-"+runID+".iso\n"), nil)
+	fx.tr.On("ISOPath", []byte("/srv/iso/ci-"+runID+".iso\n"), nil)
 	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
 	fx.tr.On("PveshGet", []byte("[]"), nil)
 	if _, err := fx.w.Reconcile(ctx); err != nil {
@@ -1142,7 +1142,7 @@ func TestReconcileSweepsOrphanISOs(t *testing.T) {
 	 {"volid":"hdd:iso/debian-12.iso"}
 	]`)
 	fx.tr.On("PveshGet", content, nil)
-	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-20261216T010101-p1-aaaa.iso\n"), nil)
+	fx.tr.On("ISOPath", []byte("/srv/iso/ci-20261216T010101-p1-aaaa.iso\n"), nil)
 	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
 	rep, err := fx.w.Reconcile(ctx)
 	if err != nil {
@@ -1172,7 +1172,7 @@ func TestReapAdoptDeletesRunISOAndRecordsCleanup(t *testing.T) {
 	if _, err := fx.st.TransitionRun(ctx, r.ID, "running", "unreachable", r.Epoch); err != nil {
 		t.Fatal(err)
 	}
-	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-"+runID+".iso\n"), nil)
+	fx.tr.On("ISOPath", []byte("/srv/iso/ci-"+runID+".iso\n"), nil)
 	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
 	fx.tr.On("PveshGet", []byte("[]"), nil)
 	if _, err := fx.w.Reap(ctx, false); err != nil {
