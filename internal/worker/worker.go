@@ -401,6 +401,17 @@ func stateOfClass(class string) string {
 	return class
 }
 
+// lostVerdict 与 classVerdict 同构，但把已发生的清理写实：
+// 接管/回收路径的 VM 已销毁，verdict 里报 false 会让「清理可证明」变成不可证。
+func lostVerdict(class, msg string, cu verdict.Cleanup) []byte {
+	v := verdict.Verdict{Status: verdict.StatusFailed, FailureClass: &class, Cleanup: cu}
+	if msg != "" {
+		v.ErrorKind = &msg
+	}
+	raw, _ := json.Marshal(v)
+	return raw
+}
+
 func classVerdict(class, msg string) []byte {
 	v := verdict.Verdict{Status: verdict.StatusFailed, FailureClass: &class}
 	if msg != "" {

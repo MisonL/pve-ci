@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -126,7 +127,88 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, al.VMID, al.RunID)
 	}
+	// 4. ISO 残留（spec §1345）：终态且不在保留期的 run，其 ci-<runID>.iso 必须回收。
+	//    失败不外抛：reconcile 的报错会让 worker 退出并连带关停 server，
+	//    而「ISO 删不掉」是可重试的现场问题，不是让控制面下线的理由。
+	swept, isoErr := w.sweepOrphanISOs(ctx)
+	rep.OrphanISOs = append(rep.OrphanISOs, swept...)
+	if isoErr != nil {
+		_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_iso_sweep", w.cfg.Cluster, "failed",
+			map[string]any{"error": isoErr.Error()})
+	}
 	return rep, nil
+}
+
+// sweepOrphanISOs 回收「runID 对得上、且该 run 已终态又不在保留期」的 ISO。
+// 三类一律不动：没有 run 行的（归属无从核对）、仍在 queued/running/unreachable 的、
+// 保留期未到的。VM 还在场时也不动（unreachable 交给 adopt，ISO 仍挂在光驱上）。
+func (w *Worker) sweepOrphanISOs(ctx context.Context) ([]string, error) {
+	if w.d.Cfg == nil || w.d.Cfg.Storage.ISO == "" {
+		return nil, nil
+	}
+	content, err := w.d.Transport.PveshGet(ctx,
+		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: w.d.Cfg.Storage.ISO})
+	if err != nil {
+		return nil, fmt.Errorf("iso storage content: %w", err)
+	}
+	vols, err := pipeline.ISOVols(content)
+	if err != nil {
+		return nil, err
+	}
+	var swept []string
+	var errs []error
+	for _, v := range vols {
+		run, rerr := w.d.Store.GetRun(ctx, v.RunID)
+		if errors.Is(rerr, store.ErrNotFound) {
+			continue // 归属无从核对：外来 ISO 不猜、不删
+		}
+		if rerr != nil {
+			errs = append(errs, rerr)
+			continue
+		}
+		if run.State != "done" {
+			continue // 活动现场留给 RunOnce/Reconcile
+		}
+		if until, keep := retainedUntil(run.VerdictJSON); keep && until.After(w.d.Now()) {
+			continue // 保留期内留证
+		}
+		ok, derr := w.deleteRunISO(ctx, run.ID, run.Epoch)
+		if derr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", v.VolID, derr))
+		}
+		if ok {
+			swept = append(swept, v.VolID)
+		}
+	}
+	return swept, errors.Join(errs...)
+}
+
+// deleteRunISO：接管/巡检路径的 ISO 清理，沿用 teardown 的「意图先写 → 删除 → 证明 GONE」。
+// 意图事件写不下去就不删（spec §1342）。
+func (w *Worker) deleteRunISO(ctx context.Context, runID string, epoch int) (bool, error) {
+	if w.d.Cfg == nil || w.d.Cfg.Storage.ISO == "" {
+		return false, nil
+	}
+	volid := w.d.Cfg.Storage.ISO + ":iso/ci-" + runID + ".iso"
+	resolved, err := w.d.Transport.ISOPath(ctx, volid)
+	if err != nil {
+		return false, err
+	}
+	path := strings.TrimSpace(string(resolved))
+	if _, err := w.d.Store.AppendEvent(ctx, store.Event{RunID: runID, Epoch: epoch,
+		Type: "iso_delete_issued", Data: mustJSON(map[string]any{"volid": volid})}); err != nil {
+		return false, err
+	}
+	out, err := w.d.Transport.ISODelete(ctx, path)
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(string(out)) != "GONE" {
+		return false, errors.New("reconcile: iso still present")
+	}
+	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: runID, Epoch: epoch,
+		Type: "iso_deleted", Data: mustJSON(map[string]any{"volid": volid})})
+	return true, nil
 }
 
 func (w *Worker) leaseAlive(ctx context.Context, runID string, now time.Time) bool {
@@ -181,14 +263,22 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
 		Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID})})
-	if err := w.d.Store.SetVerdict(ctx, run.ID, classVerdict(verdict.FCAborted, "lost: owner died after VM existed; adopted teardown")); err != nil {
+	// 接管也要走完 teardown 的第二段：ISO 删除（失败不推翻 VM 已销毁的结论，巡检会重试）。
+	isoOK, isoErr := w.deleteRunISO(ctx, run.ID, unreach.Epoch)
+	if isoErr != nil {
+		_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
+			Type: "iso_delete_failed", Data: mustJSON(map[string]any{"error": isoErr.Error()})})
+	}
+	cu := verdict.Cleanup{Destroyed: true, ISODeleted: isoOK}
+	lost := lostVerdict(verdict.FCAborted, "lost: owner died after VM existed; adopted teardown", cu)
+	if err := w.d.Store.SetVerdict(ctx, run.ID, lost); err != nil {
 		return run.ID, false, err
 	}
 	if _, err := w.d.Store.TransitionRun(ctx, run.ID, "unreachable", "done", unreach.Epoch); err != nil && !errors.Is(err, store.ErrStateConflict) {
 		return run.ID, false, err
 	}
 	_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
-	w.copyToFollowers(ctx, run.ID, classVerdict(verdict.FCAborted, "lost: leader died during run"))
+	w.copyToFollowers(ctx, run.ID, lostVerdict(verdict.FCAborted, "lost: leader died during run", cu))
 	return run.ID, true, nil
 }
 

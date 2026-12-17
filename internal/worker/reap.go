@@ -116,7 +116,14 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})})
 			if run.State == "unreachable" {
 				// 崩溃遗留在 unreachable 的 run：VM 已销毁，补 aborted 终态并同步 followers。
-				raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reap)")
+				// 回收路径同样要删 ISO（teardown 第二段）；失败不推翻已证实的销毁。
+				isoOK, isoErr := w.deleteRunISO(ctx, a.RunID, run.Epoch)
+				if isoErr != nil {
+					_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch,
+						Type: "iso_delete_failed", Data: mustJSON(map[string]any{"error": isoErr.Error()})})
+				}
+				cu := verdict.Cleanup{Destroyed: true, ISODeleted: isoOK}
+				raw := lostVerdict(verdict.FCAborted, "lost: adopted teardown (reap)", cu)
 				_ = w.d.Store.SetVerdict(ctx, a.RunID, raw)
 				if _, terr := w.d.Store.TransitionRun(ctx, a.RunID, "unreachable", "done", run.Epoch); terr == nil {
 					w.copyToFollowers(ctx, a.RunID, raw)

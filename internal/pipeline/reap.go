@@ -235,13 +235,35 @@ func tasksSettledProof(ctx context.Context, t pvetransport.Transport) (bool, *pv
 // 孤儿 ISO 巡检：存储里 ci-<runid>.iso 且该 run 无活动/保留引用 → 受控删除。
 var reCIISO = regexp.MustCompile(`^[a-z0-9-]+:iso/(ci-([0-9]{8}T[0-9]{6}-[a-z0-9]+-[a-z0-9]{4})\.iso)$`)
 
-// PlanOrphanISOs 纯判定：输入存储 content JSON，返回可回收的 ISO 文件名。
-func PlanOrphanISOs(l *ledger.Ledger, contentJSON []byte) ([]string, error) {
+// ISOVol 是 ISO 存储里一条本工具生成的镜像引用（文件名带 runID，可回溯归属）。
+type ISOVol struct {
+	VolID string
+	RunID string
+}
+
+// ISOVols 解析 pvesh storage content，挑出 ci-<runID>.iso。
+// runID 语法在这里唯一判定：对不上的一律当外来文件，reconcile 与 reap 共用这份判定。
+func ISOVols(contentJSON []byte) ([]ISOVol, error) {
 	var vols []struct {
 		VolID string `json:"volid"`
 	}
 	if err := json.Unmarshal(contentJSON, &vols); err != nil {
 		return nil, fmt.Errorf("parse storage content: %w", err)
+	}
+	var out []ISOVol
+	for _, v := range vols {
+		if m := reCIISO.FindStringSubmatch(v.VolID); m != nil {
+			out = append(out, ISOVol{VolID: v.VolID, RunID: m[2]})
+		}
+	}
+	return out, nil
+}
+
+// PlanOrphanISOs 纯判定：输入存储 content JSON，返回可回收的 ISO 文件名。
+func PlanOrphanISOs(l *ledger.Ledger, contentJSON []byte) ([]string, error) {
+	vols, err := ISOVols(contentJSON)
+	if err != nil {
+		return nil, err
 	}
 	evs, err := l.Events()
 	if err != nil {
@@ -277,15 +299,12 @@ func PlanOrphanISOs(l *ledger.Ledger, contentJSON []byte) ([]string, error) {
 	}
 	var plan []string
 	for _, v := range vols {
-		m := reCIISO.FindStringSubmatch(v.VolID)
-		if m == nil {
-			continue
-		}
-		runID := m[2]
-		if r := runs[runID]; r != nil && (!r.finished || r.retained) {
+		if r := runs[v.RunID]; r != nil && (!r.finished || r.retained) {
 			continue // 活动或保留中
 		}
-		plan = append(plan, m[1])
+		if idx := strings.LastIndex(v.VolID, "/"); idx >= 0 {
+			plan = append(plan, v.VolID[idx+1:])
+		}
 	}
 	sort.Strings(plan)
 	return plan, nil

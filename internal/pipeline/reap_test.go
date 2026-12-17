@@ -257,3 +257,24 @@ func TestReapISOIntentGate(t *testing.T) {
 		t.Fatal("ISO must not be deleted after a failed intent")
 	}
 }
+
+// ISOVols 只挑出本工具生成且 runID 语法合法的 ISO，供 reconcile 的孤儿巡检复用同一解析。
+func TestISOVolsKeepsOnlyRunShapedISOs(t *testing.T) {
+	content := []byte(`[
+	 {"volid":"hdd:iso/ci-20261214T000000-proj-efgh.iso"},
+	 {"volid":"hdd:iso/debian-12.iso"},
+	 {"volid":"hdd:iso/ci-notarunid.iso"},
+	 {"volid":"local:iso/ci-20261214T000000-proj-efgh.iso,media=cdrom"}
+	]`)
+	vols, err := ISOVols(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vols) != 1 {
+		t.Fatalf("vols=%+v", vols)
+	}
+	if vols[0].VolID != "hdd:iso/ci-20261214T000000-proj-efgh.iso" ||
+		vols[0].RunID != "20261214T000000-proj-efgh" {
+		t.Fatalf("%+v", vols[0])
+	}
+}

@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -979,5 +981,215 @@ func TestAdminReapSerializesWithReconcile(t *testing.T) {
 	<-reapDone
 	if fx.tr.destroyCalls != 1 {
 		t.Fatalf("destroy calls = %d, want 1", fx.tr.destroyCalls)
+	}
+}
+
+// ---------- 崩溃接管的 ISO 清理 ----------
+
+// adoptFixture：running run + 过期租约 + 带有效标记的 VM 在场 + 该 run 的 ISO 已上传。
+func adoptFixture(t *testing.T, runID string) (*workerFx, int) {
+	t.Helper()
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.ISO = "hdd"
+	fx.seedRunning(t, runID)
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", runID, fx.cfg.VMID.CIStart, fx.cfg.VMID.CIEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.ClaimLease(ctx, "run", runID, "dead-instance", 0, fx.now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	ts := fx.now.Add(-time.Minute)
+	purpose := "run=" + runID + ":" + strconv.Itoa(vmid) + ":" + strconv.FormatInt(ts.Unix(), 10)
+	desc := "pve-ci run=" + runID + " tok=" + fx.key.Sign(purpose) + " ts=" + strconv.FormatInt(ts.Unix(), 10)
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid}}
+	fx.tr.configs[vmid] = "description: " + desc + "\n"
+	return fx, vmid
+}
+
+func runEvents(t *testing.T, fx *workerFx, runID string) map[string]bool {
+	t.Helper()
+	evs, err := fx.st.Events(context.Background(), runID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, e := range evs {
+		out[e.Type] = true
+	}
+	return out
+}
+
+// 接管销毁必须连带删除该 run 的 ISO（spec §1345：ISO 残留由进程内 reconcile 收敛）。
+func TestReconcileAdoptDeletesRunISO(t *testing.T) {
+	ctx := context.Background()
+	runID := "20261216T010101-p1-aaaa"
+	fx, _ := adoptFixture(t, runID)
+	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-"+runID+".iso\n"), nil)
+	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
+	fx.tr.On("PveshGet", []byte("[]"), nil)
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := fx.tr.CallsOf("ISODelete"); n != 1 {
+		t.Fatalf("ISODelete calls=%d, want 1", n)
+	}
+	evs := runEvents(t, fx, runID)
+	for _, want := range []string{"destroy_issued", "destroyed", "iso_delete_issued", "iso_deleted"} {
+		if !evs[want] {
+			t.Fatalf("missing event %s in %v", want, evs)
+		}
+	}
+}
+
+// 接管后的 verdict.cleanup 必须写实（销毁与 ISO 删除已发生），不能沿用 classVerdict 的零值。
+func TestReconcileAdoptRecordsCleanupEvidence(t *testing.T) {
+	ctx := context.Background()
+	runID := "20261216T010101-p1-aaaa"
+	fx, _ := adoptFixture(t, runID)
+	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-"+runID+".iso\n"), nil)
+	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
+	fx.tr.On("PveshGet", []byte("[]"), nil)
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run, err := fx.st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v verdict.Verdict
+	if err := json.Unmarshal(run.VerdictJSON, &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCAborted {
+		t.Fatalf("failureClass=%v", v.FailureClass)
+	}
+	if !v.Cleanup.Destroyed || !v.Cleanup.ISODeleted {
+		t.Fatalf("cleanup=%+v, want destroyed+isoDeleted recorded", v.Cleanup)
+	}
+}
+
+// ISO 删除失败不推翻已完成的 VM 销毁结论，但 cleanup 要如实记 false。
+func TestReconcileAdoptKeepsLostWhenISOPurgeFails(t *testing.T) {
+	ctx := context.Background()
+	runID := "20261216T010101-p1-aaaa"
+	fx, _ := adoptFixture(t, runID)
+	fx.tr.On("ISOPath", nil, errors.New("iso path: host down"))
+	fx.tr.On("PveshGet", []byte("[]"), nil)
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run, err := fx.st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v verdict.Verdict
+	if err := json.Unmarshal(run.VerdictJSON, &v); err != nil {
+		t.Fatal(err)
+	}
+	if run.State != "done" || v.FailureClass == nil || *v.FailureClass != verdict.FCAborted {
+		t.Fatalf("state=%s verdict=%s", run.State, run.VerdictJSON)
+	}
+	if !v.Cleanup.Destroyed || v.Cleanup.ISODeleted {
+		t.Fatalf("cleanup=%+v, want destroyed=true isoDeleted=false", v.Cleanup)
+	}
+}
+
+// 进程内 reconcile 必须回收终态 run 的残留 ISO；活动、保留、对不上 run 的 ISO 都不动。
+func TestReconcileSweepsOrphanISOs(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.ISO = "hdd"
+	// 终态 run：a 已结束、无保留。
+	fx.seedRunning(t, "20261216T010101-p1-aaaa")
+	doneRun, err := fx.st.GetRun(ctx, "20261216T010101-p1-aaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, doneRun.ID, "running", "unreachable", doneRun.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := fx.st.GetRun(ctx, doneRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, r2.ID, "unreachable", "done", r2.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	// 活动 run：仍在排队（其 ISO 必须保留）。
+	fx.submitSameSource("active-key")
+	// 已归档但保留中的 run。
+	keepID := "20261216T010101-p1-keep"
+	fx.seedRunning(t, keepID)
+	k, err := fx.st.GetRun(ctx, keepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fx.st.SetVerdict(ctx, keepID, mustJSON(map[string]any{"cleanup": map[string]any{"retainUntil": fx.now.Add(time.Hour).UTC().Format(time.RFC3339)}}))
+	if _, err := fx.st.TransitionRun(ctx, k.ID, "running", "unreachable", k.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	k2, _ := fx.st.GetRun(ctx, keepID)
+	if _, err := fx.st.TransitionRun(ctx, k2.ID, "unreachable", "done", k2.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte(`[
+	 {"volid":"hdd:iso/ci-20261216T010101-p1-aaaa.iso"},
+	 {"volid":"hdd:iso/ci-20261216T010101-p1-bbbb.iso"},
+	 {"volid":"hdd:iso/ci-20261216T010101-p1-keep.iso"},
+	 {"volid":"hdd:iso/debian-12.iso"}
+	]`)
+	fx.tr.On("PveshGet", content, nil)
+	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-20261216T010101-p1-aaaa.iso\n"), nil)
+	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
+	rep, err := fx.w.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := fx.tr.CallsOf("ISODelete"); n != 1 {
+		t.Fatalf("ISODelete calls=%d, want 1 (active/retained/unknown must survive)", n)
+	}
+	if len(rep.OrphanISOs) != 1 || rep.OrphanISOs[0] != "hdd:iso/ci-20261216T010101-p1-aaaa.iso" {
+		t.Fatalf("orphanISOs=%v", rep.OrphanISOs)
+	}
+	evs := runEvents(t, fx, doneRun.ID)
+	if !evs["iso_delete_issued"] || !evs["iso_deleted"] {
+		t.Fatalf("sweep events=%v", evs)
+	}
+}
+
+// reap 接管 unreachable 现场时同样要走 teardown 第二段：ISO 删除 + cleanup 写实。
+func TestReapAdoptDeletesRunISOAndRecordsCleanup(t *testing.T) {
+	ctx := context.Background()
+	runID := "20261216T010101-p1-aaaa"
+	fx, vmid := adoptFixture(t, runID)
+	r, err := fx.st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, r.ID, "running", "unreachable", r.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.On("ISOPath", []byte("/mnt/pve-data/template/iso/ci-"+runID+".iso\n"), nil)
+	fx.tr.On("ISODelete", []byte("GONE\n"), nil)
+	fx.tr.On("PveshGet", []byte("[]"), nil)
+	if _, err := fx.w.Reap(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if n := fx.tr.CallsOf("ISODelete"); n != 1 {
+		t.Fatalf("ISODelete calls=%d, want 1 (vmid %d destroyed)", n, vmid)
+	}
+	run, err := fx.st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v verdict.Verdict
+	if err := json.Unmarshal(run.VerdictJSON, &v); err != nil {
+		t.Fatal(err)
+	}
+	if run.State != "done" || !v.Cleanup.Destroyed || !v.Cleanup.ISODeleted {
+		t.Fatalf("state=%s cleanup=%+v", run.State, v.Cleanup)
 	}
 }
