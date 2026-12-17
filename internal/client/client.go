@@ -231,9 +231,39 @@ func (c *Client) GetRun(ctx context.Context, id string) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/runs/"+id, nil, nil)
 }
 
+// WaitRun 轮询 /wait：服务端单次最多等 waitMax（2 分钟），返回 408 时在总超时内重试。
 func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) ([]byte, error) {
-	secs := int(timeout.Seconds())
-	return c.json(ctx, http.MethodGet, fmt.Sprintf("/v1/runs/%s/wait?timeout=%d", id, secs), nil, nil)
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return nil, fmt.Errorf("wait: run still in progress after %s", timeout)
+		}
+		secs := int(remain.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		if secs > 120 {
+			secs = 120
+		}
+		b, err := c.json(ctx, http.MethodGet, fmt.Sprintf("/v1/runs/%s/wait?timeout=%d", id, secs), nil, nil)
+		if err == nil {
+			return b, nil
+		}
+		var ce *Error
+		if errors.As(err, &ce) && ce.Status == http.StatusRequestTimeout && ce.Code == "wait_timeout" {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			continue
+		}
+		return nil, err
+	}
 }
 
 func (c *Client) Events(ctx context.Context, id string) ([]byte, error) {

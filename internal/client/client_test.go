@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/pve-ci/internal/client"
 )
@@ -104,4 +105,55 @@ func errorsAs(err error, target **client.Error) bool {
 		err = un.Unwrap()
 	}
 	return false
+}
+
+// 服务端单次 wait 最多 2 分钟；CLI 必须在总超时内轮询，不能把一次 408 当失败。
+func TestWaitRunPollsThroughServerTimeout(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/wait") {
+			http.NotFound(w, r)
+			return
+		}
+		calls++
+		if v := r.URL.Query().Get("timeout"); v == "" || v == "0" {
+			t.Errorf("wait timeout query missing, got %q", v)
+		}
+		if calls <= 2 {
+			w.WriteHeader(http.StatusRequestTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "wait_timeout", "message": "run still in progress"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"runId": "r1", "status": "passed"})
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.WaitRun(context.Background(), "r1", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"status":"passed"`) {
+		t.Fatalf("body = %s", b)
+	}
+	if calls < 3 {
+		t.Fatalf("calls = %d, want >= 3", calls)
+	}
+}
+
+func TestWaitRunPropagatesOtherErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "forbidden", "message": "no"})
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WaitRun(context.Background(), "r1", time.Second); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("err = %v", err)
+	}
 }
