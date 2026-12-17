@@ -103,7 +103,7 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config) (Res
 	baseOK := len(missing) == 0 && baseCount >= len(volKeys)
 	add("base-volumes", baseOK, fmt.Sprintf("missing keys=%v, base volumes=%d", missing, baseCount))
 
-	bridge := cfg.Network.Bridge
+	bridge := strings.TrimSpace(cfg.Network.Bridge)
 	if bridge == "" {
 		bridge = "vmbr0"
 	}

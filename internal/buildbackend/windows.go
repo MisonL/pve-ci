@@ -64,9 +64,11 @@ func newWindowsCI(cfg WindowsCIConfig, exec ExecFn) Backend {
 	if cfg.BuildTimeout <= 0 {
 		cfg.BuildTimeout = defaultBuildTimeout
 	}
-	if cfg.GitBashDir == "" {
-		cfg.GitBashDir = `C:\Program Files\Git`
+	dir := strings.TrimRight(strings.TrimSpace(cfg.GitBashDir), `\/`)
+	if dir == "" {
+		dir = `C:\Program Files\Git`
 	}
+	cfg.GitBashDir = dir
 	return &windowsCI{cfg: cfg, exec: exec, sem: make(chan struct{}, 1)}
 }
 
@@ -160,10 +162,13 @@ func (w *windowsCI) runDir(runID string) string {
 }
 
 func (w *windowsCI) EnvFingerprint(ctx context.Context) (string, error) {
-	script := w.pathPrelude() + "& bash -lc '" + psQuote("go version && bash --version | head -1") + "'\nexit $LASTEXITCODE\n"
+	script := "$ErrorActionPreference = 'Stop'\n" + w.pathPrelude() +
+		"& bash -lc '" + psQuote("go version && bash --version | head -1") + "'\nexit $LASTEXITCODE\n"
 	out, errOut, err := w.exec(ctx, w.sshArgv(psCommand(script)...), nil)
 	if err != nil {
-		return "", w.classify(ctx, err, out, errOut)
+		// The probe touches no project code: every failure is host/transport infra.
+		detail := tailText(append(append([]byte{}, out...), errOut...), 400)
+		return "", fmt.Errorf("%w: env fingerprint: %v %s", ErrBuildInfra, err, detail)
 	}
 	sum := sha256.Sum256(append(bytes.TrimSpace(out), bytes.TrimSpace(errOut)...))
 	return hex.EncodeToString(sum[:]), nil
@@ -237,7 +242,7 @@ func buildScript(doc *ciDoc) (string, error) {
 			envPrefix += "export " + k + "=" + shQuote(st.Env[k]) + "; "
 		}
 		b.WriteString("# step " + st.ID + "\n")
-		b.WriteString("( cd " + shQuote(cwd) + " && " + envPrefix + st.Cmd + " )\n")
+		b.WriteString("( cd " + shQuote(cwd) + " || exit 90; " + envPrefix + st.Cmd + " )\n")
 	}
 	return b.String(), nil
 }

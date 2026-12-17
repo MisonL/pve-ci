@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -128,7 +130,7 @@ func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
 
 func TestWindowsBuildClassification(t *testing.T) {
 	ctx := context.Background()
-	exit1Exec := &fakeExec{err: testutil.ExitErr(1)}
+	exit1Exec := &fakeExec{steps: []fakeStep{{stdout: "go1.27.5 windows/amd64"}, {err: testutil.ExitErr(1)}}}
 	exit1 := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, exit1Exec.fn)
 	if _, err := exit1.Build(ctx, okRequest(t)); !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) {
 		t.Fatalf("exit1: %v", err)
@@ -136,7 +138,7 @@ func TestWindowsBuildClassification(t *testing.T) {
 	if !exit1Exec.cleanedRunDir("20261216T010203-demo-abcd") {
 		t.Fatal("cleanup on build failure")
 	}
-	toExec := &fakeExec{err: context.DeadlineExceeded}
+	toExec := &fakeExec{steps: []fakeStep{{stdout: "go1.27.5 windows/amd64"}, {err: context.DeadlineExceeded}}}
 	to := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, toExec.fn)
 	if _, err := to.Build(ctx, okRequest(t)); !errors.Is(err, ErrBuildInfra) || errors.Is(err, ErrBuildFailed) {
 		t.Fatalf("timeout: %v", err)
@@ -305,5 +307,77 @@ func TestWindowsBuildExplicitPathAndStepEnv(t *testing.T) {
 		if !strings.Contains(sh, want) {
 			t.Errorf("build.sh missing %q:\n%s", want, sh)
 		}
+	}
+}
+
+// build.sh 里 cd 失败必须中止步骤（env 导出不能破坏短路）；env 必须真的生效。
+func TestBuildScriptCwdFailureAbortsStepAndEnvApplies(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var bad ciDoc
+	if err := json.Unmarshal([]byte(`{"build":[{"id":"b","cmd":"touch ran","cwd":"missing","env":{"A":"1","B":"2"}}]}`), &bad); err != nil {
+		t.Fatal(err)
+	}
+	script, err := buildScript(&bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(dir, "bad.sh")
+	if err := os.WriteFile(badPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("bash", badPath).CombinedOutput(); err == nil {
+		t.Fatalf("missing cwd must fail the step: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "src", "ran")); err == nil {
+		t.Fatal("cmd ran despite cd failure")
+	}
+
+	var good ciDoc
+	if err := json.Unmarshal([]byte(`{"build":[{"id":"b","cmd":"printf '%s-%s' \"$A\" \"$B\" > envout","cwd":".","env":{"A":"hello","B":"world"}}]}`), &good); err != nil {
+		t.Fatal(err)
+	}
+	script2, err := buildScript(&good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodPath := filepath.Join(dir, "good.sh")
+	if err := os.WriteFile(goodPath, []byte(script2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("bash", goodPath).CombinedOutput(); err != nil {
+		t.Fatalf("good build failed: %v %s", err, out)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "src", "envout"))
+	if err != nil || string(got) != "hello-world" {
+		t.Fatalf("envout = %q err=%v", got, err)
+	}
+}
+
+// 环境指纹探针的任何失败（bash/go 缺失、ssh 断开）都是构建机基础设施问题，不能算项目构建失败。
+func TestEnvFingerprintFailuresAreInfra(t *testing.T) {
+	for _, code := range []int{1, 126, 127, 255} {
+		ex := &fakeExec{err: testutil.ExitErr(code)}
+		b := newWindowsCI(okConfig(), ex.fn)
+		_, err := b.EnvFingerprint(context.Background())
+		if !errors.Is(err, ErrBuildInfra) {
+			t.Fatalf("exit %d: err = %v, want ErrBuildInfra", code, err)
+		}
+		script := decodePSCommand(t, ex.sshArgvs[0])
+		if !strings.Contains(script, "$ErrorActionPreference = 'Stop'") {
+			t.Fatalf("fingerprint script must stop on errors:\n%s", script)
+		}
+	}
+}
+
+func TestGitBashDirNormalized(t *testing.T) {
+	cfg := okConfig()
+	cfg.GitBashDir = `  D:\Tools\Git\  `
+	w := newWindowsCI(cfg, (&fakeExec{}).fn).(*windowsCI)
+	pre := w.pathPrelude()
+	if !strings.Contains(pre, `D:\Tools\Git\bin;D:\Tools\Git\usr\bin;D:\Tools\Git\usr\bin\core_perl;`) || strings.Contains(pre, `Git\\`) {
+		t.Fatalf("pathPrelude = %q", pre)
 	}
 }

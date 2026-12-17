@@ -136,7 +136,7 @@ func hasFailed(res Result, id string) bool {
 func TestVerifyBridgeFromConfig(t *testing.T) {
 	seedArchive(t, `{"ok": true}`)
 	cfg := testConfig()
-	cfg.Network.Bridge = "vmbr-ci"
+	cfg.Network.Bridge = "  vmbr-ci  "
 	res, err := Run(context.Background(), happyFake(strings.Replace(goodConfig, "bridge=vmbr0", "bridge=vmbr-ci", 1), goodStorage), cfg)
 	if err != nil || !res.OK() {
 		t.Fatalf("configured bridge must pass: %v %+v", err, res.Checks)
