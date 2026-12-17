@@ -110,8 +110,8 @@ func TestWrapperValidatesArguments(t *testing.T) {
 	}
 	bin := t.TempDir()
 	for name, body := range map[string]string{
-		"qm":    "#!/bin/sh\necho \"qm $*\"\n",
-		"pvesh": "#!/bin/sh\necho \"pvesh $*\"\n",
+		"qm":    "#!/bin/sh\nprintf '%s\\n' \"qm $*\"\n",
+		"pvesh": "#!/bin/sh\nprintf '%s\\n' \"pvesh $*\"\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -145,6 +145,7 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"argc-0", "qm-guest-exec", "950\n0\n0\n0\n", 65, "argc out of range"},
 		{"guest-arg-bad", "qm-guest-exec", "950\n0\n0\n1\na;b\n", 65, "guest arg rejected"},
 		{"guest-exec-ok", "qm-guest-exec", "950\n60\n0\n2\npowershell\n-NoProfile\n", 0, "qm guest exec 950 --synchronous 0 --timeout 60 -- powershell -NoProfile"},
+		{"guest-arg-winpath", "qm-guest-exec", "950\n60\n0\n3\npowershell\n-File\nC:\\ci\\run-step.ps1\n", 0, "qm guest exec 950 --synchronous 0 --timeout 60 -- powershell -File C:\\ci\\run-step.ps1"},
 		{"guest-pid-bad", "qm-guest-exec-status", "950\nabc\n", 65, "bad pid"},
 		{"protection-bad", "qm-set-protection", "950\n2\n", 65, "bad protection flag"},
 		{"pvesh-node-status", "pvesh-get", "/nodes/" + short + "/status\n", 0, "pvesh get /nodes/" + short + "/status"},

@@ -27,7 +27,7 @@ VERBS="qm-clone qm-set-tags qm-set-digest qm-set-description qm-set-scsi-iso qm-
 RE_VERB='^[a-z0-9-]+$'
 RE_VOLID='^[a-z0-9-]{1,32}:iso/ci-[A-Za-z0-9._-]{1,128}\.iso$'
 RE_SCSI_VOLID='^[a-z0-9-]{1,32}:iso/ci-[A-Za-z0-9._-]{1,128}\.iso(,media=cdrom)?$'
-RE_GUEST_ARG='^[A-Za-z0-9 _./:=+-]*$'
+RE_GUEST_ARG='^[A-Za-z0-9._:/\\+=,-]+$'
 RE_CLONE_NAME='^ci-[a-z0-9-]+$'
 RE_TAGS='^[a-z0-9._;-]{1,128}$'
 RE_DIGEST='^[a-f0-9]{16,128}$'
