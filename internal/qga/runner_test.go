@@ -3,6 +3,7 @@ package qga
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +133,55 @@ func TestTimeoutKillVerifiedAfterExtraPoll(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("err = %v, want timeout", err)
+	}
+}
+
+// taskkill 的 PID 必须走 /PID 开关：裸位置参数不是 taskkill 的合法语法，
+// 命令会以非零退出、什么都没杀——超时后进程照旧活着，复核窗口跑满只能判 poisoned，
+// 一个 test_timeout 被降级成可重试的 infra_failed（真机实测：ping 进程杀不掉）。
+func TestTimeoutTaskkillPassesPIDWithSwitch(t *testing.T) {
+	alive := pvetransport.ExecResult{Pid: 4500, Exited: false}
+	f := pvetransport.NewFake().
+		On("GuestExecAsync", 4500, nil).
+		On("ExecStatus", alive, nil).
+		On("GuestExecSync", pvetransport.ExecResult{Pid: 4501, Exited: true, ExitCode: 0}, nil).
+		On("ExecStatus", pvetransport.ExecResult{Pid: 4500, Exited: true, ExitCode: 1}, nil)
+	err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "s", Args: []string{"C:\\ci\\x.exe"}, Timeout: 1 * time.Second}, testClock())
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	var argv []string
+	for _, c := range f.Calls {
+		if c.Method == "GuestExecSync" {
+			args := c.Args.([]any)
+			argv = args[2].([]string)
+		}
+	}
+	want := []string{"taskkill", "/T", "/F", "/PID", "4500"}
+	if !slices.Equal(argv, want) {
+		t.Fatalf("taskkill argv = %v, want %v", argv, want)
+	}
+}
+
+// taskkill 跑成功了（transport 没报错）但自身非零退出：退出码必须进 poisoned 信息。
+// 只带「still alive after taskkill」的 verdict 分不出是进程杀不掉，还是杀命令参数用错了。
+func TestTimeoutTaskkillNonZeroExitIsNamedInPoison(t *testing.T) {
+	alive := pvetransport.ExecResult{Pid: 4601, Exited: false}
+	f := pvetransport.NewFake().
+		On("GuestExecAsync", 4601, nil).
+		On("ExecStatus", alive, nil).
+		On("GuestExecSync", pvetransport.ExecResult{Pid: 4602, Exited: true, ExitCode: 128,
+			ErrData: []byte("ERROR: Invalid argument/option - '4601'.")}, nil)
+	for i := 0; i < killVerifyPolls; i++ {
+		f.On("ExecStatus", alive, nil)
+	}
+	err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "s", Args: []string{"C:\\ci\\x.exe"}, Timeout: 1 * time.Second}, testClock())
+	if !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("unprovable termination must stay poisoned: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "128") || !strings.Contains(msg, "Invalid argument") {
+		t.Fatalf("err = %v, want taskkill exit code and its own message", msg)
 	}
 }
 

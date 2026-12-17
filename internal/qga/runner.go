@@ -95,14 +95,16 @@ func (r *Runner) RunStep(ctx context.Context, vmid int, spec StepExec) (pvetrans
 const killVerifyPolls = 8
 
 func (r *Runner) killAndVerify(ctx context.Context, vmid, pid int, spec StepExec) (pvetransport.ExecResult, error) {
-	// taskkill /T /F：连进程树一起杀；退出码不可靠，终止证据一律以 exec-status 复核为准。
-	//
-	// taskkill 自身的失败不能吞掉：无法证明终止按 spec §5.11.2 判 poisoned，
-	// 但事后必须能分辨「杀不掉进程」和「杀命令本身挂了」——前者是 guest 问题，后者是 transport 问题。
-	_, killErr := r.T.GuestExecSync(ctx, vmid, 30, []string{"taskkill", "/T", "/F", strconv.Itoa(pid)})
+	// taskkill /T /F /PID：连进程树一起杀。/PID 不能省——裸位置参数不是 taskkill 的语法，
+	// 它会直接报错退出，进程一个都没杀，然后复核窗口只能把一次普通超时误判成 poisoned。
+	// 退出码同样不可信（终止证据以 exec-status 复核为准），但必须留在信息里：
+	// 无法证明终止按 spec §5.11.2 判 poisoned，事后要能分辨「杀不掉进程」「杀命令参数错了」和「transport 挂了」。
+	killRes, killErr := r.T.GuestExecSync(ctx, vmid, 30, []string{"taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)})
 	killNote := ""
 	if killErr != nil {
 		killNote = "; taskkill failed: " + killErr.Error()
+	} else if killRes.ExitCode != 0 {
+		killNote = fmt.Sprintf("; taskkill exit %d: %s", killRes.ExitCode, killOutput(killRes))
 	}
 	for attempt := 0; attempt < killVerifyPolls; attempt++ {
 		res, err := r.T.ExecStatus(ctx, vmid, pid)
@@ -120,6 +122,22 @@ func (r *Runner) killAndVerify(ctx context.Context, vmid, pid int, spec StepExec
 	}
 	return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s pid %d still alive after taskkill%s",
 		ErrPoisoned, spec.ID, pid, killNote)
+}
+
+// killOutput 取 taskkill 自己的话（stderr 优先），尾部截断；空输出时给占位符，
+// 保证消息始终能看出「taskkill 退出码非零，但没有可读输出」。
+func killOutput(res pvetransport.ExecResult) string {
+	s := strings.TrimSpace(string(res.ErrData))
+	if s == "" {
+		s = strings.TrimSpace(string(res.OutData))
+	}
+	if s == "" {
+		return "(no output)"
+	}
+	if len(s) > 200 {
+		s = "..." + s[len(s)-200:]
+	}
+	return s
 }
 
 // guidScript 用 -EncodedCommand（UTF-16LE base64）拿到 MachineGuid 与 boot 时间；
