@@ -25,6 +25,7 @@ import (
 
 type fakeStep struct {
 	stdout string
+	stderr string
 	err    error
 }
 
@@ -74,9 +75,9 @@ func (f *fakeExec) fn(ctx context.Context, argv []string, stdin io.Reader) ([]by
 		return nil, nil, f.err
 	}
 	if step.err != nil {
-		return nil, nil, step.err
+		return []byte(step.stdout), []byte(step.stderr), step.err
 	}
-	return []byte(step.stdout), nil, nil
+	return []byte(step.stdout), []byte(step.stderr), nil
 }
 
 // cleanedRunDir reports whether a remote cleanup of the run directory ran.
@@ -145,6 +146,26 @@ func TestWindowsBuildClassification(t *testing.T) {
 	}
 	if !toExec.cleanedRunDir("20261216T010203-demo-abcd") {
 		t.Fatal("cleanup on timeout")
+	}
+}
+
+// 构建命令的编译诊断在 stderr 上（Go 编译器就是这样）：build_failed 的错误信息
+// 必须带上 stderr 尾部，否则 build-failed run 不产生归档时，编译错误无处可查（真机实测）。
+func TestWindowsBuildFailureSurfacesStderr(t *testing.T) {
+	ctx := context.Background()
+	ex := &fakeExec{steps: []fakeStep{
+		{stdout: "go1.27.5 windows/amd64"},
+		{stdout: "PVECI-SHA abcd\nPVECI-BUILDFAIL build step failed\n",
+			stderr: "#< CLIXML\n.\\main.go:3:13: syntax error: unexpected name syntax, expected (\n<Objs Version=\"1.1.0.1\"><Obj><MS><I64 N=\"SourceId\">1</I64></MS></Obj></Objs>",
+			err:    testutil.ExitErr(3)},
+	}}
+	b := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, ex.fn)
+	_, err := b.Build(ctx, okRequest(t))
+	if !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) {
+		t.Fatalf("err = %v, want ErrBuildFailed", err)
+	}
+	if !strings.Contains(err.Error(), "syntax error") {
+		t.Fatalf("err = %v, want compiler stderr in message", err)
 	}
 }
 

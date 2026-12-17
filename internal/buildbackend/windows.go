@@ -185,9 +185,10 @@ func (w *windowsCI) classify(ctx context.Context, err error, stdout, stderr []by
 			return fmt.Errorf("%w: ssh: %v %s", ErrBuildInfra, err, tailText(stderr, 400))
 		}
 		if bytes.Contains(stdout, []byte("PVECI-INFRA")) {
-			return fmt.Errorf("%w: %v %s", ErrBuildInfra, err, tailText(stdout, 400))
+			return fmt.Errorf("%w: %v %s", ErrBuildInfra, err, tailText([]byte(bothText(stdout, stderr)), 400))
 		}
-		return fmt.Errorf("%w: %v %s", ErrBuildFailed, err, tailText(stdout, 400))
+		// 编译器把诊断写在 stderr：build-failed run 没有归档可查，这条信息是唯一证据。
+		return fmt.Errorf("%w: %v %s", ErrBuildFailed, err, tailText([]byte(bothText(stdout, stderr)), 400))
 	}
 	return fmt.Errorf("%w: %v", ErrBuildInfra, err)
 }
@@ -198,6 +199,26 @@ func tailText(b []byte, n int) string {
 		return s
 	}
 	return "..." + s[len(s)-n:]
+}
+
+// bothText 把 stdout 与 stderr 拼成可读证据，并剥掉 PowerShell 的 CLIXML 噪声：
+// 真机 stderr 是 `#< CLIXML` + 编译器诊断 + `<Objs ...>...</Objs>` 序列化块，
+// 不剥的话 tailText 取尾部全是 XML，唯一有用的编译诊断反倒被挤出去。
+func bothText(stdout, stderr []byte) string {
+	s := string(stderr)
+	if i := strings.Index(s, "<Objs"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(strings.ReplaceAll(s, "#< CLIXML", ""))
+	out := strings.TrimSpace(string(stdout))
+	switch {
+	case s == "":
+		return out
+	case out == "":
+		return s
+	default:
+		return out + " | stderr: " + s
+	}
 }
 
 type ciDoc struct {
@@ -357,7 +378,8 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %s", ErrBuildInfra, tailText(stdout, 400))
 	}
 	if bytes.Contains(stdout, []byte("PVECI-BUILDFAIL")) || bytes.Contains(stdout, []byte("PVECI-MISSING")) {
-		return Result{}, fmt.Errorf("%w: %s", ErrBuildFailed, tailText(stdout, 400))
+		// 同上：编译诊断在 stderr，缺失的产物名也一样；没有 stderr 的话 verdict 只剩 marker。
+		return Result{}, fmt.Errorf("%w: %s", ErrBuildFailed, tailText([]byte(bothText(stdout, stderr)), 400))
 	}
 	manifestData := parseManifest(stdout)
 	if err := os.WriteFile(res.ManifestPath, manifestData, 0o600); err != nil {
