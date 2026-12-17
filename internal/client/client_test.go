@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -58,20 +60,50 @@ func TestLoginSubmitAndHeaders(t *testing.T) {
 
 func TestUploadSnapshotStreamsTar(t *testing.T) {
 	var project, ctype string
+	var contentLen int64 = -2
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		project = r.Header.Get("X-Project")
 		ctype = r.Header.Get("Content-Type")
+		contentLen = r.ContentLength
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"tarSha": strings.Repeat("a", 64), "contentSha": strings.Repeat("b", 64)})
 	}))
 	defer srv.Close()
 	c, _ := client.New(client.Config{BaseURL: srv.URL, Bearer: "pat"})
-	tarSHA, contentSHA, err := c.UploadSnapshot(context.Background(), "p1", bytes.NewReader([]byte("tar-bytes")))
+	f, err := os.CreateTemp(t.TempDir(), "snap-*.tar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("tar-bytes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tarSHA, contentSHA, err := c.UploadSnapshot(context.Background(), "p1", f)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if project != "p1" || ctype != "application/x-tar" || len(tarSHA) != 64 || len(contentSHA) != 64 {
 		t.Fatalf("project=%q ctype=%q tar=%q content=%q", project, ctype, tarSHA, contentSHA)
+	}
+	if contentLen != int64(len("tar-bytes")) {
+		t.Fatalf("Content-Length = %d, want %d (file size)", contentLen, len("tar-bytes"))
+	}
+}
+
+func TestUploadSnapshotErrorCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "snapshot_too_large", "message": "snapshot exceeds 256MiB"})
+	}))
+	defer srv.Close()
+	c, _ := client.New(client.Config{BaseURL: srv.URL, Bearer: "pat"})
+	_, _, err := c.UploadSnapshot(context.Background(), "p1", bytes.NewReader([]byte("x")))
+	var ce *client.Error
+	if !errorsAs(err, &ce) || ce.Status != http.StatusRequestEntityTooLarge || ce.Code != "snapshot_too_large" {
+		t.Fatalf("err = %v", err)
 	}
 }
 

@@ -166,6 +166,12 @@ func (c *Client) UploadSnapshot(ctx context.Context, project string, r io.Reader
 	}
 	req.Header.Set("Content-Type", "application/x-tar")
 	req.Header.Set("X-Project", project)
+	// 文件输入带 Content-Length，服务端可在读 body 前直接 413。
+	if f, ok := r.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if fi, serr := f.Stat(); serr == nil && fi.Mode().IsRegular() {
+			req.ContentLength = fi.Size()
+		}
+	}
 	if c.token != "" {
 		req.AddCookie(&http.Cookie{Name: "pve_ci_session", Value: c.token})
 	}
@@ -182,7 +188,17 @@ func (c *Client) UploadSnapshot(ctx context.Context, project string, r io.Reader
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
-		return "", "", &Error{Status: resp.StatusCode, Code: "snapshot_upload", Message: strings.TrimSpace(string(data))}
+		ce := &Error{Status: resp.StatusCode, Code: "snapshot_upload"}
+		var e struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(data, &e) == nil && e.Code != "" {
+			ce.Code, ce.Message = e.Code, e.Message
+		} else {
+			ce.Message = strings.TrimSpace(string(data))
+		}
+		return "", "", ce
 	}
 	var out struct {
 		TarSHA     string `json:"tarSha"`
