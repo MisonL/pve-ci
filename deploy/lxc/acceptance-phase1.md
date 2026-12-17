@@ -214,3 +214,8 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 
 - 临时项目 `p2`（用于跨项目/取消他人 run 测试）及其 runner token 已删除。
 - 所有注入用 systemd drop-in `/etc/systemd/system/pve-ci.service.d/accept.conf` 已移除，服务器已恢复默认配置并重启（`readyz=200`）。
+- 收尾又清掉：临时管理员 `acc-20261217` 及其会话（离线删除，users 只剩 admin）、`/root/.acc-pw`、
+  `/root/.config/pve-ci/client.json`、`/usr/local/bin/pve-ci.{bad,old,old2}`、控制器私有 tmp 的
+  构建临时目录、`/usr/local/lib/pve-ci/pve-ci.prev`（后续部署重新产生的旧二进制副本）、
+  `/var/backups/pve-ci/pre-acc-*.db`（建临时管理员前的安全备份，账号已删除故不再需要）。
+  脱敏前的私有历史 bundle 不在控制器上，本机保留未动。
