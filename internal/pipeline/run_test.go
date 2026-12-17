@@ -54,6 +54,8 @@ type FakeWorld struct {
 	KeepResidue      bool
 	WaterPct         string
 	DestroyErr       error
+	PveshErr         error
+	ConfigErr        map[int]error
 	PingFail         bool
 	ISOSha           string
 	ISODeleteStuck   bool
@@ -186,6 +188,9 @@ func (w *FakeWorld) QmDestroy(ctx context.Context, p pvetransport.QmDestroyParam
 func (w *FakeWorld) QmUnlock(context.Context, int, *pvetransport.TaskSettled) error { return nil }
 
 func (w *FakeWorld) QmConfig(_ context.Context, vmid int) ([]byte, error) {
+	if err := w.ConfigErr[vmid]; err != nil {
+		return nil, err
+	}
 	vm := w.VMs[vmid]
 	if vm == nil {
 		return nil, fmt.Errorf("configuration file does not exist")
@@ -304,6 +309,9 @@ func (w *FakeWorld) FileReadAll(_ context.Context, _ int, p string) ([]byte, err
 func (w *FakeWorld) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byte, error) {
 	switch p.Kind {
 	case pvetransport.PStorageContent:
+		if w.PveshErr != nil {
+			return nil, w.PveshErr
+		}
 		var b strings.Builder
 		b.WriteString("[")
 		first := true
@@ -583,7 +591,9 @@ func TestLocalArtifactsCleanedWhenTeardownFails(t *testing.T) {
 func TestTeardownClearsInheritedProtection(t *testing.T) {
 	fx := newRunFx(t)
 	// 克隆会继承模板的 protection=1；prepare 在清保护位之前失败时，teardown 必须自己先解锁。
-	fx.w.VMs[913] = &fwVM{status: "stopped", protection: 1}
+	// 克隆时 description 已写入本 run 的 HMAC 标记（teardown 的归属前提），这里按真实状态建模。
+	fx.w.VMs[913] = &fwVM{status: "stopped", protection: 1,
+		desc: RunMarker(fx.hmacKey, fx.d.RunID, 913, time.Now())}
 	for i := 0; i <= 2; i++ {
 		fx.w.Storage[fmt.Sprintf("local-lvm:vm-913-disk-%d", i)] = true
 	}

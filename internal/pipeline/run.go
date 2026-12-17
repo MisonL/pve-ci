@@ -667,6 +667,12 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 		if aerr != nil {
 			return fail(fmt.Errorf("alloc vmid: %w", aerr))
 		}
+		// 预留号在 PVE 上已被别的 VM 占用（状态库回滚、手工 VM、旧 owner 残留）时绝不使用，
+		// 更不能在后续 teardown 里碰它：直接失败并让 worker 释放本次分配。
+		if used[id] {
+			return verdict.FCInfraFailed, 0, qga.Attestation{}, isoInfo,
+				fmt.Errorf("reserved vmid %d already occupied on PVE; refusing to use", id)
+		}
 		vmid = id
 	}
 	if !spareOK && d.AllocVM == nil {
@@ -881,11 +887,29 @@ func launchGuestScript(ctx context.Context, t pvetransport.Transport, vmid int, 
 	return nil
 }
 
-// doTeardown：shutdown → destroy → 销毁证明（config 真消失 + 卷清单核对）→ ISO 受控删除。
+// doTeardown：归属核验 → shutdown → destroy → 销毁证明（config 真消失 + 卷清单核对）→ ISO 受控删除。
 func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cleanup, error) {
 	cu := verdict.Cleanup{}
-	volids := vmVolids(ctx, d.T, vmid)
-	var destroyErr error
+	var (
+		volids     []string
+		destroyErr error
+	)
+	// 破坏性操作前先证明这台 VM 属于本 run：config 在时必须带有效 HMAC 且绑定本 vmid。
+	// 状态库回滚/VMID 复用/旧 owner 残留都可能让预留号落在别人的 VM 上，这里必须硬拒绝。
+	cfg, cerr := d.T.QmConfig(ctx, vmid)
+	switch {
+	case cerr == nil:
+		kind, id, ok := VerifyMarker(d.HMACKey, descOfConfig(cfg), vmid)
+		if !ok || kind != "run" || id != runID {
+			return cu, fmt.Errorf("teardown: vmid %d ownership check failed (marker mismatch); refusing destructive ops", vmid)
+		}
+		volids = volidsFromConfig(cfg)
+	case isConfigGone(cerr):
+		// VM 已不存在：无归属可核，按原路径尝试收尾（destroy 会报不存在，最终 cleanup=false）。
+	default:
+		// 传输错误 ≠ VM 消失：归属无法证明，绝不动它。
+		return cu, fmt.Errorf("teardown: ownership probe: %w", cerr)
+	}
 
 	// 第一段：停机 → 清保护位 → destroy（意图先写）→ 证明消失。
 	// 意图写失败时绝不 destroy；第二段 ISO 删除仍然执行（两段互不跳过）。
@@ -910,7 +934,10 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 			destroyErr = fmt.Errorf("config-verify-unresolved:%v", cerr)
 		} else {
 			content, err := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
-			if err == nil {
+			if err != nil {
+				// 卷残留无法核验 = 销毁证明不完整：不能声明 destroyed（防伪证）。
+				destroyErr = fmt.Errorf("residue-check: %w", err)
+			} else {
 				for _, vd := range volids {
 					if strings.Contains(string(content), vd) {
 						destroyErr = fmt.Errorf("residue:%s", vd)
@@ -939,20 +966,27 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 
 var reVMVolid = regexp.MustCompile(`[a-z0-9-]+:vm-[0-9]+-disk-[0-9]+`)
 
-func vmVolids(ctx context.Context, t pvetransport.Transport, vmid int) []string {
-	out, err := t.QmConfig(ctx, vmid)
-	if err != nil {
-		return nil
-	}
+func volidsFromConfig(cfg []byte) []string {
 	seen := map[string]bool{}
 	var volids []string
-	for _, m := range reVMVolid.FindAllString(string(out), -1) {
+	for _, m := range reVMVolid.FindAllString(string(cfg), -1) {
 		if !seen[m] {
 			seen[m] = true
 			volids = append(volids, m)
 		}
 	}
 	return volids
+}
+
+// descOfConfig 提取 qm config 文本里的 description 行（HMAC 标记所在处）。
+func descOfConfig(cfg []byte) string {
+	for _, line := range strings.Split(string(cfg), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "description:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+		}
+	}
+	return ""
 }
 
 func toAny(in []string) []any {
