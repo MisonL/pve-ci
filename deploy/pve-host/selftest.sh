@@ -57,6 +57,7 @@ rm -f "$BIGIN"
 
 ISO=/mnt/pve-data/template/iso/ci-selftest.iso
 rm -f "$ISO"
+ok "$(run iso-path $'hdd:iso/ci-selftest-missing.iso\n')" "iso-path before upload"
 ok "$(run iso-alloc $'hdd:iso/ci-selftest.iso\n100000\n')" "iso-alloc"
 if [ "$(stat -c %s "$ISO" 2>/dev/null)" = "100000" ]; then pass=$((pass + 1)); else echo "FAIL: iso-alloc size"; fail=$((fail + 1)); fi
 bad "$(run iso-alloc $'hdd:iso/ci-selftest.iso\n100000\n')" "iso-alloc existing"

@@ -26,6 +26,7 @@ VERBS="qm-clone qm-set-tags qm-set-digest qm-set-description qm-set-scsi-iso qm-
 # Regexes live in variables: bash treats a quoted RHS of =~ as a literal string.
 RE_VERB='^[a-z0-9-]+$'
 RE_VOLID='^[a-z0-9-]{1,32}:iso/ci-[A-Za-z0-9._-]{1,128}\.iso$'
+RE_SCSI_VOLID='^[a-z0-9-]{1,32}:iso/ci-[A-Za-z0-9._-]{1,128}\.iso(,media=cdrom)?$'
 RE_GUEST_ARG='^[A-Za-z0-9 _./:=+-]*$'
 RE_CLONE_NAME='^ci-[a-z0-9-]+$'
 RE_TAGS='^[a-z0-9._;-]{1,128}$'
@@ -173,7 +174,7 @@ qm-set-scsi-iso)
 	read_line vmid; read_line volid
 	expect_eof
 	check_vmid "$vmid"
-	check_volid "$volid"
+	[[ $volid =~ $RE_SCSI_VOLID ]] || die "bad iso volid" 65
 	exec qm set "$vmid" --scsi1 "$volid"
 	;;
 qm-set-protection)
@@ -332,8 +333,9 @@ thin-water)
 	exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent "$THIN_POOL"
 	;;
 iso-path)
+	# 上传前先解析目标路径，此时文件还不存在：用 realpath_target。
 	read_line volid; expect_eof; check_volid "$volid"
-	rp=$(realpath_checked "$(pvesm path "$volid")") || exit $?
+	rp=$(realpath_target "$(pvesm path "$volid")") || exit $?
 	check_iso_path "$rp"
 	echo "$rp"
 	exit 0

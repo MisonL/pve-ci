@@ -138,6 +138,7 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"clone-ok", "qm-clone", "950\nci-abc\ndesc\n", 0, "qm clone 899 950 --full 0 --name ci-abc --description desc"},
 		{"iso-ok", "qm-set-scsi-iso", "950\nhdd:iso/ci-abc.iso\n", 0, "qm set 950 --scsi1 hdd:iso/ci-abc.iso"},
 		{"iso-uppercase-runid", "qm-set-scsi-iso", "950\nhdd:iso/ci-20261217T031112-hellowin-d9c5.iso\n", 0, "qm set 950 --scsi1 hdd:iso/ci-20261217T031112-hellowin-d9c5.iso"},
+		{"iso-media-cdrom", "qm-set-scsi-iso", "950\nhdd:iso/ci-20261217T031629-hellowin-93cf.iso,media=cdrom\n", 0, "qm set 950 --scsi1 hdd:iso/ci-20261217T031629-hellowin-93cf.iso,media=cdrom"},
 		{"iso-bad", "qm-set-scsi-iso", "950\nhdd:iso/evil.iso\n", 65, "bad iso volid"},
 		{"probe-outside", "exposure-probe", "8.8.8.8\n", 66, "ip outside CI network"},
 		{"argc-65", "qm-guest-exec", "950\n0\n0\n65\nx\n", 65, "argc out of range"},
