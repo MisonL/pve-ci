@@ -524,7 +524,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			default:
 				class = verdict.FCInfraFailed
 			}
-			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: state, Attempt: attempt, Log: "steps/" + st.ID + ".log"})
+			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: state, Attempt: attempt,
+				DurationMs: stepMs, Log: "steps/" + st.ID + ".log"})
+			// 步骤失败的原因必须进 verdict：只看 status=failed 分不出超时、断言失败还是 guest 报错。
+			if v.ErrorKind == nil {
+				v.ErrorKind = strp("step " + st.ID + ": " + trimCLIXML(err.Error()))
+			}
 			break
 		}
 		if (st.LogPath != "" && len(out.AppLog) == 0) || (st.StdoutLog != "" && len(out.Stdout) == 0) {
@@ -548,7 +553,8 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				} else {
 					class = verdict.FCInfraFailed
 				}
-				v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt, Log: "steps/" + st.ID + ".log"})
+				v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt,
+					DurationMs: stepMs, Log: "steps/" + st.ID + ".log"})
 				break
 			}
 		}
@@ -579,7 +585,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		if !exitOK || len(res.Failed) > 0 {
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt,
-				ExitCode: out.ExitCode, Log: "steps/" + st.ID + ".log", AssertsPassed: res.AssertsPassed})
+				ExitCode: out.ExitCode, DurationMs: stepMs, Log: "steps/" + st.ID + ".log", AssertsPassed: res.AssertsPassed})
 			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "exit": out.ExitCode, "failedAsserts": res.Failed})
 			collected = append(collected, stepEvidence{id: st.ID, stdout: out.Stdout, appLog: out.AppLog})
 			if st.FailureKind == "infra" {

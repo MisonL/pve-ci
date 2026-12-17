@@ -87,20 +87,39 @@ func (r *Runner) RunStep(ctx context.Context, vmid int, spec StepExec) (pvetrans
 	}
 }
 
+// killVerifyPolls 是 taskkill 之后复核终止证据的轮询次数。
+//
+// 复核窗口太短会误判：真机上 QGA 的 exec-status 可能要几秒才反映进程已退出，
+// 窗口一过就报 poisoned，而 poisoned 会被上层归成可重试的 infra_failed，
+// 白白重克隆一台 VM。窗口够长则只把「确实还活着」判成 poisoned。
+const killVerifyPolls = 8
+
 func (r *Runner) killAndVerify(ctx context.Context, vmid, pid int, spec StepExec) (pvetransport.ExecResult, error) {
-	// taskkill /T /F：连进程树一起杀；退出码不可靠，终止证据一律以 exec-status 复核为准
-	_, _ = r.T.GuestExecSync(ctx, vmid, 30, []string{"taskkill", "/T", "/F", strconv.Itoa(pid)})
-	for attempt := 0; attempt < 2; attempt++ {
+	// taskkill /T /F：连进程树一起杀；退出码不可靠，终止证据一律以 exec-status 复核为准。
+	//
+	// taskkill 自身的失败不能吞掉：无法证明终止按 spec §5.11.2 判 poisoned，
+	// 但事后必须能分辨「杀不掉进程」和「杀命令本身挂了」——前者是 guest 问题，后者是 transport 问题。
+	_, killErr := r.T.GuestExecSync(ctx, vmid, 30, []string{"taskkill", "/T", "/F", strconv.Itoa(pid)})
+	killNote := ""
+	if killErr != nil {
+		killNote = "; taskkill failed: " + killErr.Error()
+	}
+	for attempt := 0; attempt < killVerifyPolls; attempt++ {
 		res, err := r.T.ExecStatus(ctx, vmid, pid)
 		if err != nil && isTerminalLost(err) {
 			return pvetransport.ExecResult{}, fmt.Errorf("step %s: timeout after %s (process tree killed)", spec.ID, spec.Timeout)
 		}
-		if err == nil && res.Exited {
+		if err != nil {
+			return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s pid %d; exec-status failed: %v%s",
+				ErrPoisoned, spec.ID, pid, err, killNote)
+		}
+		if res.Exited {
 			return pvetransport.ExecResult{}, fmt.Errorf("step %s: timeout after %s (wrapped process exited via taskkill)", spec.ID, spec.Timeout)
 		}
 		r.Sleep(ctx, r.PollInterval)
 	}
-	return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s pid %d still alive after taskkill", ErrPoisoned, spec.ID, pid)
+	return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s pid %d still alive after taskkill%s",
+		ErrPoisoned, spec.ID, pid, killNote)
 }
 
 // guidScript 用 -EncodedCommand（UTF-16LE base64）拿到 MachineGuid 与 boot 时间；

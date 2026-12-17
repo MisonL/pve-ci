@@ -749,6 +749,43 @@ func TestFailedStepStillArchived(t *testing.T) {
 	}
 }
 
+// 步骤超时：必须判 test_timeout（退出码 10、不可重试），
+// 且 verdict 要带上步骤耗时与原因——否则事后只看到「failed」，看不出是超时。
+func TestStepTimeoutClassifiedAsTestTimeoutWithEvidence(t *testing.T) {
+	fx := newRunFx(t)
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(ctx context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		if st.ID == "selftest" {
+			fx.clk.wall = fx.clk.wall.Add(90 * time.Second) // 步骤确实跑满了超时窗口
+			return StepOutcome{}, fmt.Errorf("%w: step selftest timed out after 1m", ErrStepTimeout)
+		}
+		return base(ctx, vmid, st, wt)
+	}
+	v, code := fx.run(t, RunOptions{})
+	if code != 10 {
+		t.Fatalf("code=%d, want 10 (test_timeout)", code)
+	}
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCTestTimeout {
+		t.Fatalf("failureClass=%v, want %s", v.FailureClass, verdict.FCTestTimeout)
+	}
+	if v.Retryable {
+		t.Fatal("test_timeout must not be retryable")
+	}
+	if len(v.Steps) == 0 {
+		t.Fatal("steps must record the failed step")
+	}
+	st := v.Steps[0]
+	if st.State != "timeout" {
+		t.Fatalf("step state=%q, want timeout", st.State)
+	}
+	if st.DurationMs <= 0 {
+		t.Fatalf("step durationMs=%d, want >0", st.DurationMs)
+	}
+	if v.ErrorKind == nil || !strings.Contains(*v.ErrorKind, "timed out") {
+		t.Fatalf("errorKind=%v, want the timeout reason", v.ErrorKind)
+	}
+}
+
 func TestBuildFailureCarriesReason(t *testing.T) {
 	fx := newRunFx(t)
 	fx.d.BuildFn = func(context.Context) (string, error) {

@@ -52,13 +52,20 @@ func TestTimeoutTaskkillEvidenceMissingPoisonsVM(t *testing.T) {
 		On("ExecStatus", alive, nil).
 		On("ExecStatus", alive, nil).
 		On("ExecStatus", alive, nil).
-		On("GuestExecSync", pvetransport.ExecResult{Pid: 4301, Exited: true, ExitCode: 0}, nil). // taskkill
-		On("ExecStatus", alive, nil).                                                            // 验证 1：仍活着
-		On("ExecStatus", alive, nil)                                                             // 验证 2：仍活着 → poisoned
-	if err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "gui", Args: []string{"C:\\ci\\g.exe"}, Timeout: 5 * time.Second}, testClock()); err == nil {
+		On("GuestExecSync", pvetransport.ExecResult{Pid: 4301, Exited: true, ExitCode: 0}, nil) // taskkill
+	for i := 0; i < killVerifyPolls; i++ { // 复核窗口跑满，进程始终活着 → poisoned
+		f.On("ExecStatus", alive, nil)
+	}
+	err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "gui", Args: []string{"C:\\ci\\g.exe"}, Timeout: 5 * time.Second}, testClock())
+	if err == nil {
 		t.Fatal("timeout with surviving process must fail")
-	} else if !errors.Is(err, ErrPoisoned) {
+	}
+	if !errors.Is(err, ErrPoisoned) {
 		t.Fatalf("err = %v, want ErrPoisoned", err)
+	}
+	// 窗口必须真的跑满：只 poll 两次就判 poisoned 会误伤（真机 QGA 反映退出可能要几秒）。
+	if n := f.CallsOf("ExecStatus"); n != 3+killVerifyPolls {
+		t.Fatalf("verify window = %d exec-status calls, want %d", n, 3+killVerifyPolls)
 	}
 }
 
@@ -73,6 +80,55 @@ func TestTimeoutWithKillEvidence(t *testing.T) {
 	err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "mi", Args: []string{"C:\\ci\\m.exe"}, Timeout: 1 * time.Second}, testClock())
 	if err == nil || errors.Is(err, ErrPoisoned) {
 		t.Fatalf("err = %v, want plain timeout", err)
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("err = %v, want timeout", err)
+	}
+}
+
+// taskkill 本身失败时，仍按 spec 判 poisoned（无法证明终止），但必须带上 taskkill 的失败原因：
+// 否则事后只能看到「still alive after taskkill」，分不清是杀不掉还是杀命令本身挂了。
+func TestTimeoutTaskkillFailureStillPoisonedButExplainsWhy(t *testing.T) {
+	alive := pvetransport.ExecResult{Pid: 4600, Exited: false}
+	f := pvetransport.NewFake().
+		On("GuestExecAsync", 4600, nil).
+		On("ExecStatus", alive, nil).
+		On("GuestExecSync", pvetransport.ExecResult{}, errors.New("guest exec transport failure"))
+	for i := 0; i < killVerifyPolls; i++ {
+		f.On("ExecStatus", alive, nil)
+	}
+	err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "s", Args: []string{"C:\\ci\\x.exe"}, Timeout: 1 * time.Second}, testClock())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !errors.Is(err, ErrPoisoned) {
+		t.Fatalf("unprovable termination must stay poisoned: %v", err)
+	}
+	if !strings.Contains(err.Error(), "taskkill") {
+		t.Fatalf("err = %v, want taskkill failure named", err)
+	}
+}
+
+// taskkill 成功但进程在复核窗口内退出：应报普通超时（可判 test_timeout），不是 poisoned。
+func TestTimeoutKillVerifiedAfterExtraPoll(t *testing.T) {
+	alive := pvetransport.ExecResult{Pid: 4700, Exited: false}
+	gone := pvetransport.ExecResult{Pid: 4700, Exited: true, ExitCode: 1}
+	f := pvetransport.NewFake().
+		On("GuestExecAsync", 4700, nil).
+		On("ExecStatus", alive, nil).
+		On("GuestExecSync", pvetransport.ExecResult{Pid: 4701, Exited: true, ExitCode: 0}, nil)
+	// QGA 可能要几秒才反映退出：前 3 次仍报活着，第 4 次才拿到终止证据。
+	// 旧的 2 次窗口会在这里误判 poisoned（test_timeout 被降级成可重试的 infra_failed）。
+	for i := 0; i < 3; i++ {
+		f.On("ExecStatus", alive, nil)
+	}
+	f.On("ExecStatus", gone, nil)
+	err := RunStepWithClock(context.Background(), f, 912, StepExec{ID: "s", Args: []string{"C:\\ci\\x.exe"}, Timeout: 1 * time.Second}, testClock())
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if errors.Is(err, ErrPoisoned) {
+		t.Fatalf("verified termination must not be poisoned: %v", err)
 	}
 	if !strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("err = %v, want timeout", err)
