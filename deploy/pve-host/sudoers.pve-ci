@@ -2,4 +2,8 @@
 # env_keep is required: sudo's default env_reset drops SSH_ORIGINAL_COMMAND,
 # and the wrapper would never see the verb.
 Defaults:pve-ci env_keep += "SSH_ORIGINAL_COMMAND"
+# sudo >= 1.9 runs commands in a pty by default; a pty line discipline mangles
+# the binary iso-put/mirror-put frames on stdin. The wrapper is a non-interactive
+# forced command, so run it without a pty.
+Defaults:pve-ci !use_pty
 pve-ci ALL=(root) NOPASSWD: /usr/local/sbin/pve-ci-host

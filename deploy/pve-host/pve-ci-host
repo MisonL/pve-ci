@@ -14,6 +14,8 @@ set -u
 TEMPLATE_VMID=899
 ISO_STORAGE=hdd
 THIN_STORAGE=local-lvm
+# VG/LV of the thin pool behind THIN_STORAGE (lvs takes VG/LV, not the storage ID).
+THIN_POOL=pve/data
 MIRROR_ROOT=/mnt/pve-data
 CI_NET=198.51.100.0/24
 NODE=$(hostname -s)
@@ -21,13 +23,31 @@ NODE=$(hostname -s)
 # Closed verb set; tests parse this line and compare it with the Go table.
 VERBS="qm-clone qm-set-tags qm-set-digest qm-set-description qm-set-scsi-iso qm-set-protection qm-set-delete qm-start qm-stop qm-shutdown qm-destroy qm-unlock qm-config qm-status qm-list qm-pending qm-listsnapshot qm-agent qm-guest-exec qm-guest-exec-status qm-guest-cmd pvesh-get pvesm-list pvesm-path storage-status lvs vgs thin-water iso-alloc iso-put iso-path iso-delete mirror-put mirror-get mirror-probe-delete sha256 task-status task-log ssh-audit exposure-probe"
 
+# Regexes live in variables: bash treats a quoted RHS of =~ as a literal string.
+RE_VERB='^[a-z0-9-]+$'
+RE_VOLID='^[a-z0-9-]+:iso/ci-[a-z0-9-]+\.iso$'
+RE_GUEST_ARG='^[A-Za-z0-9 _./:=+-]*$'
+RE_CLONE_NAME='^ci-[a-z0-9-]+$'
+RE_TAGS='^[a-z0-9._;-]{1,128}$'
+RE_DIGEST='^[a-f0-9]{16,128}$'
+RE_TIMEOUT_3='^[0-9]{1,3}$'
+RE_TIMEOUT_4='^[0-9]{1,4}$'
+RE_ARGC='^[0-9]{1,2}$'
+RE_PID='^[0-9]{1,10}$'
+RE_UPID='^UPID:[A-Za-z0-9:.-]+$'
+RE_COUNT='^[0-9]{1,10}$'
+RE_OFFSET='^[0-9]{1,15}$'
+RE_SIZE='^[0-9]{1,12}$'
+RE_LEN='^[0-9]{1,12}$'
+RE_SINCE='^[0-9A-Za-z: -]{1,64}$'
+
 die() { local msg=$1 code=${2:-65}; echo "$msg" >&2; exit "$code"; }
 
 [ "$(id -u)" -eq 0 ] || die "must run as root via sudo" 64
 
 verb=${SSH_ORIGINAL_COMMAND:-}
 [ -n "$verb" ] || die "missing verb" 65
-[[ $verb =~ '^[a-z0-9-]+$' ]] || die "bad verb" 65
+[[ $verb =~ $RE_VERB ]] || die "bad verb" 65
 case " $VERBS " in *" $verb "*) ;; *) die "unknown verb: $verb" 65 ;; esac
 
 read_line() {
@@ -64,7 +84,7 @@ check_tail() {
 }
 
 check_volid() {
-	[[ $1 =~ '^[a-z0-9-]+:iso/ci-[a-z0-9-]+\.iso$' ]] || die "bad iso volid" 65
+	[[ $1 =~ $RE_VOLID ]] || die "bad iso volid" 65
 }
 
 realpath_checked() {
@@ -115,7 +135,7 @@ check_ci_ip() {
 
 # qm guest exec argv whitelist: printable ASCII, no shell metacharacters.
 check_guest_arg() {
-	[[ $1 =~ '^[A-Za-z0-9 _./:=+-]*$' ]] || die "guest arg rejected" 65
+	[[ $1 =~ $RE_GUEST_ARG ]] || die "guest arg rejected" 65
 }
 
 case "$verb" in
@@ -123,7 +143,7 @@ qm-clone)
 	read_line vmid; read_line name; read_line desc
 	expect_eof
 	check_vmid "$vmid"
-	[[ $name =~ '^ci-[a-z0-9-]+$' ]] || die "bad clone name" 65
+	[[ $name =~ $RE_CLONE_NAME ]] || die "bad clone name" 65
 	[ ${#desc} -le 512 ] || die "description too long" 65
 	exec qm clone "$TEMPLATE_VMID" "$vmid" --full 0 --name "$name" --description "$desc"
 	;;
@@ -131,14 +151,14 @@ qm-set-tags)
 	read_line vmid; read_line tags
 	expect_eof
 	check_vmid "$vmid"
-	[[ $tags =~ '^[a-z0-9._;-]{1,128}$' ]] || die "bad tags" 65
+	[[ $tags =~ $RE_TAGS ]] || die "bad tags" 65
 	exec qm set "$vmid" --tags "$tags"
 	;;
 qm-set-digest)
 	read_line vmid; read_line digest
 	expect_eof
 	check_vmid "$vmid"
-	[[ $digest =~ '^[a-f0-9]{16,128}$' ]] || die "bad digest" 65
+	[[ $digest =~ $RE_DIGEST ]] || die "bad digest" 65
 	exec qm set "$vmid" --digest "$digest"
 	;;
 qm-set-description)
@@ -182,7 +202,7 @@ qm-shutdown)
 	read_line vmid; read_line timeout; read_line force
 	expect_eof
 	check_vmid "$vmid"
-	[[ $timeout =~ '^[0-9]{1,3}$' ]] || die "bad timeout" 65
+	[[ $timeout =~ $RE_TIMEOUT_3 ]] || die "bad timeout" 65
 	[ "$timeout" -ge 1 ] && [ "$timeout" -le 600 ] || die "timeout out of range" 65
 	case "$force" in 0|1) ;; *) die "bad force flag" 65 ;; esac
 	exec qm shutdown "$vmid" --timeout "$timeout" --forceStop "$force"
@@ -227,10 +247,10 @@ qm-agent)
 qm-guest-exec)
 	read_line vmid; read_line timeout; read_line sync; read_line n
 	check_vmid "$vmid"
-	[[ $timeout =~ '^[0-9]{1,4}$' ]] || die "bad timeout" 65
+	[[ $timeout =~ $RE_TIMEOUT_4 ]] || die "bad timeout" 65
 	[ "$timeout" -le 7200 ] || die "timeout out of range" 65
 	case "$sync" in 0|1) ;; *) die "bad sync flag" 65 ;; esac
-	[[ $n =~ '^[0-9]{1,2}$' ]] || die "bad argc" 65
+	[[ $n =~ $RE_ARGC ]] || die "bad argc" 65
 	[ "$n" -ge 1 ] && [ "$n" -le 64 ] || die "argc out of range" 65
 	argv=()
 	for ((i = 0; i < n; i++)); do
@@ -248,7 +268,7 @@ qm-guest-exec-status)
 	read_line vmid; read_line pid
 	expect_eof
 	check_vmid "$vmid"
-	[[ $pid =~ '^[0-9]{1,10}$' ]] || die "bad pid" 65
+	[[ $pid =~ $RE_PID ]] || die "bad pid" 65
 	exec qm guest exec-status "$vmid" "$pid"
 	;;
 qm-guest-cmd)
@@ -262,12 +282,12 @@ pvesh-get)
 	read_line p
 	check_tail "$p"
 	case "$p" in
-	"/nodes/$NODE/status" | "/nodes/$NODE/storage" | "/nodes/$NODE/tasks") exec pvesh get "$p" --output-format json ;;
-	"/nodes/$NODE/storage/$ISO_STORAGE/status" | "/nodes/$NODE/storage/$ISO_STORAGE/content" | "/nodes/$NODE/storage/$THIN_STORAGE/status" | "/nodes/$NODE/storage/$THIN_STORAGE/content") exec pvesh get "$p" --output-format json ;;
+	"/nodes/$NODE/status" | "/nodes/$NODE/storage" | "/nodes/$NODE/tasks") expect_eof; exec pvesh get "$p" --output-format json ;;
+	"/nodes/$NODE/storage/$ISO_STORAGE/status" | "/nodes/$NODE/storage/$ISO_STORAGE/content" | "/nodes/$NODE/storage/$THIN_STORAGE/status" | "/nodes/$NODE/storage/$THIN_STORAGE/content") expect_eof; exec pvesh get "$p" --output-format json ;;
 	"/nodes/$NODE/tasks/"*/status | "/nodes/$NODE/tasks/"*/log)
 		rest=${p#/nodes/$NODE/tasks/}
 		upid=${rest%/*}
-		[[ $upid =~ '^UPID:[A-Za-z0-9:.-]+$' ]] || die "bad upid" 65
+		[[ $upid =~ $RE_UPID ]] || die "bad upid" 65
 		expect_eof
 		exec pvesh get "$p" --output-format json ;;
 	"/nodes/$NODE/qemu/"*/config | "/nodes/$NODE/qemu/"*/status | "/nodes/$NODE/qemu/"*/status/current | "/nodes/$NODE/qemu/"*/pending)
@@ -278,9 +298,9 @@ pvesh-get)
 		read_line file; read_line count; read_line offset
 		expect_eof
 		check_tail "$file"
-		[[ $count =~ '^[0-9]{1,10}$' ]] || die "bad count" 65
+		[[ $count =~ $RE_COUNT ]] || die "bad count" 65
 		[ "$count" -ge 1 ] && [ "$count" -le 16777216 ] || die "count out of range" 65
-		[[ $offset =~ '^[0-9]{1,15}$' ]] || die "bad offset" 65
+		[[ $offset =~ $RE_OFFSET ]] || die "bad offset" 65
 		exec pvesh get "$p" --file "$file" --count "$count" --offset "$offset" --decode 0 --output-format json ;;
 	*) die "pvesh path not allowed" 66 ;;
 	esac
@@ -301,7 +321,7 @@ storage-status)
 	;;
 lvs)
 	expect_eof
-	exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent "$THIN_STORAGE/data"
+	exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent "$THIN_POOL"
 	;;
 vgs)
 	expect_eof
@@ -309,22 +329,30 @@ vgs)
 	;;
 thin-water)
 	expect_eof
-	exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent "$THIN_STORAGE/data"
+	exec lvs --noheadings --nosuffix --units b -o data_percent,metadata_percent "$THIN_POOL"
 	;;
 iso-path)
 	read_line volid; expect_eof; check_volid "$volid"
-	rp=$(realpath_checked "$(pvesm path "$volid")")
+	rp=$(realpath_checked "$(pvesm path "$volid")") || exit $?
 	check_iso_path "$rp"
 	echo "$rp"
+	exit 0
 	;;
 iso-alloc)
+	# pvesm alloc rejects iso/* on dir storage, so reserve the ci-iso file here.
 	read_line volid; read_line size
 	expect_eof
 	check_volid "$volid"
-	[[ $size =~ '^[0-9]{1,12}$' ]] || die "bad size" 65
-	store=${volid%%:*}; rel=${volid#*:}
+	[[ $size =~ $RE_SIZE ]] || die "bad size" 65
+	store=${volid%%:*}
 	[ "$store" = "$ISO_STORAGE" ] || die "bad iso storage" 65
-	exec pvesm alloc "$store" 0 "$rel" "$size"
+	rp=$(realpath_target "$(pvesm path "$volid")") || exit $?
+	check_iso_path "$rp"
+	[ -e "$rp" ] && die "already exists" 66
+	( set -C; : > "$rp" ) 2>/dev/null || die "create failed" 66
+	truncate -s "$size" -- "$rp" || { rm -f -- "$rp"; die "truncate failed" 66; }
+	echo "$rp"
+	exit 0
 	;;
 iso-put)
 	# framed: params line "<volid> <size>", then exactly size bytes.
@@ -332,23 +360,25 @@ iso-put)
 	set -- $params
 	[ $# -eq 2 ] || die "bad iso-put params" 65
 	volid=$1; size=$2
-	[[ $size =~ '^[0-9]{1,12}$' ]] || die "bad size" 65
+	[[ $size =~ $RE_SIZE ]] || die "bad size" 65
 	check_volid "$volid"
-	rp=$(realpath_target "$(pvesm path "$volid")")
+	rp=$(realpath_target "$(pvesm path "$volid")") || exit $?
 	check_iso_path "$rp"
-	dd of="$rp" bs=1M count=$(( (size + 1048575) / 1048576 )) iflag=count_bytes status=none || { rm -f -- "$rp"; die "write failed" 66; }
+	dd of="$rp" bs=1M count="$size" iflag=count_bytes,fullblock status=none || { rm -f -- "$rp"; die "write failed" 66; }
 	actual=$(stat -c %s -- "$rp") || die "stat failed" 66
 	if [ "$actual" != "$size" ]; then rm -f -- "$rp"; die "size mismatch" 66; fi
 	echo "$rp"
+	exit 0
 	;;
 iso-delete)
 	read_line p; expect_eof
 	check_tail "$p"
-	rp=$(realpath_checked "$p")
+	rp=$(realpath_checked "$p") || exit $?
 	check_iso_path "$rp"
 	rm -- "$rp"
 	if [ -e "$rp" ]; then echo STILL_THERE; exit 1; fi
 	echo GONE
+	exit 0
 	;;
 mirror-put)
 	read_line params
@@ -357,9 +387,10 @@ mirror-put)
 	p=$1; len=$2
 	check_tail "$p"
 	check_mirror_path "$p"
-	[[ $len =~ '^[0-9]{1,12}$' ]] || die "bad length" 65
-	dd of="$p" bs=1M count=$(( (len + 1048575) / 1048576 )) iflag=count_bytes oflag=append conv=notrunc status=none || die "append failed" 66
+	[[ $len =~ $RE_LEN ]] || die "bad length" 65
+	dd of="$p" bs=1M count="$len" iflag=count_bytes,fullblock oflag=append conv=notrunc status=none || die "append failed" 66
 	echo OK
+	exit 0
 	;;
 mirror-get)
 	read_line p; expect_eof
@@ -374,26 +405,27 @@ mirror-probe-delete)
 	rm -- "$p"
 	if [ -e "$p" ]; then echo STILL_THERE; exit 1; fi
 	echo GONE
+	exit 0
 	;;
 sha256)
 	read_line p; expect_eof
 	check_tail "$p"
-	rp=$(realpath_checked "$p")
+	rp=$(realpath_checked "$p") || exit $?
 	exec sha256sum -- "$rp"
 	;;
 task-status)
 	read_line upid; expect_eof
-	[[ $upid =~ '^UPID:[A-Za-z0-9:.-]+$' ]] || die "bad upid" 65
+	[[ $upid =~ $RE_UPID ]] || die "bad upid" 65
 	exec pvesh get "/nodes/$NODE/tasks/$upid/status" --output-format json
 	;;
 task-log)
 	read_line upid; expect_eof
-	[[ $upid =~ '^UPID:[A-Za-z0-9:.-]+$' ]] || die "bad upid" 65
+	[[ $upid =~ $RE_UPID ]] || die "bad upid" 65
 	exec pvesh get "/nodes/$NODE/tasks/$upid/log" --output-format json
 	;;
 ssh-audit)
 	read_line since; expect_eof
-	[[ $since =~ '^[0-9A-Za-z: -]{1,64}$' ]] || die "bad since" 65
+	[[ $since =~ $RE_SINCE ]] || die "bad since" 65
 	exec journalctl -u ssh --since "$since" --no-pager -o short-iso
 	;;
 exposure-probe)
