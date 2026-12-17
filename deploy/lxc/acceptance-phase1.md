@@ -187,6 +187,15 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 
 ### 6.6 运维项演练（2026-12-17，控制器 LXC 110）
 
+**备份 timer**：`pve-ci-backup.timer` 此前只装未启（install.md 也漏了 enable 步骤）。
+启用前手工跑 `pve-ci-backup.service`（exit 0）暴露一个真缺陷：`OnFailure=` 写在
+`[Service]` 段被 systemd 忽略（journal 警告 `Unknown key 'OnFailure'`），备份失败告警
+整条失效。修复：移回 `[Unit]` 段；`TestBackupOnFailureIsInUnitSection` 按段位解析守护
+（旧 `TestLXCUnitsContract` 只查子串，测不出段位错误）。修复后重新部署并
+`enable --now`：timer 生效（下次 03:30，Persistent=true），service 重跑 exit 0、journal
+无 Unknown key。备份落点本就是宿主独立卷（CT `mp0` → 宿主 `/mnt/pve-data/pve-ci-backup`，
+1.9T hdd 存储），与 CT rootfs 分离，满足 install.md「独立卷/远端」要求。
+
 **日志轮转**：`gen-log.sh /var/lib/pve-ci 60` 写出 61MiB → `systemctl restart pve-ci.service`：
 `logs/server-20261217T071612.log.gz`（230558 字节，0600）+ 新的 0 字节 `server.log`；留存份数 ≤5。
 

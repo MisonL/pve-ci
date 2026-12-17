@@ -51,6 +51,7 @@ sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci \
 ```sh
 systemctl daemon-reload
 systemctl enable --now pve-ci.service
+systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
 
 pve-ci login --server https://pve-ci.example:8165 --cacert /etc/pve-ci/server.crt --name admin
 pve-ci project create --id hello-win --name hello-win
@@ -64,7 +65,12 @@ pve-ci run wait --run-id <id> --timeout 15m
 ## 5. 备份与恢复
 
 - 备份落点必须在独立卷/远端：`pve-ci-backup.timer` 每天 03:30 触发 `backup.service`；
-  服务失败由 `OnFailure=pve-ci-alert@backup.service` 记入 journal。
+  服务失败由 `OnFailure=pve-ci-alert@backup.service` 记入 journal（`OnFailure=` 必须写在
+  `[Unit]` 段——systemd 忽略其他段里的这个键）。
+- 独立卷的 LXC 做法：在 PVE 宿主上给 CT 挂一个宿主目录作 mp（备份随宿主存储走，
+  与 CT rootfs 分离），例如
+  `pct set <ctid> -mp0 /mnt/pve-data/<ctid>-backup,mp=/var/backups/pve-ci`；
+  单机无独立存储时至少落到宿主文件系统，不要留在 CT 根卷里。
 - 备份内容：`sqlite3 .backup` 一致性库 + 状态目录镜像（排除 work/logs/rolling db）；
   目录 0700、文件 0600。需要加密时设置 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...`。
 - 恢复演练（在隔离 LXC 上）：

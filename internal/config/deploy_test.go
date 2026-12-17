@@ -44,6 +44,28 @@ func TestLXCUnitsContract(t *testing.T) {
 	}
 }
 
+// OnFailure= 属于 [Unit] 段：写在 [Service] 下 systemd 会忽略并在 journal 里警告，
+// 「备份失败告警」整条失效（真机 journal 实测）。守护它必须落在 [Unit] 段内。
+func TestBackupOnFailureIsInUnitSection(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci-backup.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := string(b)
+	unitIdx := strings.Index(unit, "[Unit]")
+	svcIdx := strings.Index(unit, "[Service]")
+	if unitIdx < 0 || svcIdx < 0 {
+		t.Fatalf("pve-ci-backup.service missing sections: %q", unit)
+	}
+	failIdx := strings.Index(unit, "OnFailure=")
+	if failIdx < 0 {
+		t.Fatal("OnFailure missing")
+	}
+	if !(failIdx > unitIdx && failIdx < svcIdx) {
+		t.Fatalf("OnFailure= must be in [Unit] section (systemd ignores it in [Service]); file:\n%s", unit)
+	}
+}
+
 // backup.sh 必须可重复执行：第二次运行要替换 state 镜像，不能套成 state/state.tmp。
 func TestBackupScriptIsRepeatable(t *testing.T) {
 	for _, bin := range []string{"sh", "sqlite3", "rsync"} {

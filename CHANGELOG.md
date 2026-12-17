@@ -58,3 +58,6 @@
 - `build_failed` 的 verdict 带上构建命令的 stderr（编译器诊断在 stderr），并剥掉
   PowerShell CLIXML 序列化块——build-failed run 不产生归档，这是唯一可查的编译错误。
 - 源码快照校验接受文档给出的递归 tar（`./` 相对路径与目录项）；普通文件落归档根仍拒。
+- 备份单元的 `OnFailure=` 从 `[Service]` 段移回 `[Unit]` 段——systemd 忽略其他段里的
+  该键（journal 警告 Unknown key），备份失败告警此前整条失效；install.md 补上
+  `systemctl enable --now pve-ci-backup.timer` 步骤与 LXC 独立卷挂载配方。
