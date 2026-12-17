@@ -174,3 +174,29 @@ func TestDefaultBuilderSelectionOnly(t *testing.T) {
 		}
 	}
 }
+
+// Debian 12 的 xorriso 1.5.4 不支持 -udf；优先选真正能产 UDF 的工具。
+func TestLinuxISOBuilderPrefersUDFCapable(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	mk("xorriso", "#!/bin/sh\necho 'xorriso 1.5.4'\n")
+	if _, _, err := linuxISOBuilder(); err == nil || !strings.Contains(err.Error(), "genisoimage") {
+		t.Fatalf("want genisoimage hint for xorriso without -udf, got %v", err)
+	}
+	mk("genisoimage", "#!/bin/sh\nexit 0\n")
+	if kind, _, err := linuxISOBuilder(); err != nil || kind != "genisoimage" {
+		t.Fatalf("kind=%q err=%v, want genisoimage", kind, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "genisoimage")); err != nil {
+		t.Fatal(err)
+	}
+	mk("xorriso", "#!/bin/sh\necho '  -udf  enable UDF'\n")
+	if kind, _, err := linuxISOBuilder(); err != nil || kind != "xorriso" {
+		t.Fatalf("kind=%q err=%v, want xorriso", kind, err)
+	}
+}

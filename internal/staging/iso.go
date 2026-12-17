@@ -50,7 +50,7 @@ type ISOInfo struct {
 // ISOBuilder 默认为 hdiutil；测试可注入。
 type ISOBuilder func(srcDir, outPath string) error
 
-// LinuxBuilder 用 xorriso（缺省时退 genisoimage）产出 UDF+Joliet ISO。
+// LinuxBuilder 用支持 UDF 的工具（genisoimage 优先，其次支持 -udf 的 xorriso）产出 UDF+Joliet ISO。
 func LinuxBuilder(srcDir, outPath string) error {
 	kind, _, err := linuxISOBuilder()
 	if err != nil {
@@ -70,11 +70,20 @@ func LinuxBuilder(srcDir, outPath string) error {
 	return nil
 }
 
+// linuxISOBuilder 选一个真正支持 -udf 的工具：genisoimage（cdrkit）优先；
+// 只有 xorriso 时先看它的 mkisofs 仿真是否声明 -udf（Debian 12 的 1.5.4 不支持）。
 func linuxISOBuilder() (string, string, error) {
-	for _, bin := range []string{"xorriso", "genisoimage"} {
-		if p, err := exec.LookPath(bin); err == nil {
-			return bin, p, nil
+	if p, err := exec.LookPath("genisoimage"); err == nil {
+		return "genisoimage", p, nil
+	}
+	if p, err := exec.LookPath("xorriso"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out, _ := exec.CommandContext(ctx, p, "-as", "mkisofs", "-help").CombinedOutput()
+		if strings.Contains(string(out), "-udf") {
+			return "xorriso", p, nil
 		}
+		return "", "", fmt.Errorf("xorriso at %s lacks -udf support; install genisoimage", p)
 	}
 	return "", "", fmt.Errorf("no ISO builder: need xorriso or genisoimage")
 }
