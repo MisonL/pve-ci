@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/schema"
 )
 
 type StageEntry struct {
@@ -177,8 +178,13 @@ func copyFile(src, dst string) error {
 }
 
 // AssembleTree 生成 staging 目录与 manifest（不含 ISO 打包）。
+// 目录名前缀带 runID：owner 崩溃后本地残留无从归属，Reconcile 就无法安全清理。
 func AssembleTree(req BuildRequest) (*StagingTree, error) {
-	dir, err := os.MkdirTemp(req.OutDir, "staging-")
+	prefix := "staging-"
+	if schema.ValidRunID(req.RunID) {
+		prefix = "staging-" + req.RunID + "-"
+	}
+	dir, err := os.MkdirTemp(req.OutDir, prefix)
 	if err != nil {
 		return nil, err
 	}

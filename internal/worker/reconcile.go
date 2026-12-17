@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
@@ -136,7 +139,63 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 		_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_iso_sweep", w.cfg.Cluster, "failed",
 			map[string]any{"error": isoErr.Error()})
 	}
+	// 5. 本地残留（ci-<runID>.iso、staging-<runID>-*、work/<runID>）：口径与远程 ISO 一致，
+	//    只清终态且不在保留期的 run；莫名归属的文件（认不出 runID）不猜、不删。
+	w.sweepLocalArtifacts(ctx)
 	return rep, nil
+}
+
+// sweepLocalArtifacts 清理终态 run 留在状态目录里的 staging 产物。
+// 同一 run 的本地产物没有远端那么强的一致性证明，但都是本 run 私有临时物；
+// 只有「run 行终态 + 保留期已过」才删，活动 run、保留现场、认不出归属的一律保留。
+func (w *Worker) sweepLocalArtifacts(ctx context.Context) {
+	stateDir := w.d.StateDir
+	if stateDir == "" {
+		return
+	}
+	terminal := func(runID string) bool {
+		run, err := w.d.Store.GetRun(ctx, runID)
+		if err != nil {
+			return false
+		}
+		if run.State != "done" {
+			return false
+		}
+		if until, keep := retainedUntil(run.VerdictJSON); keep && until.After(w.d.Now()) {
+			return false
+		}
+		return true
+	}
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		switch {
+		case strings.HasPrefix(name, "ci-") && strings.HasSuffix(name, ".iso"):
+			runID := strings.TrimSuffix(strings.TrimPrefix(name, "ci-"), ".iso")
+			if schema.ValidRunID(runID) && terminal(runID) {
+				_ = os.Remove(filepath.Join(stateDir, name))
+			}
+		case strings.HasPrefix(name, "staging-"):
+			// 新格式带 runID（staging-<runID>-<rand>）；老格式无从归属，保留。
+			runID := strings.TrimPrefix(name, "staging-")
+			if idx := strings.LastIndex(runID, "-"); idx > 0 {
+				runID = runID[:idx]
+			}
+			if schema.ValidRunID(runID) && terminal(runID) {
+				_ = os.RemoveAll(filepath.Join(stateDir, name))
+			}
+		}
+	}
+	if workEntries, werr := os.ReadDir(filepath.Join(stateDir, "work")); werr == nil {
+		for _, e := range workEntries {
+			if schema.ValidRunID(e.Name()) && terminal(e.Name()) {
+				_ = os.RemoveAll(filepath.Join(stateDir, "work", e.Name()))
+			}
+		}
+	}
 }
 
 // sweepOrphanISOs 回收「runID 对得上、且该 run 已终态又不在保留期」的 ISO。

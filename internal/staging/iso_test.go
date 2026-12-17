@@ -200,3 +200,17 @@ func TestLinuxISOBuilderPrefersUDFCapable(t *testing.T) {
 		t.Fatalf("kind=%q err=%v, want xorriso", kind, err)
 	}
 }
+
+// staging 目录名必须带 runID：owner 崩溃后 Reconcile 才能把残留归回该 run 再清理。
+func TestAssembleTreeStagingDirCarriesRunID(t *testing.T) {
+	req := fixtureRequest(t)
+	tree, err := AssembleTree(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tree.Dir)
+	want := "staging-" + req.RunID + "-"
+	if base := filepath.Base(tree.Dir); !strings.HasPrefix(base, want) {
+		t.Fatalf("staging dir %q must start with %q", base, want)
+	}
+}

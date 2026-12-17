@@ -1193,3 +1193,71 @@ func TestReapAdoptDeletesRunISOAndRecordsCleanup(t *testing.T) {
 		t.Fatalf("state=%s cleanup=%+v", run.State, v.Cleanup)
 	}
 }
+
+// 崩溃接管的本地残留（ci-<runID>.iso、staging-<runID>-*、work/<runID>）同样要清：
+// 远程 ISO 删了、本地 staging 不删，状态卷会一直涨。活动 run 与保留期内的不动。
+func TestReconcileSweepsLocalStagingArtifacts(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.ISO = "hdd"
+	stateDir := t.TempDir()
+	fx.w.d.StateDir = stateDir
+
+	// 终态 run（无保留期）。
+	doneID := "20261216T010101-p1-aaaa"
+	fx.seedRunning(t, doneID)
+	r, err := fx.st.GetRun(ctx, doneID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, r.ID, "running", "unreachable", r.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	r2, _ := fx.st.GetRun(ctx, doneID)
+	if _, err := fx.st.TransitionRun(ctx, r2.ID, "unreachable", "done", r2.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	// 活动 run（排队中）的残留必须保留。
+	active := fx.submitSameSource("active")
+
+	mk := func(p string, dir bool) {
+		t.Helper()
+		if dir {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doneStaging := filepath.Join(stateDir, "staging-"+doneID+"-111")
+	doneISO := filepath.Join(stateDir, "ci-"+doneID+".iso")
+	doneWork := filepath.Join(stateDir, "work", doneID)
+	activeStaging := filepath.Join(stateDir, "staging-"+active.ID+"-222")
+	activeISO := filepath.Join(stateDir, "ci-"+active.ID+".iso")
+	activeWork := filepath.Join(stateDir, "work", active.ID)
+	unknownStaging := filepath.Join(stateDir, "staging-20261216T010101-p1-zzzz-333")
+	for _, p := range []string{doneStaging, doneISO, doneWork, activeStaging, activeISO, activeWork, unknownStaging} {
+		mk(p, p == doneStaging || p == doneWork || p == activeStaging || p == activeWork || p == unknownStaging)
+	}
+
+	fx.tr.On("PveshGet", []byte("[]"), nil)
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{doneStaging, doneISO, doneWork} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("terminal run local leftover survived: %s", p)
+		}
+	}
+	for _, p := range []string{activeStaging, activeISO, activeWork, unknownStaging} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("must not touch %s: %v", p, err)
+		}
+	}
+}
