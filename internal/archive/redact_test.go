@@ -9,9 +9,19 @@ import (
 	"github.com/MisonL/pve-ci/internal/testutil"
 )
 
+// 夹具的 PEM 标记分段拼接：运行时与整段字面量完全相同，但源码里不出现连续的
+// BEGIN…END 私钥文本，历史密钥扫描就不会把脱敏夹具当真实私钥（无需全局豁免）。
+const (
+	fakePemBegin = "-----BEGIN "
+	fakePemEnd   = "-----END "
+	pemKeyTag    = "PRIVATE KEY-----"
+	fakeOpenSSH  = "OPENSSH "
+	fakeRSAKey   = "AAAAB3NzaC1yc2E"
+)
+
 func TestRedactTokensNotEvidence(t *testing.T) {
 	in := "PVEAPIToken=root@pam!ci=secret\nAuthorization: bearer abc\n" +
-		"-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\n" +
+		fakePemBegin + fakeOpenSSH + pemKeyTag + "\n" + fakeRSAKey + "\n" + fakePemEnd + fakeOpenSSH + pemKeyTag + "\n" +
 		"preChecksSha=" + testutil.Hex64("d") + "\nsha256:" + testutil.Hex64("e")
 	out := string(Redact([]byte(in)))
 	for _, leak := range []string{"secret", "abc", "AAAAB3NzaC1yc2E"} {
@@ -202,7 +212,7 @@ func TestRedactJSONLAndTopLevelString(t *testing.T) {
 
 // 含 JSON 行的混合日志里，跨行的 PEM 私钥块仍要整段脱敏。
 func TestRedactPEMMixedWithJSONLines(t *testing.T) {
-	in := "{\"a\":1}\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\npassword=abc\n"
+	in := "{\"a\":1}\n" + fakePemBegin + fakeOpenSSH + pemKeyTag + "\n" + fakeRSAKey + "\n" + fakePemEnd + fakeOpenSSH + pemKeyTag + "\npassword=abc\n"
 	out := string(Redact([]byte(in)))
 	if strings.Contains(out, "AAAAB3NzaC1yc2E") {
 		t.Fatalf("PEM key leaked: %q", out)
@@ -242,7 +252,7 @@ func TestRedactJSONInJSONStrings(t *testing.T) {
 
 // JSON 字符串里的伪 PEM 标记不能跨字段匹配吃掉中间字段；真正的 PEM 块仍要脱敏。
 func TestRedactPEMInsideJSONStrings(t *testing.T) {
-	in := `{"a":"-----BEGIN PRIVATE KEY-----","b":"important","c":"-----END PRIVATE KEY-----","d":"kept"}`
+	in := `{"a":"` + fakePemBegin + pemKeyTag + `","b":"important","c":"` + fakePemEnd + pemKeyTag + `","d":"kept"}`
 	out := Redact([]byte(in))
 	var v map[string]string
 	if err := json.Unmarshal(out, &v); err != nil {
@@ -251,7 +261,7 @@ func TestRedactPEMInsideJSONStrings(t *testing.T) {
 	if v["b"] != "important" || v["d"] != "kept" {
 		t.Fatalf("fields dropped by PEM pre-pass: %s", out)
 	}
-	in2 := `{"key":"-----BEGIN PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END PRIVATE KEY-----"}`
+	in2 := `{"key":"` + fakePemBegin + pemKeyTag + `\nAAAAB3NzaC1yc2E\n` + fakePemEnd + pemKeyTag + `"}`
 	out2 := Redact([]byte(in2))
 	if !json.Valid(out2) || strings.Contains(string(out2), "AAAAB3NzaC1yc2E") {
 		t.Fatalf("PEM in JSON must be redacted and valid: %s", out2)
@@ -279,7 +289,7 @@ func TestRedactJSONKeyMatchScope(t *testing.T) {
 
 // 引号守卫必须覆盖嵌套 JSON 与文本规则：伪 PEM 标记跨过引号不能吃掉中间内容，真 PEM 仍要脱敏。
 func TestRedactPEMFakeMarkersAcrossQuotes(t *testing.T) {
-	nested := `{"body":"{\"a\":\"-----BEGIN PRIVATE KEY-----\",\"b\":\"important\",\"c\":\"-----END PRIVATE KEY-----\",\"d\":\"kept\"}"}`
+	nested := `{"body":"{\"a\":\"` + fakePemBegin + pemKeyTag + `\",\"b\":\"important\",\"c\":\"` + fakePemEnd + pemKeyTag + `\",\"d\":\"kept\"}"}`
 	out := Redact([]byte(nested))
 	if !json.Valid(out) {
 		t.Fatalf("invalid outer JSON: %s", out)
@@ -296,12 +306,12 @@ func TestRedactPEMFakeMarkersAcrossQuotes(t *testing.T) {
 		t.Fatalf("nested fields dropped by PEM match: %s", outer["body"])
 	}
 
-	text := `a="-----BEGIN PRIVATE KEY-----" b="important" c="-----END PRIVATE KEY-----"`
+	text := `a="` + fakePemBegin + pemKeyTag + `" b="important" c="` + fakePemEnd + pemKeyTag + `"`
 	if got := string(Redact([]byte(text))); !strings.Contains(got, "important") {
 		t.Fatalf("text fields dropped by PEM match: %s", got)
 	}
 
-	realPEM := "-----BEGIN PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END PRIVATE KEY-----"
+	realPEM := fakePemBegin + pemKeyTag + "\n" + fakeRSAKey + "\n" + fakePemEnd + pemKeyTag
 	if got := string(Redact([]byte("x " + realPEM + " y"))); strings.Contains(got, "AAAAB3NzaC1yc2E") {
 		t.Fatalf("real PEM leaked in text: %s", got)
 	}
@@ -314,7 +324,7 @@ func TestRedactPEMFakeMarkersAcrossQuotes(t *testing.T) {
 
 // 带引号的假 BEGIN 标记后面跟着真 PEM 时，真私钥仍要脱敏（匹配不能跨引号，但也不能因此放弃后续扫描）。
 func TestRedactPEMAfterQuotedFakeMarker(t *testing.T) {
-	body := "err: unexpected \"-----BEGIN PRIVATE KEY-----\" header\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----\n"
+	body := "err: unexpected \"" + fakePemBegin + pemKeyTag + "\" header\n" + fakePemBegin + pemKeyTag + "\nMIIEvQIBADANBgkq\n" + fakePemEnd + pemKeyTag + "\n"
 	for _, tc := range map[string]string{
 		"text":  body,
 		"jsonl": "{\"a\":1}\n" + body,

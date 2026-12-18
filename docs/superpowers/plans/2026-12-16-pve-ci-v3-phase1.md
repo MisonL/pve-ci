@@ -330,10 +330,10 @@ func TestUnpackRevalidatesAndCleans(t *testing.T) {
 func TestSaveScansSecretsAndAudits(t *testing.T) {
 	ctx := context.Background(); s := openSource(t)
 	cases := map[string]string{
-		"pem":    "-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+		"pem":    pemFixture("OPENSSH PRIVATE KEY-----", "AAA"), // 夹具分段拼接，见源码注释
 		"pve":    "PVEAPIToken=root@pam!ci=secret\n",
 		"bearer": "Authorization: Bearer abc\n",
-		"akia":   "AKIAABCDEFGHIJKLMNOP\n",
+		"akia":   "AKIA" + "ABCDEFGHIJKLMNOP\n",
 	}
 	for name, body := range cases {
 		f, err := os.Open(testutil.MkTarBody(t, "s", body))

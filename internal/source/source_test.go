@@ -142,20 +142,26 @@ func TestUnpackRevalidatesAndCleans(t *testing.T) {
 	}
 }
 
+// pemFixture 生成扫描用例的假 PEM：标记分段拼接（运行时仍是同一个字符串），源码里不出现
+// 连续的 BEGIN…END 私钥文本，历史密钥扫描就不会把夹具当真实私钥（无需全局豁免）。
+func pemFixture(label, body string) string {
+	return "-----BEGIN " + label + "\n" + body + "\n" + "-----END " + label + "\n"
+}
+
 func TestSaveScansSecretsAndAudits(t *testing.T) {
 	ctx := context.Background()
 	s := openSource(t)
 	cases := map[string]string{
-		"pem":     "-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----\n",
-		"pem-ec":  "-----BEGIN EC PRIVATE KEY-----\nAAA\n-----END EC PRIVATE KEY-----\n",
-		"pem-dsa": "-----BEGIN DSA PRIVATE KEY-----\nAAA\n-----END DSA PRIVATE KEY-----\n",
-		"pem-enc": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
-		"pem-pgp": "-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAA\n-----END PGP PRIVATE KEY BLOCK-----\n",
+		"pem":     pemFixture("OPENSSH PRIVATE KEY-----", "AAA"),
+		"pem-ec":  pemFixture("EC PRIVATE KEY-----", "AAA"),
+		"pem-dsa": pemFixture("DSA PRIVATE KEY-----", "AAA"),
+		"pem-enc": pemFixture("ENCRYPTED PRIVATE KEY-----", "AAA"),
+		"pem-pgp": pemFixture("PGP PRIVATE KEY BLOCK-----", "AAA"),
 		"pve":     "PVEAPIToken=root@pam!ci=secret\n",
 		"bearer":  "Authorization: Bearer abc\n",
-		"akia":    "AKIAABCDEFGHIJKLMNOP\n",
-		"github":  "token: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
-		"env-tok": "PVE_CI_TOKEN=abcd1234efgh5678\n",
+		"akia":    "AKIA" + "ABCDEFGHIJKLMNOP\n",
+		"github":  "token: ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789\n",
+		"env-tok": "PVE_CI_TOKEN=" + "abcd1234efgh5678\n",
 	}
 	for name, body := range cases {
 		f, err := os.Open(testutil.MkTarBody(t, "s", body))
