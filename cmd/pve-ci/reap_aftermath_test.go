@@ -12,7 +12,7 @@ import (
 // dry-run 预览不得删除任何东西：两个清理步骤都必须不被调用。
 func TestReapAfterExecuteSkipsHooksOnDryRun(t *testing.T) {
 	isoCalls, gcCalls := 0, 0
-	a := reapAfterExecute(true, "/state", &config.Config{}, time.Unix(1700000000, 0),
+	a := reapAfterExecute(true, "/state", &config.Config{}, func() time.Time { return time.Unix(1700000000, 0) },
 		func() ([]string, error) { isoCalls++; return []string{"ci-x.iso"}, nil },
 		func(string, *config.Config, time.Time) ([]string, error) { gcCalls++; return []string{"p"}, nil })
 	if isoCalls != 0 || gcCalls != 0 {
@@ -33,9 +33,14 @@ func TestReapAfterExecuteRunsHooksAndKeepsErrors(t *testing.T) {
 	now := time.Unix(1700000123, 0)
 	var gotDir string
 	var gotNow time.Time
-	a := reapAfterExecute(false, "/state", cfg, now,
-		func() ([]string, error) { return []string{"ci-old.iso"}, errors.New("iso scan failed") },
+	var order []string
+	a := reapAfterExecute(false, "/state", cfg, func() time.Time { return now },
+		func() ([]string, error) {
+			order = append(order, "iso")
+			return []string{"ci-old.iso"}, errors.New("iso scan failed")
+		},
 		func(stateDir string, c *config.Config, n time.Time) ([]string, error) {
+			order = append(order, "gc")
 			gotDir, gotNow = stateDir, n
 			if c != cfg {
 				t.Errorf("gc got cfg %p, want %p", c, cfg)
@@ -45,11 +50,22 @@ func TestReapAfterExecuteRunsHooksAndKeepsErrors(t *testing.T) {
 	if gotDir != "/state" || !gotNow.Equal(now) {
 		t.Fatalf("gc args = (%q, %v)", gotDir, gotNow)
 	}
+	if len(order) != 2 || order[0] != "iso" || order[1] != "gc" {
+		t.Fatalf("cleanup order = %v, want [iso gc]", order)
+	}
 	if a.ISOErr == nil || a.ProductErr != nil {
 		t.Fatalf("aftermath = %+v", a)
 	}
 	if code := reapExitCode(false, pipeline.ExecReport{}, a); code != 20 {
 		t.Errorf("iso scan failure exit = %d, want 20", code)
+	}
+	// 产物 GC 的错误同样必须保留（不能只留结果、吞掉 err）。
+	gcErr := errors.New("gc failed")
+	a2 := reapAfterExecute(false, "/state", cfg, func() time.Time { return now },
+		func() ([]string, error) { return []string{"ci.iso"}, nil },
+		func(string, *config.Config, time.Time) ([]string, error) { return []string{"p"}, gcErr })
+	if !errors.Is(a2.ProductErr, gcErr) {
+		t.Fatalf("gc error dropped: %+v", a2)
 	}
 	clean := reapAftermath{ISOs: []string{"a"}, Products: []string{"p"}}
 	if code := reapExitCode(false, pipeline.ExecReport{}, clean); code != 0 {
@@ -66,7 +82,15 @@ func TestReapAfterExecuteRunsHooksAndKeepsErrors(t *testing.T) {
 
 // --json 输出必须带上清理结果，调度器据此判断是否有残留。
 func TestReapJSONCarriesCleanupResults(t *testing.T) {
-	m := reapJSON(true, nil, pipeline.ExecReport{}, reapAftermath{ISOs: []string{"ci-a.iso"}, Products: []string{"p1"}})
+	plan := []pipeline.Action{{VMID: 950, Class: "orphan", Reason: "no run"}}
+	rep := pipeline.ExecReport{Destroyed: []int{950}, Errors: []string{"e"}}
+	m := reapJSON(true, plan, rep, reapAftermath{ISOs: []string{"ci-a.iso"}, Products: []string{"p1"}})
+	if got, ok := m["plan"].([]pipeline.Action); !ok || len(got) != 1 || got[0].VMID != 950 {
+		t.Errorf("plan = %#v", m["plan"])
+	}
+	if got, ok := m["exec"].(pipeline.ExecReport); !ok || len(got.Errors) != 1 || len(got.Destroyed) != 1 {
+		t.Errorf("exec = %#v", m["exec"])
+	}
 	if m["dryRun"] != true {
 		t.Errorf("dryRun = %v", m["dryRun"])
 	}

@@ -311,7 +311,7 @@ func runReap(args []string) int {
 		fmt.Fprintf(os.Stderr, "reap: execute: %v\n", err)
 		return 20
 	}
-	after := reapAfterExecute(dryRun, paths.StateDir(), cfg, time.Now(),
+	after := reapAfterExecute(dryRun, paths.StateDir(), cfg, time.Now,
 		func() ([]string, error) { return pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO) },
 		localProductsGC)
 	if *jsonOut {
@@ -336,7 +336,9 @@ type reapAftermath struct {
 
 // reapAfterExecute 在 ReapExecute 之后做资源清理。dry-run 一律跳过（预览不得删任何东西）；
 // 两步的错误都保留在返回值里交给 reapExitCode，绝不静默吞掉。
-func reapAfterExecute(dryRun bool, stateDir string, cfg *config.Config, now time.Time,
+// now 是时钟（不是时间点）：产物 GC 的窗口必须按 GC 真正执行的那一刻算，而不是按
+// 调用方进入本函数的那一刻——孤儿 ISO 扫描可能耗时数秒到数分钟。
+func reapAfterExecute(dryRun bool, stateDir string, cfg *config.Config, now func() time.Time,
 	orphanISOs func() ([]string, error), gcProducts func(string, *config.Config, time.Time) ([]string, error)) reapAftermath {
 	var a reapAftermath
 	if dryRun {
@@ -348,7 +350,7 @@ func reapAfterExecute(dryRun bool, stateDir string, cfg *config.Config, now time
 	}
 	// 常驻 server 由持 cache 实例的 gcLoop 独占产物 GC；本地 CLI 模式没有 server，
 	// 调用方已持 stateDir 排他锁，可安全重开 cache.jsonl 回收未被引用且过窗的产物。
-	a.Products, a.ProductErr = gcProducts(stateDir, cfg, now)
+	a.Products, a.ProductErr = gcProducts(stateDir, cfg, now())
 	if a.ProductErr != nil {
 		fmt.Fprintf(os.Stderr, "reap: products gc: %v\n", a.ProductErr)
 	}
@@ -363,7 +365,8 @@ func reapExitCode(dryRun bool, rep pipeline.ExecReport, a reapAftermath) int {
 	return 0
 }
 
-// reapJSON 是 --json 的载荷：清理结果必须出现在输出里，调度器据此判断残留。
+// reapJSON 是 --json 的载荷：清理结果必须出现在输出里，供日志留档与人工核对
+// （deploy/scheduler/reap.sh 把整段 JSON 写进 reap.log，不做字段解析）。
 func reapJSON(dryRun bool, plan []pipeline.Action, rep pipeline.ExecReport, a reapAftermath) map[string]any {
 	return map[string]any{
 		"dryRun":         dryRun,
