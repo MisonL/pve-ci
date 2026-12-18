@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -947,5 +948,31 @@ func TestAPIJSONIsCamelCaseAndHidesSecrets(t *testing.T) {
 		if _, ok := audit[0][k]; !ok {
 			t.Fatalf("audit field %q missing: %s", k, rec.Body.String())
 		}
+	}
+}
+
+// epoch 2 的 seq 从 1 重新开始：after 游标必须携带 epoch，否则接管后的事件永远读不到。
+func TestEventsCursorIncludesEpoch(t *testing.T) {
+	fx := newServerFx(t)
+	run := fx.seedRun("p1", "20261216T010101-p1-epoc", "queued")
+	ctx := context.Background()
+	if _, err := fx.st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: run.Epoch,
+		Type: "step", Data: []byte(`{"phase":"before"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: run.Epoch + 1,
+		Type: "step", Data: []byte(`{"phase":"after"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	rec := fx.do("GET", "/v1/runs/"+run.ID+"/events?epoch="+strconv.Itoa(int(run.Epoch))+"&after=1", "", fx.adminPAT(), "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("events: %d %s", rec.Code, rec.Body.String())
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || out[0]["epoch"] != float64(run.Epoch+1) {
+		t.Fatalf("cursor must return epoch-2 event: %s", rec.Body.String())
 	}
 }

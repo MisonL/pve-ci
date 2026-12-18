@@ -203,3 +203,24 @@ func TestGCPressurePreservesSealAndChecksums(t *testing.T) {
 		}
 	}
 }
+
+// logs --pin 写下的 .pinned 必须让归档同时免于保留期清理和水位压力。
+func TestGCRespectsPinnedArchives(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	pinnedDir := mkArchive(t, dir, "pinned-old", old, false)
+	if err := os.WriteFile(filepath.Join(pinnedDir, ".pinned"), []byte("pinned\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pinnedDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	gone, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pinnedDir); err != nil {
+		t.Fatalf("pinned archive removed under pressure: gone=%v err=%v", gone, err)
+	}
+}

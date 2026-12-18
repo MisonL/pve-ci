@@ -57,6 +57,10 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 		if referenced[e.name] {
 			continue
 		}
+		// pin 标记与 referenced 同权：人工要求留证的归档任何压力下都不删。
+		if pinned(e.path) {
+			continue
+		}
 		state := classifyArchive(e.path)
 		if state == archivePassed && (now.Sub(e.mod) > retain || pressure) {
 			if err := os.RemoveAll(e.path); err != nil {
@@ -82,6 +86,12 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 
 // isArchiveDir 判断一个目录是否是归档叶子：含 steps/ 子目录或 .sealed 标记。
 // 只认叶子，避免把 project/年/月/日 当成归档。
+// pinned：`pve-ci logs --pin` 留下的免 GC 标记。
+func pinned(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, ".pinned"))
+	return err == nil
+}
+
 func isArchiveDir(p, name, root string) bool {
 	if p == root {
 		return false

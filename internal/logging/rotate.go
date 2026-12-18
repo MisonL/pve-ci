@@ -124,10 +124,19 @@ func (w *Writer) rotateLocked() error {
 	ts := w.now().UTC().Format(tsLayout)
 	dst := strings.TrimSuffix(w.path, ".log") + "-" + ts + ".log.gz"
 	for i := 2; ; i++ {
-		if _, err := os.Stat(dst); os.IsNotExist(err) {
+		_, err := os.Stat(dst)
+		if err == nil {
+			dst = strings.TrimSuffix(w.path, ".log") + fmt.Sprintf("-%s-%d.log.gz", ts, i)
+			continue
+		}
+		if os.IsNotExist(err) {
 			break
 		}
-		dst = strings.TrimSuffix(w.path, ".log") + fmt.Sprintf("-%s-%d.log.gz", ts, i)
+		// 权限/IO 错误不是"文件已存在"：不能无限换名，也不能把 writer 留在无句柄状态。
+		if rerr := w.reopen(); rerr != nil {
+			return fmt.Errorf("rotate: stat %s: %v; reopen: %w", dst, err, rerr)
+		}
+		return fmt.Errorf("rotate: stat %s: %w", dst, err)
 	}
 	if err := gzipFile(w.path, dst); err != nil {
 		// 压缩失败不能把写器留在「无句柄」状态：重开原文件继续追加，

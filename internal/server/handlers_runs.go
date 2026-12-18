@@ -139,7 +139,19 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	evs, err := s.cfg.Store.Events(r.Context(), run.ID, after)
+	var evs []store.Event
+	var err error
+	if epStr := r.URL.Query().Get("epoch"); epStr != "" {
+		// 新游标 (epoch, seq)：兼容旧客户端（只带 after 时仍是原 seq 语义）。
+		epoch, perr := strconv.ParseInt(epStr, 10, 64)
+		if perr != nil || epoch < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_args", "epoch must be a non-negative integer")
+			return
+		}
+		evs, err = s.cfg.Store.EventsAfter(r.Context(), run.ID, epoch, after)
+	} else {
+		evs, err = s.cfg.Store.Events(r.Context(), run.ID, after)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -147,7 +159,7 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(evs))
 	for _, ev := range evs {
 		out = append(out, map[string]any{
-			"seq": ev.Seq, "type": ev.Type, "at": ev.At, "data": json.RawMessage(archive.Redact(ev.Data)),
+			"epoch": ev.Epoch, "seq": ev.Seq, "type": ev.Type, "at": ev.At, "data": json.RawMessage(archive.Redact(ev.Data)),
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

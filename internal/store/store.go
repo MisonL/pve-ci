@@ -548,9 +548,20 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
 }
 
 func (s *Store) Events(ctx context.Context, runID string, afterSeq int64) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND seq>? ORDER BY epoch, seq`,
-		runID, afterSeq)
+	return s.queryEvents(ctx, `SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND seq>? ORDER BY epoch, seq`, runID, afterSeq)
+}
+
+// EventsAfter 是带 epoch 的游标：接管后新 epoch 的 seq 从 1 重新开始，旧游标 (seq only)
+// 会永远跳过 seq 不大于旧序号的后续事件。返回 epoch > afterEpoch 的全部事件，
+// 加上同 epoch 内 seq > afterSeq 的事件。
+func (s *Store) EventsAfter(ctx context.Context, runID string, afterEpoch, afterSeq int64) ([]Event, error) {
+	return s.queryEvents(ctx,
+		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND (epoch>? OR (epoch=? AND seq>?)) ORDER BY epoch, seq`,
+		runID, afterEpoch, afterEpoch, afterSeq)
+}
+
+func (s *Store) queryEvents(ctx context.Context, q string, args ...any) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
