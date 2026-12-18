@@ -61,6 +61,13 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	}
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), body.Project); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "unknown_project", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "submitRun", gerr)
+		return
+	}
 	if s.cfg.Worker == nil {
 		writeErr(w, http.StatusServiceUnavailable, "not_ready", "worker unavailable")
 		return
@@ -72,6 +79,7 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	run, created, err := s.cfg.Worker.Submit(r.Context(), worker.SubmitParams{
 		Project: body.Project, Actor: sub.ID, TarSHA: body.TarSHA, ConfigSHA: body.ConfigSHA,
 		FlagsJSON: flags, IdempotencyKey: key, RequestHash: sha256Hex(raw),
+		Auth: &store.ProjectActor{ProjectID: body.Project, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)},
 	})
 	switch {
 	case errors.Is(err, store.ErrIdempotencyConflict):
@@ -82,6 +90,10 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusUnprocessableEntity, "unknown_snapshot_or_config", "snapshot or ci config not found")
+		return
+	case errors.Is(err, store.ErrForbiddenActor):
+		s.auditDenied(r, sub.ID, "submit_run", body.Project)
+		writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	case err != nil:
 		// worker/store 的原始错误可能带节点地址或 schema 细节：只进日志，不回显。

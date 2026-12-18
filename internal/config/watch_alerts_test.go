@@ -45,7 +45,7 @@ func TestWatchAlertsMarksDeliveredOnlyAfterSuccess(t *testing.T) {
 	}
 
 	// 投递失败：不得标记
-	run("PATH=" + os.Getenv("PATH"), "PVE_CI_ALERT_CMD=false")
+	run("PATH="+os.Getenv("PATH"), "PVE_CI_ALERT_CMD=false")
 	if readDelivered(seen, alertFile) {
 		t.Fatal("failed delivery must not be marked delivered")
 	}

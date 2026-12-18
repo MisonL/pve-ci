@@ -8,6 +8,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/source"
+	"github.com/MisonL/pve-ci/internal/store"
 )
 
 func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -22,6 +23,13 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	}
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), project); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "uploadSnapshot", gerr)
+		return
+	}
 	if s.cfg.Source == nil {
 		writeErr(w, http.StatusServiceUnavailable, "not_ready", "snapshot store unavailable")
 		return
@@ -30,7 +38,8 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large", "snapshot exceeds 256MiB")
 		return
 	}
-	row, err := s.cfg.Source.Save(r.Context(), project, sub.ID, http.MaxBytesReader(w, r.Body, maxSnapshot), maxSnapshot)
+	actor := store.ProjectActor{ProjectID: project, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
+	row, err := s.cfg.Source.SaveAuthorized(r.Context(), actor, http.MaxBytesReader(w, r.Body, maxSnapshot), maxSnapshot)
 	switch {
 	case errors.Is(err, source.ErrArchiveTooLarge):
 		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "too_large"})
@@ -46,6 +55,13 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, source.ErrSecretDetected):
 		// spec §1291：命中固定模式密钥返回 400 secret_detected（审计已由 source.Save 写入）。
 		writeErr(w, http.StatusBadRequest, "secret_detected", "snapshot contains secrets")
+		return
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	case errors.Is(err, store.ErrForbiddenActor):
+		s.auditDenied(r, sub.ID, "snapshot_upload", project)
+		writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	case err != nil:
 		// 解包截断等客户端错误与磁盘/存储错误混在一起：详情只进服务端日志，不回显路径。

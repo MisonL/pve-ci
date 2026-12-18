@@ -6,6 +6,7 @@ package archive
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -42,6 +43,9 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
 	// = / : 后的引号值（单引号或双引号）：整个值替换，值里的转义与标点都算值的一部分。
 	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
+	// URL 查询串里百分号编码的分隔符：?token%3D<value>%26x%3D1 的 = 被编码成 %3D，
+	// 裸值规则（要求字面 = 或 :）不命中，这里整段值替换到下一个分隔符/空白为止。
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))%3[Dd][^&"'\s,]+`), `${1}%3D[REDACTED]`},
 	// 裸值：止于空白和 CSV/JSON 分隔符；] 不算分隔符，重复脱敏才幂等。
 	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)[^\s"',}]+`), `${1}${2}[REDACTED]`},
 	// 文本里出现的 JSON 键值形态（键带引号）：只替换值，保留引号结构；转义引号不算结束。
@@ -448,4 +452,21 @@ func (r *jsonRewriter) redactStringValue(s string) string {
 		}
 	}
 	return string(redactText([]byte(s)))
+}
+
+// RedactingWriter 把每次 Write 的内容先脱敏再转发给 w：给无法自行脱敏的出口用
+// （net/http 的 ErrorLog、runner 的 verdict 输出、gc 循环日志等）。
+type RedactingWriter struct{ w io.Writer }
+
+// NewRedactingWriter 包装 w 为统一脱敏出口；w 为 nil 时丢弃输出。
+func NewRedactingWriter(w io.Writer) *RedactingWriter { return &RedactingWriter{w: w} }
+
+func (r *RedactingWriter) Write(p []byte) (int, error) {
+	if r == nil || r.w == nil {
+		return len(p), nil
+	}
+	if _, err := r.w.Write(Redact(p)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }

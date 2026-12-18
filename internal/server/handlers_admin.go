@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,13 +124,6 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
-		return
-	} else if gerr != nil {
-		s.internalErr(w, r, "addMember", gerr)
-		return
-	}
 	if body.UserID == "" {
 		writeErr(w, http.StatusUnprocessableEntity, "bad_member", "userId is required")
 		return
@@ -142,18 +134,23 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown project role")
 		return
 	}
-	if cur, err := s.cfg.Store.ProjectRole(r.Context(), body.UserID, id); err == nil &&
-		cur == "admin" && body.Role != "admin" && !s.isOrgAdmin(sub) {
-		if ok, cerr := s.hasOtherAdmin(r.Context(), id, body.UserID); cerr != nil {
-			s.internalErr(w, r, "addMember", cerr)
-			return
-		} else if !ok {
+	// 项目存在、actor 授权、目标账号有效、最后一名 admin 保护都在 store 事务内复核，
+	// 避免「检查通过后成员被并发移除/降级」的 TOCTOU 窗口。
+	actor := store.ProjectActor{ProjectID: id, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
+	if err := s.cfg.Store.AddMemberChecked(r.Context(), actor, body.UserID, body.Role); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		case errors.Is(err, store.ErrForbiddenActor):
+			s.auditDenied(r, sub.ID, "add_member", id)
+			writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		case errors.Is(err, store.ErrUnknownUser):
+			writeErr(w, http.StatusUnprocessableEntity, "unknown_user", "user not found or inactive")
+		case errors.Is(err, store.ErrLastAdmin):
 			writeErr(w, http.StatusConflict, "last_admin", "cannot demote the last project admin; transfer admin first")
-			return
+		default:
+			s.internalErr(w, r, "addMember", err)
 		}
-	}
-	if err := s.cfg.Store.AddMember(r.Context(), id, body.UserID, body.Role); err != nil {
-		s.internalErr(w, r, "addMember", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "add_member", id, "ok", map[string]any{"userId": body.UserID, "role": body.Role})
@@ -168,42 +165,23 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := r.PathValue("uid")
-	cur, err := s.cfg.Store.ProjectRole(r.Context(), uid, id)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", "member not found")
-		return
-	}
-	if cur == "admin" && !s.isOrgAdmin(sub) {
-		ok, cerr := s.hasOtherAdmin(r.Context(), id, uid)
-		if cerr != nil {
-			s.internalErr(w, r, "removeMember", cerr)
-			return
-		}
-		if !ok {
+	actor := store.ProjectActor{ProjectID: id, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
+	if err := s.cfg.Store.RemoveMemberChecked(r.Context(), actor, uid); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "not_found", "member not found")
+		case errors.Is(err, store.ErrForbiddenActor):
+			s.auditDenied(r, sub.ID, "remove_member", id)
+			writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		case errors.Is(err, store.ErrLastAdmin):
 			writeErr(w, http.StatusConflict, "last_admin", "cannot remove the last project admin; transfer admin first")
-			return
+		default:
+			s.internalErr(w, r, "removeMember", err)
 		}
-	}
-	if err := s.cfg.Store.RemoveMember(r.Context(), id, uid); err != nil {
-		s.internalErr(w, r, "removeMember", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "remove_member", id, "ok", map[string]any{"userId": uid})
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// hasOtherAdmin 报告项目里除 uid 外是否还有 admin 成员（最后一名 admin 不可被移除/降级，spec §12.4）。
-func (s *Server) hasOtherAdmin(ctx context.Context, projectID, uid string) (bool, error) {
-	members, err := s.cfg.Store.ListMembers(ctx, projectID)
-	if err != nil {
-		return false, err
-	}
-	for _, m := range members {
-		if m.Role == "admin" && m.UserID != uid {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
@@ -223,13 +201,6 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "empty ci.json")
 		return
 	}
-	if _, perr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(perr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
-		return
-	} else if perr != nil {
-		s.internalErr(w, r, "publishConfig", perr)
-		return
-	}
 	sha := sha256Hex(raw)
 	var probe struct {
 		SchemaVersion int `json:"schemaVersion"`
@@ -243,8 +214,17 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("unsupported schemaVersion %d (want 2)", probe.SchemaVersion))
 		return
 	}
-	if err := s.cfg.Store.PutCIConfig(r.Context(), id, sha, strconv.Itoa(probe.SchemaVersion), raw); err != nil {
-		s.internalErr(w, r, "publishConfig", err)
+	actor := store.ProjectActor{ProjectID: id, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
+	if err := s.cfg.Store.PutCIConfigChecked(r.Context(), actor, sha, strconv.Itoa(probe.SchemaVersion), raw); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		case errors.Is(err, store.ErrForbiddenActor):
+			s.auditDenied(r, sub.ID, "publish_config", id)
+			writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
+		default:
+			s.internalErr(w, r, "publishConfig", err)
+		}
 		return
 	}
 	s.audit(r.Context(), sub.ID, "publish_config", id, "ok", map[string]any{"sha": sha})

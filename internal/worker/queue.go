@@ -28,6 +28,8 @@ type SubmitParams struct {
 	IdempotencyKey string
 	RequestHash    string
 	Priority       int
+	// Auth 非空时 store 在同一事务里复核提交者仍是项目 runner+（HTTP 提交路径给）。
+	Auth *store.ProjectActor
 }
 
 // Submit 入队一次 run；返回 (run, created)。
@@ -66,7 +68,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 		ID: runID, Project: p.Project, Actor: p.Actor, Cluster: w.cfg.Cluster,
 		PreKey: preKey, TarSHA: p.TarSHA, ContentSHA: snap.ContentSHA, ConfigSHA: p.ConfigSHA,
 		FlagsJSON: p.FlagsJSON, IdempotencyKey: p.IdempotencyKey, RequestHash: p.RequestHash,
-		Priority: p.Priority, Deadline: deadline,
+		Priority: p.Priority, Deadline: deadline, Auth: p.Auth,
 	})
 	if err != nil {
 		return nil, false, err

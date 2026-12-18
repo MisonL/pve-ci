@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -125,10 +126,13 @@ func runServer(args []string) int {
 		return 20
 	}
 	defer func() { _ = logW.Close() }()
-	go logging.ReportRotateErrors(ctx, logW, os.Stderr, time.Minute)
+	// 所有服务端出口（verdict 输出、GC 日志、net/http 内部错误、致命错误 stderr）统一先脱敏。
+	redLog := archive.NewRedactingWriter(logW)
+	redErr := archive.NewRedactingWriter(os.Stderr)
+	go logging.ReportRotateErrors(ctx, logW, redErr, time.Minute)
 	r := runner.New(runner.Deps{
 		T: tr, Store: st, Cache: cache, StateDir: dir, Cfg: cfg, Backend: backend,
-		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: logW,
+		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: redLog,
 	})
 	wk := worker.New(worker.Deps{
 		Store: st, Source: src, Runner: r, Transport: tr, Key: key, Cfg: cfg,
@@ -161,9 +165,9 @@ func runServer(args []string) int {
 		fmt.Fprintln(os.Stderr, "server:", err)
 		return 30
 	}
-	httpSrv := server.NewHTTPServer(listen, srv.Handler())
+	httpSrv := server.NewHTTPServer(listen, srv.Handler(), redLog)
 
-	go gcLoop(ctx, dir, cfg, st, cache, logW)
+	go gcLoop(ctx, dir, cfg, st, cache, redLog)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- wk.Run(ctx) }()
 	errCh := make(chan error, 1)
@@ -182,23 +186,23 @@ func runServer(args []string) int {
 		select {
 		case werr := <-workerDone:
 			if werr != nil {
-				fmt.Fprintln(os.Stderr, "server: worker:", werr)
+				fmt.Fprintln(redErr, "server: worker:", werr)
 				exit = 20
 			}
 		case <-time.After(*stopGrace):
-			fmt.Fprintln(os.Stderr, "server: worker did not stop within stop-grace")
+			fmt.Fprintln(redErr, "server: worker did not stop within stop-grace")
 		}
 	case werr := <-workerDone:
 		// worker 循环异常退出：必须以非 0 退出，否则 systemd Restart=on-failure 不会重启，
 		// 控制器停摆且 queued/running run 无人收敛。
 		if werr != nil {
-			fmt.Fprintln(os.Stderr, "server: worker:", werr)
+			fmt.Fprintln(redErr, "server: worker:", werr)
 			exit = 20
 		}
 		cancel()
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintln(os.Stderr, "server: listen:", err)
+			fmt.Fprintln(redErr, "server: listen:", err)
 			return 20
 		}
 	}
@@ -232,7 +236,7 @@ func archiveRefs(ctx context.Context, st *store.Store, now time.Time) (map[strin
 	return refs, nil
 }
 
-func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.Store, cache *pipeline.Cache, logW *logging.Writer) {
+func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.Store, cache *pipeline.Cache, logW io.Writer) {
 	t := time.NewTicker(6 * time.Hour)
 	defer t.Stop()
 	for {

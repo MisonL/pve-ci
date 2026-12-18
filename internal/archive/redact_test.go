@@ -378,3 +378,28 @@ func TestRedactAPIKeyForms(t *testing.T) {
 		t.Fatalf("non-secret field damaged: %s", out)
 	}
 }
+
+// 查询串里的 percent-encoded 分隔符也要脱敏：token%3D<value> 不命中裸值规则（= 被编码）。
+func TestRedactPercentEncodedQueryToken(t *testing.T) {
+	out := string(Redact([]byte("GET /v1/runs?access_token%3Dsupersecretvalue%26x%3D1 HTTP/1.1")))
+	if strings.Contains(out, "supersecretvalue") {
+		t.Fatalf("percent-encoded query token leaked: %s", out)
+	}
+	out2 := string(Redact([]byte("?token%3DPVEAPIToken%3Droot%40pam%21ci%3Dtopsecret")))
+	if strings.Contains(out2, "topsecret") || strings.Contains(out2, "root%40pam") {
+		t.Fatalf("percent-encoded PVE token leaked: %s", out2)
+	}
+}
+
+func TestRedactingWriterRedactsAndKeepsWriterContract(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewRedactingWriter(&buf)
+	in := []byte("auth failed: PVEAPIToken=root@pam!ci=abc\n")
+	n, err := w.Write(in)
+	if err != nil || n != len(in) {
+		t.Fatalf("Write = %d, %v; want %d (io.Writer contract)", n, err, len(in))
+	}
+	if strings.Contains(buf.String(), "root@pam!ci=abc") {
+		t.Fatalf("leaked: %q", buf.String())
+	}
+}

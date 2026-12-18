@@ -133,6 +133,19 @@ func scanSecrets(path string) (bool, error) {
 
 // Save validates, deduplicates and stores a tar snapshot.
 func (s *Store) Save(ctx context.Context, project, actor string, r io.Reader, maxBytes int64) (*store.SnapshotRow, error) {
+	return s.save(ctx, project, actor, r, maxBytes, nil)
+}
+
+// SaveAuthorized 同 Save，但在读入任何字节之前先复核上传者仍是该项目 runner+
+// （项目存在、账号 active、成员角色够格），登记快照行时再在事务内复核一次（防落盘期间被移除/降权）。
+func (s *Store) SaveAuthorized(ctx context.Context, a store.ProjectActor, r io.Reader, maxBytes int64) (*store.SnapshotRow, error) {
+	if err := s.st.CheckProjectActor(ctx, a, "runner"); err != nil {
+		return nil, err
+	}
+	return s.save(ctx, a.ProjectID, a.ActorID, r, maxBytes, &a)
+}
+
+func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, maxBytes int64, auth *store.ProjectActor) (*store.SnapshotRow, error) {
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return nil, err
 	}
@@ -197,7 +210,11 @@ func (s *Store) Save(ctx context.Context, project, actor string, r io.Reader, ma
 		}
 	}
 	row := &store.SnapshotRow{Project: project, TarSHA: tarSHA, ContentSHA: contentSHA, Actor: actor, Size: size}
-	if err := s.st.PutSnapshot(ctx, *row); err != nil {
+	if auth != nil {
+		if err := s.st.PutSnapshotChecked(ctx, *row, *auth); err != nil {
+			return nil, err
+		}
+	} else if err := s.st.PutSnapshot(ctx, *row); err != nil {
 		return nil, err
 	}
 	return row, nil

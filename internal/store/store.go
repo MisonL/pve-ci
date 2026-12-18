@@ -89,6 +89,9 @@ type CreateRunParams struct {
 	FlagsJSON, IdempotencyKey, RequestHash string
 	Priority int
 	Deadline time.Time
+	// Auth 非空时在同一事务里复核提交者仍是项目 runner+（HTTP 提交路径必须给；
+	// 内部/测试路径传 nil 保持原语义）。
+	Auth *ProjectActor
 }
 
 type Project struct {
@@ -256,6 +259,11 @@ func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (*Run, bool, e
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if p.Auth != nil {
+		if err := checkActorTx(ctx, tx, *p.Auth, "runner"); err != nil {
+			return nil, false, err
+		}
+	}
 	now := s.now()
 	expires := now.Add(24 * time.Hour)
 

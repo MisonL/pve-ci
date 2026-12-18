@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -729,7 +730,7 @@ func TestCapacityRequiresOrgAdmin(t *testing.T) {
 }
 
 func TestHTTPServerTimeoutsAndHeaders(t *testing.T) {
-	srv := NewHTTPServer("127.0.0.1:0", http.NotFoundHandler())
+	srv := NewHTTPServer("127.0.0.1:0", http.NotFoundHandler(), nil)
 	if srv.ReadHeaderTimeout <= 0 || srv.IdleTimeout <= 0 || srv.ReadTimeout <= 0 {
 		t.Fatalf("timeouts unset: %+v", srv)
 	}
@@ -1041,6 +1042,7 @@ func TestLoginRejectsCrossOrigin(t *testing.T) {
 	post := func(origin, referer string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/v1/login", strings.NewReader(body))
 		req.Host = "ci.example.test"
+		req.TLS = &tls.ConnectionState{} // 模拟 https 部署：Origin/Referer 的 https 才与之同协议
 		if origin != "" {
 			req.Header.Set("Origin", origin)
 		}

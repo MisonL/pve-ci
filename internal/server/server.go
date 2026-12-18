@@ -104,8 +104,10 @@ func (s *Server) Handler() http.Handler { return securityHeaders(http.HandlerFun
 
 // NewHTTPServer 返回配置了超时的监听器；不设 WriteTimeout（wait/events 是长连接）。
 // ReadTimeout 覆盖整个请求体读取（含 256MiB 快照上传），挡慢速/挂起连接。
-func NewHTTPServer(addr string, h http.Handler) *http.Server {
-	return &http.Server{
+// logW 非空时 net/http 的内部错误（握手失败、坏请求行等）经脱敏后写进同一个服务端日志，
+// 不再默认落 stderr；nil 时保持 http.Server 默认行为。
+func NewHTTPServer(addr string, h http.Handler, logW io.Writer) *http.Server {
+	srv := &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -113,6 +115,10 @@ func NewHTTPServer(addr string, h http.Handler) *http.Server {
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,
 	}
+	if logW != nil {
+		srv.ErrorLog = log.New(archive.NewRedactingWriter(logW), "http: ", log.LstdFlags)
+	}
+	return srv
 }
 
 // securityHeaders 给所有响应加基础安全头；CSP 由页面自身模板控制。
@@ -396,6 +402,15 @@ func (s *Server) can(ctx context.Context, sub *auth.Subject, project string, a a
 	return auth.ProjectAllowed(pr, a)
 }
 
+// actorGrantsOrgAdmin 给出 store 侧事务复核该用的「组织管理员」口径：看用户当前的
+// 组织角色（subject.OrgRole 每次鉴权都从 users 表重读），与 projectRole 的 org-admin 分支同源——
+// 组织管理员无论凭据是 session、组织级 PAT 还是带更小角色上限的项目 PAT，HTTP 层都已授权，
+// store 复核不能反而收紧；TokenRole 的更小上限与项目范围由 HTTP 层的 can/projectRole 负责。
+// store 事务里还会再确认该账号此刻仍是 active 且 org_role=admin。
+func actorGrantsOrgAdmin(sub *auth.Subject) bool {
+	return sub != nil && sub.OrgRole == "admin"
+}
+
 func (s *Server) isOrgAdmin(sub *auth.Subject) bool {
 	return sub != nil && effectiveOrgRole(sub) == "admin" && sub.TokenProject == ""
 }
@@ -436,7 +451,8 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body: "+err.Error())
+		// 固定文案：解码器错误会带偏移/原始片段，属于实现细节，只走日志脱敏不失真的出口。
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return false
 	}
 	return true
@@ -504,23 +520,40 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// loginOriginAllowed 防 login CSRF：浏览器跨站 POST 必带 Origin（或至少 Referer），
-// host 与本请求 Host 不一致（含 "null"）即拒绝；无头 CLI 两者都不带，放行。
+// loginOriginAllowed 防 login CSRF：浏览器跨站 POST 必带 Origin（或至少 Referer）。
+//   - 协议必须与本次请求一致（http 侧页面不能登录 https 服务，反之亦然）；
+//   - host 与本请求 Host 不一致（含 "null"）即拒绝；
+//   - Origin 必须是纯 scheme://host[:port]：带 userinfo/路径/查询/片段一律拒绝
+//     （Referer 允许带路径/查询，那是浏览器导航头的正常形态）；
+//   - 无头 CLI 两者都不带，放行。
 func loginOriginAllowed(r *http.Request) bool {
-	check := func(raw string) bool {
+	want := requestScheme(r)
+	check := func(raw string, strict bool) bool {
 		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		if err != nil || u.Host == "" || u.User != nil || u.Scheme != want {
 			return false
 		}
-		return sameHost(u.Scheme, u.Host, r.Host)
+		if strict && (u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery) {
+			return false
+		}
+		return sameHost(want, u.Host, r.Host)
 	}
 	if o := r.Header.Get("Origin"); o != "" {
-		return check(o)
+		return check(o, true)
 	}
 	if ref := r.Header.Get("Referer"); ref != "" {
-		return check(ref)
+		return check(ref, false)
 	}
 	return true
+}
+
+// requestScheme 判定本次请求的对外协议：TLS 直连为 https；否则 http。
+// r.URL.Scheme 在真实入站请求上为空，只在测试/内部构造的请求里可能标着 https。
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil || strings.EqualFold(r.URL.Scheme, "https") {
+		return "https"
+	}
+	return "http"
 }
 
 // sameHost 比较 Origin 的 host[:port] 与请求 Host：省略默认端口时等价
@@ -533,11 +566,14 @@ func sameHost(scheme, originHost, reqHost string) bool {
 	return normalizeHost(originHost, def) == normalizeHost(reqHost, def)
 }
 
+// normalizeHost 归一成 host:port（小写）；IPv6 字面量用方括号标准形式，
+// 因此 "[::1]" 与 "[::1]:443"、"::1" 在默认端口下比较相等。
 func normalizeHost(host, defaultPort string) string {
 	if h, port, err := net.SplitHostPort(host); err == nil {
-		return strings.ToLower(h) + ":" + port
+		return net.JoinHostPort(strings.ToLower(h), port)
 	}
-	return strings.ToLower(host) + ":" + defaultPort
+	h := strings.Trim(host, "[]")
+	return net.JoinHostPort(strings.ToLower(h), defaultPort)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
