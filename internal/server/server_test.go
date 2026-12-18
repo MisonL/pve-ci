@@ -976,3 +976,19 @@ func TestEventsCursorIncludesEpoch(t *testing.T) {
 		t.Fatalf("cursor must return epoch-2 event: %s", rec.Body.String())
 	}
 }
+
+// 活动 run 尚在的 project 不能删除：删除会留下无主 run，队列/恢复都失去项目配置来源。
+func TestDeleteProjectWithActiveRunRefused(t *testing.T) {
+	fx := newServerFx(t)
+	run := fx.seedRun("p1", "20261216T010101-p1-delp", "running")
+	rec := fx.do("DELETE", "/v1/projects/p1", "", fx.adminPAT(), "", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete with active run = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if _, err := fx.st.GetRun(context.Background(), run.ID); err != nil {
+		t.Fatalf("run must remain: %v", err)
+	}
+	if _, err := fx.st.GetProject(context.Background(), "p1"); err != nil {
+		t.Fatalf("project must remain: %v", err)
+	}
+}

@@ -885,12 +885,30 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 	return out, rows.Err()
 }
 
+// ErrProjectBusy：project 仍有非终态 run，删除会让 run 失去项目归属与配置来源。
+var ErrProjectBusy = errors.New("store: project has non-terminal runs")
+
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM project_members WHERE project_id=?`, id); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE id=?`, id)
-	return err
+	defer func() { _ = tx.Rollback() }()
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM runs WHERE project=? AND state<>'done'`, id).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrProjectBusy
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM project_members WHERE project_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) AddMember(ctx context.Context, projectID, userID, role string) error {

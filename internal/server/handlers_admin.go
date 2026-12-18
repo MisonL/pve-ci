@@ -70,6 +70,10 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	if err := s.cfg.Store.DeleteProject(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrProjectBusy) {
+			writeErr(w, http.StatusConflict, "project_busy", "project still has non-terminal runs")
+			return
+		}
 		writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	}
