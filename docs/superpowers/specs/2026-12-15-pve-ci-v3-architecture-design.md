@@ -13,7 +13,7 @@
 - 用户再次拍板（2026-12-15）：不要为了“团队/多集群”一上来就上重组件；默认形态要轻，能直接部署在 PVE 里的 LXC、Linux VM 或 PVE 裸机；复杂能力（独立 worker、Postgres/对象存储/HA、审批、通知等）做扩展预留，后续有需要再开。各种规模都要能支持：轻量默认与纵向扩展 profile 用同一套 API/数据模型。
 - 审批、通知、敏感集群双人审批等“暂时不做”，默认关闭/可选；不阻塞一期。
 - 2026-12-16 用户确认：一期部署落点用 **PVE LXC**；一期用 Windows 专属示例项目 hello-win 走 **Windows CI 构建实例**验证构建后端，实例未就绪则暂缓全链路验收；一期 PVE 访问用受限主机通道（见 §16.2），API token 排二期；日志抓重点并自动轮转；一期只接 hello-win 一个项目验证全链路。
-- 2026-12-16 实际环境复核：Windows CI 实例是现有共享开发机 **windows-build-host（192.0.2.19:8165，6 vCPU/10 GiB）**。构建机支持两种模式：`lan`（默认，共享开发机/局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）和 `nat`（专用 build runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式的防火墙默认都关闭；一期 hello-win 用 `lan` + 防火墙关闭；构建用专用 SSH key、每轮独立目录、无 PVE 凭据、串行执行。测试 VM 单独走隔离 NAT（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；一期单集群并发按 hello-win 实际 `maxParallel=1`，两个 agent 并发提交时合并/排队；一期补 TLS、bootstrap 管理员/PAT、客户端源码快照上传。Windows 构建冷启动约 7 分钟、热构建约 1 分钟，构建超时按 20 分钟配置。
+- 2026-12-16 实际环境复核：Windows CI 实例是现有共享开发机 **<build-host>（<build-host>:8165，6 vCPU/10 GiB）**。构建机支持两种模式：`lan`（默认，共享开发机/局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）和 `nat`（专用 build runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式的防火墙默认都关闭；一期 hello-win 用 `lan` + 防火墙关闭；构建用专用 SSH key、每轮独立目录、无 PVE 凭据、串行执行。测试 VM 单独走隔离 NAT（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；一期单集群并发按 hello-win 实际 `maxParallel=1`，两个 agent 并发提交时合并/排队；一期补 TLS、bootstrap 管理员/PAT、客户端源码快照上传。Windows 构建冷启动约 7 分钟、热构建约 1 分钟，构建超时按 20 分钟配置。
 
 ---
 
@@ -244,7 +244,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 ### 6.4 构建 runner
 
 - 构建后端做成 `BuildBackend` 接口，一期支持三种：`local`（控制器主机）、`windows-ci`（已搭建的 Windows CI 实例）、`linux-container`（后续可选）。一期用 hello-win 走 `windows-ci`（它的构建只要 Go，但仍必须经构建后端，避免把构建塞回控制器）。
-- 一期实例：现有 **windows-build-host**（`192.0.2.19:8165`，共享开发机），6 vCPU/10 GiB；已装 Go、Git Bash、Python、`shasum`。后端必须显式设置 PATH（至少含 Git Bash 的 `/usr/bin` 与 `core_perl`、构建工具目录），不能依赖交互式会话的 PATH。冷构建与热构建耗时按项目实测，超时统一按 20 分钟配置。
+- 一期实例：现有 **<build-host>**（`<build-host>:8165`，共享开发机），6 vCPU/10 GiB；已装 Go、Git Bash、Python、`shasum`。后端必须显式设置 PATH（至少含 Git Bash 的 `/usr/bin` 与 `core_perl`、构建工具目录），不能依赖交互式会话的 PATH。冷构建与热构建耗时按项目实测，超时统一按 20 分钟配置。
 - `windows-ci` 形态：控制器把源码快照和构建参数送进去，实例在**每轮独立工作目录**（`C:\ci\runs\<runId>`）里构建，产物回传后做哈希校验。工作目录用完清理，不跨轮复用；实例不持有 PVE 凭据。共享开发机只串行跑构建步骤，不并发；构建超时 20 分钟。控制器用专用 SSH key（不复用开发者私钥），构建账号是专用非管理员账户，公钥放该账户的 `%USERPROFILE%\.ssh\authorized_keys` 并收紧 ACL（`administrators_authorized_keys` 只对 Administrators 组成员生效，非管理员账户用它登录不成立）。构建机网络模式可配置：`lan`（默认，局域网可达，允许远程 SSH/RDP 登录，防火墙默认关闭，可切 allowlist）或 `nat`（专用 runner，独立网段；远程登录可经管理口/端口映射按需开放）。两种模式防火墙默认都关闭；一期 hello-win 用 `lan` + 防火墙关闭；残余风险记录在验收文档，专用 runner 按需切换。
 - 实例未就绪时：hello-win 的构建接入和全链路验收暂缓，不为了赶进度把构建强行改到 Linux；控制面/队列/权限等用 fake transport 和离线测试验证，不临时接入第二个项目，也不算 hello-win 全链路通过。
 - 默认在控制器主机执行构建（或按项目用本机容器）；需要隔离/扩容时再拆独立 build runner 池。
@@ -1167,7 +1167,7 @@ LXC 注意事项：
 ### 22.2 已确认的一期落地参数
 
 1. LXC：PVE `192.0.2.251`，VMID 待 Task 0 选；2 vCPU / 2 GiB / 30 GiB，管理地址 `192.0.2.10`，接 `vmbr0`；到测试内网 `198.51.100.0/24` 加静态路由，下一跳网关 CT `192.0.2.11`。
-2. Windows CI：构建机支持 `lan`/`nat` 两种模式；一期 hello-win 用现有共享开发机 `windows-build-host`（`192.0.2.19:8165`，6 vCPU/10 GiB）的 `lan` 模式，局域网允许远程 SSH/RDP 登录，防火墙默认关闭（可选 allowlist）；用专用 SSH key、`C:\ci\runs\<runId>` 独立目录、无 PVE 凭据、串行构建，超时 20 分钟。`nat` 模式留给专用 runner，远程登录可经管理口/端口映射按需开放；共享开发机的 LAN 可达性作为已知边界记录。
+2. Windows CI：构建机支持 `lan`/`nat` 两种模式；一期 hello-win 用现有共享开发机 `<build-host>`（`<build-host>:8165`，6 vCPU/10 GiB）的 `lan` 模式，局域网允许远程 SSH/RDP 登录，防火墙默认关闭（可选 allowlist）；用专用 SSH key、`C:\ci\runs\<runId>` 独立目录、无 PVE 凭据、串行构建，超时 20 分钟。`nat` 模式留给专用 runner，远程登录可经管理口/端口映射按需开放；共享开发机的 LAN 可达性作为已知边界记录。
 3. 测试网络：`vmbr-ci` + `198.51.100.0/24`，双网卡网关 CT（`192.0.2.11` / `198.51.100.1`）提供 DHCP/DNS，默认无出站；CI 测试 VM 不桥到办公网。
 4. 归档保留：本地目录 30 天；磁盘到 thin 水位时先清最旧成功归档，不删仍被 run 引用的产物；服务日志 14 天。
 5. PVE API token：**一期不建**（一期走 §16.2 的受限主机通道，宿主 root 路径不受 PVE ACL 约束）。二期接 API transport 时再按权限清单建用户/池/角色/token，secret 放 0600 文件。
@@ -1271,7 +1271,7 @@ LXC 注意事项：
 核心是**项目无关的 CI 引擎**，不是 hello-win 专用工具；本地部署值只存在于配置和示例，不能进核心代码。
 
 - 核心/适配器分层：`pipeline`、`store`、`worker`、`scheduler`、`server` 不出现具体项目名、集群名、主机名、IP、用户名、盘符或公司名；项目/集群/构建机/模板全部由配置和接口注入。hello-win 只作为 `examples/hello-win/` 示例。
-- 配置优先：不设内置默认主机、IP、路径、token、密码或账号；缺配置就报错，不静默回退。示例用 `<pve-host>`、`<state-dir>`、`<windows-build-host>` 等占位；本地覆盖文件（如 `ci.local.json`、`config.local.json`）加入 `.gitignore`。
+- 配置优先：不设内置默认主机、IP、路径、token、密码或账号；缺配置就报错，不静默回退。示例用 `<pve-host>`、`<state-dir>`、`<<build-host>>` 等占位；本地覆盖文件（如 `ci.local.json`、`config.local.json`）加入 `.gitignore`。
 - 接口稳定：`BuildBackend`（local/windows-ci/linux-container 后续）、`AuthProvider`（local/OIDC 后续）、`StateStore`（SQLite/Postgres 后续）、`Transport`（PVE API/fake）都按接口实现；核心不直接调具体实现。
 - 测试可离线：`go test ./...` 不依赖真实 PVE、Windows 主机、网络或本机路径；多集群/构建机用 fake transport/fixture。真实链路验收单独标记，不混进单元测试。
 - 跨平台：控制器支持 Linux（LXC/VM）和 macOS（本地开发）；Windows 只作为 build runner/guest，不要求控制器跑 Windows。shell/路径/编码差异走平台分支，不把 macOS `hdiutil` 或 Linux `xorriso` 写死成唯一路径。

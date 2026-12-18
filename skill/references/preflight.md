@@ -17,4 +17,4 @@
 | backup-lock | 有 vzdump 在跑：等待收敛 |
 | host-clock | 时钟偏差 >120s：先校时 |
 | hmac-key | reap-hmac.key 缺失/尺寸错：在线跑一次 pve-ci 生成，或检查 <stateDir>/reap-hmac.key 权限 |
-| log-mirror | 镜像根不可写/读回不符：检查 /mnt/pve-data 挂载与 hdd 存储，修好前 run 的耐久镜像缺失 |
+| log-mirror | 镜像根不可写/读回不符：检查 <pve-data-mount> 挂载与 hdd 存储，修好前 run 的耐久镜像缺失 |

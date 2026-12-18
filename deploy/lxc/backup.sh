@@ -1,77 +1,73 @@
 #!/bin/sh
-# pve-ci 状态备份：SQLite 一致性备份 + 文件镜像；目录 0700、文件 0600。
-# 落点必须独立于状态卷（不同磁盘/远端），可选 age 加密：
+# pve-ci 状态备份：每次生成一个时间戳备份集（DB + 归档/账本/HMAC 状态目录同处），
+# 目录 0700、文件 0600；备份成功后按保留天数清理旧备份集。
 #   PVE_CI_BACKUP_AGE_RECIPIENT=age1... /usr/local/lib/pve-ci/backup.sh /var/lib/pve-ci /var/backups/pve-ci
+# 备份集布局（恢复时 DB 与 state 必须来自同一目录）：
+#   sets/<stamp>/ci.db + state/                 明文模式
+#   sets/<stamp>/backup.tar.gz.age              加密模式（内含 ci.db + state/）
 set -eu
 umask 077
 
 STATE_DIR=${1:-/var/lib/pve-ci}
 DEST=${2:-/var/backups/pve-ci}
+RETAIN_DAYS=${PVE_CI_BACKUP_RETAIN_DAYS:-30}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-mkdir -p "$DEST"
-chmod 700 "$DEST"
+SETS="$DEST/sets"
 
-if [ ! -f "$STATE_DIR/ci.db" ]; then
-  echo "backup: $STATE_DIR/ci.db not found" >&2
-  exit 1
-fi
+[ -f "$STATE_DIR/ci.db" ] || { echo "backup: $STATE_DIR/ci.db not found" >&2; exit 1; }
+mkdir -p "$SETS"
+chmod 700 "$DEST" "$SETS"
+# 非 root 运行时（unprivileged LXC + 主机 bind mount）最容易踩 UID 映射：先确认可写再继续。
+[ -w "$SETS" ] || { echo "backup: $SETS not writable (check mount/uid mapping)" >&2; exit 1; }
 
-DB_TMP="$DEST/ci-$STAMP.db.tmp"
-DB_OUT="$DEST/ci-$STAMP.db"
-sqlite3 "$STATE_DIR/ci.db" ".backup '$DB_TMP'"
-sqlite3 "$DB_TMP" "PRAGMA integrity_check;" | grep -qx ok
-mv "$DB_TMP" "$DB_OUT"
-chmod 600 "$DB_OUT"
+TMP="$SETS/.tmp-$STAMP"
+rm -rf -- "$TMP"
+mkdir -p "$TMP"
+trap 'rm -rf -- "$TMP"' EXIT INT TERM
 
-# 文件镜像：不含数据库（已单独一致性备份）、不含运行中工作区与滚动日志。
-RSYNC_TMP="$DEST/state.tmp"
-rm -rf -- "$RSYNC_TMP"
-mkdir -p "$RSYNC_TMP"
+# 1) SQLite 一致性备份 + 完整性校验（写事务进行中也可用）。
+sqlite3 "$STATE_DIR/ci.db" ".backup '$TMP/ci.db'"
+sqlite3 "$TMP/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "backup: integrity_check failed" >&2; exit 1; }
+chmod 600 "$TMP/ci.db"
+
+# 2) 文件镜像：不含数据库（已单独一致性备份）、不含运行中工作区与滚动日志。
+mkdir -p "$TMP/state"
 rsync -a \
   --exclude 'ci.db' --exclude 'ci.db-*' \
   --exclude 'work/' --exclude 'logs/' --exclude 'runner-*.jsonl' \
-  "$STATE_DIR/" "$RSYNC_TMP/"
-chmod -R go-rwx "$RSYNC_TMP"
+  "$STATE_DIR/" "$TMP/state/"
+chmod -R go-rwx "$TMP/state"
 
-if [ -n "${PVE_CI_BACKUP_AGE_RECIPIENT:-}" ] && command -v age >/dev/null 2>&1; then
-  AGE_TAR="$DEST/pve-ci-$STAMP.tar.gz.tmp"
-  AGE_OUT="$DEST/pve-ci-$STAMP.tar.gz.age"
-  # 先落 tar 再单独加密：/bin/sh 没有 pipefail，管道会吞掉 tar 的失败。
-  rm -f -- "$AGE_TAR" "$AGE_OUT"
-  if ! tar -czf "$AGE_TAR" -C "$DEST" "$(basename "$DB_OUT")" state.tmp; then
-    rm -f -- "$AGE_TAR"
+# 3) 可选 age 加密：配置了收件人就要求 age 可用，绝不静默退回明文。
+if [ -n "${PVE_CI_BACKUP_AGE_RECIPIENT:-}" ]; then
+  command -v age >/dev/null 2>&1 || { echo "backup: age recipient set but age not installed" >&2; exit 1; }
+  if ! tar -czf "$TMP/backup.tar.gz" -C "$TMP" ci.db state; then
     echo "backup: tar failed" >&2
     exit 1
   fi
-  if ! age -r "$PVE_CI_BACKUP_AGE_RECIPIENT" -o "$AGE_OUT" < "$AGE_TAR"; then
-    rm -f -- "$AGE_TAR" "$AGE_OUT"
+  if ! age -r "$PVE_CI_BACKUP_AGE_RECIPIENT" -o "$TMP/backup.tar.gz.age" < "$TMP/backup.tar.gz"; then
     echo "backup: age failed" >&2
     exit 1
   fi
-  rm -f -- "$AGE_TAR"
-  if [ ! -s "$AGE_OUT" ]; then
-    rm -f -- "$AGE_OUT"
-    echo "backup: empty age archive" >&2
-    exit 1
-  fi
-  rm -rf -- "$DB_OUT" "$RSYNC_TMP"
-  # 加密备份落地后不留明文镜像（包括切到 age 之前留下的旧镜像）。
-  rm -rf -- "$DEST/state" "$DEST/state.old"
-  chmod 600 "$AGE_OUT"
-  echo "backup: $AGE_OUT"
-else
-  # 先把旧镜像挪开，新镜像就位后再删；mv 失败则把旧镜像放回，不丢上一份。
-  if [ -e "$DEST/state" ]; then
-    rm -rf -- "$DEST/state.old"
-    mv "$DEST/state" "$DEST/state.old"
-  fi
-  if mv "$RSYNC_TMP" "$DEST/state"; then
-    rm -rf -- "$DEST/state.old"
-  else
-    if [ -e "$DEST/state.old" ]; then mv "$DEST/state.old" "$DEST/state"; fi
-    echo "backup: failed to install $DEST/state" >&2
-    exit 1
-  fi
-  chmod 700 "$DEST/state"
-  echo "backup: $DB_OUT + $DEST/state"
+  rm -f -- "$TMP/backup.tar.gz"
+  [ -s "$TMP/backup.tar.gz.age" ] || { echo "backup: empty age archive" >&2; exit 1; }
+  chmod 600 "$TMP/backup.tar.gz.age"
+  rm -rf -- "$TMP/ci.db" "$TMP/state"
 fi
+
+# 4) 整个备份集原子就位（只 mv 同目录内的完整临时目录），再清旧备份集。
+FINAL="$SETS/$STAMP"
+n=1
+while [ -e "$FINAL" ]; do
+  n=$((n + 1))
+  FINAL="$SETS/$STAMP-$n"
+done
+mv "$TMP" "$FINAL"
+trap - EXIT INT TERM
+chmod 700 "$FINAL"
+# 旧版本布局（dest/state、dest/ci-*.db）没有配对语义：新备份集就位后清掉备份集外的明文残留。
+rm -rf -- "$DEST/state" "$DEST/state.old"
+rm -f -- "$DEST"/ci-*.db
+find "$SETS" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*T*Z*' -mtime +"$((RETAIN_DAYS - 1))" \
+  -exec rm -rf -- {} + 2>/dev/null || true
+echo "backup: $FINAL"

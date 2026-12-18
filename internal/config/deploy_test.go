@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // LXC 单元/脚本的关键指令必须存在（防部署文档与实现漂移）。
@@ -37,7 +38,8 @@ func TestLXCUnitsContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"umask 077", ".backup", "integrity_check", "rsync -a", "age -r"} {
+	for _, n := range []string{"umask 077", ".backup", "integrity_check", "rsync -a", "age -r",
+		"PVE_CI_BACKUP_RETAIN_DAYS", "sets/", "-mtime"} {
 		if !strings.Contains(string(backup), n) {
 			t.Errorf("backup.sh missing %q", n)
 		}
@@ -66,58 +68,96 @@ func TestBackupOnFailureIsInUnitSection(t *testing.T) {
 	}
 }
 
-// backup.sh 必须可重复执行：第二次运行要替换 state 镜像，不能套成 state/state.tmp。
+// backup.sh 必须可重复执行：每次生成独立备份集，DB 与 state 同一目录且不互相嵌套。
 func TestBackupScriptIsRepeatable(t *testing.T) {
-	for _, bin := range []string{"sh", "sqlite3", "rsync"} {
-		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("%s not available", bin)
-		}
-	}
+	requireBackupTools(t)
 	state, dest := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(state, "config.json"), []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
-		t.Fatalf("sqlite3: %v %s", err, out)
-	}
+	seedState(t, state)
 	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
 	for i := 0; i < 2; i++ {
 		if out, err := exec.Command("sh", script, state, dest).CombinedOutput(); err != nil {
 			t.Fatalf("run %d: %v %s", i, err, out)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dest, "state", "config.json")); err != nil {
-		t.Fatalf("mirror payload missing: %v", err)
+	sets := backupSets(t, dest)
+	if len(sets) != 2 {
+		t.Fatalf("want two backup sets, got %v", sets)
 	}
-	ents, err := os.ReadDir(filepath.Join(dest, "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range ents {
-		if e.IsDir() {
-			t.Fatalf("second run nested %q inside state/", e.Name())
+	for _, set := range sets {
+		if _, err := os.Stat(filepath.Join(set, "ci.db")); err != nil {
+			t.Fatalf("set %s missing ci.db: %v", set, err)
 		}
-	}
-	if _, err := os.Stat(filepath.Join(dest, "state.old")); !os.IsNotExist(err) {
-		t.Fatalf("state.old must be cleaned up after a successful swap: %v", err)
+		if _, err := os.Stat(filepath.Join(set, "state", "config.json")); err != nil {
+			t.Fatalf("set %s missing state payload: %v", set, err)
+		}
+		ents, err := os.ReadDir(filepath.Join(set, "state"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			if e.IsDir() {
+				t.Fatalf("state/ nested %q inside a backup set", e.Name())
+			}
+		}
+		// 同一备份集内 DB 与 state 必须共存（恢复不允许拿旧 DB 配新 state）。
+		if _, err := os.Stat(filepath.Join(set, "state")); err != nil {
+			t.Fatalf("set %s has no state: %v", set, err)
+		}
 	}
 }
 
-// age 分支落地加密备份后不能留明文 state 镜像（包括切到 age 之前的旧镜像）。
-func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
-	for _, bin := range []string{"sh", "sqlite3", "rsync"} {
-		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("%s not available", bin)
-		}
-	}
-	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(state, "config.json"), []byte("{}\n"), 0o600); err != nil {
+// 超过保留天数的备份集在新备份成功后清理，最新备份集保留。
+func TestBackupRetentionPrunesOldSets(t *testing.T) {
+	requireBackupTools(t)
+	state, dest := t.TempDir(), t.TempDir()
+	seedState(t, state)
+	old := filepath.Join(dest, "sets", "20200101T000000Z")
+	if err := os.MkdirAll(old, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
-		t.Fatalf("sqlite3: %v %s", err, out)
+	if err := os.WriteFile(filepath.Join(old, "ci.db"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	// 切到 age 之前留下的明文镜像（包括 swap 中途崩溃遗留的 state.old）。
+	stamp := time.Now().Add(-40 * 24 * time.Hour)
+	if err := os.Chtimes(old, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	if out, err := exec.Command("sh", script, state, dest).CombinedOutput(); err != nil {
+		t.Fatalf("backup: %v %s", err, out)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("expired backup set must be pruned: %v", err)
+	}
+	if sets := backupSets(t, dest); len(sets) != 1 {
+		t.Fatalf("want only the fresh set, got %v", sets)
+	}
+}
+
+// age 收件人已配置但 age 不可用：必须失败，绝不静默退回明文备份。
+func TestBackupAgeMissingBinaryFails(t *testing.T) {
+	requireBackupTools(t)
+	if _, err := exec.LookPath("age"); err == nil {
+		t.Skip("age installed; missing-binary case not reproducible here")
+	}
+	state, dest := t.TempDir(), t.TempDir()
+	seedState(t, state)
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	cmd := exec.Command("sh", script, state, dest)
+	cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_AGE_RECIPIENT=age1test")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("missing age must fail the backup, output: %s", out)
+	}
+	if sets := backupSets(t, dest); len(sets) != 0 {
+		t.Fatalf("failed backup must not install a set: %v", sets)
+	}
+}
+
+// 加密备份落地后不得留明文 state 镜像（包括旧版本遗留的 state/state.old/ci-*.db）。
+func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
+	requireBackupTools(t)
+	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+	seedState(t, state)
 	for _, d := range []string{"state", "state.old"} {
 		if err := os.MkdirAll(filepath.Join(dest, d), 0o700); err != nil {
 			t.Fatal(err)
@@ -125,6 +165,9 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dest, d, "old.txt"), []byte("old\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(dest, "ci-20200101T000000Z.db"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	// 假 age：把 stdin 原样写到 -o 指定的文件。
 	shim := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2;; -r) shift 2;; *) shift;; esac\ndone\ncat > \"$out\"\n"
@@ -139,42 +182,82 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	}
 	for _, d := range []string{"state", "state.old"} {
 		if _, err := os.Stat(filepath.Join(dest, d)); !os.IsNotExist(err) {
-			t.Fatalf("plaintext %s mirror must be removed in age mode: %v", d, err)
+			t.Fatalf("legacy plaintext %s mirror must be removed in age mode: %v", d, err)
 		}
 	}
-	ents, err := os.ReadDir(dest)
+	if ents, _ := os.ReadDir(dest); len(ents) != 1 || ents[0].Name() != "sets" {
+		t.Fatalf("only sets/ may remain in age mode: %v", ents)
+	}
+	sets := backupSets(t, dest)
+	if len(sets) != 1 {
+		t.Fatalf("want one age set, got %v", sets)
+	}
+	ents, err := os.ReadDir(sets[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
+	var haveAge bool
 	for _, e := range ents {
-		if strings.HasSuffix(e.Name(), ".tar.gz.age") {
-			found = true
+		switch e.Name() {
+		case "backup.tar.gz.age":
+			haveAge = true
+		case "ci.db", "state":
+			t.Fatalf("age set must not keep plaintext %s", e.Name())
 		}
 	}
-	if !found {
+	if !haveAge {
 		t.Fatalf("no age archive produced: %v", ents)
 	}
 }
 
-// age 模式下 tar 失败不能被 age 的退出码盖掉：必须报错，且保留明文镜像和数据库副本。
-func TestBackupScriptAgeFailsWhenTarFails(t *testing.T) {
+func requireBackupTools(t *testing.T) {
+	t.Helper()
 	for _, bin := range []string{"sh", "sqlite3", "rsync"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s not available", bin)
 		}
 	}
-	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+}
+
+func seedState(t *testing.T, state string) {
+	t.Helper()
 	if err := os.WriteFile(filepath.Join(state, "config.json"), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v %s", err, out)
 	}
-	if err := os.MkdirAll(filepath.Join(dest, "state"), 0o700); err != nil {
+}
+
+// backupSets 列出一个有效的（非 .tmp）备份集目录。
+func backupSets(t *testing.T, dest string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(filepath.Join(dest, "sets"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dest, "state", "old.txt"), []byte("old\n"), 0o600); err != nil {
+	var out []string
+	for _, e := range ents {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".tmp-") {
+			out = append(out, filepath.Join(dest, "sets", e.Name()))
+		}
+	}
+	return out
+}
+
+// age 模式下 tar 失败不能被 age 的退出码盖掉：必须报错，且不动已有备份集。
+func TestBackupScriptAgeFailsWhenTarFails(t *testing.T) {
+	requireBackupTools(t)
+	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+	seedState(t, state)
+	prev := filepath.Join(dest, "sets", "20200101T000000Z")
+	if err := os.MkdirAll(filepath.Join(prev, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prev, "state", "old.txt"), []byte("old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	shimAge := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2;; -r) shift 2;; *) shift;; esac\ndone\ncat > \"$out\"\n"
@@ -191,10 +274,10 @@ func TestBackupScriptAgeFailsWhenTarFails(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err == nil {
 		t.Fatalf("tar failure must fail the backup, output: %s", out)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "state")); err != nil {
-		t.Fatalf("plaintext mirror must survive a failed age backup: %v", err)
+	if _, err := os.Stat(filepath.Join(prev, "state", "old.txt")); err != nil {
+		t.Fatalf("previous backup set must survive a failed backup: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "state", "old.txt")); err != nil {
-		t.Fatalf("mirror content lost: %v", err)
+	if sets := backupSets(t, dest); len(sets) != 1 {
+		t.Fatalf("failed backup must not install a new set: %v", sets)
 	}
 }

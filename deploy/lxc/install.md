@@ -18,7 +18,7 @@ install -d -m 0755 /usr/local/lib/pve-ci
 ```sh
 make build
 install -m 0755 dist/pve-ci /usr/local/bin/pve-ci
-install -m 0644 deploy/lxc/config.example.json /etc/pve-ci/default.json   # 按环境改
+install -o pve-ci -g pve-ci -m 0600 deploy/lxc/config.example.json /etc/pve-ci/default.json   # 按环境改
 install -m 0644 deploy/lxc/pve-ci.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-backup.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-backup.timer /etc/systemd/system/
@@ -26,14 +26,37 @@ install -m 0644 deploy/lxc/pve-ci-alert@.service /etc/systemd/system/
 install -m 0755 deploy/lxc/backup.sh deploy/lxc/tls.sh /usr/local/lib/pve-ci/
 ```
 
-`addr` 默认 `127.0.0.1:8165`。对团队开放时改 `addr` 并配 `tlsCert`/`tlsKey`：
+`config.example.json` 里 `tlsCert`/`tlsKey` 指向 `/etc/pve-ci/server.{crt,key}`，**首次启动前必须先生成证书**，
+否则 `ListenAndServeTLS` 因缺文件直接失败。用 `pve-ci` 用户生成（私钥自动归它所有）：
 
 ```sh
-/usr/local/lib/pve-ci/tls.sh "$(hostname -f)" 825 /etc/pve-ci
+sudo -u pve-ci /usr/local/lib/pve-ci/tls.sh "$(hostname -f)" 825 /etc/pve-ci
 # 非回环地址缺 TLS 时 server 拒绝启动（明文监听只允许 loopback）
 ```
 
+`addr` 默认 `127.0.0.1:8165`；对团队开放时把 `addr` 改成 `0.0.0.0:8165` 或管理地址（TLS 已在上面生成）。
 客户端首次连接需带 `--cacert /etc/pve-ci/server.crt` 或把证书装入系统信任库。
+
+### 2.1 SSH 密钥与 known_hosts
+
+`identityFile`（`/var/lib/pve-ci/id_ed25519`）与 `knownHosts`（`/etc/pve-ci/known_hosts`）不会自动生成：
+
+```sh
+# 控制器以 pve-ci 身份生成一把专用 key（PVE 宿主与 Windows 构建机共用）
+sudo -u pve-ci ssh-keygen -t ed25519 -N "" -f /var/lib/pve-ci/id_ed25519
+# 公钥分别装到：PVE 宿主 pve-ci 账号（受限 wrapper）与构建机 svc-ci 账号 authorized_keys
+sudo -u pve-ci cat /var/lib/pve-ci/id_ed25519.pub
+
+# known_hosts 先按真实主机端口抓取，再离线核对指纹（不要关 StrictHostKeyChecking）
+{
+  ssh-keyscan -p 8164 -t ed25519 <pve-host> 2>/dev/null
+  ssh-keyscan -p 8165 -t ed25519 <build-host> 2>/dev/null
+} | sudo -u pve-ci tee /etc/pve-ci/known_hosts >/dev/null
+sudo -u pve-ci chmod 0600 /etc/pve-ci/known_hosts
+```
+
+用 `ssh -i /var/lib/pve-ci/id_ed25519 -o UserKnownHostsFile=/etc/pve-ci/known_hosts -p 8164 pve-ci@<pve-host> qm-list </dev/null`
+做一次连通性验证（应返回 `qm list` 输出）。
 
 ## 3. 建库与首个管理员
 
@@ -69,16 +92,33 @@ pve-ci run wait --run-id <id> --timeout 15m
   `[Unit]` 段——systemd 忽略其他段里的这个键）。
 - 独立卷的 LXC 做法：在 PVE 宿主上给 CT 挂一个宿主目录作 mp（备份随宿主存储走，
   与 CT rootfs 分离），例如
-  `pct set <ctid> -mp0 /mnt/pve-data/<ctid>-backup,mp=/var/backups/pve-ci`；
+  `pct set <ctid> -mp0 <pve-data-mount>/<ctid>-backup,mp=/var/backups/pve-ci`；
   单机无独立存储时至少落到宿主文件系统，不要留在 CT 根卷里。
-- 备份内容：`sqlite3 .backup` 一致性库 + 状态目录镜像（排除 work/logs/rolling db）；
-  目录 0700、文件 0600。需要加密时设置 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...`。
-- 恢复演练（在隔离 LXC 上）：
+- 备份集布局：每次备份生成一个时间戳目录 `/var/backups/pve-ci/sets/<stamp>/`，内含
+  `ci.db`（`sqlite3 .backup` 一致性备份）与 `state/`（状态目录镜像，排除 work/logs/rolling db），
+  **DB 与 state 永远同处一个备份集**；目录 0700、文件 0600。成功后按
+  `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）清理旧备份集。
+- 加密：把 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...` 写进 `/etc/pve-ci/backup.env`（0600，属主 pve-ci），
+  `pve-ci-backup.service` 通过 `EnvironmentFile` 读取；加密模式备份集里只有 `backup.tar.gz.age`。
+  收件人已配置但 `age` 未安装时备份直接失败，不会静默退回明文。
+- 非 root 的 bind mount：`/var/backups/pve-ci` 由 pve-ci 账户写入（unprivileged LXC 下 UID 映射不同），
+  先确认 `sudo -u pve-ci test -w /var/backups/pve-ci`，否则脚本会以 “not writable” 失败；
+  必要时 `chown -R <container-root-mapped-uid>:<gid> <pve-data-mount>/<ctid>-backup`。
+- 恢复演练（在隔离 LXC 上；**只从同一个备份集取 DB 与 state**）：
 
 ```sh
 systemctl stop pve-ci.service
-cp /var/backups/pve-ci/ci-<stamp>.db /var/lib/pve-ci/ci.db
-cp -a /var/backups/pve-ci/state/. /var/lib/pve-ci/
+SET=/var/backups/pve-ci/sets/<stamp>
+if [ -f "$SET/backup.tar.gz.age" ]; then
+  # 加密集：用 age 身份解密到临时目录（只取同一个备份集）
+  tmp=$(mktemp -d)
+  age -d -i /root/keys/pve-ci-backup.age "$SET/backup.tar.gz.age" | tar -xzf - -C "$tmp"
+  SET="$tmp"
+fi
+install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" /var/lib/pve-ci/ci.db
+rm -rf /var/lib/pve-ci/work /var/lib/pve-ci/logs   # 可选：清运行期目录
+rsync -a --delete "$SET/state/" /var/lib/pve-ci/ --exclude ci.db --exclude ci.db-* --exclude work/ --exclude logs/
+chown -R pve-ci:pve-ci /var/lib/pve-ci
 sqlite3 /var/lib/pve-ci/ci.db "PRAGMA integrity_check;"   # 期望 ok
 sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci pve-ci server migrate
 # 对比备份时的 hmacFingerprint 与恢复后 `server migrate` 输出

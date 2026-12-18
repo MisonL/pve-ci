@@ -11,7 +11,7 @@ Group=pve-ci
 StateDirectory=pve-ci
 StateDirectoryMode=0700
 Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
-ExecStart=/usr/local/bin/pve-ci server --config /etc/pve-ci/default.json
+ExecStart=/usr/local/bin/pve-ci server --config /etc/pve-ci/default.json --cluster c1
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=600

@@ -15,4 +15,8 @@ if ! "$PVE_CI_BIN" precheck-wrapper --json --ci-file "$CI_FILE" >/dev/null; then
   echo "precheck failed; alert file written; skipping run" >&2
   exit 0
 fi
-caffeinate -dimsu "$PVE_CI_BIN" run --json --ci-file "$CI_FILE"
+if command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -dimsu "$PVE_CI_BIN" run --json --ci-file "$CI_FILE"
+else
+  "$PVE_CI_BIN" run --json --ci-file "$CI_FILE"
+fi

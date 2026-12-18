@@ -27,22 +27,26 @@ ok "$(run lvs '')" "lvs"
 ok "$(run vgs '')" "vgs"
 ok "$(run thin-water '')" "thin-water"
 
-MIRROR=/mnt/pve-data/ci-log-selftest.jsonl
+MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-/mnt/pve/ci-mirror}
+MIRROR="$MIRROR_ROOT/ci-log-selftest.jsonl"
 rm -f "$MIRROR"
-ok "$(run mirror-put $'/mnt/pve-data/ci-log-selftest.jsonl 5\nhello')" "mirror-put"
-if [ "$(out mirror-get $'/mnt/pve-data/ci-log-selftest.jsonl\n')" = "hello" ]; then pass=$((pass + 1)); else echo "FAIL: mirror-get round trip"; fail=$((fail + 1)); fi
+ok "$(run mirror-put "$MIRROR
+5
+hello")" "mirror-put"
+if [ "$(out mirror-get "$MIRROR
+")" = "hello" ]; then pass=$((pass + 1)); else echo "FAIL: mirror-get round trip"; fail=$((fail + 1)); fi
 rm -f "$MIRROR"
 
 # Large framed upload with a slow writer: dd must use fullblock, otherwise a
 # short pipe read ends the copy early (seen at the 64 KiB pipe boundary).
-BIG=/mnt/pve-data/ci-log-probe-selftest.jsonl
+BIG=$MIRROR_ROOT/ci-log-probe-selftest.jsonl
 BIGIN=/tmp/pve-ci-selftest-big.bin
 rm -f "$BIG" "$BIGIN"
 head -c 100000 /dev/urandom > "$BIGIN"
-python3 - "$BIGIN" <<'PY' | SSH_ORIGINAL_COMMAND=mirror-put "$HOST" >/dev/null 2>&1
+PVE_CI_MIRROR_ROOT="$MIRROR_ROOT" python3 - "$BIGIN" <<'PY' | SSH_ORIGINAL_COMMAND=mirror-put "$HOST" >/dev/null 2>&1
 import os, sys, time
 data = open(sys.argv[1], "rb").read()
-os.write(1, f"/mnt/pve-data/ci-log-probe-selftest.jsonl {len(data)}\n".encode())
+os.write(1, f"{os.environ['PVE_CI_MIRROR_ROOT']}/ci-log-probe-selftest.jsonl {len(data)}\n".encode())
 for i in range(0, len(data), 4096):
     os.write(1, data[i:i + 4096])
     time.sleep(0.005)
@@ -52,10 +56,11 @@ if [ "$(stat -c %s "$BIG" 2>/dev/null)" = "100000" ] && cmp -s "$BIGIN" "$BIG"; 
 else
 	echo "FAIL: mirror-put 100000-byte slow write"; fail=$((fail + 1))
 fi
-ok "$(run mirror-probe-delete $'/mnt/pve-data/ci-log-probe-selftest.jsonl\n')" "mirror-probe-delete"
+ok "$(run mirror-probe-delete "$BIG
+")" "mirror-probe-delete"
 rm -f "$BIGIN"
 
-ISO=/mnt/pve-data/template/iso/ci-selftest.iso
+ISO=$MIRROR_ROOT/template/iso/ci-selftest.iso
 rm -f "$ISO"
 ok "$(run iso-path $'hdd:iso/ci-selftest-missing.iso\n')" "iso-path before upload"
 ok "$(run iso-alloc $'hdd:iso/ci-selftest.iso\n100000\n')" "iso-alloc"
@@ -63,7 +68,8 @@ if [ "$(stat -c %s "$ISO" 2>/dev/null)" = "100000" ]; then pass=$((pass + 1)); e
 bad "$(run iso-alloc $'hdd:iso/ci-selftest.iso\n100000\n')" "iso-alloc existing"
 ok "$(run iso-put $'hdd:iso/ci-selftest.iso 5\nhello')" "iso-put"
 ok "$(run iso-path $'hdd:iso/ci-selftest.iso\n')" "iso-path"
-ok "$(run iso-delete $'/mnt/pve-data/template/iso/ci-selftest.iso\n')" "iso-delete"
+ok "$(run iso-delete "$ISO
+")" "iso-delete"
 rm -f "$ISO"
 
 bad "$(run qm-config $'100\n')" "qm-config 100"

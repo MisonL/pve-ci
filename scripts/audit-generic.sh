@@ -1,12 +1,15 @@
 #!/bin/sh
-# 通用化审计：internal/ 与 cmd/ 的 Go 文件不得残留内部网段、主机路径、公司数据。
+# 通用化审计：源码、脚本、示例与部署文件不得残留内部网段、主机路径、公司数据。
 # 命中即退出 1；allowlist 文件列出的路径整体跳过，行尾 `// audit:allow` 可单行豁免。
 set -eu
 cd "$(dirname "$0")/.."
 
 ALLOW="scripts/audit-allowlist.txt"
+# 审计脚本自身的规则文本不算命中；其余源码/部署/文档全部纳入扫描。
+SKIP_AUDIT_RULE='scripts/audit-generic.sh'
 hits=0
-for f in $(find internal cmd -name '*.go' -type f | sort); do
+for f in $(find internal cmd deploy scripts examples web skill docs -type f | grep -v '/\.git/' | sort); do
+  case "$f" in "$SKIP_AUDIT_RULE") continue ;; esac
   if [ -f "$ALLOW" ] && grep -qxF "$f" "$ALLOW"; then
     continue
   fi
@@ -17,6 +20,7 @@ for f in $(find internal cmd -name '*.go' -type f | sort); do
       -e '\\\\Users\\\\[A-Za-z0-9._-]+' \
       -e '/mnt/pve-data' \
       -e 'pve-manager/9\.3' \
+      -e 'windows-build-host' \
       -e '钱大妈|qdama|QDM[A-Z_]' \
       "$f" | grep -v '// audit:allow'); then
     echo "== $f"

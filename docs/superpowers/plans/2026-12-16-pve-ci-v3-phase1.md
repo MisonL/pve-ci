@@ -46,7 +46,7 @@
 
 **Files:** `deploy/pve-host/{pve-ci-host,sudoers.pve-ci,authorized_keys.example,selftest.sh}`、`deploy/lxc/README.md`
 
-- [x] **Step 1: 盘点**：PVE 必须 `pve-manager/9.3.x`；**选定 LXC/网关 CT 的 VMID（900–999 之外）并记录**；记录 900–999 存量、模板 899 保护位、thin 水位、ISO 存储、镜像挂载点、登记模板 VMID（写 wrapper 常量）、回滚。
+- [x] **Step 1: 盘点**：PVE 必须 `<pve-manager-version>.x`；**选定 LXC/网关 CT 的 VMID（900–999 之外）并记录**；记录 900–999 存量、模板 899 保护位、thin 水位、ISO 存储、镜像挂载点、登记模板 VMID（写 wrapper 常量）、回滚。
 
 - [x] **Step 2: 网络**：LXC 2C/2G/30G + 路由 `198.51.100.0/24 via 192.0.2.11`；`vmbr-ci` 无上行；网关 CT 双网卡，dnsmasq 只 bind 测试口，`ip_forward` + nftables 默认拒绝。验证：DHCP 可用、网关可达、出站被拒。
 
@@ -482,7 +482,7 @@ func TestDefaultBuilderSelectionOnly(t *testing.T) {
 }
 ```
 - [x] **Step 2: 运行** → FAIL（`undefined: HostVerb`）。
-- [x] **Step 3: 实现**：私有 `hostVerb(verb, stdin io.Reader, validate func() error)` 唯一出口，**HostVerb 自己做通用兜底（裸动词、`..`/绝对路径、vmid 段、多余行）**，typed 方法再加类型专属校验；删 `ScpUpload` 与内联 `sh -c`；`staging.Build` 的 nil builder 默认 `DefaultBuilder()`；runner 注入 `DefaultBuilder()`；`CheckBuildChain(lookup, goos)` 按平台；`CheckLogMirror`/`CheckBackupWindow` 读配置；`/mnt/pve-data`/`pve-manager/9.3` 从核心移到配置。
+- [x] **Step 3: 实现**：私有 `hostVerb(verb, stdin io.Reader, validate func() error)` 唯一出口，**HostVerb 自己做通用兜底（裸动词、`..`/绝对路径、vmid 段、多余行）**，typed 方法再加类型专属校验；删 `ScpUpload` 与内联 `sh -c`；`staging.Build` 的 nil builder 默认 `DefaultBuilder()`；runner 注入 `DefaultBuilder()`；`CheckBuildChain(lookup, goos)` 按平台；`CheckLogMirror`/`CheckBackupWindow` 读配置；`<pve-data-mount>`/`<pve-manager-version>` 从核心移到配置。
 - [x] **Step 4: 覆盖清单**：`transportCases()` 枚举全部方法（接口断言 + AST 漏项检查）；`wrapperVerbs` 与 `deploy/pve-host/pve-ci-host` 的动词表逐项比对（脚本解析动词表并断言两集合相等）；`execFn` 的 stdin 由 `string` 改为 `io.Reader` 并同步现有测试；config 新字段进夹具且 `default.json` 仍 Load。
 - [x] **Step 5: 提交** `git add internal/pvetransport internal/staging internal/preflight internal/config internal/pipeline cmd/pve-ci && git commit -m "feat: route host ops through pve-ci-host"`
 
@@ -876,8 +876,8 @@ worker kill   杀 server 后重启                            -> 不重派，到
 
 **Files:** `SECURITY.md`、`CONTRIBUTING.md`、`examples/README.md`、`.github/workflows/ci.yml`、`scripts/{audit-generic.sh,audit-allowlist.txt}`、`.gitignore`、`CHANGELOG.md`
 
-- [x] **Step 1**：审计脚本扫 `internal/`、`cmd/` 的 `.go`（含 `_test.go`），allowlist 逐文件（`cmd/pve-ci/run_cmd_test.go`、脱敏样本正则、`internal/testutil/`）；扫描项含内网网段、绝对 home、用户名、公司名、项目名、`/mnt/pve-data`、`pve-manager/9.3`。
-- [x] **Step 2**：运行，预期非 0，列出夹具（`internal/ciproj/ciproj_test.go`、`internal/paths/paths_test.go`，以及 `internal/pipeline`/`internal/staging`/`internal/preflight` 里残留的 `/mnt/pve-data`、`pve-manager/9.3` 字面量）。
+- [x] **Step 1**：审计脚本扫 `internal/`、`cmd/` 的 `.go`（含 `_test.go`），allowlist 逐文件（`cmd/pve-ci/run_cmd_test.go`、脱敏样本正则、`internal/testutil/`）；扫描项含内网网段、绝对 home、用户名、公司名、项目名、`<pve-data-mount>`、`<pve-manager-version>`。
+- [x] **Step 2**：运行，预期非 0，列出夹具（`internal/ciproj/ciproj_test.go`、`internal/paths/paths_test.go`，以及 `internal/pipeline`/`internal/staging`/`internal/preflight` 里残留的 `<pve-data-mount>`、`<pve-manager-version>` 字面量）。
 - [x] **Step 3**：夹具改占位值；确认 `MirrorRoot`/`MinPVEVersion` 已进配置、核心无残留；SECURITY 写构建机防火墙例外、wrapper 与 env_keep 依赖、`local` 后端二期、共享 lan 机残余风险、审计哈希链未做；CI 跑 `gofmt -l`、`go vet`、`go test`、audit、`gitleaks`。
 - [x] **Step 4**：Linux 与 macOS 各跑 `go test ./...`、`make build`、`dist/pve-ci --version`。
 - [x] **Step 5: 提交** `git add -A && git commit -m "chore: release gate and security notes"`

@@ -9,6 +9,8 @@ Type=oneshot
 User=pve-ci
 Group=pve-ci
 Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
+# PVE_CI_BACKUP_AGE_RECIPIENT 等放在 /etc/pve-ci/backup.env（0600），缺省时退回明文备份。
+EnvironmentFile=-/etc/pve-ci/backup.env
 ExecStart=/usr/local/lib/pve-ci/backup.sh /var/lib/pve-ci /var/backups/pve-ci
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -195,7 +195,7 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 整条失效。修复：移回 `[Unit]` 段；`TestBackupOnFailureIsInUnitSection` 按段位解析守护
 （旧 `TestLXCUnitsContract` 只查子串，测不出段位错误）。修复后重新部署并
 `enable --now`：timer 生效（下次 03:30，Persistent=true），service 重跑 exit 0、journal
-无 Unknown key。备份落点本就是宿主独立卷（CT `mp0` → 宿主 `/mnt/pve-data/pve-ci-backup`，
+无 Unknown key。备份落点本就是宿主独立卷（CT `mp0` → 宿主 `<pve-data-mount>/pve-ci-backup`，
 1.9T hdd 存储），与 CT rootfs 分离，满足 install.md「独立卷/远端」要求。
 
 **日志轮转**：`gen-log.sh /var/lib/pve-ci 60` 写出 61MiB → `systemctl restart pve-ci.service`：

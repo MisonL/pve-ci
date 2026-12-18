@@ -16,7 +16,7 @@ ISO_STORAGE=hdd
 THIN_STORAGE=local-lvm
 # VG/LV of the thin pool behind THIN_STORAGE (lvs takes VG/LV, not the storage ID).
 THIN_POOL=pve/data
-MIRROR_ROOT=/mnt/pve-data
+MIRROR_ROOT=/mnt/pve/ci-mirror  # 安装时按宿主数据挂载替换（示例值）
 CI_NET=198.51.100.0/24
 NODE=$(hostname -s)
 

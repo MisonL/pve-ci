@@ -386,7 +386,7 @@ func TestIsoPutFramedUpload(t *testing.T) {
 
 func TestQmListParse(t *testing.T) {
 	out := "      VMID NAME                 STATUS     MEM(MB)    BOOTDISK(GB) PID\n" +
-		"       100 windows-build-host            running    6144              80.00 25123\n" +
+		"       100 generic-build-host            running    6144              80.00 25123\n" +
 		"       912 ci-20261213T023000-demoapp-e5f6 running 6144      64.00 0\n"
 	rec := &recorder{scripts: []script{{stdout: out}}}
 	tr := newWithExec(testConfig(), rec.exec)

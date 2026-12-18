@@ -1,5 +1,6 @@
 #!/bin/sh
 # 为 pve-ci server 生成自签证书（内网部署）。输出 /etc/pve-ci/server.{crt,key}。
+# server 以 pve-ci 用户运行：root 执行时会自动把私钥属主交给 pve-ci（存在该用户时）。
 set -eu
 umask 077
 CN=${1:-$(hostname -f 2>/dev/null || hostname)}
@@ -7,6 +8,10 @@ DAYS=${2:-825}
 OUT=${3:-/etc/pve-ci}
 mkdir -p "$OUT"
 chmod 700 "$OUT"
+if [ -f "$OUT/server.crt" ] || [ -f "$OUT/server.key" ]; then
+  echo "tls: $OUT/server.crt or server.key already exists; move it away first" >&2
+  exit 1
+fi
 openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days "$DAYS" \
   -keyout "$OUT/server.key" -out "$OUT/server.crt" \
   -subj "/CN=$CN" \
@@ -15,4 +20,7 @@ openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days "$DAYS" \
   -addext "extendedKeyUsage=serverAuth"
 chmod 600 "$OUT/server.key"
 chmod 644 "$OUT/server.crt"
+if [ "$(id -u)" -eq 0 ] && id pve-ci >/dev/null 2>&1; then
+  chown pve-ci:pve-ci "$OUT/server.key" "$OUT/server.crt"
+fi
 echo "written $OUT/server.crt and $OUT/server.key (CN=$CN)"

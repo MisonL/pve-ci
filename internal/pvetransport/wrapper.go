@@ -792,7 +792,7 @@ func MirrorRoot(cfg *config.Config) string {
 	if cfg != nil && cfg.MirrorRoot != "" {
 		return strings.TrimSuffix(cfg.MirrorRoot, "/")
 	}
-	return "/mnt/pve-data" // audit:allow 兼容未配置 mirrorRoot 的 v1 安装；新部署应在 config 里显式设置
+	return "" // 新部署必须在 config 里显式设置 mirrorRoot；空值由上层 preflight 拒绝
 }
 
 func (t *SSHTransport) validMirrorPath(path string) error {
