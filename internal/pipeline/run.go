@@ -992,12 +992,9 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 			// 传输错误 ≠ config 已消失（防伪证）
 			destroyErr = fmt.Errorf("config-verify-unresolved:%v", cerr)
 		} else {
-			content, err := d.T.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
-			if err != nil {
+			if rerr := ResidueProof(ctx, d.T, d.Cfg.Storage.Thin, vmid, volids); rerr != nil {
 				// 卷残留无法核验 = 销毁证明不完整：不能声明 destroyed（防伪证）。
-				destroyErr = fmt.Errorf("residue-check: %w", err)
-			} else if r := ThinResidue(content, vmid, volids); r != "" {
-				destroyErr = fmt.Errorf("residue:%s", r)
+				destroyErr = rerr
 			}
 			if destroyErr == nil {
 				cu.Destroyed = true

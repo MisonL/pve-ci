@@ -223,17 +223,8 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: %v", a.VMID, cerr))
 			continue
 		}
-		if cfg.Storage.Thin == "" {
-			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: thin storage not configured", a.VMID))
-			continue
-		}
-		content, perr := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: cfg.Storage.Thin})
-		if perr != nil {
-			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: residue-check: %v", a.VMID, perr))
-			continue
-		}
-		if r := ThinResidue(content, a.VMID, volids); r != "" {
-			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: residue:%s", a.VMID, r))
+		if rerr := ResidueProof(ctx, t, cfg.Storage.Thin, a.VMID, volids); rerr != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: %v", a.VMID, rerr))
 			continue
 		}
 		if err := l.Append(ledger.Event{

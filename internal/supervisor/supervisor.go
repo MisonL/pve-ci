@@ -237,16 +237,12 @@ func destroyIssuedVolids(rs *ledger.RunState, vmid int) []string {
 // absentProof：VM 已不在场（读不到 config）时证明 thin 存储无该 vmid 的磁盘残留。
 // thin 未配置、查询失败或发现记录卷/ vm-<vmid>-disk-* 卷都算未证实。
 func (d *Deps) absentProof(ctx context.Context, vmid int, volids []string) error {
-	if d.Cfg == nil || d.Cfg.Storage.Thin == "" {
-		return errors.New("thin storage not configured for residue check")
+	thin := ""
+	if d.Cfg != nil {
+		thin = d.Cfg.Storage.Thin
 	}
-	content, err := d.T.PveshGet(ctx,
-		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
-	if err != nil {
-		return fmt.Errorf("residue check: %w", err)
-	}
-	if r := pipeline.ThinResidue(content, vmid, volids); r != "" {
-		return fmt.Errorf("residue: %s", r)
+	if rerr := pipeline.ResidueProof(ctx, d.T, thin, vmid, volids); rerr != nil {
+		return fmt.Errorf("residue check: %w", rerr)
 	}
 	return nil
 }
@@ -260,16 +256,12 @@ func (d *Deps) destroyProof(ctx context.Context, vmid int, volids []string) erro
 	} else if !pipeline.ConfigGone(err) {
 		return fmt.Errorf("config check: %w", err)
 	}
-	if d.Cfg == nil || d.Cfg.Storage.Thin == "" {
-		return errors.New("thin storage not configured for residue check")
+	thin := ""
+	if d.Cfg != nil {
+		thin = d.Cfg.Storage.Thin
 	}
-	content, err := d.T.PveshGet(ctx,
-		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
-	if err != nil {
-		return fmt.Errorf("residue check: %w", err)
-	}
-	if r := pipeline.ThinResidue(content, vmid, volids); r != "" {
-		return fmt.Errorf("residue: %s", r)
+	if rerr := pipeline.ResidueProof(ctx, d.T, thin, vmid, volids); rerr != nil {
+		return fmt.Errorf("residue check: %w", rerr)
 	}
 	return nil
 }
