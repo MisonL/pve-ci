@@ -45,8 +45,9 @@ func TestPruneProductsRespectsCacheRefsAndAge(t *testing.T) {
 	}
 }
 
-// 非终态 run 的归档必须进入 GC 引用集，压力下也不能被整份回收。
-func TestNonTerminalArchiveRefsProtectsEvidence(t *testing.T) {
+// 归档 GC 引用集必须同时覆盖：非终态 run（running/unreachable）与仍在保留现场窗口内
+// （verdict.cleanup.retainUntil > now）的 done run。保留期过了的 done run 不再受保护。
+func TestArchiveRefsProtectNonTerminalAndRetainedRuns(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
@@ -57,21 +58,58 @@ func TestNonTerminalArchiveRefsProtectsEvidence(t *testing.T) {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	run, _, err := st.CreateRun(ctx, store.CreateRunParams{
-		ID: "20261216T010101-p1-refs", Project: "p1", Actor: "u1", Cluster: "c1", PreKey: "pk",
-		TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}", IdempotencyKey: "refs", RequestHash: "rh-refs",
-	})
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	mk := func(id, key string) *store.Run {
+		run, _, err := st.CreateRun(ctx, store.CreateRunParams{
+			ID: id, Project: "p1", Actor: "u1", Cluster: "c1", PreKey: "pk",
+			TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}", IdempotencyKey: key, RequestHash: "rh-" + key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	running := mk("20261216T010101-p1-refs", "refs")
+	if _, err := st.TransitionRun(ctx, running.ID, "queued", "running", running.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	finish := func(id string) {
+		cur, err := st.GetRun(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.TransitionRun(ctx, id, "queued", "running", cur.Epoch); err != nil {
+			t.Fatal(err)
+		}
+		cur, _ = st.GetRun(ctx, id)
+		if _, err := st.TransitionRun(ctx, id, "running", "done", cur.Epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retained := mk("20261216T010102-p1-keep", "keep")
+	if err := st.SetVerdict(ctx, retained.ID, []byte(`{"status":"failed","cleanup":{"retainUntil":"`+
+		now.Add(time.Hour).Format(time.RFC3339)+`"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	finish(retained.ID)
+	expired := mk("20261216T010103-p1-past", "past")
+	if err := st.SetVerdict(ctx, expired.ID, []byte(`{"status":"failed","cleanup":{"retainUntil":"`+
+		now.Add(-time.Hour).Format(time.RFC3339)+`"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	finish(expired.ID)
+
+	refs, err := archiveRefs(ctx, st, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch); err != nil {
-		t.Fatal(err)
+	if !refs[running.ID] {
+		t.Fatalf("non-terminal run %s missing from archive refs: %v", running.ID, refs)
 	}
-	refs, err := nonTerminalArchiveRefs(ctx, st)
-	if err != nil {
-		t.Fatal(err)
+	if !refs[retained.ID] {
+		t.Fatalf("retained run %s missing from archive refs: %v", retained.ID, refs)
 	}
-	if !refs[run.ID] {
-		t.Fatalf("non-terminal run %s missing from archive refs: %v", run.ID, refs)
+	if refs[expired.ID] {
+		t.Fatalf("expired retain run %s must not be referenced: %v", expired.ID, refs)
 	}
 }

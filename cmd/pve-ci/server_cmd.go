@@ -210,9 +210,10 @@ func runServer(args []string) int {
 
 // gcLoop 每 6 小时跑一次：归档 GC（成功归档保留 30 天，失败/未知归档按天保留，2GiB 水位才回收非 steps）
 // 与产物 GC（内容寻址 products/ 按缓存引用 + 保留窗清理；spec §25.7 / §22.2）。
-// nonTerminalArchiveRefs 列出仍被非终态 run（running/unreachable）占据的归档目录名。
-// 这些 run 仍需归档证据（adopt/人工核对），GC 不得整份回收。
-func nonTerminalArchiveRefs(ctx context.Context, st *store.Store) (map[string]bool, error) {
+// archiveRefs 列出 GC 不得整份回收的归档目录名（= run id）：
+//   - 非终态 run（running/unreachable）：adopt/人工核对仍需归档证据；
+//   - 保留现场未到期的 done run（verdict.cleanup.retainUntil > now）：保留期就是它存在的意义。
+func archiveRefs(ctx context.Context, st *store.Store, now time.Time) (map[string]bool, error) {
 	runs, err := st.NonTerminalRuns(ctx)
 	if err != nil {
 		return nil, err
@@ -220,6 +221,13 @@ func nonTerminalArchiveRefs(ctx context.Context, st *store.Store) (map[string]bo
 	refs := make(map[string]bool, len(runs))
 	for _, r := range runs {
 		refs[r.ID] = true
+	}
+	retained, err := st.RetainedRunIDs(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range retained {
+		refs[id] = true
 	}
 	return refs, nil
 }
@@ -230,7 +238,7 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.
 	for {
 		now := time.Now()
 		// 取引用集失败时本轮跳过归档 GC（宁可不删，不能误删仍需要证据的归档）。
-		refs, rerr := nonTerminalArchiveRefs(ctx, st)
+		refs, rerr := archiveRefs(ctx, st, now)
 		if rerr != nil {
 			fmt.Fprintf(logW, "archive gc: refs: %v (skipped)\n", rerr)
 		} else if gone, err := archive.Collect(stateDir, 30*24*time.Hour, now, refs,

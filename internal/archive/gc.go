@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/MisonL/pve-ci/internal/schema"
 )
 
 // Collect 扫描 dir 下的归档目录（含 steps/ 或 .sealed），返回被删除/回收的归档名。
@@ -84,17 +86,40 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 	return gone, nil
 }
 
-// isArchiveDir 判断一个目录是否是归档叶子：含 steps/ 子目录或 .sealed 标记。
-// 只认叶子，避免把 project/年/月/日 当成归档。
 // pinned：`pve-ci logs --pin` 留下的免 GC 标记。
 func pinned(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, ".pinned"))
 	return err == nil
 }
 
+// isArchiveDir 判断一个目录是否是归档叶子。只认归档命名空间内的布局
+// （RelPath：`<project>/<YYYY>/<MM>/<DD>/<runID>`）且目录名必须是合法 runID：
+// stateDir 下还有 products/<sha>、work/<runID> 等同样带 steps/ 子目录的结构，
+// 把它们当归档回收会静默销毁仍被缓存引用的产物束。只认叶子，避免把日期目录当归档。
 func isArchiveDir(p, name, root string) bool {
 	if p == root {
 		return false
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) != 5 {
+		return false
+	}
+	if !schema.ValidProjectSlug(parts[0]) || !schema.ValidRunID(parts[4]) || name != parts[4] {
+		return false
+	}
+	if len(parts[1]) != 4 || len(parts[2]) != 2 || len(parts[3]) != 2 {
+		return false
+	}
+	for _, seg := range parts[1:4] {
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
 	}
 	if _, err := os.Stat(filepath.Join(p, "steps")); err == nil {
 		return true

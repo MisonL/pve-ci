@@ -4,13 +4,23 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
 
+// archLeaf 把测试名映射为合法的 runID（schema.ValidRunID），归档目录布局与 archive.RelPath 一致：
+// <root>/<project>/<YYYY>/<MM>/<DD>/<runID>。
+func archLeaf(name string) string {
+	return "20261105T000000-" + strings.ReplaceAll(name, "-", "") + "-a1b2"
+}
+func archPath(root, name string) string {
+	return filepath.Join(root, "p1", "2026", "11", "05", archLeaf(name))
+}
+
 func mkArchive(t *testing.T, root, name string, old time.Time, failed bool) string {
 	t.Helper()
-	dir := filepath.Join(root, name)
+	dir := archPath(root, name)
 	if err := os.MkdirAll(filepath.Join(dir, "steps"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +53,7 @@ func TestGCKeepsFailureAndReclaimsByWatermark(t *testing.T) {
 
 	gone, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
 		func() (int64, error) { return 1 << 30, nil }, 0)
-	if err != nil || !slices.Contains(gone, "ok-1") || slices.Contains(gone, "failed-1") {
+	if err != nil || !slices.Contains(gone, archLeaf("ok-1")) || slices.Contains(gone, archLeaf("failed-1")) {
 		t.Fatalf("gone=%v err=%v", gone, err)
 	}
 	if _, err := os.Stat(failedDir); err != nil {
@@ -80,7 +90,7 @@ func TestGCReclaimedFailureStaysFailure(t *testing.T) {
 	// 第二轮：回收过的失败归档不能被当成成功归档整份删除。
 	gone, err := Collect(dir, 30*24*time.Hour, time.Now().Add(40*24*time.Hour), map[string]bool{},
 		func() (int64, error) { return 1 << 30, nil }, 0)
-	if err != nil || slices.Contains(gone, "failed-1") {
+	if err != nil || slices.Contains(gone, archLeaf("failed-1")) {
 		t.Fatalf("reclaimed failure archive deleted as success: %v %v", gone, err)
 	}
 	if _, err := os.Stat(filepath.Join(failedDir, "steps", "s1.log")); err != nil {
@@ -92,12 +102,12 @@ func TestGCRespectsReferenced(t *testing.T) {
 	dir := t.TempDir()
 	old := time.Now().Add(-40 * 24 * time.Hour)
 	mkArchive(t, dir, "ok-1", old, false)
-	gone, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{"ok-1": true},
+	gone, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{archLeaf("ok-1"): true},
 		func() (int64, error) { return 1 << 30, nil }, 0)
 	if err != nil || len(gone) != 0 {
 		t.Fatalf("referenced archive must stay: %v %v", gone, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "ok-1")); err != nil {
+	if _, err := os.Stat(archPath(dir, "ok-1")); err != nil {
 		t.Fatal("referenced archive deleted")
 	}
 }
@@ -107,7 +117,7 @@ func TestGCKeepsUnknownVerdictArchives(t *testing.T) {
 	dir := t.TempDir()
 	old := time.Now().Add(-40 * 24 * time.Hour)
 	mkStepsOnly := func(name string, verdict []byte) string {
-		d := filepath.Join(dir, name)
+		d := archPath(dir, name)
 		if err := os.MkdirAll(filepath.Join(d, "steps"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -169,13 +179,13 @@ func TestGCPressureReclaimsFreshPassedArchives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(gone, "fresh-ok") {
+	if !slices.Contains(gone, archLeaf("fresh-ok")) {
 		t.Fatalf("pressure must reclaim fresh passed archive: gone=%v", gone)
 	}
 	if _, err := os.Stat(passed); !os.IsNotExist(err) {
 		t.Fatal("fresh passed archive must be removed under pressure")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "fresh-failed", "steps", "s1.log")); err != nil {
+	if _, err := os.Stat(filepath.Join(archPath(dir, "fresh-failed"), "steps", "s1.log")); err != nil {
 		t.Fatal("fresh failed archive must keep steps")
 	}
 }
@@ -246,5 +256,63 @@ func TestGCPendingArchiveIsNotTreatedAsPassed(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(d, "verdict.json")); err != nil {
 		t.Fatal("pending verdict file must survive pressure reclaim")
+	}
+}
+
+// 归档 GC 只认归档命名空间 <project>/<YYYY>/<MM>/<DD>/<runID>：
+// 产物束（products/<sha>/...）、工作区（work/<runID>）等即使含 steps/ 也不得被当成归档回收。
+func TestGCOnlyTouchesArchiveNamespace(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	sha := strings.Repeat("ab", 32)
+	prodDir := filepath.Join(dir, "products", sha)
+	if err := os.MkdirAll(filepath.Join(prodDir, "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "steps", "build.txt"), []byte("artifact\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "manifest.sha256"), []byte("x  steps/build.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(prodDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(dir, "work", archLeaf("working"))
+	if err := os.MkdirAll(filepath.Join(workDir, "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "steps", "s1.log"), []byte("log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(workDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// 非 runID 叶子的目录也不是归档。
+	oddDir := filepath.Join(dir, "p1", "2026", "11", "05", "not-a-runid")
+	if err := os.MkdirAll(filepath.Join(oddDir, "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oddDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	gone, err := Collect(dir, 30*24*time.Hour, time.Now().Add(400*24*time.Hour), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 0 {
+		t.Fatalf("non-archive dirs must not be collected: gone=%v", gone)
+	}
+	for _, p := range []string{
+		filepath.Join(prodDir, "manifest.sha256"),
+		filepath.Join(prodDir, "steps", "build.txt"),
+		filepath.Join(workDir, "steps", "s1.log"),
+		filepath.Join(oddDir, "steps"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("non-archive path removed: %s", p)
+		}
 	}
 }
