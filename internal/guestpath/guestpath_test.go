@@ -32,6 +32,12 @@ var sharedMatrix = []struct {
 	{"C:\\ci\\logs\\a\x80b.log", false, ""},
 	{"C:\\ci\\logs\\a\xffb.log", false, ""},
 	{"C:\\ci\\logs\\a\x00b.log", false, ""},
+	// Unicode 大小写折叠会把非 ASCII 字符折成 ASCII（İ→i、K→k）：校验必须只做 ASCII 折叠，
+	// 否则 Go 放行而 wrapper / reGuestArg（按原字节看）拒绝。
+	{"C:\\ci\\logs\\İ.txt", false, ""},
+	{"C:\\ci\\logs\\\u212a.txt", false, ""},
+	{"C:\\ci\\logs\\\u017f.txt", false, ""},
+	{"C:\\ci\\İ\\a.log", false, ""},
 	{`C:\ci\logs\\a.log`, false, ""},
 	{`C:\ci\logs\a\`, false, ""},
 	{`C:\ci\`, true, `C:\ci\`},

@@ -22,12 +22,32 @@ func allowedSegmentByte(b byte) bool {
 		b == '.' || b == '_' || b == '+' || b == '-'
 }
 
+// asciiLower 只折叠 ASCII A-Z。不能用 strings.ToLower：Unicode 简单折叠会把非 ASCII
+// 字符折成 ASCII（İ U+0130 → i、K U+212A → k），白名单就会漏过非 ASCII 字节，而
+// wrapper 与 reGuestArg 按原字节检查会拒绝——两侧结论分叉。
+func asciiLower(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
 // Validate 检查路径是否落在 C:\ci\ 内且只含白名单字符。
 func Validate(s string) error {
 	if s == "" {
 		return fmt.Errorf("guest path: empty")
 	}
-	n := strings.ToLower(strings.ReplaceAll(s, "/", `\`))
+	n := asciiLower(strings.ReplaceAll(s, "/", `\`))
 	if !strings.HasPrefix(n, lowerPrefix) {
 		return fmt.Errorf("guest path %q outside C:\\ci\\", s)
 	}
