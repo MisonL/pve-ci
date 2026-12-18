@@ -45,10 +45,7 @@ func runPrecheckWrapper(args []string) int {
 	}
 	code, alert := wrapperOutput(res)
 	if alert != nil {
-		dir := paths.AlertsDir()
-		_ = os.MkdirAll(dir, 0o700)
-		name := fmt.Sprintf("%d.json", time.Now().Unix())
-		if werr := os.WriteFile(filepath.Join(dir, name), alert, 0o600); werr != nil {
+		if _, werr := writeAlertJSON(paths.AlertsDir(), alert, time.Now()); werr != nil {
 			fmt.Fprintln(os.Stderr, "precheck-wrapper: write alert:", werr)
 		}
 	}

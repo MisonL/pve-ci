@@ -50,6 +50,11 @@ func runSupervisor(args []string) int {
 			fmt.Fprintln(os.Stderr, "supervisor tick:", err)
 			return 20
 		}
+		// 告警同时落 durable 文件（watch-alerts.sh 投递）：launchd 会话没人盯着 stdout。
+		if aerr := persistSupervisorAlerts(paths.StateDir(), rep, time.Now()); aerr != nil {
+			fmt.Fprintln(os.Stderr, "supervisor tick: alert file:", aerr)
+			return 20
+		}
 		_ = json.NewEncoder(os.Stdout).Encode(rep)
 		return 0
 	case "install":
