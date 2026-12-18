@@ -153,7 +153,7 @@ func runServer(args []string) int {
 	}
 	httpSrv := server.NewHTTPServer(listen, srv.Handler())
 
-	go gcLoop(ctx, dir, logW)
+	go gcLoop(ctx, dir, cfg, logW)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- wk.Run(ctx) }()
 	errCh := make(chan error, 1)
@@ -198,17 +198,26 @@ func runServer(args []string) int {
 	return exit
 }
 
-// gcLoop 每 6 小时跑一次归档 GC（保留 14 天；失败归档按天保留，2GiB 水位才回收非 steps）。
-func gcLoop(ctx context.Context, stateDir string, logW *logging.Writer) {
+// gcLoop 每 6 小时跑一次：归档 GC（成功归档保留 30 天，失败/未知归档按天保留，2GiB 水位才回收非 steps）
+// 与产物 GC（内容寻址 products/ 按缓存引用 + 保留窗清理；spec §25.7 / §22.2）。
+func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, logW *logging.Writer) {
 	t := time.NewTicker(6 * time.Hour)
 	defer t.Stop()
 	for {
-		gone, err := archive.Collect(stateDir, 14*24*time.Hour, time.Now(), map[string]bool{},
+		now := time.Now()
+		gone, err := archive.Collect(stateDir, 30*24*time.Hour, now, map[string]bool{},
 			func() (int64, error) { return diskFree(stateDir) }, 2<<30)
 		if err != nil {
 			fmt.Fprintf(logW, "archive gc: %v\n", err)
 		} else if len(gone) > 0 {
 			fmt.Fprintf(logW, "archive gc: reclaimed %d archives\n", len(gone))
+		}
+		window := productGCWindow(cfg)
+		pruned, perr := pruneProducts(stateDir, window, now)
+		if perr != nil {
+			fmt.Fprintf(logW, "products gc: %v\n", perr)
+		} else if len(pruned) > 0 {
+			fmt.Fprintf(logW, "products gc: pruned %d products\n", len(pruned))
 		}
 		select {
 		case <-ctx.Done():
@@ -216,6 +225,30 @@ func gcLoop(ctx context.Context, stateDir string, logW *logging.Writer) {
 		case <-t.C:
 		}
 	}
+}
+
+// productGCWindow 取配置缓存窗口且不低于 7 天（宁多留不误删仍可命中的产物）。
+func productGCWindow(cfg *config.Config) time.Duration {
+	window := time.Duration(cfg.Reuse.MaxCacheAgeHours) * time.Hour
+	if window < 7*24*time.Hour {
+		window = 7 * 24 * time.Hour
+	}
+	return window
+}
+
+// pruneProducts 删除 products/<sha> 中未被缓存保留窗引用且 mtime 超过 window 的目录。
+func pruneProducts(stateDir string, window time.Duration, now time.Time) ([]string, error) {
+	cache, err := pipeline.OpenCache(filepath.Join(stateDir, "cache.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	keep := map[string]bool{}
+	for _, e := range cache.Entries() {
+		if now.Sub(e.TerminalAt) <= window && e.ProductsSHA != "" {
+			keep[e.ProductsSHA] = true
+		}
+	}
+	return pipeline.PruneProducts(filepath.Join(stateDir, "products"), keep, window, now)
 }
 
 func diskFree(dir string) (int64, error) {

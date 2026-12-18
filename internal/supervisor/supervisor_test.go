@@ -6,13 +6,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
 type fakeEpoch struct{ e uint64 }
@@ -30,13 +33,22 @@ type tinyWorld struct {
 	rows      []pvetransport.VMRow
 	destroyed []int
 	cfgText   string
+	key       *secrets.Key
 }
 
 func (w *tinyWorld) QmConfig(context.Context, int) ([]byte, error) {
-	if w.cfgText != "" {
-		return []byte(w.cfgText), nil
+	return []byte(w.cfgText), nil
+}
+
+// mkWorld 造一个带合法 HMAC 标记（r1@912）的 fake，所有销毁路径必须验签通过才动手。
+func mkWorld(t *testing.T, dir string, rows ...pvetransport.VMRow) *tinyWorld {
+	t.Helper()
+	key, err := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	return []byte("description: pve-ci run=r1 tok=x ts=1\n"), nil
+	return &tinyWorld{rows: rows, key: key,
+		cfgText: "description: " + pipeline.RunMarker(key, "r1", 912, time.Unix(1700000000, 0)) + "\n"}
 }
 func (w *tinyWorld) QmList(context.Context) ([]pvetransport.VMRow, error) { return w.rows, nil }
 func (w *tinyWorld) QmStop(context.Context, int) (pvetransport.TaskUPID, error) {
@@ -69,8 +81,8 @@ func cfg() *config.Config {
 
 func TestTickFencesThenActs(t *testing.T) {
 	l, clk, dir := setup(t)
-	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}}
-	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now})
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key})
 	if err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
@@ -99,8 +111,8 @@ func TestTickCollectsWhenOwnerPidIsGone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "leader.json"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}}
-	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now})
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,12 +123,12 @@ func TestTickCollectsWhenOwnerPidIsGone(t *testing.T) {
 
 func TestTickIdempotentAcrossSleep(t *testing.T) {
 	l, clk, dir := setup(t)
-	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}}
-	if _, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now}); err != nil {
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	if _, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key}); err != nil {
 		t.Fatal(err)
 	}
 	// 唤醒后再次 tick：run 已 lost（终态），不得二次销毁
-	if _, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now}); err != nil {
+	if _, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key}); err != nil {
 		t.Fatal(err)
 	}
 	if len(w.destroyed) != 1 {
@@ -126,9 +138,10 @@ func TestTickIdempotentAcrossSleep(t *testing.T) {
 
 func TestSupervisorSkipsForeignVM(t *testing.T) {
 	l, clk, dir := setup(t)
+	key, _ := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
 	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}},
 		cfgText: "description: pve-ci run=OTHER tok=x ts=1\n"}
-	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now})
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: key})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,13 +203,41 @@ func (f failJournal) RetainUntil() time.Time          { return time.Time{} }
 
 func TestTickDestroyIntentGate(t *testing.T) {
 	l, clk, dir := setup(t)
-	w := &tinyWorld{rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}}
-	_, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now,
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	_, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key,
 		J: failJournal{typ: ledger.TypeDestroyIssued}})
 	if err == nil {
 		t.Fatal("a failed destroy intent must abort the tick")
 	}
 	if len(w.destroyed) != 0 {
 		t.Fatalf("destroyed = %v, want none", w.destroyed)
+	}
+}
+
+// 文本里带 run=<id> 但没有有效 HMAC（伪造/复制到别的 vmid）绝不触发销毁。
+func TestSupervisorRefusesUnsignedAndForeignVmidMarker(t *testing.T) {
+	for name, makeCfg := range map[string]func(key *secrets.Key) string{
+		"unsigned": func(*secrets.Key) string {
+			return "description: pve-ci run=r1 tok=" + strings.Repeat("0", 64) + " ts=1\n"
+		},
+		"other-vmid": func(key *secrets.Key) string {
+			return "description: " + pipeline.RunMarker(key, "r1", 913, time.Unix(1700000000, 0)) + "\n"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, clk, dir := setup(t)
+			key, _ := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
+			w := &tinyWorld{key: key, rows: []pvetransport.VMRow{{VMID: 912, Status: "running"}}, cfgText: makeCfg(key)}
+			rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: key})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if len(w.destroyed) != 0 {
+				t.Fatalf("%s: forged marker destroyed %v", name, w.destroyed)
+			}
+			if len(rep.Alerts) == 0 {
+				t.Fatalf("%s: must alert", name)
+			}
+		})
 	}
 }

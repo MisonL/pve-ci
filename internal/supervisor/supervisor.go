@@ -15,7 +15,9 @@ import (
 	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/lock"
+	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
 type Deps struct {
@@ -24,6 +26,8 @@ type Deps struct {
 	Cfg      *config.Config
 	StateDir string
 	Now      func() time.Time
+	// Key 是所有权标记 HMAC key；任何 destroy 前必须验签，nil/不匹配只告警不动 VM。
+	Key *secrets.Key
 	// J 是事件写入视界（v3 走 store）；nil 时回退到 L。
 	J journal.View
 }
@@ -129,7 +133,12 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 		rep.Fenced = append(rep.Fenced, runID)
 		if vmid != 0 && live[vmid] {
 			cfgOut, cerr := d.T.QmConfig(ctx, vmid)
-			if cerr != nil || !strings.Contains(string(cfgOut), "run="+runID) {
+			kind, id, ok := "", "", false
+			if cerr == nil {
+				kind, id, ok = pipeline.VerifyMarker(d.Key, descOfConfig(cfgOut), vmid)
+			}
+			if cerr != nil || !ok || kind != "run" || id != runID {
+				// 文本里出现 run=<id> 不算数：只认绑定 vmid 的有效 HMAC 签名。
 				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d does not belong to run %s; abandon", vmid, runID))
 				_ = d.L.Append(ledger.Event{Type: ledger.TypeAbandon, RunID: runID, OwnerEpoch: tok.Epoch(),
 					Data: map[string]any{"vmid": vmid, "by": "supervisor"}})
@@ -152,6 +161,17 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 		rep.Lost = append(rep.Lost, runID)
 	}
 	return rep, nil
+}
+
+// descOfConfig 从 qm config 文本提取 description 字段（所有权标记所在处）。
+func descOfConfig(cfg []byte) string {
+	for _, line := range strings.Split(string(cfg), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "description:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+		}
+	}
+	return ""
 }
 
 // ownerDied：锁已空闲时判断上一个持锁进程是否已经不在了。

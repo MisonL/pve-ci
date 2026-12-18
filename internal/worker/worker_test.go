@@ -1449,3 +1449,67 @@ func TestVMLeftBehindUnparseableKeepsAllocation(t *testing.T) {
 		t.Fatal("unparseable verdict must conservatively keep the allocation")
 	}
 }
+
+// 孤儿 VM 的写前审计失败时不得执行远端销毁（spec §25.6：intent 落不下就不动远端）。
+func TestReapOrphanAuditFailureBlocksDestroy(t *testing.T) {
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "audit_fail")
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	vmid := 970
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, "r-orphan-missing", vmid, fx.now.Add(-time.Hour)) + "\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acts) != 1 || acts[0].Err == "" {
+		t.Fatalf("audit failure must surface as action error: %+v", acts)
+	}
+	if fx.tr.destroyCalls != 0 {
+		t.Fatalf("destroy called %d times without persisted intent", fx.tr.destroyCalls)
+	}
+}
+
+// verdict 写失败时 run 必须留在 unreachable（分配保留），交给 reconcile 下一轮收敛。
+func TestReapVerdictWriteFailureKeepsUnreachable(t *testing.T) {
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "verdict_fail")
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kvf")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now) + "\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acts) != 1 || acts[0].Err == "" {
+		t.Fatalf("verdict failure must surface as action error: %+v", acts)
+	}
+	gone, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gone.State != "unreachable" {
+		t.Fatalf("run must stay unreachable until verdict persists, got %s", gone.State)
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil || len(allocs) != 1 {
+		t.Fatalf("allocation must be kept for reconcile: %+v %v", allocs, err)
+	}
+}

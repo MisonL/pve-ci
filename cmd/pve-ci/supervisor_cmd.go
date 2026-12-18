@@ -16,6 +16,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
 	"github.com/MisonL/pve-ci/internal/supervisor"
 )
 
@@ -36,9 +37,14 @@ func runSupervisor(args []string) int {
 			fmt.Fprintln(os.Stderr, "supervisor tick:", err)
 			return 20
 		}
+		key, kerr := secrets.LoadOrCreate(filepath.Join(paths.StateDir(), "reap-hmac.key"))
+		if kerr != nil {
+			fmt.Fprintln(os.Stderr, "supervisor tick:", kerr)
+			return 20
+		}
 		rep, err := supervisor.Tick(context.Background(), supervisor.Deps{
 			T: pvetransport.New(cfg), L: l, Cfg: cfg,
-			StateDir: paths.StateDir(), Now: time.Now,
+			StateDir: paths.StateDir(), Now: time.Now, Key: key,
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "supervisor tick:", err)

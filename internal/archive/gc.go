@@ -55,20 +55,21 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 		if now.Sub(e.mod) <= retain {
 			continue
 		}
-		if archiveFailed(e.path) {
-			// 失败归档按天保留；只有水位压力才回收非 steps 文件。
-			if pressure {
-				if err := removeNonSteps(e.path); err != nil {
-					return gone, err
-				}
-				gone = append(gone, e.name)
+		if classifyArchive(e.path) == archivePassed {
+			if err := os.RemoveAll(e.path); err != nil {
+				return gone, err
 			}
+			gone = append(gone, e.name)
 			continue
 		}
-		if err := os.RemoveAll(e.path); err != nil {
-			return gone, err
+		// 失败或状态未知（verdict 缺失/损坏/读取失败）：整份保留，只有水位压力才回收非 steps。
+		// 未知不等于成功——删掉无法证明通过的归档会丢证据（spec §25.7）。
+		if pressure {
+			if err := removeNonSteps(e.path); err != nil {
+				return gone, err
+			}
+			gone = append(gone, e.name)
 		}
-		gone = append(gone, e.name)
 	}
 	return gone, nil
 }
@@ -88,19 +89,30 @@ func isArchiveDir(p, name, root string) bool {
 	return false
 }
 
-func archiveFailed(dir string) bool {
+type archiveState int
+
+const (
+	archivePassed  archiveState = iota // 明确 passed 且无 failureClass：唯一可整份回收的归档
+	archiveFailed                      // 明确失败
+	archiveUnknown                     // verdict 缺失/损坏/不可读：保守保留
+)
+
+func classifyArchive(dir string) archiveState {
 	b, err := os.ReadFile(filepath.Join(dir, "verdict.json"))
 	if err != nil {
-		return false // 老归档无 verdict：按成功处理，保留期后可删
+		return archiveUnknown
 	}
 	var v struct {
 		Status       string `json:"status"`
 		FailureClass string `json:"failureClass"`
 	}
 	if err := json.Unmarshal(b, &v); err != nil {
-		return false
+		return archiveUnknown
 	}
-	return v.Status == "failed" || v.FailureClass != ""
+	if v.Status == "passed" && v.FailureClass == "" {
+		return archivePassed
+	}
+	return archiveFailed
 }
 
 func removeNonSteps(dir string) error {

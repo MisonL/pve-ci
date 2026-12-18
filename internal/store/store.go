@@ -14,6 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/MisonL/pve-ci/internal/faults"
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
@@ -375,6 +376,9 @@ func (s *Store) TransitionRun(ctx context.Context, id, from, to string, epoch in
 // worker 的 classVerdict/lostVerdict、reconcile/reap 收口与 pipeline 输出都走这里，
 // 避免某一入口只写 status/failureClass 而破坏客户端契约。
 func (s *Store) SetVerdict(ctx context.Context, id string, raw []byte) error {
+	if faults.Enabled("verdict_fail") {
+		return errors.New("store: injected verdict write failure")
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE runs SET verdict_json=? WHERE id=?`, normalizeVerdictJSON(id, raw), id)
 	return err
 }
@@ -943,6 +947,9 @@ func (s *Store) ListClusters(ctx context.Context) ([]Cluster, error) {
 }
 
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result string, detail map[string]any) error {
+	if faults.Enabled("audit_fail") {
+		return errors.New("store: injected audit write failure")
+	}
 	raw := []byte("{}")
 	if detail != nil {
 		if b, err := json.Marshal(detail); err == nil {

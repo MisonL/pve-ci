@@ -314,31 +314,13 @@ func runReap(args []string) int {
 		if isoErr != nil {
 			fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", isoErr)
 		}
-		var pruneErr error
-		if cache, cerr := pipeline.OpenCache(filepath.Join(paths.StateDir(), "cache.jsonl")); cerr != nil {
-			fmt.Fprintf(os.Stderr, "reap: products GC skipped (cache unreadable): %v\n", cerr)
-			pruneErr = cerr
-		} else {
-			keep := map[string]bool{}
-			// GC 保留窗 = max(default.json, 7d)：ci.json 的 per-project 窗口可能更大，
-			// 宁可多留（fail-safe 向）也不误删仍在缓存有效期内的产物（见 skill gotchas）。
-			window := time.Duration(cfg.Reuse.MaxCacheAgeHours) * time.Hour
-			if window < 7*24*time.Hour {
-				window = 7 * 24 * time.Hour
-			}
-			for _, e := range cache.Entries() {
-				if time.Since(e.TerminalAt) <= window && e.ProductsSHA != "" {
-					keep[e.ProductsSHA] = true
-				}
-			}
-			var perr error
-			prunedProducts, perr = pipeline.PruneProducts(filepath.Join(paths.StateDir(), "products"), keep, window, time.Now())
-			if perr != nil {
-				fmt.Fprintf(os.Stderr, "reap: products GC: %v\n", perr)
-				pruneErr = perr
-			}
+		window := productGCWindow(cfg)
+		var perr error
+		prunedProducts, perr = pruneProducts(paths.StateDir(), window, time.Now())
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "reap: products GC: %v\n", perr)
 		}
-		isoErr = errors.Join(isoErr, pruneErr)
+		isoErr = errors.Join(isoErr, perr)
 	}
 	if *jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})

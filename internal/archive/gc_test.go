@@ -101,3 +101,57 @@ func TestGCRespectsReferenced(t *testing.T) {
 		t.Fatal("referenced archive deleted")
 	}
 }
+
+// verdict 缺失/损坏 = 未知状态：绝不能按成功归档整份删除；水位压力下只回收非 steps 文件。
+func TestGCKeepsUnknownVerdictArchives(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	mkStepsOnly := func(name string, verdict []byte) string {
+		d := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Join(d, "steps"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "steps", "s1.log"), []byte("log\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "attestation.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if verdict != nil {
+			if err := os.WriteFile(filepath.Join(d, "verdict.json"), verdict, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 最后再改 mtime：前面写文件会刷新目录 mtime，提前 Chtimes 会被覆盖。
+		if err := os.Chtimes(d, old, old); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	missing := mkStepsOnly("missing-verdict", nil)
+	corrupt := mkStepsOnly("corrupt-verdict", []byte("{not json"))
+
+	gone, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 1 << 30, nil }, 0)
+	if err != nil || len(gone) != 0 {
+		t.Fatalf("unknown verdict must not be deleted as success: %v %v", gone, err)
+	}
+	for _, d := range []string{missing, corrupt} {
+		if _, err := os.Stat(filepath.Join(d, "steps", "s1.log")); err != nil {
+			t.Fatalf("unknown archive %s lost under low pressure", d)
+		}
+	}
+
+	if _, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{missing, corrupt} {
+		if _, err := os.Stat(filepath.Join(d, "steps", "s1.log")); err != nil {
+			t.Fatalf("steps logs must survive pressure for %s", d)
+		}
+		if _, err := os.Stat(filepath.Join(d, "attestation.json")); !os.IsNotExist(err) {
+			t.Fatalf("non-steps evidence must be reclaimed under pressure for %s", d)
+		}
+	}
+}

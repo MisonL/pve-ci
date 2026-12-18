@@ -104,8 +104,12 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 				continue
 			}
 		} else {
-			_ = w.d.Store.AppendAudit(ctx, "system", "reap_destroy_issued", a.RunID, "ok",
-				map[string]any{"vmid": a.VMID, "reason": a.Reason})
+			// 孤儿没有事件流：写前审计失败 = 没有持久 intent，不得动远端。
+			if aerr := w.d.Store.AppendAudit(ctx, "system", "reap_destroy_issued", a.RunID, "ok",
+				map[string]any{"vmid": a.VMID, "reason": a.Reason}); aerr != nil {
+				a.Err = "reap_destroy_issued audit: " + aerr.Error()
+				continue
+			}
 		}
 		if _, serr := w.d.Transport.QmStop(ctx, a.VMID); serr != nil {
 			// 已停机时 stop 也会报错；销毁尝试继续，由 destroy 结果定论。
@@ -138,7 +142,14 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 				}
 				cu := verdict.Cleanup{Destroyed: true, ISODeleted: isoOK}
 				raw := lostVerdict(verdict.FCAborted, "lost: adopted teardown (reap)", cu)
-				_ = w.d.Store.SetVerdict(ctx, a.RunID, raw)
+				if verr := w.d.Store.SetVerdict(ctx, a.RunID, raw); verr != nil {
+					// verdict 没落盘就转 done = 终态无判定且再无人收敛：保留 unreachable 与分配，
+					// 下一轮 reconcile 会以"VM 已不在场"路径重试收尾。
+					a.Err = "verdict write: " + verr.Error()
+					_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch,
+						Type: "verdict_write_failed", Data: mustJSON(map[string]any{"error": verr.Error()})})
+					continue
+				}
 				if _, terr := w.d.Store.TransitionRun(ctx, a.RunID, "unreachable", "done", run.Epoch); terr == nil {
 					w.copyToFollowers(ctx, a.RunID, raw)
 				}
