@@ -188,6 +188,11 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"file-read-trailing-backslash-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\\n100\n0\n", 65, "empty segment"},
 		{"file-read-hidden-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\.hidden\n100\n0\n", 0,
 			"--file C:\\ci\\logs\\.hidden"},
+		// NUL 在进入 bash 变量前就被拦住（read 会截断行并可能让截断值通过校验）。
+		{"file-read-nul-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\a\x00\n100\n0\n", 65, "NUL in parameters"},
+		{"guest-exec-nul-refused", "qm-guest-exec", "950\n0\n0\n1\nx\x00\n", 65, "NUL in parameters"},
+		// 超长 guest 路径与传输层单行上限（4096）同口径拒绝。
+		{"file-read-too-long-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\" + strings.Repeat("a", 4100) + "\n100\n0\n", 65, "guest path too long"},
 		// mirror-get / mirror-probe-delete 的路径与名称谓词（bad mirror path / bad probe path）。
 		{"mirror-get-glob-refused", "mirror-get", "/mnt/pve/ci-mirror/ci-log-*.jsonl\n", 66, "bad mirror path"},
 		{"mirror-get-dotdot-refused", "mirror-get", "/mnt/pve/ci-mirror/ci-log-a..b.jsonl\n", 65, "dot-dot not allowed"},

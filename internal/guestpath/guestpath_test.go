@@ -164,3 +164,14 @@ func extractBashFunc(t *testing.T, src, name string) string {
 	t.Fatalf("bash function %s not terminated", name)
 	return ""
 }
+
+// 路径长度必须与传输层单行上限一致（pvetransport maxPayloadLine = 4096）：
+// 否则 Go 侧放行、发送时被 readLines 截成另一类错误，wrapper 也无同口径上限。
+func TestValidateLengthCap(t *testing.T) {
+	if err := Validate(`C:\ci\` + strings.Repeat("a", 4090)); err != nil {
+		t.Fatalf("path at the line limit rejected: %v", err)
+	}
+	if err := Validate(`C:\ci\` + strings.Repeat("a", 5000)); err == nil {
+		t.Fatal("path longer than the transport line cap accepted")
+	}
+}

@@ -98,6 +98,7 @@ check_guest_ci_path() {
 	local p=$1 rest seg
 	case "$p" in [Cc]:\\ci\\*) ;; *) die "guest path outside C:\\ci" 65 ;; esac
 	case "$p" in */*) die "guest path must use backslashes" 65 ;; esac
+	[ "${#p}" -le 4096 ] || die "guest path too long" 65
 	case "$p" in *[[:cntrl:]]*) die "control char in guest path" 65 ;; esac
 	rest=${p#[Cc]:\\ci\\}
 	[ -z "$rest" ] && return 0
@@ -173,6 +174,23 @@ check_ci_ip() {
 check_guest_arg() {
 	[[ $1 =~ $RE_GUEST_ARG ]] || die "guest arg rejected" 65
 }
+
+# 行式动词的参数块先落临时文件并做字节级 NUL 检查：bash 的 read 会静默丢弃 NUL，
+# 把参数行截断成另一个仍然合法的值（宿主就会读/操作另一个路径），所以必须在进入
+# 任何 bash 变量之前拦住。framed 动词（iso-put/mirror-put）的参数行后面跟二进制正文
+# 不走这里；它们的正文有 dd 写满/大小校验兜底。读完后立刻 unlink 已打开的 fd：
+# 多数动词以 exec 结束，EXIT trap 不会运行，靠 unlink 避免临时文件残留。
+case "$verb" in
+iso-put|mirror-put) ;;
+*)
+	pblock=$(mktemp) || die "param buffer failed" 66
+	head -c 1048577 > "$pblock" || { rm -f -- "$pblock"; die "param read failed" 66; }
+	if [ "$(wc -c < "$pblock")" -gt 1048576 ]; then rm -f -- "$pblock"; die "param block too large" 65; fi
+	if [ "$(tr -d -c '\000' < "$pblock" | wc -c)" -ne 0 ]; then rm -f -- "$pblock"; die "NUL in parameters" 65; fi
+	exec < "$pblock"
+	rm -f -- "$pblock"
+	;;
+esac
 
 case "$verb" in
 qm-clone)

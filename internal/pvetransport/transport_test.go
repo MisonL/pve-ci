@@ -639,3 +639,61 @@ func TestHostVerbFramedParamsStrict(t *testing.T) {
 		t.Fatalf("invalid framed params must not reach exec: %v", rec.calls)
 	}
 }
+
+// framed 参数行的数字必须与 wrapper 的 RE_SIZE/RE_LEN 同语法：只允许纯数字。
+func TestValidateFramedRejectsSignedAndOversizedNumbers(t *testing.T) {
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	for _, in := range []string{
+		"hdd:iso/ci-abc.iso +10\n",
+		"hdd:iso/ci-abc.iso -0\n",
+		"hdd:iso/ci-abc.iso 10000000000000\n", // 14 位：超过 wrapper RE_SIZE 的 12 位
+	} {
+		if _, err := tr.HostVerb(context.Background(), "iso-put", strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("iso-put %q err = %v, want ErrTokenInvalid", in, err)
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("bad numbers must not reach exec: %v", rec.calls)
+	}
+	// 合法边界仍然通过（12 位、0）。
+	ok := &recorder{scripts: []script{{}, {}, {}}}
+	tr2 := newWithExec(testConfig(), ok.exec)
+	if _, err := tr2.HostVerb(context.Background(), "iso-put", strings.NewReader("hdd:iso/ci-abc.iso 0\n")); err != nil {
+		t.Errorf("iso-put size 0: %v", err)
+	}
+}
+
+// 镜像路径谓词必须覆盖整个路径（含 MirrorRoot），与 wrapper 的 check_tail 同口径；
+// 通用 HostVerb 也不能绕过镜像专用谓词（wrapper 侧仍会拒，但控制器要先 fail closed）。
+func TestMirrorPredicatesCoverRootAndHostVerb(t *testing.T) {
+	cfg := testConfig()
+	cfg.MirrorRoot = "/mnt/ci..mirror"
+	tr := newWithExec(cfg, (&recorder{}).exec)
+	if err := tr.validMirrorPath("/mnt/ci..mirror/ci-log-a.jsonl"); !errors.Is(err, ErrTokenInvalid) {
+		t.Errorf("dot-dot inside MirrorRoot accepted: %v", err)
+	}
+
+	cfg2 := testConfig()
+	cfg2.MirrorRoot = "/mnt/pve/ci-mirror"
+	rec := &recorder{}
+	tr2 := newWithExec(cfg2, rec.exec)
+	for _, verb := range []string{"mirror-get", "mirror-probe-delete"} {
+		for _, p := range []string{"/tmp/other/ci-log-a.jsonl", "/mnt/pve/ci-mirror/../x", "/mnt/pve/ci-mirror/../../etc/passwd"} {
+			if _, err := tr2.HostVerb(context.Background(), verb, strings.NewReader(p+"\n")); !errors.Is(err, ErrTokenInvalid) {
+				t.Errorf("HostVerb(%s, %q) err = %v, want ErrTokenInvalid", verb, p, err)
+			}
+		}
+	}
+	okRec := &recorder{scripts: []script{{}}}
+	tr3 := newWithExec(cfg2, okRec.exec)
+	if _, err := tr3.HostVerb(context.Background(), "mirror-get", strings.NewReader("/mnt/pve/ci-mirror/ci-log-a.jsonl\n")); err != nil {
+		t.Errorf("valid mirror-get rejected: %v", err)
+	}
+	if len(okRec.calls) != 1 {
+		t.Fatalf("valid mirror-get must reach exec once: %v", okRec.calls)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("invalid mirror paths must not reach exec: %v", rec.calls)
+	}
+}

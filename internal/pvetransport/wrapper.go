@@ -44,6 +44,8 @@ const (
 	slotOffset
 	slotSize
 	slotLength
+	slotMirrorPath
+	slotProbePath
 	slotNode
 	slotUPID
 	slotSince
@@ -96,8 +98,8 @@ var wrapperVerbs = map[string]verbSpec{
 	"iso-path":             {slots: []slot{slotVolid}},
 	"iso-delete":           {slots: []slot{slotPath}},
 	"mirror-put":           {framed: true},
-	"mirror-get":           {slots: []slot{slotPath}},
-	"mirror-probe-delete":  {slots: []slot{slotPath}},
+	"mirror-get":           {slots: []slot{slotMirrorPath}},
+	"mirror-probe-delete":  {slots: []slot{slotProbePath}},
 	"sha256":               {slots: []slot{slotPath}},
 	"task-status":          {slots: []slot{slotNode, slotUPID}},
 	"task-log":             {slots: []slot{slotNode, slotUPID}},
@@ -106,9 +108,10 @@ var wrapperVerbs = map[string]verbSpec{
 }
 
 var (
-	reSince = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
-	reIP    = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
-	reHost  = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
+	reDigits = regexp.MustCompile(`^[0-9]{1,12}$`)
+	reSince  = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
+	reIP     = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
+	reHost   = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
 )
 
 // validateSlot 校验某行；t 提供配置常量上下文。
@@ -187,6 +190,11 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 			return fmt.Errorf("%w: offset %q", ErrTokenInvalid, line)
 		}
 	case slotSize, slotLength:
+		// 纯数字：与 wrapper 的 RE_SIZE/RE_LEN 同一语法（+10、-0、010 会被宿主拒掉，
+		// 在控制器就拦住，避免同一输入两侧结论不同）。
+		if !reDigits.MatchString(line) {
+			return fmt.Errorf("%w: size %q", ErrTokenInvalid, line)
+		}
 		n, err := strconv.ParseInt(line, 10, 64)
 		if err != nil || n < 0 || n > maxIsoBytes {
 			return fmt.Errorf("%w: size %q", ErrTokenInvalid, line)
@@ -210,6 +218,10 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 		if !reHost.MatchString(line) || hasDotDot(line) {
 			return fmt.Errorf("%w: path %q", ErrTokenInvalid, line)
 		}
+	case slotMirrorPath:
+		return t.validMirrorPath(line)
+	case slotProbePath:
+		return t.validProbePath(line)
 	case slotStorage:
 		return validStorageName(line)
 	case slotSubcmd:
@@ -350,7 +362,7 @@ func (t *SSHTransport) validateFramed(verb, params string) error {
 		}
 		return t.validateSlot(slotSize, fields[1])
 	case "mirror-put":
-		if err := t.validateSlot(slotPath, fields[0]); err != nil {
+		if err := t.validMirrorPath(fields[0]); err != nil {
 			return err
 		}
 		return t.validateSlot(slotLength, fields[1])
@@ -827,7 +839,9 @@ func (t *SSHTransport) validMirrorNamed(path string, re *regexp.Regexp) error {
 	// 文件名限定为生成的 run ID / probe ID 字符集：`..` 按子串拒绝（与 wrapper 的 `*..*`
 	// 同一谓词），名称正则锚定后分隔符/空白/通配符都不可能出现。
 	name := strings.TrimPrefix(path, root+"/")
-	if name == path || strings.Contains(name, "..") || !re.MatchString(name) {
+	// `..` 按整条路径的子串拒绝（与 wrapper 的 check_tail 同口径）：MirrorRoot 自身
+	// 带 `..` 时也必须拒绝，否则控制器放行、宿主拒绝，同一输入两侧结论不同。
+	if name == path || strings.Contains(path, "..") || !re.MatchString(name) {
 		return fmt.Errorf("%w: mirror path %q", ErrTokenInvalid, path)
 	}
 	return nil

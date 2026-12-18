@@ -12,6 +12,10 @@ import (
 	"strings"
 )
 
+// maxPathLen 与传输层单行上限一致（pvetransport.maxPayloadLine）：超过就发不出去，
+// 与其在 readLines 变成另一种错误，不如在谓词里直接拒绝，两侧（含 wrapper）同口径。
+const maxPathLen = 4096
+
 const canonPrefix = `C:\ci\`
 const lowerPrefix = `c:\ci\`
 
@@ -46,6 +50,9 @@ func asciiLower(s string) string {
 func Validate(s string) error {
 	if s == "" {
 		return fmt.Errorf("guest path: empty")
+	}
+	if len(s) > maxPathLen {
+		return fmt.Errorf("guest path length %d exceeds %d", len(s), maxPathLen)
 	}
 	n := asciiLower(strings.ReplaceAll(s, "/", `\`))
 	if !strings.HasPrefix(n, lowerPrefix) {
