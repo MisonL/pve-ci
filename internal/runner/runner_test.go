@@ -168,7 +168,7 @@ func TestGuestStepTransportTimeoutIsNotStepTimeout(t *testing.T) {
 func TestIdentityInputsPopulateCPUModelAndVMConfig(t *testing.T) {
 	tr := pvetransport.NewFake().
 		On("QmConfig", []byte("name: tpl\n"), nil).
-		On("PveshGet", []byte(`{"pveversion":"pve-manager/9.3.1/x","cpuinfo":{"model":"Intel Xeon Gold 6248R"}}`), nil)
+		On("PveshGet", []byte(`{"pveversion":"pve-manager/8.2.7/test","cpuinfo":{"model":"Example CPU Model"}}`), nil)
 	cfg := &config.Config{}
 	cfg.VMID.Template = 899
 	r := New(Deps{T: tr, Cfg: cfg})
@@ -177,7 +177,7 @@ func TestIdentityInputsPopulateCPUModelAndVMConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if in.CPUModel != "Intel Xeon Gold 6248R" {
+	if in.CPUModel != "Example CPU Model" {
 		t.Fatalf("CPUModel = %q", in.CPUModel)
 	}
 	if len(in.VMConfigSHA) != 64 {
