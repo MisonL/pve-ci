@@ -1,8 +1,10 @@
 // Package guestpath 是 guest 文件路径的单一谓词：controller（Go）与宿主 wrapper（bash）
 // 使用同一套规则，归一化只在 Go 侧做一次（Normalize），wrapper 只接受规范形式。
 //
-// 规则：只放行 C:\ci\ 之内的路径；拒绝 Win32 别名（.. 段、段尾 '.'/' '）、
-// shell/PowerShell 元字符与通配符（" ' ; $ & | < > ` * ? [ ]）、控制字符。
+// 规则：只放行 C:\ci\ 之内的路径；每段只允许严格 ASCII 白名单 [A-Za-z0-9._+-]。
+// 拒绝 Win32 别名（.. 段、段尾 '.'/' '、空段、冒号备用数据流）、空白、非 ASCII、
+// 控制字符以及 shell/PowerShell 元字符与通配符。白名单是 reGuestArg 的子集：
+// Validate 放行的路径必然能作为 qm guest-exec 的 argv 元素原样发送。
 package guestpath
 
 import (
@@ -13,15 +15,14 @@ import (
 const canonPrefix = `C:\ci\`
 const lowerPrefix = `c:\ci\`
 
-// forbidden 是两侧共同拒绝的字符集合（bash wrapper 逐个 case 列出同一集合）。
-func forbidden(r rune) bool {
-	if r < 0x20 || r == 0x7f {
-		return true
-	}
-	return strings.ContainsRune("\"';$&|<>`*?[]", r)
+// allowedSegmentByte 是段内允许的字符：字母数字与 . _ + -。
+// 与 wrapper check_guest_ci_path 的显式字符清单逐字节一致（不用区域相关的范围匹配）。
+func allowedSegmentByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '.' || b == '_' || b == '+' || b == '-'
 }
 
-// Validate 检查路径是否落在 C:\ci\ 内且不含别名/元字符。
+// Validate 检查路径是否落在 C:\ci\ 内且只含白名单字符。
 func Validate(s string) error {
 	if s == "" {
 		return fmt.Errorf("guest path: empty")
@@ -30,19 +31,25 @@ func Validate(s string) error {
 	if !strings.HasPrefix(n, lowerPrefix) {
 		return fmt.Errorf("guest path %q outside C:\\ci\\", s)
 	}
-	segs := strings.Split(n, `\`)
-	for _, seg := range segs[2:] { // segs[0]=c:, segs[1]=ci
+	body := n[len(lowerPrefix):]
+	if body == "" {
+		return nil // C:\ci\ 根目录
+	}
+	for _, seg := range strings.Split(body, `\`) {
+		if seg == "" {
+			return fmt.Errorf("guest path %q has empty segment", s)
+		}
 		if seg == ".." {
 			return fmt.Errorf("guest path %q contains ..", s)
 		}
 		// Win32 会剥掉段尾的 '.'/' '（C:\ci\a.ps1. 与 a.ps1 是同一文件），别名一律拒绝。
-		if seg != "" && seg != strings.TrimRight(seg, " .") {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
 			return fmt.Errorf("guest path %q has trailing dot/space", s)
 		}
-	}
-	for _, r := range s {
-		if forbidden(r) {
-			return fmt.Errorf("guest path %q has forbidden char %q", s, r)
+		for i := 0; i < len(seg); i++ {
+			if !allowedSegmentByte(seg[i]) {
+				return fmt.Errorf("guest path %q has forbidden char %q", s, seg[i])
+			}
 		}
 	}
 	return nil

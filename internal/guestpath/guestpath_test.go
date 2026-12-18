@@ -19,7 +19,21 @@ var sharedMatrix = []struct {
 	{`C:\CI\logs\ok.log`, true, `C:\ci\logs\ok.log`},
 	{`C:\ci\logs\a..b.log`, true, `C:\ci\logs\a..b.log`},
 	{`C:\ci\logs\a.txt`, true, `C:\ci\logs\a.txt`},
-	{`C:\ci\logs/中文.txt`, true, `C:\ci\logs\中文.txt`},
+	{`C:\ci\logs\.hidden`, true, `C:\ci\logs\.hidden`},
+	{`C:\ci\logs\a+b-1_c.log`, true, `C:\ci\logs\a+b-1_c.log`},
+	// 严格 ASCII 白名单（段内 [A-Za-z0-9._+-]）：非 ASCII 段与含空格段一律拒绝，
+	// 否则 Go 接受的路径到了 reGuestArg / wrapper 参数元组处会变成另一种错误。
+	{`C:\ci\logs/中文.txt`, false, ""},
+	{`C:\ci\logs\é.txt`, false, ""},
+	{`C:\ci\logs\a b.log`, false, ""},
+	{`C:\ci\logs\a~b.log`, false, ""},
+	{`C:\ci\logs\a:b.log`, false, ""}, // Win32 备用数据流
+	{`C:\ci\logs\a%b.log`, false, ""},
+	{"C:\\ci\\logs\\a\x80b.log", false, ""},
+	{"C:\\ci\\logs\\a\xffb.log", false, ""},
+	{"C:\\ci\\logs\\a\x00b.log", false, ""},
+	{`C:\ci\logs\\a.log`, false, ""},
+	{`C:\ci\logs\a\`, false, ""},
 	{`C:\ci\`, true, `C:\ci\`},
 	{`C:\ci\logs\a.log.`, false, ""},
 	{`C:\ci\folder \a.log`, false, ""},
@@ -80,6 +94,11 @@ func TestBashWrapperParity(t *testing.T) {
 	}
 	fn := extractBashFunc(t, string(src), "check_guest_ci_path")
 	run := func(p string) int {
+		// NUL 无法穿过 exec/env 边界（ssh 参数以 C 字符串传递，bash 变量也存不下 NUL），
+		// Go 侧仍必须拒绝它：这类输入永远到不了 bash，等价于“bash 也拒绝”。
+		if strings.ContainsRune(p, 0) {
+			return 65
+		}
 		script := "die() { echo \"$1\" >&2; exit \"${2:-65}\"; }\n" + fn + "\ncheck_guest_ci_path \"$1\"\n"
 		cmd := exec.Command("bash", "-c", script, "_", p)
 		out, err := cmd.CombinedOutput()

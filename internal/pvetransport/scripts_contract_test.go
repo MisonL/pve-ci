@@ -179,6 +179,26 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"file-read-trailing-dot-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\run-step.ps1.\n100\n0\n", 65, "trailing dot/space"},
 		{"file-read-trailing-space-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\foo \n100\n0\n", 65, "trailing dot/space"},
 		{"file-read-wildcard-bracket-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\app[1].exe\n100\n0\n", 65, "forbidden char"},
+		// 严格 ASCII 白名单：空格段、非 ASCII 段、冒号（Win32 ADS）、空段一律拒绝。
+		{"file-read-space-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\a b.log\n100\n0\n", 65, "forbidden char"},
+		{"file-read-nonascii-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\中文.txt\n100\n0\n", 65, "forbidden char"},
+		{"file-read-ads-colon-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\a:b.log\n100\n0\n", 65, "forbidden char"},
+		{"file-read-empty-segment-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\\\a.log\n100\n0\n", 65, "empty segment"},
+		{"file-read-trailing-backslash-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\\n100\n0\n", 65, "empty segment"},
+		{"file-read-hidden-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\.hidden\n100\n0\n", 0,
+			"--file C:\\ci\\logs\\.hidden"},
+		// mirror-get / mirror-probe-delete 的路径与名称谓词（bad mirror path / bad probe path）。
+		{"mirror-get-glob-refused", "mirror-get", "/mnt/pve/ci-mirror/ci-log-*.jsonl\n", 66, "bad mirror path"},
+		{"mirror-get-dotdot-refused", "mirror-get", "/mnt/pve/ci-mirror/ci-log-a..b.jsonl\n", 65, "dot-dot not allowed"},
+		{"mirror-get-subdir-refused", "mirror-get", "/mnt/pve/ci-mirror/sub/ci-log-a.jsonl\n", 66, "bad mirror path"},
+		{"mirror-probe-glob-refused", "mirror-probe-delete", "/mnt/pve/ci-mirror/ci-log-probe-*.jsonl\n", 66, "bad probe path"},
+		{"mirror-probe-dotdot-refused", "mirror-probe-delete", "/mnt/pve/ci-mirror/ci-log-probe-a..b.jsonl\n", 65, "dot-dot not allowed"},
+		{"mirror-probe-wrong-prefix-refused", "mirror-probe-delete", "/mnt/pve/ci-mirror/ci-log-1700000000.jsonl\n", 66, "bad probe path"},
+		// framed 参数行：多空格/制表符/前导尾随空格与缺字段一律拒绝（Go 侧严格同形）。
+		{"iso-put-tab-params-refused", "iso-put", "hdd:iso/ci-abc.iso\t10\n", 65, "bad iso-put params"},
+		{"iso-put-extra-params-refused", "iso-put", "hdd:iso/ci-abc.iso 10 extra\n", 65, "bad iso-put params"},
+		{"mirror-put-tab-params-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl\t1\n", 65, "bad mirror-put params"},
+		{"mirror-put-leading-space-refused", "mirror-put", " /mnt/pve/ci-mirror/ci-log-a.jsonl 1\n", 65, "bad mirror-put params"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},

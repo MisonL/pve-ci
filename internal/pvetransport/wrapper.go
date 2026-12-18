@@ -324,20 +324,32 @@ func (t *SSHTransport) hostVerb(ctx context.Context, method, verb string, stdin 
 }
 
 func (t *SSHTransport) validateFramed(verb, params string) error {
-	fields := strings.Fields(params)
+	bad := func() error { return fmt.Errorf("%w: %s params", ErrTokenInvalid, verb) }
+	// 严格单空格两字段：与 wrapper 的参数行守卫一致，制表符/控制字符/前导尾随空格/
+	// 连续空格/缺字段一律在发送前拒绝。
+	if params == "" || strings.HasPrefix(params, " ") || strings.HasSuffix(params, " ") {
+		return bad()
+	}
+	for i := 0; i < len(params); i++ {
+		b := params[i]
+		if b == ' ' {
+			continue
+		}
+		if b < 0x21 || b >= 0x7f {
+			return bad()
+		}
+	}
+	fields := strings.Split(params, " ")
+	if len(fields) != 2 || fields[0] == "" || fields[1] == "" {
+		return bad()
+	}
 	switch verb {
 	case "iso-put":
-		if len(fields) != 2 {
-			return fmt.Errorf("%w: iso-put params", ErrTokenInvalid)
-		}
 		if err := t.validateSlot(slotVolid, fields[0]); err != nil {
 			return err
 		}
 		return t.validateSlot(slotSize, fields[1])
 	case "mirror-put":
-		if len(fields) != 2 {
-			return fmt.Errorf("%w: mirror-put params", ErrTokenInvalid)
-		}
 		if err := t.validateSlot(slotPath, fields[0]); err != nil {
 			return err
 		}
@@ -799,20 +811,30 @@ func MirrorRoot(cfg *config.Config) string {
 }
 
 func (t *SSHTransport) validMirrorPath(path string) error {
+	return t.validMirrorNamed(path, reMirrorName)
+}
+
+// validProbePath 校验日志镜像探针文件名：只接受 ci-log-probe-* 名称（wrapper 的 RE_PROBE_NAME）。
+func (t *SSHTransport) validProbePath(path string) error {
+	return t.validMirrorNamed(path, reProbeName)
+}
+
+func (t *SSHTransport) validMirrorNamed(path string, re *regexp.Regexp) error {
 	root := MirrorRoot(t.cfg)
 	if root == "" {
 		return fmt.Errorf("%w: mirrorRoot not configured", ErrTokenInvalid)
 	}
-	// 文件名限定为生成的 run ID / probe ID 字符集：拒绝通配符、空白、分隔符与 ..，
-	// 与 wrapper 的 RE_MIRROR_NAME 同一谓词（段内不允许出现路径分隔符或 shell 元字符）。
+	// 文件名限定为生成的 run ID / probe ID 字符集：`..` 按子串拒绝（与 wrapper 的 `*..*`
+	// 同一谓词），名称正则锚定后分隔符/空白/通配符都不可能出现。
 	name := strings.TrimPrefix(path, root+"/")
-	if name == path || hasDotDot(name) || strings.ContainsAny(name, `/\ "'>$&|<>`+"`") || !reMirrorName.MatchString(name) {
+	if name == path || strings.Contains(name, "..") || !re.MatchString(name) {
 		return fmt.Errorf("%w: mirror path %q", ErrTokenInvalid, path)
 	}
 	return nil
 }
 
 var reMirrorName = regexp.MustCompile(`^ci-log-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$`)
+var reProbeName = regexp.MustCompile(`^ci-log-probe-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$`)
 
 func (t *SSHTransport) LogMirrorPut(ctx context.Context, path string, content []byte) error {
 	if err := t.validMirrorPath(path); err != nil {
@@ -831,7 +853,7 @@ func (t *SSHTransport) LogMirrorGet(ctx context.Context, path string) ([]byte, e
 }
 
 func (t *SSHTransport) LogMirrorProbeDelete(ctx context.Context, path string) ([]byte, error) {
-	if err := t.validMirrorPath(path); err != nil {
+	if err := t.validProbePath(path); err != nil {
 		return nil, err
 	}
 	return t.hostVerb(ctx, "LogMirrorProbeDelete", "mirror-probe-delete", strings.NewReader(stdinOf(path)))

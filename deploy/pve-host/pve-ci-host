@@ -88,20 +88,30 @@ check_tail() {
 
 # guest 文件读取只允许 C:\ci\ 之内（证据/日志目录）。controller 先经 guestpath.Normalize
 # 归一成规范形式（反斜杠、C:\ci\ 前缀）再发来；wrapper 只接受规范形式：前向斜杠、
-# 'ci' 大小写变体、.. 段、段尾 '.'/' '、通配符/元字符、控制字符一律拒绝。
-# 谓词与 internal/guestpath 同一套（矩阵测试逐项对拍）。
+# 'ci' 大小写变体、.. 段、空段、段尾 '.'/' '、通配符/元字符、控制字符一律拒绝。
+# 每段只允许严格 ASCII 白名单 [A-Za-z0-9._+-]，显式列字符（不用区域相关的范围匹配），
+# 与 internal/guestpath 同一套（矩阵测试逐项对拍）。
+# NUL 无法穿过 SSH_ORIGINAL_COMMAND 环境变量与 bash 变量（会被截断/剥掉），
+# Go 侧仍拒绝所有控制字符；这里能看到的只有 0x01-0x1f/0x7f。
 check_guest_ci_path() {
-	local q
-	case "$1" in [Cc]:\\ci\\*) ;; *) die "guest path outside C:\\ci" 65 ;; esac
-	case "$1" in */*) die "guest path must use backslashes" 65 ;; esac
-	case "$1" in *[[:cntrl:]]*) die "control char in guest path" 65 ;; esac
-	case "$1" in
-	*'"'* | *"'"* | *';'* | *'$'* | *'&'* | *'|'* | *'<'* | *'>'* | *'`'* | *'*'* | *'?'* | *'['* | *']'*)
-		die "forbidden char in guest path" 65 ;;
-	esac
-	q=/${1//\\//}/
-	case "$q" in *"/../"*) die "dot-dot not allowed" 65 ;; esac
-	case "$q" in *'.'/* | *' '/*) die "trailing dot/space in guest path" 65 ;; esac
+	local p=$1 rest seg
+	case "$p" in [Cc]:\\ci\\*) ;; *) die "guest path outside C:\\ci" 65 ;; esac
+	case "$p" in */*) die "guest path must use backslashes" 65 ;; esac
+	case "$p" in *[[:cntrl:]]*) die "control char in guest path" 65 ;; esac
+	rest=${p#[Cc]:\\ci\\}
+	[ -z "$rest" ] && return 0
+	while :; do
+		seg=${rest%%\\*}
+		case "$seg" in
+		"") die "empty segment in guest path" 65 ;;
+		..) die "dot-dot not allowed" 65 ;;
+		*.) die "trailing dot/space in guest path" 65 ;;
+		*' ') die "trailing dot/space in guest path" 65 ;;
+		*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-]*) die "forbidden char in guest path" 65 ;;
+		esac
+		[ "$seg" = "$rest" ] && return 0
+		rest=${rest#*\\}
+	done
 }
 
 check_volid() {
@@ -392,9 +402,10 @@ iso-alloc)
 iso-put)
 	# framed: params line "<volid> <size>", then exactly size bytes.
 	read_line params
-	set -- $params
-	[ $# -eq 2 ] || die "bad iso-put params" 65
-	volid=$1; size=$2
+	# 不做未引用的字段拆分/路径展开；严格单空格两字段（制表符/前导尾随/多余字段拒绝）。
+	case "$params" in ' '* | *' ' | *$'\t'*) die "bad iso-put params" 65 ;; esac
+	IFS=' ' read -r volid size extra <<<"$params"
+	[ -n "${volid:-}" ] && [ -n "${size:-}" ] && [ -z "${extra:-}" ] || die "bad iso-put params" 65
 	[[ $size =~ $RE_SIZE ]] || die "bad size" 65
 	check_volid "$volid"
 	rp=$(realpath_target "$(pvesm path "$volid")") || exit $?

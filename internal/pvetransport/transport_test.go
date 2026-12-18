@@ -537,3 +537,88 @@ func TestMirrorPathNameIsStrict(t *testing.T) {
 		}
 	}
 }
+
+// 严格 ASCII guest 路径白名单与 argv token 谓词自洽：凡 guestpath 接受的规范路径，
+// 作为 qm guest-exec 的单个 argv 元素也必须被 reGuestArg 接受（否则调用方拿到两类错误）。
+func TestValidGuestPathImpliesValidGuestArg(t *testing.T) {
+	for _, p := range []string{
+		`C:\ci\logs\ok.log`, `C:\ci\logs\a..b.log`, `C:\ci\logs\.hidden`,
+		`C:\ci\logs\a+b-1_c.log`, `C:\ci\run-step.ps1`, `C:\ci\`,
+	} {
+		if err := ValidGuestPath(p); err != nil {
+			t.Fatalf("ValidGuestPath(%q) = %v", p, err)
+		}
+		if err := validGuestArg(p); err != nil {
+			t.Errorf("validGuestArg(%q) = %v, want nil (guestpath accepted)", p, err)
+		}
+	}
+}
+
+// mirror 名称谓词与 wrapper 一致：`..` 按子串拒绝（不只是路径段）。
+func TestMirrorNameDotDotSubstring(t *testing.T) {
+	cfg := testConfig()
+	cfg.MirrorRoot = "/mnt/pve/ci-mirror"
+	tr := newWithExec(cfg, (&recorder{}).exec)
+	for _, bad := range []string{
+		"/mnt/pve/ci-mirror/ci-log-a..b.jsonl",
+		"/mnt/pve/ci-mirror/ci-log-a..jsonl",
+	} {
+		if err := tr.validMirrorPath(bad); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("validMirrorPath(%q) = %v, want ErrTokenInvalid", bad, err)
+		}
+	}
+	if err := tr.validMirrorPath("/mnt/pve/ci-mirror/ci-log-a.b.jsonl"); err != nil {
+		t.Errorf("single-dot name rejected: %v", err)
+	}
+}
+
+// probe-delete 只接受 ci-log-probe-* 名称，且与 mirror 同样拒绝 `..` 子串。
+func TestProbePathRequiresProbePrefix(t *testing.T) {
+	cfg := testConfig()
+	cfg.MirrorRoot = "/mnt/pve/ci-mirror"
+	tr := newWithExec(cfg, (&recorder{}).exec)
+	if err := tr.validProbePath("/mnt/pve/ci-mirror/ci-log-probe-1700000000.jsonl"); err != nil {
+		t.Errorf("validProbePath(good) = %v", err)
+	}
+	for _, bad := range []string{
+		"/mnt/pve/ci-mirror/ci-log-1700000000.jsonl",
+		"/mnt/pve/ci-mirror/ci-log-probe-a..b.jsonl",
+		"/mnt/pve/ci-mirror/ci-log-probe-*.jsonl",
+		"/mnt/pve/ci-mirror/sub/ci-log-probe-1.jsonl",
+		"/other/ci-log-probe-1.jsonl",
+	} {
+		if err := tr.validProbePath(bad); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("validProbePath(%q) = %v, want ErrTokenInvalid", bad, err)
+		}
+	}
+	if _, err := tr.LogMirrorProbeDelete(context.Background(), "/mnt/pve/ci-mirror/ci-log-1700000000.jsonl"); !errors.Is(err, ErrTokenInvalid) {
+		t.Errorf("LogMirrorProbeDelete accepted non-probe name: %v", err)
+	}
+}
+
+// framed 参数行严格解析：与 wrapper 同样拒绝制表符、前导/尾随空格、连续空格与缺字段。
+func TestHostVerbFramedParamsStrict(t *testing.T) {
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	for verb, in := range map[string]string{
+		"iso-put":    "hdd:iso/ci-abc.iso\t10\n",
+		"mirror-put": "/mnt/pve/ci-mirror/ci-log-a.jsonl\t1\n",
+	} {
+		if _, err := tr.HostVerb(context.Background(), verb, strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("%s tab params err = %v, want ErrTokenInvalid", verb, err)
+		}
+	}
+	for _, in := range []string{
+		" hdd:iso/ci-abc.iso 10\n",
+		"hdd:iso/ci-abc.iso 10 \n",
+		"hdd:iso/ci-abc.iso  10\n",
+		"hdd:iso/ci-abc.iso\n",
+	} {
+		if _, err := tr.HostVerb(context.Background(), "iso-put", strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("iso-put %q err = %v, want ErrTokenInvalid", in, err)
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("invalid framed params must not reach exec: %v", rec.calls)
+	}
+}
