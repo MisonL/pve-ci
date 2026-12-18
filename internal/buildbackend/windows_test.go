@@ -545,3 +545,37 @@ func TestWindowsProductDownloadHonorsBuildTimeout(t *testing.T) {
 		t.Fatalf("download timeout err = %v, want transient infra", err)
 	}
 }
+
+// 成功构建暴露本地 resultDir 根：manifest/build.log 都在 ProductsDir 之外，
+// 只删 ProductsDir 会把整个气泡目录留在 /tmp。
+func TestWindowsBuildResultExposesRootDir(t *testing.T) {
+	body := "binary"
+	ex := &fakeExec{steps: []fakeStep{
+		{stdout: "go1.27.5 windows/amd64"},
+		{stdout: "built\n" + shaOf(body) + "  hello-win.exe\n"},
+		{stdout: string(productsTar(t, "hello-win.exe", body))},
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	req := Request{RunID: "20261216T010203-demo-root", Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
+		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	res, err := b.Build(context.Background(), req)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(res.RootDir) }()
+	if res.RootDir == "" {
+		t.Fatal("Result.RootDir must point at the local result dir")
+	}
+	if filepath.Dir(res.ProductsDir) != res.RootDir {
+		t.Fatalf("ProductsDir %q not under RootDir %q", res.ProductsDir, res.RootDir)
+	}
+	for _, p := range []string{res.ManifestPath, res.LogPath} {
+		if filepath.Dir(p) != res.RootDir {
+			t.Fatalf("%q must live under RootDir %q", p, res.RootDir)
+		}
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+	}
+}

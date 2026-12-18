@@ -212,7 +212,7 @@ func CheckHMACKey(keyFile string, offlineSafe bool) Item {
 	case os.IsNotExist(err) && offlineSafe:
 		return Item{ID: "hmac-key", State: "fail", Reason: "missing reap-hmac.key; run pve-ci once or re-check without --offline-safe"}
 	case os.IsNotExist(err):
-		if _, cerr := secrets.LoadOrCreate(keyFile); cerr != nil {
+		if _, cerr := secrets.LoadOrCreateChecked(keyFile, filepath.Dir(keyFile)); cerr != nil {
 			return Item{ID: "hmac-key", State: "fail", Reason: cerr.Error()}
 		}
 		return Item{ID: "hmac-key", State: "ok", Reason: "created"}

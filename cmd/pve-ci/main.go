@@ -242,7 +242,7 @@ func runReap(args []string) int {
 		fmt.Fprintf(os.Stderr, "reap: %v\n", err)
 		return 40
 	}
-	key, err := secrets.LoadOrCreate(filepath.Join(paths.StateDir(), "reap-hmac.key"))
+	key, err := secrets.LoadOrCreateChecked(filepath.Join(paths.StateDir(), "reap-hmac.key"), paths.StateDir())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "reap: key: %v\n", err)
 		return 20
@@ -369,22 +369,64 @@ func runVMDestroy(args []string) int {
 	}
 	defer tok.Release()
 	tr := pvetransport.New(cfg)
-	if _, err := tr.QmDestroy(context.Background(), pvetransport.QmDestroyParams{VMID: *vmid}); err != nil {
-		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
+	// 逃生舱同样按销毁证明纪律：config 消失 + 卷无残留才记账并报告 destroyed。
+	if derr := destroyWithProof(context.Background(), tr, cfg.Storage.Thin, *vmid); derr != nil {
+		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", derr)
 		return 20
 	}
-	if l, lerr := ledger.Open(paths.LedgerPath(), tok, clock.System()); lerr == nil {
-		if aerr := l.Append(ledger.Event{Type: ledger.TypeReapEvent, OwnerEpoch: tok.Epoch(),
-			Data: map[string]any{"vmid": *vmid, "reason": "escape-hatch"}}); aerr != nil {
-			fmt.Fprintf(os.Stderr, "vm destroy: ledger: %v\n", aerr)
-		}
-		_ = l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: tok.Epoch(),
-			Data: map[string]any{"vmid": *vmid}})
-	} else {
+	l, lerr := ledger.Open(paths.LedgerPath(), tok, clock.System())
+	if lerr != nil {
 		fmt.Fprintf(os.Stderr, "vm destroy: ledger open: %v\n", lerr)
+		return 20
+	}
+	defer func() { _ = l.Close() }()
+	if aerr := recordEscapeHatchDestroy(l, *vmid); aerr != nil {
+		fmt.Fprintf(os.Stderr, "vm destroy: ledger: %v\n", aerr)
+		return 20
 	}
 	fmt.Printf("destroyed vm %d\n", *vmid)
 	return 0
+}
+
+// destroyWithProof 执行逃生舱销毁并证明落地：destroy 成功、config 明确消失、
+// 所有相关存储上无该 VM 的卷残留（卷清单取自销毁前 config；读不到时按 vmid 命名兜底）。
+// 未证实返回错误，调用方不得记 destroyed。
+func destroyWithProof(ctx context.Context, t pvetransport.Transport, thin string, vmid int) error {
+	var volids []string
+	if cfgOut, cerr := t.QmConfig(ctx, vmid); cerr == nil {
+		volids = pipeline.VolidsFromConfig(cfgOut)
+	}
+	if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
+		return derr
+	}
+	if _, cerr := t.QmConfig(ctx, vmid); cerr == nil {
+		return errors.New("destroy unverified: VM still present")
+	} else if !pipeline.ConfigGone(cerr) {
+		return fmt.Errorf("destroy unverified: %w", cerr)
+	}
+	if perr := pipeline.ResidueProof(ctx, t, thin, vmid, volids); perr != nil {
+		return fmt.Errorf("destroy unverified: %w", perr)
+	}
+	return nil
+}
+
+// eventAppender 是记账最小接口（*ledger.Ledger 满足；测试可注入失败）。
+type eventAppender interface {
+	Append(ledger.Event) error
+	CurrentEpoch() uint64
+}
+
+// recordEscapeHatchDestroy 只在销毁已证明后记账；任何写入失败都返回给调用方（不吞）。
+func recordEscapeHatchDestroy(l eventAppender, vmid int) error {
+	if err := l.Append(ledger.Event{Type: ledger.TypeReapEvent, OwnerEpoch: l.CurrentEpoch(),
+		Data: map[string]any{"vmid": vmid, "reason": "escape-hatch"}}); err != nil {
+		return fmt.Errorf("reap event: %w", err)
+	}
+	if err := l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: l.CurrentEpoch(),
+		Data: map[string]any{"vmid": vmid}}); err != nil {
+		return fmt.Errorf("destroyed event: %w", err)
+	}
+	return nil
 }
 
 func runPreflight(args []string) int {

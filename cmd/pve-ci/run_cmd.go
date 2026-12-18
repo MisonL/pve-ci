@@ -211,7 +211,7 @@ func utf16LEBytes(s string) []byte {
 
 // loadHMACKey：run 与 reap 必须共用同一把 key（reap-hmac.key），否则回收链断裂。
 func loadHMACKey() (*secrets.Key, error) {
-	return secrets.LoadOrCreate(filepath.Join(paths.StateDir(), "reap-hmac.key"))
+	return secrets.LoadOrCreateChecked(filepath.Join(paths.StateDir(), "reap-hmac.key"), paths.StateDir())
 }
 
 func randomNonce() string {

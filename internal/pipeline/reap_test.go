@@ -481,3 +481,49 @@ func TestReapDestroyIntentIsVisibleToReconcile(t *testing.T) {
 		t.Fatalf("reconcile did not read the reap destroy intent: %+v", rep)
 	}
 }
+
+// 账本里没有这个 run（真孤儿 ISO）：iso_delete_issued / iso_deleted 都不得带 RunID 归属到它——
+// 带 RunID 的事件会让 View 凭空造出一个非终态 RunState，之后 ReapPlan 把它当 active-run 永久跳过。
+func TestReapOrphanISOsDoNotAttributeToUnknownRun(t *testing.T) {
+	l, _, _ := newLedger(t)
+	runID := "20261214T000000-proj-efgh"
+	content := []byte(`[{"volid":"hdd:iso/ci-` + runID + `.iso"}]`)
+	f := pvetransport.NewFake().
+		On("PveshGet", content, nil).
+		On("ISOPath", []byte("/srv/pve-data/template/iso/ci-"+runID+".iso\n"), nil).
+		On("ISODelete", []byte("GONE\n"), nil)
+	deleted, err := ReapOrphanISOs(context.Background(), f, l, "hdd")
+	if err != nil {
+		t.Fatalf("ReapOrphanISOs: %v", err)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("deleted = %v, want the orphan iso removed", deleted)
+	}
+	v, verr := l.View()
+	if verr != nil {
+		t.Fatal(verr)
+	}
+	if rs := v.Runs[runID]; rs != nil {
+		t.Fatalf("orphan iso must not create a phantom run state: %+v", rs.Events)
+	}
+}
+
+// ISO 已真删掉但 iso_deleted 事件写不进账本：必须报错，不能静默当成回收成功。
+func TestReapOrphanISOsSurfacesDeletedEventFailure(t *testing.T) {
+	l, _, _ := newLedger(t)
+	runID := "20261214T000000-proj-ijkl"
+	_ = l.Append(ledger.Event{Type: ledger.TypeRunCreated, RunID: runID, OwnerEpoch: 1, Data: map[string]any{"ttl": "60s"}})
+	_ = l.Append(ledger.Event{Type: ledger.TypeVerdictFinal, RunID: runID, OwnerEpoch: 1})
+	content := []byte(`[{"volid":"hdd:iso/ci-` + runID + `.iso"}]`)
+	f := pvetransport.NewFake().
+		On("PveshGet", content, nil).
+		On("ISOPath", []byte("/srv/pve-data/template/iso/ci-"+runID+".iso\n"), nil).
+		On("ISODelete", []byte("GONE\n"), nil)
+	j := &recJournal{}
+	if cerr := l.Close(); cerr != nil { // 之后的直接 Append 一律失败
+		t.Fatal(cerr)
+	}
+	if _, err := ReapOrphanISOs(context.Background(), f, l, "hdd", j); err == nil {
+		t.Fatal("iso_deleted append failure must surface")
+	}
+}

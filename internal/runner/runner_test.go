@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/buildbackend"
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/pipeline"
@@ -187,5 +188,15 @@ func TestIdentityInputsPopulateCPUModelAndVMConfig(t *testing.T) {
 		TemplateDigest: in.TemplateDigest, PVEVersion: in.PVEVersion, MachineType: in.MachineType,
 	}) {
 		t.Fatal("env fingerprint must change with CPU model / VM config")
+	}
+}
+
+// 构建后端返回的临时目录根（manifest/build.log 所在）必须整个删掉，不是只删 ProductsDir。
+func TestBuildCleanupPathPrefersRootDir(t *testing.T) {
+	if got := buildCleanupPath(buildbackend.Result{RootDir: "/tmp/r", ProductsDir: "/tmp/r/products"}); got != "/tmp/r" {
+		t.Fatalf("cleanup path = %q, want RootDir", got)
+	}
+	if got := buildCleanupPath(buildbackend.Result{ProductsDir: "/tmp/p"}); got != "/tmp/p" {
+		t.Fatalf("fallback cleanup path = %q, want ProductsDir", got)
 	}
 }

@@ -37,7 +37,7 @@ func runSupervisor(args []string) int {
 			fmt.Fprintln(os.Stderr, "supervisor tick:", err)
 			return 20
 		}
-		key, kerr := secrets.LoadOrCreate(filepath.Join(paths.StateDir(), "reap-hmac.key"))
+		key, kerr := secrets.LoadOrCreateChecked(filepath.Join(paths.StateDir(), "reap-hmac.key"), paths.StateDir())
 		if kerr != nil {
 			fmt.Fprintln(os.Stderr, "supervisor tick:", kerr)
 			return 20

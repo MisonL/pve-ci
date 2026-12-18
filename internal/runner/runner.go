@@ -124,6 +124,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		idPre, idFull    string
 		idEnvFP, idBuild string
 		productsDir      string
+		buildDir         string
 	)
 	deps := pipeline.Deps{
 		T: tr, L: tempL, J: j, Cache: r.d.Cache,
@@ -172,10 +173,11 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		// 构建守卫（编译/守卫失败不重试，spec §6.4）：v3 server 路径此前只在本地 CLI 执行，
 		// 这里补齐所有已发布守卫；失败必须映射 build_failed（exit 10）。
 		if gerr := checkBuildGuards(ci, res.ProductsDir, req.SourceDir); gerr != nil {
-			_ = os.RemoveAll(res.ProductsDir)
+			_ = os.RemoveAll(buildCleanupPath(res))
 			return "", fmt.Errorf("%w: %v", buildbackend.ErrBuildFailed, gerr)
 		}
 		productsDir = res.ProductsDir
+		buildDir = buildCleanupPath(res)
 		return pipeline.StoreProducts(r.d.ProductsRoot, ci, res.ProductsDir)
 	}
 	if r.d.ProductsExist != nil {
@@ -202,10 +204,13 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	// 构建产物已复制进内容寻址存储（StoreProducts）；ISO staging 在 Run 内完成，
 	// 之后回传的临时产物树不再有消费者，Run 返回即清理（成功/失败/取消都走这里）。
 	defer func() {
-		if productsDir != "" {
+		if buildDir != "" {
+			_ = os.RemoveAll(buildDir)
+		} else if productsDir != "" {
 			_ = os.RemoveAll(productsDir)
 		}
 	}()
+
 	v, code := pipeline.Run(ctx, deps, ci, req.Flags)
 	if v != nil && code != cliexit.OK && code != cliexit.NoChange && v.Status != verdict.StatusFailed {
 		// pipeline 以非 0 退出却没把 verdict 判失败（例如终态事件写失败）：worker 只看 verdict，
@@ -407,4 +412,13 @@ func openTempLedger(runID string, clk nowClock) (*ledger.Ledger, func(), error) 
 		_ = l.Close()
 		_ = os.RemoveAll(dir)
 	}, nil
+}
+
+// buildCleanupPath 是构建气泡目录的清理根：优先后端给出的 RootDir
+// （manifest/build.log 与 ProductsDir 同级），退化时才只删 ProductsDir。
+func buildCleanupPath(res buildbackend.Result) string {
+	if res.RootDir != "" {
+		return res.RootDir
+	}
+	return res.ProductsDir
 }

@@ -88,7 +88,7 @@ func TestSpareConsumeDigestMismatchFallsBackCold(t *testing.T) {
 	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", 903, ts)}
 	w.Digests[903] = "dig-good"
 	l, _, _ := newLedger(t)
-	ok, err := ConsumeSpare(context.Background(), w, l, key, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
+	ok, err := ConsumeSpare(context.Background(), w, l, key, testConfig(), "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v, want cold-start fallback", ok, err)
 	}
@@ -108,7 +108,7 @@ func TestSpareConsumeDigestMismatchFallsBackCold(t *testing.T) {
 	w2.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key2, "spare", "s1", 903, ts)}
 	w2.Digests[903] = "dig-good"
 	l2, _, _ := newLedger(t)
-	ok2, err := ConsumeSpare(context.Background(), w2, l2, key2, "run-2", 903, "dig-good", "pve-ci run=run-2 tok=x ts=2")
+	ok2, err := ConsumeSpare(context.Background(), w2, l2, key2, testConfig(), "run-2", 903, "dig-good", "pve-ci run=run-2 tok=x ts=2")
 	if err != nil || !ok2 {
 		t.Fatalf("ok=%v err=%v, want consumed", ok2, err)
 	}
@@ -229,7 +229,7 @@ func TestSpareConsumeIntentGate(t *testing.T) {
 	l, _, _ := newLedger(t)
 	k := testKey(t)
 	f := pvetransport.NewFake()
-	if _, err := ConsumeSpare(context.Background(), f, l, k, testRunID, 950,
+	if _, err := ConsumeSpare(context.Background(), f, l, k, testConfig(), testRunID, 950,
 		strings.Repeat("a", 40), "pve-ci run="+testRunID, failingJournal{typ: "spare_consume_issued"}); err == nil {
 		t.Fatal("failed consume intent must abort")
 	}
@@ -249,5 +249,65 @@ func TestSpareProvisionIntentGate(t *testing.T) {
 	}
 	if w.index("clone") >= 0 {
 		t.Fatalf("clone must not run: %v", w.Calls)
+	}
+}
+
+// 弃用 spare 也要核卷残留：destroy 报成功但存储上仍有 vm-<vmid>-disk-* 时，
+// 不得记 spare_discarded/destroyed（那会释放预留，孤儿卷从此无人认领）。
+func TestSpareDiscardRequiresResidueProof(t *testing.T) {
+	key := testKey(t)
+	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	w := NewFakeWorld()
+	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", 903, ts)}
+	w.Digests[903] = "dig-good"
+	w.KeepResidue = true
+	w.Storage["local-lvm:vm-903-disk-0"] = true
+	l, _, _ := newLedger(t)
+	ok, err := ConsumeSpare(context.Background(), w, l, key, testConfig(), "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
+	if err != nil {
+		t.Fatalf("unproven discard must fall back to cold start without aborting: %v", err)
+	}
+	if ok {
+		t.Fatal("mismatched spare must not be consumed")
+	}
+	if hasEvent(l, ledger.TypeSpareDiscarded) || hasEvent(l, ledger.TypeDestroyed) {
+		t.Fatal("residue must block discarded/destroyed bookkeeping")
+	}
+	if !hasEvent(l, ledger.TypeUnknownOp) {
+		t.Fatal("unproven discard must be recorded as unknown_op")
+	}
+	// 对照：无残留时正常记 discarded/destroyed
+	w2 := NewFakeWorld()
+	w2.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", 903, ts)}
+	w2.Digests[903] = "dig-good"
+	w2.Storage["local-lvm:vm-903-disk-0"] = true
+	l2, _, _ := newLedger(t)
+	if _, err := ConsumeSpare(context.Background(), w2, l2, key, testConfig(), "run-2", 903, "dig-bad", "pve-ci run=run-2 tok=x ts=2"); err != nil {
+		t.Fatalf("clean discard: %v", err)
+	}
+	if !hasEvent(l2, ledger.TypeSpareDiscarded) || !hasEvent(l2, ledger.TypeDestroyed) {
+		t.Fatal("verified discard must record spare_discarded + destroyed")
+	}
+}
+
+// 弃用的记账事件写不进账本时不得吞掉：调用方必须看见错误（预留状态未知）。
+func TestSpareDiscardAppendFailureIsNotSwallowed(t *testing.T) {
+	key := testKey(t)
+	ts := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	w := NewFakeWorld()
+	w.VMs[903] = &fwVM{status: "running", protection: 0, desc: markerDesc(key, "spare", "s1", 903, ts)}
+	w.Digests[903] = "dig-good"
+	w.Storage["local-lvm:vm-903-disk-0"] = true
+	l, _, _ := newLedger(t)
+	j := &recJournal{}
+	if cerr := l.Close(); cerr != nil { // 意图走 journal，之后的直接 Append 一律失败
+		t.Fatal(cerr)
+	}
+	ok, err := ConsumeSpare(context.Background(), w, l, key, testConfig(), "run-3", 903, "dig-bad", "pve-ci run=run-3 tok=x ts=2", j)
+	if err == nil {
+		t.Fatal("spare_discarded append failure must surface")
+	}
+	if ok {
+		t.Fatal("must not claim consumed")
 	}
 }

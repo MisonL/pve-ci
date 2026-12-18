@@ -1269,7 +1269,7 @@ func tryConsumeReadySpare(ctx context.Context, d Deps, v *verdict.Verdict, ci *c
 		if gerr != nil || cur == "" || cur != ready[vmid] {
 			continue
 		}
-		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, v.RunID, vmid, cur, RunMarker(d.HMACKey, v.RunID, vmid, d.now()))
+		ok, err := ConsumeSpare(ctx, d.T, d.L, d.HMACKey, d.Cfg, v.RunID, vmid, cur, RunMarker(d.HMACKey, v.RunID, vmid, d.now()))
 		if err == nil && ok {
 			return vmid, true
 		}

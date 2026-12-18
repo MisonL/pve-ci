@@ -104,7 +104,7 @@ func runServer(args []string) int {
 	authr := auth.NewLocal(st, nil)
 	src := source.NewStore(dir, st)
 	tr := pvetransport.New(cfg)
-	key, err := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
+	key, err := secrets.LoadOrCreateChecked(filepath.Join(dir, "reap-hmac.key"), dir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server: hmac key:", err)
 		return 30
@@ -322,6 +322,12 @@ func runServerMigrate(args []string) int {
 		return 22
 	}
 	defer func() { _ = tok.Release() }()
+	// key 先于建库处理：新状态目录没有历史，可以铸造；已有 ci.db/账本却没有 key 必须拒绝。
+	key, err := secrets.LoadOrCreateChecked(filepath.Join(dir, "reap-hmac.key"), dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server migrate: hmac key:", err)
+		return 20
+	}
 	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server migrate:", err)
@@ -336,11 +342,6 @@ func runServerMigrate(args []string) int {
 	v, err := st.SchemaVersion(ctx)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server migrate:", err)
-		return 20
-	}
-	key, err := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "server migrate: hmac key:", err)
 		return 20
 	}
 	fmt.Printf("schema=%d stateDir=%s hmacFingerprint=%s\n", v, dir, key.Fingerprint())

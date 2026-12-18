@@ -360,6 +360,12 @@ func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 	if err != nil {
 		return nil, err
 	}
+	// 归属只看账本已有的 run（与 ReapExecute 同口径）：给不存在的 run 写带 RunID 的事件，
+	// 会让 View 凭空造出一个非终态 RunState，之后 ReapPlan 把它当 active-run 永久跳过。
+	var viewRuns map[string]*ledger.RunState
+	if v, verr := l.View(); verr == nil {
+		viewRuns = v.Runs
+	}
 	var deleted []string
 	var perErrs []error
 	for _, base := range plan {
@@ -368,9 +374,8 @@ func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 			perErrs = append(perErrs, fmt.Errorf("%s: resolve: %w", base, rerr))
 			continue
 		}
-		// 孤儿 ISO 的意图归属到它文件名里的 runID：ledger View 只看带 RunID 的事件。
 		runID := ""
-		if m := reCIISO.FindStringSubmatch(isoStorage + ":iso/" + base); m != nil {
+		if m := reCIISO.FindStringSubmatch(isoStorage + ":iso/" + base); m != nil && viewRuns[m[2]] != nil {
 			runID = m[2]
 		}
 		if ierr := writeJournal(l, j, runID, ledger.TypeISODeleteIssued, map[string]any{"file": base, "by": "reap"}); ierr != nil {
@@ -386,8 +391,10 @@ func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 			perErrs = append(perErrs, fmt.Errorf("%s: still present", base))
 			continue
 		}
-		if m := reCIISO.FindStringSubmatch(isoStorage + ":iso/" + base); m != nil {
-			_ = l.Append(ledger.Event{Type: ledger.TypeISODeleted, RunID: m[2], OwnerEpoch: l.CurrentEpoch()})
+		// 删除已落地，但完成事件写不进账本必须报错：静默吞掉等于账本与存储各说各话。
+		if aerr := l.Append(ledger.Event{Type: ledger.TypeISODeleted, RunID: runID,
+			OwnerEpoch: l.CurrentEpoch(), Data: map[string]any{"file": base}}); aerr != nil {
+			perErrs = append(perErrs, fmt.Errorf("%s: iso_deleted event: %w", base, aerr))
 		}
 		deleted = append(deleted, base)
 	}

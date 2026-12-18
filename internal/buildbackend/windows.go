@@ -348,6 +348,7 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		}
 	}()
 	res := Result{
+		RootDir:        resultDir,
 		ProductsDir:    filepath.Join(resultDir, "products"),
 		ManifestPath:   filepath.Join(resultDir, "manifest.sha256"),
 		LogPath:        filepath.Join(resultDir, "build.log"),

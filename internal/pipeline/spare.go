@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
@@ -154,56 +155,72 @@ func ProvisionSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 }
 
 // ConsumeSpare 以 PVE --digest CAS 抢占 spare：不符/读回失败 → 销毁弃用，返回 false 走冷启动。
-func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, key *secrets.Key,
+func ConsumeSpare(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, key *secrets.Key, pcfg *config.Config,
 	runID string, vmid int, expectedDigest, runDesc string, js ...journal.View) (bool, error) {
 	j := firstJournal(js)
 	if err := writeJournal(l, j, "", ledger.TypeSpareConsumeIssued, map[string]any{"vmid": vmid, "runId": runID}); err != nil {
 		return false, fmt.Errorf("consume spare intent: %w", err)
 	}
 
-	discard := func(reason string) {
+	// noteUnknown 记录「弃用未证实」并保留预留；连记录都写不进时把错误交给调用方（不吞）。
+	noteUnknown := func(msg string) error {
+		if aerr := l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": msg}}); aerr != nil {
+			return fmt.Errorf("spare discard record (%s): %w", msg, aerr)
+		}
+		return nil
+	}
+	discard := func(reason string) error {
 		// 归属复核：标记必须仍是本 spare 的有效 HMAC，才允许销毁（与 reap 同一纪律）
 		cfgText := ""
-		if cfg, cerr := t.QmConfig(ctx, vmid); cerr == nil {
-			cfgText = string(cfg)
+		if cfgOut, cerr := t.QmConfig(ctx, vmid); cerr == nil {
+			cfgText = string(cfgOut)
 		}
 		if !markerStillOurs(cfgText, key, vmid, func(kind, id string) bool {
 			return kind == "spare" || (kind == "run" && id == runID)
 		}) {
-			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
-				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "ownership-unconfirmed"}})
-			return
+			return noteUnknown("ownership-unconfirmed")
 		}
 		if err := writeJournal(l, j, "", ledger.TypeSpareDiscardIssued, map[string]any{"vmid": vmid, "reason": reason}); err != nil {
-			_ = writeJournal(l, j, "", ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "spare_discard", "err": err.Error()})
-			return
+			return noteUnknown(err.Error())
 		}
-		// 销毁证明纪律：destroy 成功且 config 真消失才记 discarded/destroyed；否则记 unknown 保预留。
-		// 备机原则上已停机，但若它正在运行，qm destroy 会拒绝——先强制停机（与 reap 同一纪律）。
+		// 销毁证明纪律：destroy 成功、config 真消失、卷在所有相关存储无残留才记 discarded/destroyed；
+		// 否则记 unknown 保预留。备机原则上已停机，但若它正在运行 qm destroy 会拒绝——先强制停机。
 		_, _ = t.QmStop(ctx, vmid)
 		if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
-			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
-				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": derr.Error()}})
-			return
+			return noteUnknown(derr.Error())
 		}
 		if _, cerr := t.QmConfig(ctx, vmid); cerr == nil || !isConfigGone(cerr) {
-			_ = l.Append(ledger.Event{Type: ledger.TypeUnknownOp, OwnerEpoch: l.CurrentEpoch(),
-				Data: map[string]any{"vmid": vmid, "op": "spare_discard", "err": "config-verify-unresolved"}})
-			return
+			return noteUnknown("config-verify-unresolved")
 		}
-		_ = l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
-			Data: map[string]any{"vmid": vmid, "reason": reason}})
-		_ = l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: l.CurrentEpoch(),
-			Data: map[string]any{"vmid": vmid}})
+		thin := ""
+		if pcfg != nil {
+			thin = pcfg.Storage.Thin
+		}
+		if rerr := ResidueProof(ctx, t, thin, vmid, volidsFromConfig([]byte(cfgText))); rerr != nil {
+			return noteUnknown(rerr.Error())
+		}
+		if aerr := l.Append(ledger.Event{Type: ledger.TypeSpareDiscarded, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": vmid, "reason": reason}}); aerr != nil {
+			return fmt.Errorf("spare discarded event: %w", aerr)
+		}
+		if aerr := l.Append(ledger.Event{Type: ledger.TypeDestroyed, OwnerEpoch: l.CurrentEpoch(),
+			Data: map[string]any{"vmid": vmid}}); aerr != nil {
+			return fmt.Errorf("spare destroyed event: %w", aerr)
+		}
+		return nil
 	}
-	err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Digest: &expectedDigest, Description: &runDesc})
-	if err != nil {
-		discard(err.Error())
+	if err := t.QmSet(ctx, pvetransport.SetParams{VMID: vmid, Digest: &expectedDigest, Description: &runDesc}); err != nil {
+		if derr := discard(err.Error()); derr != nil {
+			return false, derr
+		}
 		return false, nil
 	}
 	cfg, cerr := t.QmConfig(ctx, vmid)
 	if cerr != nil || !strings.Contains(string(cfg), "run="+runID) {
-		discard("readback-mismatch")
+		if derr := discard("readback-mismatch"); derr != nil {
+			return false, derr
+		}
 		return false, nil
 	}
 	// 预留转移：vmid 现在归 run（此前极短崩溃窗内 vmid 预留 RunID 为空，

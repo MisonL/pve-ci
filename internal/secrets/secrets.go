@@ -59,6 +59,32 @@ func LoadOrCreate(path string) (*Key, error) {
 	return &Key{k: k}, nil
 }
 
+// stateHistoryFiles 是"状态目录已有历史"的判据：账本、产物缓存、v3 服务端库。
+var stateHistoryFiles = []string{"ledger.jsonl", "cache.jsonl", "ci.db"}
+
+// HistoryPresent 报告状态目录里是否已有非空的历史数据文件。
+func HistoryPresent(stateDir string) bool {
+	for _, name := range stateHistoryFiles {
+		if fi, err := os.Stat(filepath.Join(stateDir, name)); err == nil && fi.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadOrCreateChecked 同 LoadOrCreate，但 key 缺失且状态目录已有历史时拒绝新建：
+// 静默铸造新 key 会让既有 HMAC 标记全部验签失败——reap 只能告警、reconcile 会把在跑的
+// VM 判成别人的，等于所有权证据凭空消失。恢复方式：从备份放回原 key，
+// 或在确认没有任何在册 pve-ci VM 之后清掉状态文件再重新初始化。
+func LoadOrCreateChecked(path, stateDir string) (*Key, error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && HistoryPresent(stateDir) {
+		return nil, fmt.Errorf("secrets: %s is missing but %s already has history (ledger/cache/db); "+
+			"refusing to mint a new HMAC key: restore the backed-up key, or clear the state dir "+
+			"after confirming no pve-ci VM is still registered", path, stateDir)
+	}
+	return LoadOrCreate(path)
+}
+
 func readKey(path string) (*Key, error) {
 	fi, err := os.Stat(path)
 	if err != nil {

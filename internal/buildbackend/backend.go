@@ -21,7 +21,10 @@ type Request struct {
 
 // Result points at the downloaded products and their evidence.
 type Result struct {
-	ProductsDir    string
+	ProductsDir string
+	// RootDir 是本地产物气泡目录的根：ManifestPath/LogPath 在 ProductsDir 之外，
+	// 调用方必须按根目录清理，否则每次构建都在临时目录里留下残渣。
+	RootDir        string
 	ManifestPath   string
 	LogPath        string
 	EnvFingerprint string

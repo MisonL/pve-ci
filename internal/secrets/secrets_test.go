@@ -88,3 +88,49 @@ func TestSecretsCreateIsExclusiveAndChecksMode(t *testing.T) {
 		t.Fatal("world-readable key must be rejected")
 	}
 }
+
+// 状态目录已有历史而 key 缺失：拒绝静默铸造新 key（旧 HMAC 标记会全部失效）。
+func TestLoadOrCreateCheckedRefusesMintWithHistory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ledger.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "reap-hmac.key")
+	if _, err := LoadOrCreateChecked(keyPath, dir); err == nil {
+		t.Fatal("must not mint a new key when the state dir already has history")
+	}
+	if _, err := os.Stat(keyPath); err == nil {
+		t.Fatal("refusal must not create the key file")
+	}
+	k, err := LoadOrCreate(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := LoadOrCreateChecked(keyPath, dir)
+	if err != nil || k2.Fingerprint() != k.Fingerprint() {
+		t.Fatalf("existing key must load despite history: %v", err)
+	}
+	dir2 := t.TempDir()
+	if _, err := LoadOrCreateChecked(filepath.Join(dir2, "reap-hmac.key"), dir2); err != nil {
+		t.Fatalf("fresh state dir must create the key: %v", err)
+	}
+}
+
+func TestHistoryPresent(t *testing.T) {
+	dir := t.TempDir()
+	if HistoryPresent(dir) {
+		t.Fatal("empty dir must not count as history")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ledger.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if HistoryPresent(dir) {
+		t.Fatal("empty ledger file must not count as history")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte{1}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !HistoryPresent(dir) {
+		t.Fatal("non-empty ci.db must count as history")
+	}
+}

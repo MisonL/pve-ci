@@ -76,7 +76,7 @@ func TestSpareDiscardVerifiesDestroy(t *testing.T) {
 	w.Digests[903] = "dig-good"
 	w.DestroyErr = errors.New("qmp timeout")
 	l, _, _ := newLedger(t)
-	ok, err := ConsumeSpare(context.Background(), w, l, key, "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
+	ok, err := ConsumeSpare(context.Background(), w, l, key, testConfig(), "run-1", 903, "dig-bad", "pve-ci run=run-1 tok=x ts=2")
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
