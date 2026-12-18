@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/clock"
@@ -99,11 +98,8 @@ func taskSettled(ctx context.Context, t pvetransport.Transport, node, upid strin
 }
 
 // destroyResidueCheck：销毁后核对 thin 存储里不再有该 VM 的磁盘卷。
-// 卷清单为空（无盘 VM）直接通过；thin 未配置/查询失败/仍有残留都返回错误。
-func destroyResidueCheck(ctx context.Context, t pvetransport.Transport, thin string, volids []string) error {
-	if len(volids) == 0 {
-		return nil
-	}
+// 空卷清单也要查 vm-<vmid>-disk-* 命名；thin 未配置/查询失败/仍有残留都返回错误。
+func destroyResidueCheck(ctx context.Context, t pvetransport.Transport, thin string, vmid int, volids []string) error {
 	if thin == "" {
 		return fmt.Errorf("thin storage not configured for residue check")
 	}
@@ -111,10 +107,8 @@ func destroyResidueCheck(ctx context.Context, t pvetransport.Transport, thin str
 	if err != nil {
 		return fmt.Errorf("residue-check: %w", err)
 	}
-	for _, v := range volids {
-		if strings.Contains(string(content), v) {
-			return fmt.Errorf("residue:%s", v)
-		}
+	if r := ThinResidue(content, vmid, volids); r != "" {
+		return fmt.Errorf("residue:%s", r)
 	}
 	return nil
 }
@@ -177,7 +171,7 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 				_, _ = t.QmStop(ctx, vmid)
 				if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
 					if _, cerr := t.QmConfig(ctx, vmid); cerr != nil && isConfigGone(cerr) {
-						if rerr := destroyResidueCheck(ctx, t, cfg.Storage.Thin, volids); rerr == nil {
+						if rerr := destroyResidueCheck(ctx, t, cfg.Storage.Thin, vmid, volids); rerr == nil {
 							if err := appendEvent(ledger.TypeDestroyed, map[string]any{"vmid": vmid}); err != nil {
 								return rep, err
 							}
@@ -221,10 +215,8 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 			}
 			remaining := string(contentOut)
 			var residue []string
-			for _, v := range volids {
-				if strings.Contains(remaining, v) {
-					residue = append(residue, v)
-				}
+			if r := ThinResidue([]byte(remaining), vmid, volids); r != "" {
+				residue = append(residue, r)
 			}
 			if len(residue) > 0 {
 				rep.Residues[runID] = residue

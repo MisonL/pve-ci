@@ -52,7 +52,9 @@ func TestReapWritesDestroyed(t *testing.T) {
 		On("QmConfig", []byte("description: "+desc+"\n"), nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
-		On("QmConfig", nil, errors.New("configuration file does not exist"))
+		On("QmConfig", nil, errors.New("configuration file does not exist")).
+		// 空卷清单也要核 thin 残留（vm-<vmid>-disk-* 命名），存储为空才放行。
+		On("PveshGet", []byte("[]"), nil)
 	_ = l.Append(ledger.Event{Type: ledger.TypeVMIDAllocated, OwnerEpoch: 1, Data: map[string]any{"vmid": 912, "runId": "r1"}})
 	acts := []Action{{VMID: 912, Class: "destroy", Reason: "t", Purpose: purpose}}
 	rep, err := ReapExecute(context.Background(), f, l, acts, false, key, testConfig())
@@ -131,7 +133,9 @@ func TestAdoptExecutesTeardown(t *testing.T) {
 		On("QmConfig", []byte("description: "+RunMarker(k, testRunID, 912, time.Unix(1700000000, 0))+"\n"), nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
-		On("QmConfig", nil, errors.New("configuration file does not exist"))
+		On("QmConfig", nil, errors.New("configuration file does not exist")).
+		// 空卷清单也要核 thin 残留，存储为空才算证明通过。
+		On("PveshGet", []byte("[]"), nil)
 	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), k)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)

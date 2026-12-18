@@ -195,7 +195,8 @@ func TestUnlockRequiresSettledTask(t *testing.T) {
 	dl2, _, _ := newLedger(t)
 	f2 := pvetransport.NewFake().
 		On("QmConfig", append(descLine(desc), []byte("lock: backup\n")...), nil).
-		On("PveshGet", []byte(`[]`), nil).
+		On("PveshGet", []byte(`[]`), nil). // tasks list
+		On("PveshGet", []byte(`[]`), nil). // thin 残留核验（空卷清单也要查）
 		On("QmUnlock", nil, nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
@@ -292,6 +293,7 @@ func TestReapExecuteRequiresDestroyProof(t *testing.T) {
 
 	goneErr := errors.New("configuration file does not exist")
 	cases := map[string]struct {
+		firstCfg  []byte // 销毁前的 config（nil = 用带 scsi0 的默认）
 		secondCfg []byte
 		cfgErr    error
 		storage   []byte
@@ -301,12 +303,23 @@ func TestReapExecuteRequiresDestroyProof(t *testing.T) {
 		"config-unresolved":    {cfgErr: errors.New("ssh: i/o timeout"), wantErr: "unverified"},
 		"volume-residue":       {cfgErr: goneErr, storage: []byte(`[{"volid":"local-lvm:vm-912-disk-0"}]`), wantErr: "residue"},
 		"volume-clean":         {cfgErr: goneErr, storage: []byte(`[]`)},
+		// config 里没解析出卷（无盘/解析缺失/记录丢失）≠ 存储上没有卷：必须按 vmid 命名核残留。
+		"no-config-volids-but-vmid-volume": {
+			firstCfg: []byte("description: " + desc + "\n"),
+			cfgErr:   goneErr,
+			storage:  []byte(`[{"volid":"local-lvm:vm-912-disk-0"}]`),
+			wantErr:  "residue",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			firstCfg := tc.firstCfg
+			if firstCfg == nil {
+				firstCfg = cfgText
+			}
 			l, _, _ := newLedger(t)
 			f := pvetransport.NewFake().
-				On("QmConfig", cfgText, nil).
+				On("QmConfig", firstCfg, nil).
 				On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 				On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
 				On("QmConfig", tc.secondCfg, tc.cfgErr)

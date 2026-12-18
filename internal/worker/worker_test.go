@@ -1598,6 +1598,67 @@ func TestReconcileAdoptRequiresNoVolumeResidue(t *testing.T) {
 	}
 }
 
+// config 未解析出卷（volids 为空）不代表 thin 上没有同 vmid 命名残留：
+// 空清单也必须按 vm-<vmid>-disk- 核验，否则 VMID 释放复用会撞卷名。
+func TestReapRefusesDestroyWhenVMIDDisksRemainWithoutConfigVolids(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.Thin = "local-lvm"
+	run := fx.submitSameSource("kempty")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := fx.st.GetRun(ctx, run.ID)
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now) + "\n"
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acts) != 1 || !strings.Contains(acts[0].Err, "residue") {
+		t.Fatalf("vmid-named residue must fail the proof even with empty volids: %+v", acts)
+	}
+	if got, _ := fx.st.GetRun(ctx, run.ID); got.State != "unreachable" {
+		t.Fatalf("run must stay unreachable when destroy unproven, got %s", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept when destroy unproven: %+v", allocs)
+	}
+}
+
+// 接管的 VM 若 config 里没有可识别卷，仍要按 vm-<vmid>-disk- 命名核残留。
+func TestReconcileAdoptRefusesDestroyWhenVMIDDisksRemainWithoutConfigVolids(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.Thin = "local-lvm"
+	run := fx.seedRunning(t, "20261216T010101-p1-remp")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) + "\n"
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	_, err = fx.w.Reconcile(ctx)
+	if err == nil || !strings.Contains(err.Error(), "residue") {
+		t.Fatalf("adopt must核 vmid-named residue even with empty volids: %v", err)
+	}
+	if got, _ := fx.st.GetRun(ctx, run.ID); got.State == "done" {
+		t.Fatal("run must not finish when destroy proof failed")
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept: %+v", allocs)
+	}
+}
+
 // 孤儿 VM 的 vmid 仍被分配表分给另一个活跃 run：绝不销毁（防 DB 回滚/分叉时误删活 VM）。
 func TestReapSkipsOrphanWithConflictingAllocation(t *testing.T) {
 	ctx := context.Background()

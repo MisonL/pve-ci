@@ -182,6 +182,11 @@ func TestTickDestroyFailureKeepsRunNonTerminal(t *testing.T) {
 				"\nscsi0: local-lvm:vm-912-disk-0,size=32G\n"
 			w.thinContent = `[{"volid":"local-lvm:vm-912-disk-0"}]`
 		},
+		// config 没有可识别卷也要按 vmid 命名核 thin 残留。
+		"empty-volids-vmid-residue": func(w *tinyWorld) {
+			w.cfgText = "description: " + pipeline.RunMarker(w.key, "r1", 912, time.Unix(1700000000, 0)) + "\n"
+			w.thinContent = `[{"volid":"local-lvm:vm-912-disk-0"}]`
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -376,6 +381,31 @@ func TestTickEvidenceIntentFailureKeepsRunNonTerminal(t *testing.T) {
 				t.Fatalf("run must stay non-terminal after failed %s intent", failType)
 			}
 		})
+	}
+}
+
+// 缺席证明与 worker 同口径：destroy_issued 记录的卷清单即使不以 vm-<vmid>- 开头，
+// 仍残留在 thin 上就必须算残留、不得写 lost。
+func TestTickVMGoneChecksRecordedVolids(t *testing.T) {
+	l, clk, dir := setup(t)
+	key, _ := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
+	_ = l.Append(ledger.Event{Type: ledger.TypeDestroyIssued, RunID: "r1", OwnerEpoch: 1,
+		Data: map[string]any{"vmid": 912, "volids": []any{"local-lvm:vm-913-disk-0"}}})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+	w := &tinyWorld{key: key, thinContent: `[{"volid":"local-lvm:vm-913-disk-0"}]`}
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lost) != 0 {
+		t.Fatalf("recorded volid residue must block lost: %v", rep.Lost)
+	}
+	if len(rep.Alerts) == 0 {
+		t.Fatal("recorded volid residue must alert")
+	}
+	view, _ := l.View()
+	if view.Runs["r1"].Terminal || view.VMIDsAllocated[912] != "r1" {
+		t.Fatalf("run/alloc must stay: terminal=%v alloc=%v", view.Runs["r1"].Terminal, view.VMIDsAllocated)
 	}
 }
 

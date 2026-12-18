@@ -5,6 +5,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -167,7 +168,8 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 			}
 		} else if vmid != 0 {
 			// VM 不在场：仍须证明 thin 存储无该 vmid 的磁盘残留，否则不写 lost。
-			if perr := d.absentProof(ctx, vmid); perr != nil {
+			// 与 worker 同口径：同时核对 destroy_issued 记录的卷清单与 vm-<vmid>-disk-* 命名。
+			if perr := d.absentProof(ctx, vmid, destroyIssuedVolids(rs, vmid)); perr != nil {
 				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d gone but residue unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
 				continue
 			}
@@ -181,9 +183,50 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 	return rep, nil
 }
 
+// eventInt 从事件 Data 里取整数（ledger scan 用 UseNumber 解码，值为 json.Number）。
+func eventInt(v any) int {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0
+		}
+		return int(i)
+	case float64:
+		return int(n)
+	case int:
+		return n
+	}
+	return 0
+}
+
+// destroyIssuedVolids 从 run 事件流里取 destroy_issued 记录的卷清单（按 vmid 过滤），
+// 与 worker.absentVMProof 读 store 事件的口径一致。
+func destroyIssuedVolids(rs *ledger.RunState, vmid int) []string {
+	var out []string
+	if rs == nil {
+		return nil
+	}
+	for _, ev := range rs.Events {
+		if ev.Type != ledger.TypeDestroyIssued {
+			continue
+		}
+		if v := eventInt(ev.Data["vmid"]); v != 0 && v != vmid {
+			continue
+		}
+		raw, _ := ev.Data["volids"].([]any)
+		for _, x := range raw {
+			if s, ok := x.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
 // absentProof：VM 已不在场（读不到 config）时证明 thin 存储无该 vmid 的磁盘残留。
-// thin 未配置、查询失败或发现 vm-<vmid>-disk-* 卷都算未证实。
-func (d *Deps) absentProof(ctx context.Context, vmid int) error {
+// thin 未配置、查询失败或发现记录卷/ vm-<vmid>-disk-* 卷都算未证实。
+func (d *Deps) absentProof(ctx context.Context, vmid int, volids []string) error {
 	if d.Cfg == nil || d.Cfg.Storage.Thin == "" {
 		return errors.New("thin storage not configured for residue check")
 	}
@@ -192,23 +235,20 @@ func (d *Deps) absentProof(ctx context.Context, vmid int) error {
 	if err != nil {
 		return fmt.Errorf("residue check: %w", err)
 	}
-	pat := fmt.Sprintf("vm-%d-disk-", vmid)
-	if strings.Contains(string(content), pat) {
-		return fmt.Errorf("residue: %s*", pat)
+	if r := pipeline.ThinResidue(content, vmid, volids); r != "" {
+		return fmt.Errorf("residue: %s", r)
 	}
 	return nil
 }
 
 // destroyProof 核验销毁已落地：config 明确消失 + 原磁盘卷在 thin 存储中无残留。
 // 传输错误、VM 仍在场、卷残留、存储未配置或查询失败一律按“未证实”处理。
+// 空卷清单不跳过检查：按 vm-<vmid>-disk-* 命名兜底（与 absentProof/worker 同口径）。
 func (d *Deps) destroyProof(ctx context.Context, vmid int, volids []string) error {
 	if _, err := d.T.QmConfig(ctx, vmid); err == nil {
 		return errors.New("VM still present")
 	} else if !pipeline.ConfigGone(err) {
 		return fmt.Errorf("config check: %w", err)
-	}
-	if len(volids) == 0 {
-		return nil
 	}
 	if d.Cfg == nil || d.Cfg.Storage.Thin == "" {
 		return errors.New("thin storage not configured for residue check")
@@ -218,10 +258,8 @@ func (d *Deps) destroyProof(ctx context.Context, vmid int, volids []string) erro
 	if err != nil {
 		return fmt.Errorf("residue check: %w", err)
 	}
-	for _, volid := range volids {
-		if strings.Contains(string(content), volid) {
-			return fmt.Errorf("residue: %s", volid)
-		}
+	if r := pipeline.ThinResidue(content, vmid, volids); r != "" {
+		return fmt.Errorf("residue: %s", r)
 	}
 	return nil
 }

@@ -116,6 +116,34 @@ func TestResidueVolumesBlockLedgerRelease(t *testing.T) {
 	}
 }
 
+// destroy_issued 没记下卷清单（空/缺失）时也要按 vm-<vmid>-disk- 命名核 thin 残留，
+// 不能因为清单为空就放行释放。
+func TestResidueByVMIDPatternBlocksReleaseEvenWithoutVolids(t *testing.T) {
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, l, ledger.TypeDestroyIssued, map[string]any{
+		"vmid": 912, "upid": "UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:",
+	})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+
+	f := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{}, nil).
+		On("TaskStatus", []byte(`{"status":"stopped"}`), nil).
+		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), testKey(t))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(rep.Residues[testRunID]) == 0 {
+		t.Fatalf("vmid-named residue must block release with empty volids: %+v", rep.Residues)
+	}
+	v, _ := l.View()
+	if _, still := v.VMIDsAllocated[912]; !still {
+		t.Fatal("vmid must stay allocated while vmid-named residue exists")
+	}
+}
+
 func TestAdoptVsAbandon(t *testing.T) {
 	k := testKey(t)
 	cases := []struct {
@@ -140,7 +168,8 @@ func TestAdoptVsAbandon(t *testing.T) {
 			if tc.adopt {
 				f = fk.On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 					On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
-					On("QmConfig", nil, errors.New("configuration file does not exist"))
+					On("QmConfig", nil, errors.New("configuration file does not exist")).
+					On("PveshGet", []byte(`[]`), nil) // 空卷清单也要核 thin 残留
 			} else {
 				f = fk
 			}

@@ -984,13 +984,8 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 			if err != nil {
 				// 卷残留无法核验 = 销毁证明不完整：不能声明 destroyed（防伪证）。
 				destroyErr = fmt.Errorf("residue-check: %w", err)
-			} else {
-				for _, vd := range volids {
-					if strings.Contains(string(content), vd) {
-						destroyErr = fmt.Errorf("residue:%s", vd)
-						break
-					}
-				}
+			} else if r := ThinResidue(content, vmid, volids); r != "" {
+				destroyErr = fmt.Errorf("residue:%s", r)
 			}
 			if destroyErr == nil {
 				cu.Destroyed = true

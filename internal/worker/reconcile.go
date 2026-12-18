@@ -408,9 +408,6 @@ func (w *Worker) destroyProof(ctx context.Context, vmid int, volids []string) er
 	} else if !pipeline.ConfigGone(cerr) {
 		return fmt.Errorf("destroy unverified: %w", cerr)
 	}
-	if len(volids) == 0 {
-		return nil
-	}
 	if w.d.Cfg == nil || w.d.Cfg.Storage.Thin == "" {
 		return errors.New("destroy unverified: thin storage not configured for residue check")
 	}
@@ -419,10 +416,9 @@ func (w *Worker) destroyProof(ctx context.Context, vmid int, volids []string) er
 	if err != nil {
 		return fmt.Errorf("residue-check: %w", err)
 	}
-	for _, volid := range volids {
-		if strings.Contains(string(content), volid) {
-			return fmt.Errorf("residue:%s", volid)
-		}
+	// 空卷清单也要查：按 vm-<vmid>-disk-* 命名兜底，防孤儿卷随 vmid 释放被撞名。
+	if r := pipeline.ThinResidue(content, vmid, volids); r != "" {
+		return fmt.Errorf("residue:%s", r)
 	}
 	return nil
 }
@@ -464,16 +460,8 @@ func (w *Worker) absentVMProof(ctx context.Context, runID string, vmid int) erro
 		return fmt.Errorf("residue-check: %w", err)
 	}
 	body := string(content)
-	for _, v := range volids {
-		if strings.Contains(body, v) {
-			return fmt.Errorf("residue:%s", v)
-		}
-	}
-	if vmid > 0 {
-		pat := fmt.Sprintf("vm-%d-disk-", vmid)
-		if strings.Contains(body, pat) {
-			return fmt.Errorf("residue:%s*", pat)
-		}
+	if r := pipeline.ThinResidue([]byte(body), vmid, volids); r != "" {
+		return fmt.Errorf("residue:%s", r)
 	}
 	return nil
 }
