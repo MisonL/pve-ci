@@ -16,8 +16,9 @@ import (
 )
 
 var (
-	ErrUnknown  = errors.New("exec result unknown")
-	ErrPoisoned = errors.New("vm poisoned: termination evidence missing")
+	ErrUnknown     = errors.New("exec result unknown")
+	ErrPoisoned    = errors.New("vm poisoned: termination evidence missing")
+	ErrStepTimeout = errors.New("step timeout")
 )
 
 type StepExec struct {
@@ -109,14 +110,14 @@ func (r *Runner) killAndVerify(ctx context.Context, vmid, pid int, spec StepExec
 	for attempt := 0; attempt < killVerifyPolls; attempt++ {
 		res, err := r.T.ExecStatus(ctx, vmid, pid)
 		if err != nil && isTerminalLost(err) {
-			return pvetransport.ExecResult{}, fmt.Errorf("step %s: timeout after %s (process tree killed)", spec.ID, spec.Timeout)
+			return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s after %s (process tree killed)", ErrStepTimeout, spec.ID, spec.Timeout)
 		}
 		if err != nil {
 			return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s pid %d; exec-status failed: %v%s",
 				ErrPoisoned, spec.ID, pid, err, killNote)
 		}
 		if res.Exited {
-			return pvetransport.ExecResult{}, fmt.Errorf("step %s: timeout after %s (wrapped process exited via taskkill)", spec.ID, spec.Timeout)
+			return pvetransport.ExecResult{}, fmt.Errorf("%w: step %s after %s (wrapped process exited via taskkill)", ErrStepTimeout, spec.ID, spec.Timeout)
 		}
 		r.Sleep(ctx, r.PollInterval)
 	}

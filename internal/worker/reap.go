@@ -75,6 +75,15 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		} else if run.State == "unreachable" {
 			reason = "unreachable-run"
 		}
+		// vmid 仍被分配表分给别的 run（或 run 行丢失但分配还在）：DB 回滚/分叉期间
+		// 标记可能来自旧副本，绝不销毁；读分配失败同样保守跳过。
+		alloc, aerr := w.d.Store.AllocationOf(ctx, w.cfg.Cluster, vm.VMID)
+		if aerr != nil && !errors.Is(aerr, store.ErrNotFound) {
+			continue
+		}
+		if aerr == nil && (alloc.RunID != id || errors.Is(rerr, store.ErrNotFound)) {
+			continue
+		}
 		acts = append(acts, Action{VMID: vm.VMID, RunID: id, Kind: "destroy", Reason: reason})
 	}
 	if dryRun || len(acts) == 0 {
@@ -94,8 +103,32 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
-		// intent 先落证据：写不下去就不销毁。孤儿 run 没有事件流，记审计。
+		// 读取冲突/分配归属在 pre-destroy 复核（TOCTOU）：run 必须仍是终态/unreachable，
+		// 读 run 失败（非 not-found）不算孤儿；vmid 不得分配给别的 run。
 		run, rerr := w.d.Store.GetRun(ctx, a.RunID)
+		if rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
+			a.Err = "run read: " + rerr.Error()
+			w.reapFailed(ctx, a, a.Err)
+			continue
+		}
+		if rerr == nil && run.State != "done" && run.State != "unreachable" {
+			a.Err = "run no longer terminal: " + run.State
+			w.reapFailed(ctx, a, a.Err)
+			continue
+		}
+		orphan := errors.Is(rerr, store.ErrNotFound)
+		alloc, aerr := w.d.Store.AllocationOf(ctx, w.cfg.Cluster, a.VMID)
+		if aerr != nil && !errors.Is(aerr, store.ErrNotFound) {
+			a.Err = "allocation check: " + aerr.Error()
+			w.reapFailed(ctx, a, a.Err)
+			continue
+		}
+		if aerr == nil && (alloc.RunID != a.RunID || orphan) {
+			a.Err = "vmid allocated to another run: " + alloc.RunID
+			w.reapFailed(ctx, a, a.Err)
+			continue
+		}
+		// intent 先落证据：写不下去就不销毁。孤儿 run 没有事件流，记审计。
 		if rerr == nil {
 			if _, err := w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroy_issued",
 				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})}); err != nil {
@@ -120,14 +153,10 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
-		if _, cerr := w.d.Transport.QmConfig(ctx, a.VMID); cerr == nil {
-			a.Err = "destroy unverified: VM still present"
+		if perr := w.destroyProof(ctx, a.VMID, pipeline.VolidsFromConfig(cfg)); perr != nil {
+			a.Err = perr.Error()
 			w.reapFailed(ctx, a, a.Err)
 			continue // 销毁未证实，保留分配
-		} else if !configGone(cerr) {
-			a.Err = "destroy unverified: " + cerr.Error()
-			w.reapFailed(ctx, a, a.Err)
-			continue
 		}
 		if rerr == nil {
 			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroyed",

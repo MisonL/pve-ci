@@ -35,9 +35,13 @@ if ($Shell -eq "ps1") {
   $psi.Arguments = '/d /s /c "' + $cmdLine + '"'
 }
 $p = [System.Diagnostics.Process]::Start($psi)
-$stdout = $p.StandardOutput.ReadToEnd()
-$stderr = $p.StandardError.ReadToEnd()
+# 两个管道必须并发读：先 ReadToEnd stdout 再读 stderr，被测程序往 stderr 写满
+# 管道缓冲（约 4-64KiB）就会把整个步骤卡死到超时。异步读完后等退出再取结果。
+$outTask = $p.StandardOutput.ReadToEndAsync()
+$errTask = $p.StandardError.ReadToEndAsync()
 $p.WaitForExit()
+$stdout = $outTask.Result
+$stderr = $errTask.Result
 $code = $p.ExitCode
 Add-Content -Path $logPath -Value $stdout -Encoding UTF8
 if ($stderr) { Add-Content -Path $logPath -Value ("[stderr] " + $stderr) -Encoding UTF8 }

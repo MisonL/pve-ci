@@ -82,8 +82,8 @@ func TestTimeoutWithKillEvidence(t *testing.T) {
 	if err == nil || errors.Is(err, ErrPoisoned) {
 		t.Fatalf("err = %v, want plain timeout", err)
 	}
-	if !strings.Contains(err.Error(), "timeout") {
-		t.Fatalf("err = %v, want timeout", err)
+	if !errors.Is(err, ErrStepTimeout) {
+		t.Fatalf("err = %v, want typed ErrStepTimeout", err)
 	}
 }
 
@@ -131,8 +131,8 @@ func TestTimeoutKillVerifiedAfterExtraPoll(t *testing.T) {
 	if errors.Is(err, ErrPoisoned) {
 		t.Fatalf("verified termination must not be poisoned: %v", err)
 	}
-	if !strings.Contains(err.Error(), "timeout") {
-		t.Fatalf("err = %v, want timeout", err)
+	if !errors.Is(err, ErrStepTimeout) {
+		t.Fatalf("err = %v, want typed ErrStepTimeout", err)
 	}
 }
 

@@ -2,7 +2,11 @@ package guestassets
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -48,6 +52,49 @@ func TestRunStepAppLogContract(t *testing.T) {
 	for _, must := range []string{"$AppLog", "WriteAllBytes"} {
 		if !bytes.Contains(b, []byte(must)) {
 			t.Errorf("run-step.ps1 missing %q", must)
+		}
+	}
+}
+
+// run-step 契约：stdout/stderr 必须并发读（ReadToEndAsync）。
+// 顺序 ReadToEnd 遇到向 stderr 猛写的被测程序会填满管道缓冲，整步死锁到超时。
+func TestRunStepPipesAreDrainedConcurrently(t *testing.T) {
+	b, err := fs.ReadFile(FS(), "run-step.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte("ReadToEndAsync")) || bytes.Count(b, []byte("ReadToEndAsync")) < 2 {
+		t.Fatal("run-step.ps1 must drain stdout/stderr via ReadToEndAsync (x2)")
+	}
+	if bytes.Contains(b, []byte(".StandardOutput.ReadToEnd()")) || bytes.Contains(b, []byte(".StandardError.ReadToEnd()")) {
+		t.Fatal("run-step.ps1 must not call blocking ReadToEnd sequentially")
+	}
+}
+
+// 有 pwsh 时做语法解析：guest 脚本必须能被 PowerShell 解析（不执行）。
+func TestGuestScriptsParseUnderPowerShell(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	names, err := Names()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		src, rerr := fs.ReadFile(FS(), n)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		dir := t.TempDir()
+		f := filepath.Join(dir, n)
+		if err := os.WriteFile(f, src, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := fmt.Sprintf(
+			"$t=$null;$e=$null;[System.Management.Automation.Language.Parser]::ParseFile('%s',[ref]$t,[ref]$e)>$null;if($e.Count -gt 0){exit 1}", f)
+		if out, perr := exec.Command(pwsh, "-NoProfile", "-Command", script).CombinedOutput(); perr != nil {
+			t.Fatalf("%s failed to parse: %v %s", n, perr, out)
 		}
 	}
 }

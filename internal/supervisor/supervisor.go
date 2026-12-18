@@ -5,6 +5,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -128,8 +129,7 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 			continue
 		}
 		vmid := vmidOf(view, runID)
-		_ = d.L.Append(ledger.Event{Type: ledger.TypeTimeoutIntent, RunID: runID, OwnerEpoch: tok.Epoch(),
-			Data: map[string]any{"vmid": vmid}})
+		_ = d.intent(ledger.TypeTimeoutIntent, runID, map[string]any{"vmid": vmid}, tok.Epoch())
 		rep.Fenced = append(rep.Fenced, runID)
 		if vmid != 0 && live[vmid] {
 			cfgOut, cerr := d.T.QmConfig(ctx, vmid)
@@ -140,27 +140,57 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 			if cerr != nil || !ok || kind != "run" || id != runID {
 				// 文本里出现 run=<id> 不算数：只认绑定 vmid 的有效 HMAC 签名。
 				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d does not belong to run %s; abandon", vmid, runID))
-				_ = d.L.Append(ledger.Event{Type: ledger.TypeAbandon, RunID: runID, OwnerEpoch: tok.Epoch(),
-					Data: map[string]any{"vmid": vmid, "by": "supervisor"}})
+				_ = d.intent(ledger.TypeAbandon, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch())
 				continue
 			}
 			if ierr := d.intent(ledger.TypeDestroyIssued, runID, map[string]any{"vmid": vmid}, tok.Epoch()); ierr != nil {
 				return rep, fmt.Errorf("destroy intent for %d: %w", vmid, ierr)
 			}
 			_, _ = d.T.QmStop(ctx, vmid)
-			if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
-				rep.Destroyed = append(rep.Destroyed, vmid)
-				_ = d.L.Append(ledger.Event{Type: ledger.TypeDestroyed, RunID: runID, OwnerEpoch: tok.Epoch(),
-					Data: map[string]any{"vmid": vmid}})
-			} else {
-				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d: %v", vmid, derr))
+			if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
+				// 销毁未成功：不写 lost，run 保持非终态、分配保留，下一轮继续收敛。
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d: %v (run %s kept non-terminal)", vmid, derr, runID))
+				continue
 			}
+			// 销毁必须被证明（config 消失 + 卷无残留）；未证实同样不写 lost。
+			if perr := d.destroyProof(ctx, vmid, pipeline.VolidsFromConfig(cfgOut)); perr != nil {
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
+				continue
+			}
+			rep.Destroyed = append(rep.Destroyed, vmid)
+			_ = d.intent(ledger.TypeDestroyed, runID, map[string]any{"vmid": vmid}, tok.Epoch())
 		}
-		_ = d.L.Append(ledger.Event{Type: ledger.TypeLost, RunID: runID, OwnerEpoch: tok.Epoch(),
-			Data: map[string]any{"vmid": vmid, "by": "supervisor"}})
+		_ = d.intent(ledger.TypeLost, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch())
 		rep.Lost = append(rep.Lost, runID)
 	}
 	return rep, nil
+}
+
+// destroyProof 核验销毁已落地：config 明确消失 + 原磁盘卷在 thin 存储中无残留。
+// 传输错误、VM 仍在场、卷残留、存储未配置或查询失败一律按“未证实”处理。
+func (d *Deps) destroyProof(ctx context.Context, vmid int, volids []string) error {
+	if _, err := d.T.QmConfig(ctx, vmid); err == nil {
+		return errors.New("VM still present")
+	} else if !pipeline.ConfigGone(err) {
+		return fmt.Errorf("config check: %w", err)
+	}
+	if len(volids) == 0 {
+		return nil
+	}
+	if d.Cfg == nil || d.Cfg.Storage.Thin == "" {
+		return errors.New("thin storage not configured for residue check")
+	}
+	content, err := d.T.PveshGet(ctx,
+		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
+	if err != nil {
+		return fmt.Errorf("residue check: %w", err)
+	}
+	for _, volid := range volids {
+		if strings.Contains(string(content), volid) {
+			return fmt.Errorf("residue: %s", volid)
+		}
+	}
+	return nil
 }
 
 // descOfConfig 从 qm config 文本提取 description 字段（所有权标记所在处）。

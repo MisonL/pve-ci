@@ -547,7 +547,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				} else {
 					class = verdict.FCTestTimeout
 				}
-			case strings.Contains(err.Error(), "poisoned"):
+			case errors.Is(err, qga.ErrPoisoned):
 				class = verdict.FCInfraFailed
 			default:
 				class = verdict.FCInfraFailed
@@ -1073,6 +1073,12 @@ func isConfigGone(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "does not exist") || strings.Contains(s, "no such")
 }
+
+// ConfigGone 导出给 worker/supervisor 的销毁证明复用：只有明确的 not-found 才算 VM 已消失。
+func ConfigGone(err error) bool { return err != nil && isConfigGone(err) }
+
+// VolidsFromConfig 导出：从 qm config 文本提取该 VM 的磁盘卷 volid，供销毁后卷残留核对。
+func VolidsFromConfig(cfg []byte) []string { return volidsFromConfig(cfg) }
 
 // deleteISO：volid 经 pvesm path 解析（不硬编码挂载根）→ 受控删除 + 三验证。
 func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {

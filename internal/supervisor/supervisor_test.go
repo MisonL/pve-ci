@@ -30,14 +30,27 @@ func (c *fakeClock) MonoNS() int64  { return c.wall.UnixNano() }
 // 只覆盖 Tick 用到的 QmList/QmStop/QmDestroy 的最小 fake。
 type tinyWorld struct {
 	pvetransport.Fake
-	rows      []pvetransport.VMRow
-	destroyed []int
-	cfgText   string
-	key       *secrets.Key
+	rows         []pvetransport.VMRow
+	destroyed    []int
+	cfgText      string
+	key          *secrets.Key
+	destroyErr   error
+	stillPresent bool
+	thinContent  string
 }
 
 func (w *tinyWorld) QmConfig(context.Context, int) ([]byte, error) {
+	if len(w.destroyed) > 0 && !w.stillPresent {
+		return nil, errors.New("VM does not exist")
+	}
 	return []byte(w.cfgText), nil
+}
+
+func (w *tinyWorld) PveshGet(context.Context, pvetransport.PveshPath) ([]byte, error) {
+	if w.thinContent != "" {
+		return []byte(w.thinContent), nil
+	}
+	return []byte("[]"), nil
 }
 
 // mkWorld 造一个带合法 HMAC 标记（r1@912）的 fake，所有销毁路径必须验签通过才动手。
@@ -48,13 +61,17 @@ func mkWorld(t *testing.T, dir string, rows ...pvetransport.VMRow) *tinyWorld {
 		t.Fatal(err)
 	}
 	return &tinyWorld{rows: rows, key: key,
-		cfgText: "description: " + pipeline.RunMarker(key, "r1", 912, time.Unix(1700000000, 0)) + "\n"}
+		cfgText: "description: " + pipeline.RunMarker(key, "r1", 912, time.Unix(1700000000, 0)) +
+			"\nscsi0: local-lvm:vm-912-disk-0,size=32G\n"}
 }
 func (w *tinyWorld) QmList(context.Context) ([]pvetransport.VMRow, error) { return w.rows, nil }
 func (w *tinyWorld) QmStop(context.Context, int) (pvetransport.TaskUPID, error) {
 	return "UPID:pve-node-1:1:2:3:qmstop:900:root@pam:", nil
 }
 func (w *tinyWorld) QmDestroy(_ context.Context, p pvetransport.QmDestroyParams) (pvetransport.TaskUPID, error) {
+	if w.destroyErr != nil {
+		return "", w.destroyErr
+	}
 	w.destroyed = append(w.destroyed, p.VMID)
 	return "UPID:pve-node-1:1:2:3:qmdestroy:900:root@pam:", nil
 }
@@ -150,6 +167,52 @@ func TestSupervisorSkipsForeignVM(t *testing.T) {
 	}
 	if len(rep.Alerts) == 0 {
 		t.Fatal("abandon must alert")
+	}
+}
+
+// 销毁失败或无法证明时绝不写 lost：run 保持非终态、分配保留，下一轮/人工继续收敛。
+// 三种失败模式：QmDestroy 报错、config 未消失、thin 卷残留。
+func TestTickDestroyFailureKeepsRunNonTerminal(t *testing.T) {
+	cases := map[string]func(w *tinyWorld){
+		"destroy-error":        func(w *tinyWorld) { w.destroyErr = errors.New("qm destroy: timeout") },
+		"config-still-present": func(w *tinyWorld) { w.stillPresent = true },
+		"volume-residue": func(w *tinyWorld) {
+			w.cfgText = "description: " + pipeline.RunMarker(w.key, "r1", 912, time.Unix(1700000000, 0)) +
+				"\nscsi0: local-lvm:vm-912-disk-0,size=32G\n"
+			w.thinContent = `[{"volid":"local-lvm:vm-912-disk-0"}]`
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			l, clk, dir := setup(t)
+			w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+			mutate(w)
+			rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if len(rep.Lost) != 0 {
+				t.Fatalf("%s: unproven destroy must not be lost: %v", name, rep.Lost)
+			}
+			if len(rep.Alerts) == 0 {
+				t.Fatalf("%s: must alert", name)
+			}
+			view, err := l.View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.Runs["r1"].Terminal {
+				t.Fatalf("%s: run must stay non-terminal when destroy is unproven", name)
+			}
+			if view.VMIDsAllocated[912] != "r1" {
+				t.Fatalf("%s: allocation must be kept", name)
+			}
+			for _, ev := range view.Runs["r1"].Events {
+				if ev.Type == ledger.TypeLost {
+					t.Fatalf("%s: TypeLost written despite unproven destroy", name)
+				}
+			}
+		})
 	}
 }
 

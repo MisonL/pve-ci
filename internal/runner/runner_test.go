@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
@@ -125,5 +127,21 @@ func TestBuildGuardsRunAgainstProductsAndSource(t *testing.T) {
 	bad := &ciproj.Project{BuildGuards: []assert.GuardSpec{{Type: "filesExist", Paths: []string{"bin/missing.exe"}}}}
 	if err := checkBuildGuards(bad, products, src); err == nil {
 		t.Fatal("missing product must fail the guard check")
+	}
+}
+
+// 传输层错误文本里恰好带 "timeout"（如 SSH i/o timeout）绝不能被当成步骤超时：
+// 步骤超时只认 qga 超时哨兵（errors.Is），子串匹配会把它误判成 test_timeout。
+func TestGuestStepTransportTimeoutIsNotStepTimeout(t *testing.T) {
+	f := pvetransport.NewFake().
+		On("GuestExecAsync", nil, errors.New("ssh: dial tcp 192.0.2.251:22: i/o timeout")).
+		On("FileReadAll", nil, errors.New("guest file missing"))
+	st := ciproj.StepSpec{ID: "s1", Run: ciproj.RunSpec{Shell: "cmd", Command: "whoami"}, TimeoutStr: "1m"}
+	_, err := RunGuestStep(context.Background(), f, 912, st, assert.Witness{Nonce: "n"})
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if errors.Is(err, pipeline.ErrStepTimeout) {
+		t.Fatalf("transport i/o timeout must not map to step timeout: %v", err)
 	}
 }

@@ -42,6 +42,7 @@ type fastTransport struct {
 	listCalls               int
 	configCalls             int
 	configErrAfter          int
+	thinContent             string // PStorageContent(thin) 返回的 JSON；空 = []
 }
 
 func newFastTransport() *fastTransport {
@@ -54,6 +55,16 @@ func (f *fastTransport) QmList(context.Context) ([]pvetransport.VMRow, error) {
 		f.listHook()
 	}
 	return f.vms, nil
+}
+
+func (f *fastTransport) PveshGet(_ context.Context, p pvetransport.PveshPath) ([]byte, error) {
+	if p.Kind == pvetransport.PStorageContent && p.Storage == "local-lvm" {
+		if f.thinContent == "" {
+			return []byte("[]"), nil
+		}
+		return []byte(f.thinContent), nil
+	}
+	return f.Fake.PveshGet(context.Background(), p)
 }
 
 func (f *fastTransport) QmConfig(_ context.Context, vmid int) ([]byte, error) {
@@ -423,6 +434,9 @@ func TestReconcileAdoptsDeadOwnerVM(t *testing.T) {
 	}
 	if len(rep.Lost) != 1 || rep.Lost[0] != run.ID {
 		t.Fatalf("report=%+v", rep)
+	}
+	if len(rep.Aborted) != 0 {
+		t.Fatalf("adopted teardown must be reported as lost, not aborted: %+v", rep)
 	}
 	if fx.tr.destroyCalls != 1 {
 		t.Fatalf("destroy calls=%d", fx.tr.destroyCalls)
@@ -1411,6 +1425,7 @@ func TestErrorPathVerdictsAreNormalized(t *testing.T) {
 }
 
 // 归属不可证（标记不符）：保留 VM 与分配，run 记 orphaned 终态并写审计，不再每轮重试。
+// 这不是「lost」——VM 没被销毁，只是放弃接管，报告归入 aborted。
 func TestReconcileMarkerMismatchOrphansRun(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
@@ -1425,8 +1440,11 @@ func TestReconcileMarkerMismatchOrphansRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rep.Lost) != 1 || rep.Lost[0] != run.ID {
+	if len(rep.Aborted) != 1 || rep.Aborted[0] != run.ID {
 		t.Fatalf("report=%+v", rep)
+	}
+	if len(rep.Lost) != 0 {
+		t.Fatalf("marker mismatch is not a destroyed-and-lost run: %+v", rep)
 	}
 	if fx.tr.destroyCalls != 0 {
 		t.Fatalf("foreign VM must not be destroyed (destroyCalls=%d)", fx.tr.destroyCalls)
@@ -1511,5 +1529,96 @@ func TestReapVerdictWriteFailureKeepsUnreachable(t *testing.T) {
 	allocs, err := fx.st.Allocations(ctx, "c1")
 	if err != nil || len(allocs) != 1 {
 		t.Fatalf("allocation must be kept for reconcile: %+v %v", allocs, err)
+	}
+}
+
+// 销毁证明必须同时核验 thin 存储卷残留：config 消失但卷还在 → 不置 destroyed、不释放分配。
+func TestReapRefusesDestroyWithVolumeResidue(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.Thin = "local-lvm"
+	run := fx.submitSameSource("kres")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := fx.st.GetRun(ctx, run.ID)
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now) +
+		"\nscsi0: local-lvm:vm-" + strconv.Itoa(vmid) + "-disk-0,size=32G\n"
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acts) != 1 || !strings.Contains(acts[0].Err, "residue") {
+		t.Fatalf("volume residue must fail the destroy proof: %+v", acts)
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State != "unreachable" {
+		t.Fatalf("run must stay unreachable when destroy unproven, got %s", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept when destroy unproven: %+v", allocs)
+	}
+}
+
+// 接管销毁同样要卷残留证明。
+func TestReconcileAdoptRequiresNoVolumeResidue(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.Thin = "local-lvm"
+	run := fx.seedRunning(t, "20261216T010101-p1-rvol")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) +
+		"\nscsi0: local-lvm:vm-" + strconv.Itoa(vmid) + "-disk-0,size=32G\n"
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	_, err = fx.w.Reconcile(ctx)
+	if err == nil || !strings.Contains(err.Error(), "residue") {
+		t.Fatalf("adopt with volume residue must fail: %v", err)
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State == "done" {
+		t.Fatal("run must not finish when destroy proof failed")
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept: %+v", allocs)
+	}
+}
+
+// 孤儿 VM 的 vmid 仍被分配表分给另一个活跃 run：绝不销毁（防 DB 回滚/分叉时误删活 VM）。
+func TestReapSkipsOrphanWithConflictingAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	live := fx.seedRunning(t, "20261216T010101-p1-live")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", live.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	// marker 指向 DB 中不存在的 run，且时间远超孤儿宽限。
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, "20261216T010101-p1-ghost", vmid, fx.now.Add(-2*time.Hour)) + "\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acts) != 0 {
+		t.Fatalf("vmid allocated to another run must not be reaped: %+v", acts)
+	}
+	if fx.tr.destroyCalls != 0 {
+		t.Fatalf("destroy called %d times on allocated vmid", fx.tr.destroyCalls)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 || allocs[0].RunID != live.ID {
+		t.Fatalf("live allocation touched: %+v", allocs)
 	}
 }

@@ -132,7 +132,7 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 	// 4. ISO 残留（spec §1345）：终态且不在保留期的 run，其 ci-<runID>.iso 必须回收。
 	//    失败不外抛：reconcile 的报错会让 worker 退出并连带关停 server，
 	//    而「ISO 删不掉」是可重试的现场问题，不是让控制面下线的理由。
-	swept, isoErr := w.sweepOrphanISOs(ctx)
+	swept, isoErr := w.sweepOrphanISOs(ctx, present, allocOf)
 	rep.OrphanISOs = append(rep.OrphanISOs, swept...)
 	if isoErr != nil {
 		_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_iso_sweep", w.cfg.Cluster, "failed",
@@ -200,7 +200,7 @@ func (w *Worker) sweepLocalArtifacts(ctx context.Context) {
 // sweepOrphanISOs 回收「runID 对得上、且该 run 已终态又不在保留期」的 ISO。
 // 三类一律不动：没有 run 行的（归属无从核对）、仍在 queued/running/unreachable 的、
 // 保留期未到的。VM 还在场时也不动（unreachable 交给 adopt，ISO 仍挂在光驱上）。
-func (w *Worker) sweepOrphanISOs(ctx context.Context) ([]string, error) {
+func (w *Worker) sweepOrphanISOs(ctx context.Context, present map[int]pvetransport.VMRow, allocOf map[string]store.Allocation) ([]string, error) {
 	if w.d.Cfg == nil || w.d.Cfg.Storage.ISO == "" {
 		return nil, nil
 	}
@@ -229,6 +229,11 @@ func (w *Worker) sweepOrphanISOs(ctx context.Context) ([]string, error) {
 		}
 		if until, keep := retainedUntil(run.VerdictJSON); keep && until.After(w.d.Now()) {
 			continue // 保留期内留证
+		}
+		if al, ok := allocOf[run.ID]; ok {
+			if _, exists := present[al.VMID]; exists {
+				continue // VM 仍在场（如 marker 不符留待人工检查）：ISO 仍可能挂载，不动
+			}
 		}
 		ok, derr := w.deleteRunISO(ctx, run.ID, run.Epoch)
 		if derr != nil {
@@ -319,7 +324,7 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 		_ = w.d.Store.AppendAudit(ctx, "system", "orphaned_vm", run.ID, "warn",
 			map[string]any{"vmid": alloc.VMID, "reason": "marker mismatch"})
 		w.copyToFollowers(ctx, run.ID, raw)
-		return run.ID, true, nil
+		return run.ID, false, nil
 	}
 	// 先置 unreachable，再接管 teardown（顺序保证外部观察者看到"正在收敛"）。
 	unreach, err := w.d.Store.TransitionRun(ctx, run.ID, "running", "unreachable", run.Epoch)
@@ -330,15 +335,14 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 		Type: "destroy_issued", Data: mustJSON(map[string]any{"vmid": alloc.VMID, "by": "reconcile"})}); err != nil {
 		return run.ID, false, err
 	}
+	volids := pipeline.VolidsFromConfig(cfg)
 	_ = w.stopForDestroy(ctx, alloc.VMID)
 	if _, derr := w.d.Transport.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: alloc.VMID}); derr != nil {
 		return run.ID, false, derr
 	}
-	if _, cerr := w.d.Transport.QmConfig(ctx, alloc.VMID); cerr == nil {
-		return run.ID, false, errors.New("reconcile: VM still present after destroy")
-	} else if !configGone(cerr) {
-		// 传输错误 ≠ 已消失：销毁未证实，留给下一轮/人工。
-		return run.ID, false, fmt.Errorf("reconcile: destroy unverified: %v", cerr)
+	// 销毁必须被证明（config 消失 + 卷无残留），否则保留 unreachable 与分配，留给下一轮/人工。
+	if perr := w.destroyProof(ctx, alloc.VMID, volids); perr != nil {
+		return run.ID, false, fmt.Errorf("reconcile: %w", perr)
 	}
 	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
 		Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID})})
@@ -364,6 +368,33 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 func (w *Worker) stopForDestroy(ctx context.Context, vmid int) error {
 	if _, err := w.d.Transport.QmStatus(ctx, vmid); err == nil {
 		_, _ = w.d.Transport.QmStop(ctx, vmid)
+	}
+	return nil
+}
+
+// destroyProof 是 reap/reconcile 共用的销毁证明：config 明确消失 + 原磁盘卷在 thin 存储中无残留。
+// 传输错误、VM 仍在场、卷残留、存储查询失败都按“未证实”处理，调用方必须保留分配与非终态。
+func (w *Worker) destroyProof(ctx context.Context, vmid int, volids []string) error {
+	if _, cerr := w.d.Transport.QmConfig(ctx, vmid); cerr == nil {
+		return errors.New("VM still present after destroy")
+	} else if !pipeline.ConfigGone(cerr) {
+		return fmt.Errorf("destroy unverified: %w", cerr)
+	}
+	if len(volids) == 0 {
+		return nil
+	}
+	if w.d.Cfg == nil || w.d.Cfg.Storage.Thin == "" {
+		return errors.New("destroy unverified: thin storage not configured for residue check")
+	}
+	content, err := w.d.Transport.PveshGet(ctx,
+		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: w.d.Cfg.Storage.Thin})
+	if err != nil {
+		return fmt.Errorf("residue-check: %w", err)
+	}
+	for _, volid := range volids {
+		if strings.Contains(string(content), volid) {
+			return fmt.Errorf("residue:%s", volid)
+		}
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ package runner
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -45,7 +46,9 @@ func RunGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 				out.AppLog = al
 			}
 		}
-		if strings.Contains(err.Error(), "timeout") {
+		// 只认 qga 的超时哨兵：传输层错误文本里也可能出现 "timeout"（SSH i/o timeout），
+		// 子串匹配会把它误判成步骤超时。poisoned 是 infra，不属于步骤超时。
+		if errors.Is(err, qga.ErrStepTimeout) {
 			return out, fmt.Errorf("%w: %v", pipeline.ErrStepTimeout, err)
 		}
 		return out, err
