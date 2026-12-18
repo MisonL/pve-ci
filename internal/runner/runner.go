@@ -20,6 +20,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/buildbackend"
 	"github.com/MisonL/pve-ci/internal/ciproj"
+	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/guestassets"
 	"github.com/MisonL/pve-ci/internal/journal"
@@ -205,7 +206,19 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 			_ = os.RemoveAll(productsDir)
 		}
 	}()
-	v, _ := pipeline.Run(ctx, deps, ci, req.Flags)
+	v, code := pipeline.Run(ctx, deps, ci, req.Flags)
+	if v != nil && code != cliexit.OK && code != cliexit.NoChange && v.Status != verdict.StatusFailed {
+		// pipeline 以非 0 退出却没把 verdict 判失败（例如终态事件写失败）：worker 只看 verdict，
+		// 这里兜底降级，绝不让调用方按 passed 记账。
+		v.Status = verdict.StatusFailed
+		if v.FailureClass == nil {
+			v.FailureClass = strp(verdict.FCInternal)
+		}
+		v.Retryable = false
+		if v.ErrorKind == nil {
+			v.ErrorKind = strp("pipeline:nonzero-exit-with-nonfailed-verdict")
+		}
+	}
 	res := Result{RunID: req.RunID, Verdict: v,
 		PreKey: idPre, FullKey: idFull, EnvFingerprint: idEnvFP, BuildEnv: idBuild}
 	if v != nil && v.Archive != "" {

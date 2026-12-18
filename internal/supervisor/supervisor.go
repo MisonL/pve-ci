@@ -134,37 +134,47 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 		rep.Fenced = append(rep.Fenced, runID)
 		if vmid != 0 && live[vmid] {
 			cfgOut, cerr := d.T.QmConfig(ctx, vmid)
-			kind, id, ok := "", "", false
-			if cerr == nil {
-				kind, id, ok = pipeline.VerifyMarker(d.Key, descOfConfig(cfgOut), vmid)
-			}
-			if cerr != nil || !ok || kind != "run" || id != runID {
-				// 文本里出现 run=<id> 不算数：只认绑定 vmid 的有效 HMAC 签名。
-				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d does not belong to run %s; abandon", vmid, runID))
-				_ = d.intent(ledger.TypeAbandon, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch())
+			if cerr != nil && !pipeline.ConfigGone(cerr) {
+				// 传输/节点错误不代表 VM 不属于该 run：不写 abandon、不销毁，保持非终态等下一轮。
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d config check for run %s failed: %v (kept non-terminal)", vmid, runID, cerr))
 				continue
 			}
-			volids := pipeline.VolidsFromConfig(cfgOut)
-			// 意图带卷清单：崩溃重启后 VM 已消失，下一轮靠它核 thin 残留。
-			if ierr := d.intent(ledger.TypeDestroyIssued, runID, map[string]any{"vmid": vmid, "volids": volids}, tok.Epoch()); ierr != nil {
-				return rep, fmt.Errorf("destroy intent for %d: %w", vmid, ierr)
-			}
-			_, _ = d.T.QmStop(ctx, vmid)
-			if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
-				// 销毁未成功：不写 lost，run 保持非终态、分配保留，下一轮继续收敛。
-				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d: %v (run %s kept non-terminal)", vmid, derr, runID))
-				continue
-			}
-			// 销毁必须被证明（config 消失 + 卷无残留）；未证实同样不写 lost。
-			if perr := d.destroyProof(ctx, vmid, volids); perr != nil {
-				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
-				continue
-			}
-			rep.Destroyed = append(rep.Destroyed, vmid)
-			// destroyed 是销毁证明：写失败不得吞，保持非终态等下一轮。
-			if ierr := d.intent(ledger.TypeDestroyed, runID, map[string]any{"vmid": vmid}, tok.Epoch()); ierr != nil {
-				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroyed intent for %d: %v (run %s kept non-terminal)", vmid, ierr, runID))
-				continue
+			if cerr != nil {
+				// config 明确 not-found：VM 已消失，与「不在场」同口径走缺席证明。
+				if perr := d.absentProof(ctx, vmid, destroyIssuedVolids(rs, vmid)); perr != nil {
+					rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d config gone but residue unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
+					continue
+				}
+			} else {
+				kind, id, ok := pipeline.VerifyMarker(d.Key, descOfConfig(cfgOut), vmid)
+				if !ok || kind != "run" || id != runID {
+					// 文本里出现 run=<id> 不算数：只认绑定 vmid 的有效 HMAC 签名。
+					rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d does not belong to run %s; abandon", vmid, runID))
+					_ = d.intent(ledger.TypeAbandon, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch())
+					continue
+				}
+				volids := pipeline.VolidsFromConfig(cfgOut)
+				// 意图带卷清单：崩溃重启后 VM 已消失，下一轮靠它核 thin 残留。
+				if ierr := d.intent(ledger.TypeDestroyIssued, runID, map[string]any{"vmid": vmid, "volids": volids}, tok.Epoch()); ierr != nil {
+					return rep, fmt.Errorf("destroy intent for %d: %w", vmid, ierr)
+				}
+				_, _ = d.T.QmStop(ctx, vmid)
+				if _, derr := d.T.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr != nil {
+					// 销毁未成功：不写 lost，run 保持非终态、分配保留，下一轮继续收敛。
+					rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d: %v (run %s kept non-terminal)", vmid, derr, runID))
+					continue
+				}
+				// 销毁必须被证明（config 消失 + 卷无残留）；未证实同样不写 lost。
+				if perr := d.destroyProof(ctx, vmid, volids); perr != nil {
+					rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
+					continue
+				}
+				rep.Destroyed = append(rep.Destroyed, vmid)
+				// destroyed 是销毁证明：写失败不得吞，保持非终态等下一轮。
+				if ierr := d.intent(ledger.TypeDestroyed, runID, map[string]any{"vmid": vmid}, tok.Epoch()); ierr != nil {
+					rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroyed intent for %d: %v (run %s kept non-terminal)", vmid, ierr, runID))
+					continue
+				}
 			}
 		} else if vmid != 0 {
 			// VM 不在场：仍须证明 thin 存储无该 vmid 的磁盘残留，否则不写 lost。

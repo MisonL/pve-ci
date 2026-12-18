@@ -38,9 +38,13 @@ type tinyWorld struct {
 	destroyErr   error
 	stillPresent bool
 	thinContent  string
+	configErr    error
 }
 
 func (w *tinyWorld) QmConfig(context.Context, int) ([]byte, error) {
+	if w.configErr != nil {
+		return nil, w.configErr
+	}
 	if len(w.destroyed) > 0 && !w.stillPresent {
 		return nil, errors.New("VM does not exist")
 	}
@@ -429,5 +433,75 @@ func TestTickVMGoneWithResidueKeepsRunNonTerminal(t *testing.T) {
 	view, _ := l.View()
 	if view.Runs["r1"].Terminal || view.VMIDsAllocated[912] != "r1" {
 		t.Fatalf("run/alloc must stay: terminal=%v alloc=%v", view.Runs["r1"].Terminal, view.VMIDsAllocated)
+	}
+}
+
+// QmConfig 传输错误（非 not-found）不能当成「VM 不属于该 run」：不得写 abandon、不得销毁，
+// 保持非终态与分配，只告警，下一轮继续收敛。
+func TestTickConfigTransportErrorDoesNotAbandon(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	w.configErr = errors.New("qm config: node timeout")
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Alerts) == 0 {
+		t.Fatal("transport error must alert")
+	}
+	if len(w.destroyed) != 0 || len(rep.Lost) != 0 {
+		t.Fatalf("transport error must not destroy/lose: destroyed=%v lost=%v", w.destroyed, rep.Lost)
+	}
+	view, _ := l.View()
+	if view.Runs["r1"].Terminal || view.VMIDsAllocated[912] != "r1" {
+		t.Fatalf("run/alloc must stay: terminal=%v alloc=%v", view.Runs["r1"].Terminal, view.VMIDsAllocated)
+	}
+	for _, ev := range view.Runs["r1"].Events {
+		if ev.Type == ledger.TypeAbandon || ev.Type == ledger.TypeLost {
+			t.Fatalf("transport error must not write %s", ev.Type)
+		}
+	}
+}
+
+// config 明确消失（not-found）走缺席证明：不调用 destroy；thin 无残留才写 lost。
+func TestTickConfigGoneUsesAbsentProof(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	w.configErr = errors.New("Configuration file 'nodes/pve-node-1/qemu-server/912.conf' does not exist")
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.destroyed) != 0 {
+		t.Fatalf("config gone: must not call destroy: %v", w.destroyed)
+	}
+	if len(rep.Lost) != 1 || rep.Lost[0] != "r1" {
+		t.Fatalf("config gone + clean thin must be lost: %v (alerts=%v)", rep.Lost, rep.Alerts)
+	}
+	view, _ := l.View()
+	if !view.Runs["r1"].Terminal {
+		t.Fatal("lost must be terminal")
+	}
+}
+
+// config 明确消失但 thin 有残留：不得写 lost，保持非终态并告警。
+func TestTickConfigGoneWithResidueBlocksLost(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	w.configErr = errors.New("Configuration file 'nodes/pve-node-1/qemu-server/912.conf' does not exist")
+	w.thinContent = `[{"volid":"local-lvm:vm-912-disk-0"}]`
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lost) != 0 {
+		t.Fatalf("residue must block lost: %v", rep.Lost)
+	}
+	if len(rep.Alerts) == 0 {
+		t.Fatal("must alert")
+	}
+	view, _ := l.View()
+	if view.Runs["r1"].Terminal || view.VMIDsAllocated[912] != "r1" {
+		t.Fatalf("run/alloc must stay")
 	}
 }

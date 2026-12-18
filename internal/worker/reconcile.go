@@ -325,7 +325,9 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	cfg, cerr := w.d.Transport.QmConfig(ctx, alloc.VMID)
 	if cerr != nil {
-		return run.ID, false, cerr
+		// 现场读不到（SSH 抖动等）不是让控制面退出的理由：记未证实，run 留 running 下一轮重试。
+		w.noteUnproven(ctx, run.ID, run.Epoch, alloc.VMID, "reconcile", fmt.Errorf("config read: %w", cerr))
+		return "", false, nil
 	}
 	kind, id, ok := pipeline.VerifyMarker(w.d.Key, descOf(cfg), alloc.VMID)
 	if !ok || kind != "run" || id != run.ID {
@@ -363,16 +365,22 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	_ = w.stopForDestroy(ctx, alloc.VMID)
 	if _, derr := w.d.Transport.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: alloc.VMID}); derr != nil {
-		return run.ID, false, derr
+		// 销毁失败/结果不明：run 已转 unreachable，留待 next round（unreachable 分支 / reapListed），
+		// 不把一次现场问题升级成 worker 退出（否则整个 server 跟着停产）。
+		w.noteUnproven(ctx, run.ID, unreach.Epoch, alloc.VMID, "reconcile", fmt.Errorf("destroy: %w", derr))
+		return "", false, nil
 	}
 	// 销毁必须被证明（config 消失 + 卷无残留），否则保留 unreachable 与分配，留给下一轮/人工。
 	if perr := w.destroyProof(ctx, alloc.VMID, volids); perr != nil {
-		return run.ID, false, fmt.Errorf("reconcile: %w", perr)
+		w.noteUnproven(ctx, run.ID, unreach.Epoch, alloc.VMID, "reconcile", perr)
+		return "", false, nil
 	}
-	// destroyed 是终态唯一的销毁证明：写失败不得吞，保留 unreachable 与分配等下一轮收口。
+	// destroyed 是终态唯一的销毁证明：写失败不吞、也不让它把控制面带下线；
+	// 保留 unreachable 与分配，下一轮 absent 证明通过后收口。
 	if _, derr := w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
 		Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID})}); derr != nil {
-		return run.ID, false, fmt.Errorf("reconcile: destroyed event: %w", derr)
+		w.noteUnproven(ctx, run.ID, unreach.Epoch, alloc.VMID, "reconcile", fmt.Errorf("destroyed event: %w", derr))
+		return "", false, nil
 	}
 	// 接管也要走完 teardown 的第二段：ISO 删除（失败不推翻 VM 已销毁的结论，巡检会重试）。
 	isoOK, isoErr := w.deleteRunISO(ctx, run.ID, unreach.Epoch)

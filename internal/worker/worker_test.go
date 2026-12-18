@@ -34,6 +34,7 @@ type fastTransport struct {
 	*pvetransport.Fake
 	vms                     []pvetransport.VMRow
 	configs                 map[int]string
+	configErrs              map[int]error
 	destroyed               map[int]bool
 	destroyErr              error
 	destroyHook             func()
@@ -46,7 +47,7 @@ type fastTransport struct {
 }
 
 func newFastTransport() *fastTransport {
-	return &fastTransport{Fake: pvetransport.NewFake(), configs: map[int]string{}, destroyed: map[int]bool{}}
+	return &fastTransport{Fake: pvetransport.NewFake(), configs: map[int]string{}, configErrs: map[int]error{}, destroyed: map[int]bool{}}
 }
 
 func (f *fastTransport) QmList(context.Context) ([]pvetransport.VMRow, error) {
@@ -69,6 +70,9 @@ func (f *fastTransport) PveshGet(_ context.Context, p pvetransport.PveshPath) ([
 
 func (f *fastTransport) QmConfig(_ context.Context, vmid int) ([]byte, error) {
 	f.configCalls++
+	if err, ok := f.configErrs[vmid]; ok {
+		return nil, err
+	}
 	if f.configErrAfter > 0 && f.configCalls > f.configErrAfter {
 		return nil, errors.New("config read failed")
 	}
@@ -1585,16 +1589,45 @@ func TestReconcileAdoptRequiresNoVolumeResidue(t *testing.T) {
 	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) +
 		"\nscsi0: local-lvm:vm-" + strconv.Itoa(vmid) + "-disk-0,size=32G\n"
 	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
-	_, err = fx.w.Reconcile(ctx)
-	if err == nil || !strings.Contains(err.Error(), "residue") {
-		t.Fatalf("adopt with volume residue must fail: %v", err)
+	// 残留未证实是现场问题：Reconcile 不得报错（报错会让 worker 退出并连带关停 server），
+	// run 必须留在 unreachable、分配保留、并记 destroy_unverified 供下一轮/人工看到。
+	if _, err = fx.w.Reconcile(ctx); err != nil {
+		t.Fatalf("unproven destroy must not fail the reconcile pass: %v", err)
 	}
 	got, _ := fx.st.GetRun(ctx, run.ID)
-	if got.State == "done" {
-		t.Fatal("run must not finish when destroy proof failed")
+	if got.State != "unreachable" {
+		t.Fatalf("run must stay unreachable when destroy proof failed, got %s", got.State)
 	}
 	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
 		t.Fatalf("allocation must be kept: %+v", allocs)
+	}
+	if !runEvents(t, fx, run.ID)["destroy_unverified"] {
+		t.Fatal("unproven destroy must be recorded as destroy_unverified")
+	}
+}
+
+// 接管时 config 读取失败（SSH 抖动）不能让 worker 退出：run 留 running，下一轮重试。
+func TestReconcileAdoptConfigReadFailureIsNotFatal(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.seedRunning(t, "20261216T010101-p1-rcfg")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configErrs[vmid] = errors.New("ssh: connection reset")
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatalf("config read failure must not fail the reconcile pass: %v", err)
+	}
+	if got, _ := fx.st.GetRun(ctx, run.ID); got.State != "running" {
+		t.Fatalf("run must stay running for the next round, got %s", got.State)
+	}
+	if fx.tr.destroyCalls != 0 {
+		t.Fatalf("must not destroy when ownership cannot be read: %d", fx.tr.destroyCalls)
+	}
+	if !runEvents(t, fx, run.ID)["destroy_unverified"] {
+		t.Fatal("unreadable config must be recorded as destroy_unverified")
 	}
 }
 
@@ -1647,12 +1680,14 @@ func TestReconcileAdoptRefusesDestroyWhenVMIDDisksRemainWithoutConfigVolids(t *t
 	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
 	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) + "\n"
 	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
-	_, err = fx.w.Reconcile(ctx)
-	if err == nil || !strings.Contains(err.Error(), "residue") {
-		t.Fatalf("adopt must核 vmid-named residue even with empty volids: %v", err)
+	if _, err = fx.w.Reconcile(ctx); err != nil {
+		t.Fatalf("unproven destroy must not fail the reconcile pass: %v", err)
 	}
 	if got, _ := fx.st.GetRun(ctx, run.ID); got.State == "done" {
 		t.Fatal("run must not finish when destroy proof failed")
+	}
+	if !runEvents(t, fx, run.ID)["destroy_unverified"] {
+		t.Fatal("vmid-named residue must be recorded as destroy_unverified")
 	}
 	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
 		t.Fatalf("allocation must be kept: %+v", allocs)
@@ -1861,8 +1896,9 @@ func TestReconcileAdoptDestroyedEventFailureKeepsAllocation(t *testing.T) {
 	}
 	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
 	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) + "\n"
-	if _, err := fx.w.Reconcile(ctx); err == nil {
-		t.Fatal("destroyed event write failure must fail the reconcile pass")
+	// destroyed 写失败不外抛（否则 worker 退出连带关停 server），但必须保留 unreachable 与分配并留痕。
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatalf("destroyed event write failure must not fail the reconcile pass: %v", err)
 	}
 	got, _ := fx.st.GetRun(ctx, run.ID)
 	if got.State != "unreachable" {

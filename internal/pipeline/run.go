@@ -337,6 +337,11 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		}
 		if jerr := ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)}); jerr != nil {
 			// 终态事实没写进去就不能回报成功（exit 4/infra 之外的内部失败）：让调用方失败并走恢复。
+			// 必须同步把 verdict 本身降级为失败：v3 worker 只看 verdict（不读退出码），
+			// 留着 status=passed 会把没落账的 run 记为通过。
+			v.Status = verdict.StatusFailed
+			v.FailureClass = strp(verdict.FCInternal)
+			v.Retryable = false
 			if v.ErrorKind == nil {
 				v.ErrorKind = strp("journal:verdict_final")
 			}
@@ -355,6 +360,13 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			}
 		}
 		if err := d.Emit.Final(&v); err != nil {
+			// 终帧没发出去同样不能回报成功：降级 verdict 后返回 infra。
+			v.Status = verdict.StatusFailed
+			v.FailureClass = strp(verdict.FCInternal)
+			v.Retryable = false
+			if v.ErrorKind == nil {
+				v.ErrorKind = strp("emit:final")
+			}
 			return &v, cliexit.Infra
 		}
 		code := cliexit.Code(v)
@@ -989,7 +1001,12 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 			}
 			if destroyErr == nil {
 				cu.Destroyed = true
-				_ = d.journalAppend(ledger.TypeDestroyed, map[string]any{"vmid": vmid})
+				if aerr := d.journalAppend(ledger.TypeDestroyed, map[string]any{"vmid": vmid}); aerr != nil {
+					// 证明已成立但 destroyed 事件没落账：v1 的 vmid 不会随账本释放，
+					// 不能吞掉——记 unknown_op 并让本轮以 infra 失败暴露。
+					_ = d.journalAppend(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "destroyed", "err": aerr.Error()})
+					destroyErr = fmt.Errorf("destroyed event: %w", aerr)
+				}
 			}
 		}
 	}

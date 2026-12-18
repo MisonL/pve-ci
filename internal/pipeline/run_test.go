@@ -1309,8 +1309,15 @@ func TestLocalArtifactsCleanedWhenPrepareFails(t *testing.T) {
 func TestVerdictFinalJournalFailureIsNotSwallowed(t *testing.T) {
 	fx := newRunFx(t)
 	fx.d.J = failingJournal{typ: "verdict_final"}
-	_, code := fx.run(t, RunOptions{})
+	v, code := fx.run(t, RunOptions{})
 	if code == 0 {
 		t.Fatal("verdict_final journal failure must yield a non-zero exit")
+	}
+	// v3 worker 只看 verdict 不看退出码：终态没落账时 verdict 本身必须是失败。
+	if v == nil || v.Status != verdict.StatusFailed || v.FailureClass == nil || *v.FailureClass != verdict.FCInternal {
+		t.Fatalf("verdict_final failure must downgrade verdict to failed/internal: %+v", v)
+	}
+	if v.Retryable {
+		t.Fatal("journal failure must not be retryable")
 	}
 }
