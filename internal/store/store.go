@@ -524,6 +524,10 @@ func (s *Store) Attempts(ctx context.Context, runID string) (int, error) {
 }
 
 func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
+	// 按事件类型的定向故障注入（如 event_fail_destroyed）：用于验证终态证据写失败时的失败关闭路径。
+	if faults.Enabled("event_fail_" + ev.Type) {
+		return 0, errors.New("store: injected event failure")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -814,6 +818,38 @@ func (s *Store) ListCIConfigs(ctx context.Context, project string) ([]CIConfigRo
 	return out, rows.Err()
 }
 
+// RetainedRunIDs 返回 state=done 且 verdict.cleanup.retainUntil 尚未到期（> now）的 run id。
+// 这些 run 的归档是保留现场的证据，GC 不得因保留期/磁盘压力整份回收。
+func (s *Store) RetainedRunIDs(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, verdict_json FROM runs
+		 WHERE state='done' AND verdict_json IS NOT NULL AND CAST(verdict_json AS TEXT) LIKE '%retainUntil%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var v struct {
+			Cleanup struct {
+				RetainUntil *time.Time `json:"retainUntil"`
+			} `json:"cleanup"`
+		}
+		if json.Unmarshal(raw, &v) != nil {
+			continue
+		}
+		if v.Cleanup.RetainUntil != nil && v.Cleanup.RetainUntil.After(now) {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
 // NonTerminalRuns 返回全部非终态 run（不按项目/条数截断），供 Reconcile 收敛。
 func (s *Store) NonTerminalRuns(ctx context.Context) ([]*Run, error) {
 	rows, err := s.db.QueryContext(ctx,
@@ -889,6 +925,13 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 // ErrProjectBusy：project 仍有非终态 run，删除会让 run 失去项目归属与配置来源。
 var ErrProjectBusy = errors.New("store: project has non-terminal runs")
 
+// ErrProjectHeld：project 的某个 run 仍占着未释放的 vm_allocation。
+// 删除 run 行会让分配失联（reconcile 不再收口该 vmid），宁可拒绝删除。
+var ErrProjectHeld = errors.New("store: project still holds active VM allocations")
+
+// DeleteProject 在同一事务里清掉所有 project 级数据：成员、令牌、配置、快照、幂等键、
+// run 及其事件/attempt/租约/已释放分配。同名重建的项目不会继承旧证据或旧凭据。
+// 审计表 audit_log 是全局追加-only 记录（trigger 禁止删除），不在清理范围。
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -903,11 +946,30 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	if n > 0 {
 		return ErrProjectBusy
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM project_members WHERE project_id=?`, id); err != nil {
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM vm_allocation a JOIN runs r ON r.id=a.run_id
+		 WHERE r.project=? AND a.state<>'released'`, id).Scan(&n); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id=?`, id); err != nil {
-		return err
+	if n > 0 {
+		return ErrProjectHeld
+	}
+	for _, q := range []string{
+		`DELETE FROM lease WHERE kind='run' AND resource IN (SELECT id FROM runs WHERE project=?)`,
+		`DELETE FROM vm_allocation WHERE run_id IN (SELECT id FROM runs WHERE project=?)`,
+		`DELETE FROM run_attempt WHERE run_id IN (SELECT id FROM runs WHERE project=?)`,
+		`DELETE FROM event WHERE run_id IN (SELECT id FROM runs WHERE project=?)`,
+		`DELETE FROM runs WHERE project=?`,
+		`DELETE FROM tokens WHERE project_id=?`,
+		`DELETE FROM ci_configs WHERE project=?`,
+		`DELETE FROM source_snapshots WHERE project=?`,
+		`DELETE FROM idempotency_key WHERE project_id=?`,
+		`DELETE FROM project_members WHERE project_id=?`,
+		`DELETE FROM projects WHERE id=?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

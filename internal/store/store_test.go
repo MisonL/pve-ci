@@ -295,3 +295,119 @@ func TestNextQueuedSkipsRunWithActiveLease(t *testing.T) {
 		t.Fatalf("after lease expiry: %v %v", r, err)
 	}
 }
+
+// 删除项目必须在一个事务里清掉所有 project 级数据：同名重建的项目不得接管旧 run/事件/
+// 配置/快照/幂等键/令牌；audit_log 是全局追加-only 审计，保留。
+func TestDeleteProjectCleansProjectScopedRows(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	if err := s.CreateProject(ctx, "alpha", "Alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddMember(ctx, "alpha", "u1", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	p := mkRun(runA)
+	p.Project = "alpha"
+	r, _, err := s.CreateRun(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 推进到终态（DeleteProject 只拒绝非终态 run）。
+	for _, st := range []string{"running", "done"} {
+		cur, gerr := s.GetRun(ctx, r.ID)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if _, terr := s.TransitionRun(ctx, r.ID, cur.State, st, cur.Epoch); terr != nil {
+			t.Fatalf("transition %s: %v", st, terr)
+		}
+	}
+	if _, err := s.RecordAttempt(ctx, r.ID, "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendEvent(ctx, Event{RunID: r.ID, Epoch: 1, Type: "run_created", At: now, Data: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSnapshot(ctx, SnapshotRow{Project: "alpha", TarSHA: "tar1", ContentSHA: "c1", Actor: "u1", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutCIConfig(ctx, "alpha", "cfg1", "2", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertToken(ctx, Token{ID: "tok1", ProjectID: "alpha", Subject: "u1", Role: "runner",
+		SecretHash: "h1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendAudit(ctx, "u1", "delete_project", "alpha", "ok", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProject(ctx, "alpha"); err != nil {
+		t.Fatalf("DeleteProject: %v", err)
+	}
+	count := func(q string, args ...any) int {
+		var n int
+		if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", q, err)
+		}
+		return n
+	}
+	checks := []struct {
+		name string
+		q    string
+		args []any
+	}{
+		{"project", `SELECT COUNT(*) FROM projects WHERE id=?`, []any{"alpha"}},
+		{"members", `SELECT COUNT(*) FROM project_members WHERE project_id=?`, []any{"alpha"}},
+		{"tokens", `SELECT COUNT(*) FROM tokens WHERE project_id=?`, []any{"alpha"}},
+		{"configs", `SELECT COUNT(*) FROM ci_configs WHERE project=?`, []any{"alpha"}},
+		{"snapshots", `SELECT COUNT(*) FROM source_snapshots WHERE project=?`, []any{"alpha"}},
+		{"idempotency", `SELECT COUNT(*) FROM idempotency_key WHERE project_id=?`, []any{"alpha"}},
+		{"runs", `SELECT COUNT(*) FROM runs WHERE project=?`, []any{"alpha"}},
+		{"events", `SELECT COUNT(*) FROM event WHERE run_id=?`, []any{r.ID}},
+		{"attempts", `SELECT COUNT(*) FROM run_attempt WHERE run_id=?`, []any{r.ID}},
+	}
+	for _, c := range checks {
+		if n := count(c.q, c.args...); n != 0 {
+			t.Errorf("%s rows left after DeleteProject: %d", c.name, n)
+		}
+	}
+	if n := count(`SELECT COUNT(*) FROM audit_log WHERE target=?`, "alpha"); n != 1 {
+		t.Errorf("audit_log must be preserved, got %d rows", n)
+	}
+}
+
+// 仍有未释放 vm_allocation 的项目不得删除：删掉 run 行会让分配失联、vmid 被复用。
+func TestDeleteProjectRefusedWhileVMAllocationActive(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	if err := s.CreateProject(ctx, "beta", "Beta"); err != nil {
+		t.Fatal(err)
+	}
+	p := mkRun(runB)
+	p.Project = "beta"
+	r, _, err := s.CreateRun(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []string{"running", "done"} {
+		cur, _ := s.GetRun(ctx, r.ID)
+		if _, terr := s.TransitionRun(ctx, r.ID, cur.State, st, cur.Epoch); terr != nil {
+			t.Fatal(terr)
+		}
+	}
+	if _, err := s.AllocateVMID(ctx, "c1", r.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteProject(ctx, "beta"); !errors.Is(err, ErrProjectHeld) {
+		t.Fatalf("active allocation must block project delete, got %v", err)
+	}
+	if _, err := s.GetProject(ctx, "beta"); err != nil {
+		t.Fatalf("project must remain after refused delete: %v", err)
+	}
+	if _, err := s.GetRun(ctx, r.ID); err != nil {
+		t.Fatalf("run must remain after refused delete: %v", err)
+	}
+}
