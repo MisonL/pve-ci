@@ -362,6 +362,10 @@ func TestReapExecuteDestroyIntentRecordsVolids(t *testing.T) {
 	cfgText := []byte("description: " + desc + "\nscsi0: local-lvm:vm-912-disk-0,size=32G\n")
 	acts := []Action{{VMID: 912, Class: "destroy", Purpose: purpose, Reason: "test"}}
 	l, _, _ := newLedger(t)
+	// 意图只归属到账本里已存在的 run（孤儿不归属，否则会造出非终态幽灵 RunState）。
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	seedRun(t, l, ledger.TypeVerdictFinal, map[string]any{"status": "passed"})
 	f := pvetransport.NewFake().
 		On("QmConfig", cfgText, nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
@@ -391,6 +395,52 @@ func TestReapExecuteDestroyIntentRecordsVolids(t *testing.T) {
 		return
 	}
 	t.Fatal("destroy_issued event missing")
+}
+
+// 账本里不存在的孤儿 run：销毁意图不得凭空造出一个非终态 RunState，
+// 否则下一轮 ReapPlan 会把它当 active-run 永久跳过（销毁失败的孤儿再也收不回来）。
+func TestReapOrphanFailureStaysReapable(t *testing.T) {
+	k := testKey(t)
+	l, _, clk := newLedger(t)
+	orphan := "20261213T023000-ghost-a1b2"
+	ts := clk.wall.Add(-2 * time.Hour) // 早已过孤儿宽限窗
+	purpose := markerPurpose("run", orphan, 912, ts)
+	cfgText := []byte("description: " + markerDesc(k, "run", orphan, 912, ts) + "\n")
+	acts := []Action{{VMID: 912, Class: "destroy", Reason: "orphan-grace-passed", Purpose: purpose}}
+
+	// 第一次执行：destroy 失败（只写意图，不写 destroyed）。
+	f1 := pvetransport.NewFake().
+		On("QmConfig", cfgText, nil).
+		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
+		On("QmDestroy", pvetransport.TaskUPID(""), errors.New("qm destroy: timeout"))
+	rep, err := ReapExecute(context.Background(), f1, l, acts, false, k, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatalf("failed destroy must be reported: %+v", rep)
+	}
+	view, err := l.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs := view.Runs[orphan]; rs != nil {
+		t.Fatalf("orphan intent created phantom run state: status=%s terminal=%v", rs.Status, rs.Terminal)
+	}
+	// 下一轮复检：仍是可回收的孤儿，不得变成 active-run skip。
+	f2 := pvetransport.NewFake().On("QmList", []pvetransport.VMRow{{VMID: 912, Status: "stopped"}}, nil)
+	rows, err := f2.QmList(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vms []VMInfo
+	for _, r := range rows {
+		vms = append(vms, VMInfo{VMID: r.VMID, Status: r.Status, Description: strings.TrimSpace(string(cfgText))[len("description: "):]})
+	}
+	plan := ReapPlan(ReapInput{VMs: vms, View: view, Now: clk.wall, Key: k, SpareMaxAge: 24 * time.Hour})
+	if len(plan) != 1 || plan[0].Class != "destroy" {
+		t.Fatalf("orphan must stay reapable, got %+v", plan)
+	}
 }
 
 // reap 写的 destroy_issued 必须归属到被回收的 run：ledger View 只把带 RunID 的事件挂进

@@ -145,6 +145,12 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 		}
 		return rep, nil
 	}
+	// 孤儿 run（账本无 RunCreated）写带 RunID 的意图会让 ledger View 凭空造出一个非终态
+	// RunState，下一轮 ReapPlan 把它当 active-run 永久跳过。是否归属只看账本已有事实。
+	var viewRuns map[string]*ledger.RunState
+	if v, verr := l.View(); verr == nil {
+		viewRuns = v.Runs
+	}
 	for _, a := range acts {
 		if a.Class != "destroy" {
 			continue
@@ -187,10 +193,11 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 			}
 		}
 		volids := volidsFromConfig(cfgOut)
-		// 意图归属到被回收的 run（spare 无 run 归属）：ledger View 只把带 RunID 的事件
-		// 挂进 RunState.Events，reconcile 的 destroyIssued 才能在 VM 消失后读回卷清单。
+		// 意图归属到账本里已有的 run（spare 与孤儿无归属）：ledger View 只把带 RunID 的事件
+		// 挂进 RunState.Events，reconcile 的 destroyIssued 才能在 VM 消失后读回卷清单；
+		// 账本里没有该 run 时保持 RunID 为空，防止凭空造出非终态 RunState。
 		runID := ""
-		if m.kind == "run" {
+		if m.kind == "run" && viewRuns[m.id] != nil {
 			runID = m.id
 		}
 		// 意图先写后执行：journal 失败时不停机、不销毁。卷清单随意图持久化，
