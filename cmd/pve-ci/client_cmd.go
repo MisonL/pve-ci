@@ -340,7 +340,7 @@ func runSnapshotUpload(args []string) int {
 
 func runRemoteRun(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci run submit|wait|logs|artifacts|cancel")
+		fmt.Fprintln(os.Stderr, "usage: pve-ci run submit|wait|logs|events|artifacts|cancel")
 		return 30
 	}
 	verb, rest := args[0], args[1:]
@@ -389,6 +389,14 @@ func runRemoteRun(args []string) int {
 		b, err := c.Logs(ctx, *runID, *step)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run logs:", err)
+			return 20
+		}
+		fmt.Print(string(b))
+		return 0
+	case "events":
+		b, err := c.Events(ctx, *runID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run events:", err)
 			return 20
 		}
 		fmt.Print(string(b))

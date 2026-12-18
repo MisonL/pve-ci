@@ -153,7 +153,7 @@ func runServer(args []string) int {
 	}
 	httpSrv := server.NewHTTPServer(listen, srv.Handler())
 
-	go gcLoop(ctx, dir, cfg, logW)
+	go gcLoop(ctx, dir, cfg, cache, logW)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- wk.Run(ctx) }()
 	errCh := make(chan error, 1)
@@ -200,7 +200,7 @@ func runServer(args []string) int {
 
 // gcLoop 每 6 小时跑一次：归档 GC（成功归档保留 30 天，失败/未知归档按天保留，2GiB 水位才回收非 steps）
 // 与产物 GC（内容寻址 products/ 按缓存引用 + 保留窗清理；spec §25.7 / §22.2）。
-func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, logW *logging.Writer) {
+func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, cache *pipeline.Cache, logW *logging.Writer) {
 	t := time.NewTicker(6 * time.Hour)
 	defer t.Stop()
 	for {
@@ -213,7 +213,7 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, logW *logg
 			fmt.Fprintf(logW, "archive gc: reclaimed %d archives\n", len(gone))
 		}
 		window := productGCWindow(cfg)
-		pruned, perr := pruneProducts(stateDir, window, now)
+		pruned, perr := pruneProducts(stateDir, window, now, cache)
 		if perr != nil {
 			fmt.Fprintf(logW, "products gc: %v\n", perr)
 		} else if len(pruned) > 0 {
@@ -237,10 +237,16 @@ func productGCWindow(cfg *config.Config) time.Duration {
 }
 
 // pruneProducts 删除 products/<sha> 中未被缓存保留窗引用且 mtime 超过 window 的目录。
-func pruneProducts(stateDir string, window time.Duration, now time.Time) ([]string, error) {
-	cache, err := pipeline.OpenCache(filepath.Join(stateDir, "cache.jsonl"))
-	if err != nil {
-		return nil, err
+// cache 必须是当前 writer 持有的实例：重新打开 cache.jsonl 会在 writer 压缩文件时
+// 读到压缩中途/旧快照，误删仍被缓存命中的产物。nil 留给旧调用方（离线 reap 路径），
+// 但离线场景必须由调用方确认没有并发 writer。
+func pruneProducts(stateDir string, window time.Duration, now time.Time, cache *pipeline.Cache) ([]string, error) {
+	if cache == nil {
+		var err error
+		cache, err = pipeline.OpenCache(filepath.Join(stateDir, "cache.jsonl"))
+		if err != nil {
+			return nil, err
+		}
 	}
 	keep := map[string]bool{}
 	for _, e := range cache.Entries() {

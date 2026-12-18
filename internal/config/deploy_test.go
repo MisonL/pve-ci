@@ -153,7 +153,8 @@ func TestBackupAgeMissingBinaryFails(t *testing.T) {
 	}
 }
 
-// 加密备份落地后不得留明文 state 镜像（包括旧版本遗留的 state/state.old/ci-*.db）。
+// 加密备份落地后，旧版本遗留的明文 state/state.old/ci-*.db 必须挪出顶层
+// （进 legacy-<stamp>/，0700，随保留期清理），既不暴露为当前状态也不在首份新备份后丢失。
 func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	requireBackupTools(t)
 	state, dest, binDir := t.TempDir(), t.TempDir(), t.TempDir()
@@ -180,17 +181,48 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("backup age: %v %s", err, out)
 	}
-	for _, d := range []string{"state", "state.old"} {
+	for _, d := range []string{"state", "state.old", "ci-20200101T000000Z.db"} {
 		if _, err := os.Stat(filepath.Join(dest, d)); !os.IsNotExist(err) {
-			t.Fatalf("legacy plaintext %s mirror must be removed in age mode: %v", d, err)
+			t.Fatalf("legacy plaintext %s must be moved out of top level: %v", d, err)
 		}
 	}
-	if ents, _ := os.ReadDir(dest); len(ents) != 1 || ents[0].Name() != "sets" {
-		t.Fatalf("only sets/ may remain in age mode: %v", ents)
+	topEnts, _ := os.ReadDir(dest)
+	var haveSets, haveLegacy bool
+	var legacyName string
+	for _, e := range topEnts {
+		switch {
+		case e.Name() == "sets":
+			haveSets = true
+		case strings.HasPrefix(e.Name(), "legacy-"):
+			haveLegacy, legacyName = true, e.Name()
+		default:
+			t.Fatalf("unexpected entry in dest: %s", e.Name())
+		}
+	}
+	if !haveSets || !haveLegacy {
+		t.Fatalf("want sets/ and legacy-* after first new-format backup: %v", topEnts)
+	}
+	fi, err := os.Stat(filepath.Join(dest, legacyName))
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("legacy dir must be 0700: %v %v", fi, err)
+	}
+	for _, d := range []string{"state/old.txt", "state.old/old.txt", "ci-20200101T000000Z.db"} {
+		if _, err := os.Stat(filepath.Join(dest, legacyName, d)); err != nil {
+			t.Fatalf("legacy %s must be preserved under %s: %v", d, legacyName, err)
+		}
+	}
+	// 第二轮备份不应再生成 legacy 目录（旧文件已挪走）。
+	cmd2 := exec.Command("sh", script, state, dest)
+	cmd2.Env = cmd.Env
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		t.Fatalf("second backup: %v %s", err, out)
+	}
+	if ents2, _ := os.ReadDir(dest); len(ents2) != 2 {
+		t.Fatalf("second backup must not create another legacy dir: %v", ents2)
 	}
 	sets := backupSets(t, dest)
-	if len(sets) != 1 {
-		t.Fatalf("want one age set, got %v", sets)
+	if len(sets) != 2 {
+		t.Fatalf("want two age sets after second backup, got %v", sets)
 	}
 	ents, err := os.ReadDir(sets[0])
 	if err != nil {

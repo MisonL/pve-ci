@@ -155,3 +155,51 @@ func TestGCKeepsUnknownVerdictArchives(t *testing.T) {
 		}
 	}
 }
+
+// 水位压力下必须能回收「未到保留期但已明确通过」的归档（从旧到新），否则磁盘写满前永远腾不出空间。
+// 失败归档即使未到期也不整份删除。
+func TestGCPressureReclaimsFreshPassedArchives(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	passed := mkArchive(t, dir, "fresh-ok", now.Add(-time.Hour), false)
+	mkArchive(t, dir, "fresh-failed", now.Add(-time.Hour), true)
+
+	gone, err := Collect(dir, 30*24*time.Hour, now, map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(gone, "fresh-ok") {
+		t.Fatalf("pressure must reclaim fresh passed archive: gone=%v", gone)
+	}
+	if _, err := os.Stat(passed); !os.IsNotExist(err) {
+		t.Fatal("fresh passed archive must be removed under pressure")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fresh-failed", "steps", "s1.log")); err != nil {
+		t.Fatal("fresh failed archive must keep steps")
+	}
+}
+
+// 压力回收非 steps 文件时必须保留 .sealed 与 checksums.sha256：否则留下的 steps 日志无法再验证完整性。
+func TestGCPressurePreservesSealAndChecksums(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	failedDir := mkArchive(t, dir, "failed-seal", old, true)
+	for name, body := range map[string]string{".sealed": "sealed\n", "checksums.sha256": "abc  steps/s1.log\n"} {
+		if err := os.WriteFile(filepath.Join(failedDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(failedDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".sealed", "checksums.sha256", "verdict.json", "steps/s1.log"} {
+		if _, err := os.Stat(filepath.Join(failedDir, name)); err != nil {
+			t.Fatalf("pressure reclaim removed %s: %v", name, err)
+		}
+	}
+}

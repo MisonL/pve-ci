@@ -65,9 +65,28 @@ done
 mv "$TMP" "$FINAL"
 trap - EXIT INT TERM
 chmod 700 "$FINAL"
-# 旧版本布局（dest/state、dest/ci-*.db）没有配对语义：新备份集就位后清掉备份集外的明文残留。
-rm -rf -- "$DEST/state" "$DEST/state.old"
-rm -f -- "$DEST"/ci-*.db
-find "$SETS" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*T*Z*' -mtime +"$((RETAIN_DAYS - 1))" \
-  -exec rm -rf -- {} + 2>/dev/null || true
+# 旧版本布局（dest/state、dest/state.old、dest/ci-*.db）没有配对语义。升级后的第一份
+# 新备份就位后不直接删除旧文件，而是整体挪进 legacy-<stamp>/ 保留一个保留周期（0700），
+# 避免新格式尚未被验证前就销毁唯一可恢复的旧备份；到期由同一个 retention 步骤清理。
+if [ -e "$DEST/state" ] || [ -e "$DEST/state.old" ] || ls "$DEST"/ci-*.db >/dev/null 2>&1; then
+  LEGACY="$DEST/legacy-$STAMP"
+  n=1
+  while [ -e "$LEGACY" ]; do n=$((n + 1)); LEGACY="$DEST/legacy-$STAMP-$n"; done
+  mkdir -p "$LEGACY"
+  chmod 700 "$LEGACY"
+  for p in "$DEST/state" "$DEST/state.old" "$DEST"/ci-*.db; do
+    [ -e "$p" ] && mv -- "$p" "$LEGACY"/
+  done
+fi
+# 保留期清理失败要让 systemd OnFailure 看见（不要 2>/dev/null || true 吞掉）。
+if ! find "$SETS" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*T*Z*' -mtime +"$((RETAIN_DAYS - 1))" \
+  -exec rm -rf -- {} +; then
+  echo "backup: retention cleanup of old sets failed" >&2
+  exit 1
+fi
+if ! find "$DEST" -mindepth 1 -maxdepth 1 -type d -name 'legacy-*' -mtime +"$((RETAIN_DAYS - 1))" \
+  -exec rm -rf -- {} +; then
+  echo "backup: retention cleanup of legacy dirs failed" >&2
+  exit 1
+fi
 echo "backup: $FINAL"

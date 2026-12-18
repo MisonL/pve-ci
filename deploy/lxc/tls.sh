@@ -22,5 +22,9 @@ chmod 600 "$OUT/server.key"
 chmod 644 "$OUT/server.crt"
 if [ "$(id -u)" -eq 0 ] && id pve-ci >/dev/null 2>&1; then
   chown pve-ci:pve-ci "$OUT/server.key" "$OUT/server.crt"
+  # root 生成的 0700 目录如果留给 root，pve-ci 进程连证书文件都读不到（启动即失败）。
+  if [ "$(stat -c %u "$OUT")" -eq 0 ]; then
+    chown pve-ci:pve-ci "$OUT"
+  fi
 fi
 echo "written $OUT/server.crt and $OUT/server.key (CN=$CN)"

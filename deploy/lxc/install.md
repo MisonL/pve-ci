@@ -104,25 +104,42 @@ pve-ci run wait --run-id <id> --timeout 15m
 - 非 root 的 bind mount：`/var/backups/pve-ci` 由 pve-ci 账户写入（unprivileged LXC 下 UID 映射不同），
   先确认 `sudo -u pve-ci test -w /var/backups/pve-ci`，否则脚本会以 “not writable” 失败；
   必要时 `chown -R <container-root-mapped-uid>:<gid> <pve-data-mount>/<ctid>-backup`。
-- 恢复演练（在隔离 LXC 上；**只从同一个备份集取 DB 与 state**）：
+- 恢复演练（在隔离 LXC 上；**只从同一个备份集取 DB 与 state**）：恢复是破坏性操作，先在隔离 LXC 演练。下面这段脚本 **先验证再替换**——
+解密、完整性、迁移校验任何一步失败，当前 `/var/lib/pve-ci` 一个字节都不动。
+切换前的现场整体移到 `PREV_DIR` 保留（确认新实例健康后再手工删除，不自动删）。
 
 ```sh
 systemctl stop pve-ci.service
 SET=/var/backups/pve-ci/sets/<stamp>
+tmp=$(mktemp -d)
+chmod 711 "$tmp"
+trap 'rm -rf -- "$tmp"' EXIT INT TERM
 if [ -f "$SET/backup.tar.gz.age" ]; then
-  # 加密集：用 age 身份解密到临时目录（只取同一个备份集）
-  tmp=$(mktemp -d)
-  age -d -i /root/keys/pve-ci-backup.age "$SET/backup.tar.gz.age" | tar -xzf - -C "$tmp"
-  SET="$tmp"
+  # 加密集：用 age 身份解密到临时目录（只取同一个备份集），解密/解包失败立即中止
+  mkdir "$tmp/set"
+  age -d -i /root/keys/pve-ci-backup.age "$SET/backup.tar.gz.age" | tar -xzf - -C "$tmp/set"
+  SET="$tmp/set"
 fi
-install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" /var/lib/pve-ci/ci.db
-rm -rf /var/lib/pve-ci/work /var/lib/pve-ci/logs   # 可选：清运行期目录
-rsync -a --delete "$SET/state/" /var/lib/pve-ci/ --exclude ci.db --exclude ci.db-* --exclude work/ --exclude logs/
+# 1) 验证备份集完整：DB、配套 state（含 HMAC key）必须同时存在。
+[ -s "$SET/ci.db" ] && [ -s "$SET/state/reap-hmac.key" ] || { echo "restore: incomplete set" >&2; exit 1; }
+sqlite3 "$SET/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: integrity_check failed" >&2; exit 1; }
+# 2) 在临时目录组装新状态目录（DB 与 state 只来自同一个备份集）：
+#    state 镜像不得带 ci.db-*（WAL/SHM/旧 DB），避免残留 WAL 被回放到恢复后的 DB 上。
+mkdir "$tmp/new"
+rsync -a "$SET/state/" "$tmp/new/" --exclude ci.db --exclude ci.db-* --exclude work/ --exclude logs/
+install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" "$tmp/new/ci.db"
+chown -R pve-ci:pve-ci "$tmp/new"
+# 3) 在临时副本上跑 migrate 验证：校验 schema 与 key 可读，并打印 key 指纹。
+#    与备份时记录的 hmacFingerprint 人工核对（密钥必须来自同一个备份集）。
+sudo -u pve-ci PVE_CI_STATE_DIR="$tmp/new" pve-ci server migrate || { echo "restore: migrate check failed" >&2; exit 1; }
+sqlite3 "$tmp/new/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: post-migrate check failed" >&2; exit 1; }
+# 4) 全部校验通过后才切换；旧现场整体挪走保留。
+PREV_DIR="/var/lib/pve-ci.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+mv /var/lib/pve-ci "$PREV_DIR" && mv "$tmp/new" /var/lib/pve-ci
 chown -R pve-ci:pve-ci /var/lib/pve-ci
-sqlite3 /var/lib/pve-ci/ci.db "PRAGMA integrity_check;"   # 期望 ok
-sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci pve-ci server migrate
-# 对比备份时的 hmacFingerprint 与恢复后 `server migrate` 输出
 systemctl start pve-ci.service
+# 观察健康后手工清理旧现场：
+#   rm -rf -- "$PREV_DIR"
 ```
 
 ## 6. 升级与回滚

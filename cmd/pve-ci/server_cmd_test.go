@@ -33,7 +33,7 @@ func TestPruneProductsRespectsCacheRefsAndAge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removed, err := pruneProducts(dir, 7*24*time.Hour, now)
+	removed, err := pruneProducts(dir, 7*24*time.Hour, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

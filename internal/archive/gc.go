@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -48,18 +49,23 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 		}
 		pressure = free < minFree
 	}
+	// 正常按保留期清理；水位压力下额外按 mtime 从旧到新回收已明确通过的归档，
+	// 不受 30 天保留期限制——磁盘写满会让所有 run 失败，优先丢弃可重建的成功证据。
+	// 失败/未知归档始终整份保留，只在压力下回收其非 steps 文件。
+	sort.Slice(entries, func(i, j int) bool { return entries[i].mod.Before(entries[j].mod) })
 	for _, e := range entries {
 		if referenced[e.name] {
 			continue
 		}
-		if now.Sub(e.mod) <= retain {
-			continue
-		}
-		if classifyArchive(e.path) == archivePassed {
+		state := classifyArchive(e.path)
+		if state == archivePassed && (now.Sub(e.mod) > retain || pressure) {
 			if err := os.RemoveAll(e.path); err != nil {
 				return gone, err
 			}
 			gone = append(gone, e.name)
+			continue
+		}
+		if now.Sub(e.mod) <= retain {
 			continue
 		}
 		// 失败或状态未知（verdict 缺失/损坏/读取失败）：整份保留，只有水位压力才回收非 steps。
@@ -133,7 +139,9 @@ func removeNonSteps(dir string) error {
 			return nil
 		}
 		// verdict.json 是失败判据本身：留着，下轮 GC 才不会把失败归档当成功删掉。
-		if slashed == "verdict.json" {
+		// verdict.json 是失败判据本身；.sealed/checksums.sha256 是剩余 steps 的完整性证明，
+		// 三者都留着，压力回收后失败的 steps 仍可独立验证。
+		if slashed == "verdict.json" || strings.HasPrefix(slashed, ".sealed") || slashed == checksumsName {
 			return nil
 		}
 		victims = append(victims, p)

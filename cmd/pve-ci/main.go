@@ -316,7 +316,7 @@ func runReap(args []string) int {
 		}
 		window := productGCWindow(cfg)
 		var perr error
-		prunedProducts, perr = pruneProducts(paths.StateDir(), window, time.Now())
+		prunedProducts, perr = pruneProducts(paths.StateDir(), window, time.Now(), nil)
 		if perr != nil {
 			fmt.Fprintf(os.Stderr, "reap: products GC: %v\n", perr)
 		}
