@@ -105,12 +105,14 @@ pve-ci run wait --run-id <id> --timeout 15m
   先确认 `sudo -u pve-ci test -w /var/backups/pve-ci`，否则脚本会以 “not writable” 失败；
   必要时 `chown -R <container-root-mapped-uid>:<gid> <pve-data-mount>/<ctid>-backup`。
 - 恢复演练（在隔离 LXC 上；**只从同一个备份集取 DB 与 state**）：恢复是破坏性操作，先在隔离 LXC 演练。下面这段脚本 **先验证再替换**——
-解密、完整性、迁移校验任何一步失败，当前 `/var/lib/pve-ci` 一个字节都不动。
-切换前的现场整体移到 `PREV_DIR` 保留（确认新实例健康后再手工删除，不自动删）。
+`set -euo pipefail` 下停服务失败即中止；解密、完整性、迁移校验任何一步失败，当前 `/var/lib/pve-ci` 一个字节都不动。
+切换前的现场整体移到 `PREV_DIR` 保留（确认新实例健康后再手工删除，不自动删）；切换后的 chown 或启动失败
+自动回滚（新目录挪到 `/var/lib/pve-ci.failed-restore-*` 留证，旧现场复位并尝试拉起旧实例）。
 
 ```sh
-set -u
-systemctl stop pve-ci.service
+set -euo pipefail
+# 停服务失败必须中止：服务还在写状态目录时做替换会撕裂 DB 与 state。
+systemctl stop pve-ci.service || { echo "restore: stop failed (service still running), aborting" >&2; exit 1; }
 SET=/var/backups/pve-ci/sets/<stamp>
 tmp=$(mktemp -d) || { echo "restore: mktemp failed" >&2; exit 1; }
 chmod 711 "$tmp"
@@ -126,6 +128,7 @@ if [ -f "$SET/backup.tar.gz.age" ]; then
 fi
 # 1) 验证备份集完整：DB、配套 state（含 HMAC key）必须同时存在。
 [ -s "$SET/ci.db" ] && [ -s "$SET/state/reap-hmac.key" ] || { echo "restore: incomplete set" >&2; exit 1; }
+# set -o pipefail：sqlite3 失败（磁盘错/损坏）时 grep 无输入返回 1，两者都会触发中止。
 sqlite3 "$SET/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: integrity_check failed" >&2; exit 1; }
 # 2) 在临时目录组装新状态目录（DB 与 state 只来自同一个备份集）：
 #    state 镜像不得带 ci.db-*（WAL/SHM/旧 DB），避免残留 WAL 被回放到恢复后的 DB 上。
@@ -150,10 +153,29 @@ if ! mv "$tmp/new" /var/lib/pve-ci; then
   mv "$PREV_DIR" /var/lib/pve-ci || echo "restore: ROLLBACK FAILED, state dir still at $PREV_DIR" >&2
   exit 1
 fi
-chown -R pve-ci:pve-ci /var/lib/pve-ci || { echo "restore: chown after swap failed" >&2; exit 1; }
-systemctl start pve-ci.service || { echo "restore: service failed to start; previous state dir is at $PREV_DIR" >&2; exit 1; }
-# 观察健康后手工清理旧现场：
-#   rm -rf -- "$PREV_DIR"
+# 切换后的任何失败都回滚：新目录挪开留证、旧现场复位并尝试拉起旧实例。
+rollback() {
+  FAILED_DIR="/var/lib/pve-ci.failed-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+  mv /var/lib/pve-ci "$FAILED_DIR" 2>/dev/null || echo "restore: could not move failed state dir aside (new state may remain at /var/lib/pve-ci)" >&2
+  if mv "$PREV_DIR" /var/lib/pve-ci; then
+    systemctl start pve-ci.service || echo "restore: old state restored but old service failed to start" >&2
+    echo "restore: rolled back to previous state (failed attempt kept at $FAILED_DIR)" >&2
+  else
+    echo "restore: ROLLBACK FAILED, old state dir still at $PREV_DIR" >&2
+  fi
+}
+if ! chown -R pve-ci:pve-ci /var/lib/pve-ci; then
+  echo "restore: chown after swap failed, rolling back" >&2
+  rollback
+  exit 1
+fi
+if ! systemctl start pve-ci.service; then
+  echo "restore: service failed to start, rolling back" >&2
+  rollback
+  exit 1
+fi
+# 观察健康后手工清理旧现场与失败现场：
+#   rm -rf -- "$PREV_DIR" /var/lib/pve-ci.failed-restore-*
 ```
 
 ## 6. 升级与回滚

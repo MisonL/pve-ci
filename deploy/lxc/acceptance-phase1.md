@@ -204,6 +204,10 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 **日志轮转**：`gen-log.sh /var/lib/pve-ci 60` 写出 61MiB → `systemctl restart pve-ci.service`：
 `logs/server-20261217T071612.log.gz`（230558 字节，0600）+ 新的 0 字节 `server.log`；留存份数 ≤5。
 
+> 以下「备份/恢复」「升级/回滚」四条是 2026-12-17 当时演练的原始记录（保留原样）。
+> 该次演练用的恢复步骤早于 install.md §5 的回滚加固（`set -euo pipefail`、停服务失败中止、
+> 切换后 chown/启动失败自动回滚）；现行恢复脚本以 deploy/lxc/install.md §5 为准。
+
 **备份/恢复**（隔离到 `/tmp/pve-ci-restore` 验证，未覆盖线上）：
 - `backup.sh /var/lib/pve-ci /var/backups/pve-ci` → `ci-20261217T071935Z.db`（303104 字节，0600）+ `state/`（0700）。
 - 恢复后 `sqlite3 ... "PRAGMA integrity_check;"` → `ok`；`server migrate` → `schema=1 hmacFingerprint=5a1606b4…`（与线上当年指纹一致）；
