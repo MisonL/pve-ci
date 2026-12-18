@@ -98,6 +98,27 @@ func taskSettled(ctx context.Context, t pvetransport.Transport, node, upid strin
 	return st.Status != "running", nil
 }
 
+// destroyResidueCheck：销毁后核对 thin 存储里不再有该 VM 的磁盘卷。
+// 卷清单为空（无盘 VM）直接通过；thin 未配置/查询失败/仍有残留都返回错误。
+func destroyResidueCheck(ctx context.Context, t pvetransport.Transport, thin string, volids []string) error {
+	if len(volids) == 0 {
+		return nil
+	}
+	if thin == "" {
+		return fmt.Errorf("thin storage not configured for residue check")
+	}
+	content, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: thin})
+	if err != nil {
+		return fmt.Errorf("residue-check: %w", err)
+	}
+	for _, v := range volids {
+		if strings.Contains(string(content), v) {
+			return fmt.Errorf("residue:%s", v)
+		}
+	}
+	return nil
+}
+
 func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, clk clock.Clock, cfg *config.Config, key *secrets.Key, js ...journal.View) (Report, error) {
 	j := firstJournal(js)
 	rep := Report{Residues: map[string][]string{}}
@@ -144,15 +165,20 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 				if err := appendEvent(ledger.TypeAdopt, map[string]any{"vmid": vmid, "action": "adopt_teardown"}); err != nil {
 					return rep, err
 				}
-				// 认领 = 执行收尾：stop → destroy → config-gone 证明；失败留待 supervisor 重试
+				// 认领 = 执行收尾：stop → destroy → config-gone + 卷残留证明；失败留待 supervisor 重试
+				volids := volidsFromConfig(cfgOut)
 				_, _ = t.QmStop(ctx, vmid)
 				if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
 					if _, cerr := t.QmConfig(ctx, vmid); cerr != nil && isConfigGone(cerr) {
-						if err := appendEvent(ledger.TypeDestroyed, map[string]any{"vmid": vmid}); err != nil {
-							return rep, err
-						}
-						if err := appendEvent(ledger.TypeLost, map[string]any{"vmid": vmid, "by": "adopt"}); err != nil {
-							return rep, err
+						if rerr := destroyResidueCheck(ctx, t, cfg.Storage.Thin, volids); rerr == nil {
+							if err := appendEvent(ledger.TypeDestroyed, map[string]any{"vmid": vmid}); err != nil {
+								return rep, err
+							}
+							if err := appendEvent(ledger.TypeLost, map[string]any{"vmid": vmid, "by": "adopt"}); err != nil {
+								return rep, err
+							}
+						} else {
+							_ = appendEvent(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "adopt_residue", "err": rerr.Error()})
 						}
 					} else {
 						_ = appendEvent(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "adopt_verify"})

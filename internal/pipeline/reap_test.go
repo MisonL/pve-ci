@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -197,7 +198,8 @@ func TestUnlockRequiresSettledTask(t *testing.T) {
 		On("PveshGet", []byte(`[]`), nil).
 		On("QmUnlock", nil, nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
-		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil)
+		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
+		On("QmConfig", nil, errors.New("configuration file does not exist"))
 	rep2, err := ReapExecute(context.Background(), f2, dl2, acts, false, k, testConfig())
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -276,5 +278,63 @@ func TestISOVolsKeepsOnlyRunShapedISOs(t *testing.T) {
 	if vols[0].VolID != "hdd:iso/ci-20261214T000000-proj-efgh.iso" ||
 		vols[0].RunID != "20261214T000000-proj-efgh" {
 		t.Fatalf("%+v", vols[0])
+	}
+}
+
+// 执行层销毁必须被证明：config 明确消失 + thin 卷无残留，否则不记 destroyed。
+func TestReapExecuteRequiresDestroyProof(t *testing.T) {
+	k := testKey(t)
+	ts := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	desc := markerDesc(k, "run", testRunID, 912, ts)
+	purpose := markerPurpose("run", testRunID, 912, ts)
+	cfgText := []byte("description: " + desc + "\nscsi0: local-lvm:vm-912-disk-0,size=32G\n")
+	acts := []Action{{VMID: 912, Class: "destroy", Purpose: purpose, Reason: "test"}}
+
+	goneErr := errors.New("configuration file does not exist")
+	cases := map[string]struct {
+		secondCfg []byte
+		cfgErr    error
+		storage   []byte
+		wantErr   string
+	}{
+		"config-still-present": {secondCfg: cfgText, wantErr: "still present"},
+		"config-unresolved":    {cfgErr: errors.New("ssh: i/o timeout"), wantErr: "unverified"},
+		"volume-residue":       {cfgErr: goneErr, storage: []byte(`[{"volid":"local-lvm:vm-912-disk-0"}]`), wantErr: "residue"},
+		"volume-clean":         {cfgErr: goneErr, storage: []byte(`[]`)},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			l, _, _ := newLedger(t)
+			f := pvetransport.NewFake().
+				On("QmConfig", cfgText, nil).
+				On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
+				On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
+				On("QmConfig", tc.secondCfg, tc.cfgErr)
+			if tc.storage != nil {
+				f.On("PveshGet", tc.storage, nil)
+			}
+			rep, err := ReapExecute(context.Background(), f, l, acts, false, k, testConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantErr == "" {
+				if len(rep.Destroyed) != 1 {
+					t.Fatalf("proven destroy must be recorded: %+v", rep)
+				}
+				return
+			}
+			if len(rep.Destroyed) != 0 {
+				t.Fatalf("unproven destroy recorded: %+v", rep)
+			}
+			found := false
+			for _, e := range rep.Errors {
+				if strings.Contains(strings.ToLower(e), tc.wantErr) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("error %q missing from %+v", tc.wantErr, rep.Errors)
+			}
+		})
 	}
 }

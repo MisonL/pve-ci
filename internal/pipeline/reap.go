@@ -190,12 +190,44 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 		if ierr := writeJournal(l, j, "", ledger.TypeDestroyIssued, map[string]any{"vmid": a.VMID, "by": "reap"}); ierr != nil {
 			return rep, fmt.Errorf("reap %d: destroy intent: %w", a.VMID, ierr)
 		}
+		volids := volidsFromConfig(cfgOut)
 		// 保现场的 VM 仍在运行，qm destroy 会拒绝（真机：VM is running - destroy failed）；
 		// 保留窗口已过，先强制停机。已停机的 VM 这里可能报错，交给 destroy 兜底。
 		_, _ = t.QmStop(ctx, a.VMID)
 		if _, err := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: a.VMID}); err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy: %v", a.VMID, err))
 			continue
+		}
+		// 销毁证明：config 必须明确消失；有磁盘卷的还要证明 thin 存储里无残留。
+		// 传输错误或卷残留都按"未证实"处理，不记 destroyed、不释放任何东西。
+		if _, cerr := t.QmConfig(ctx, a.VMID); cerr == nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: VM still present", a.VMID))
+			continue
+		} else if !isConfigGone(cerr) {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: %v", a.VMID, cerr))
+			continue
+		}
+		if len(volids) > 0 {
+			if cfg.Storage.Thin == "" {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: thin storage not configured", a.VMID))
+				continue
+			}
+			content, perr := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: cfg.Storage.Thin})
+			if perr != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: residue-check: %v", a.VMID, perr))
+				continue
+			}
+			residue := ""
+			for _, v := range volids {
+				if strings.Contains(string(content), v) {
+					residue = v
+					break
+				}
+			}
+			if residue != "" {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%d: destroy unverified: residue:%s", a.VMID, residue))
+				continue
+			}
 		}
 		if err := l.Append(ledger.Event{
 			Type: ledger.TypeReapEvent, OwnerEpoch: l.CurrentEpoch(),
