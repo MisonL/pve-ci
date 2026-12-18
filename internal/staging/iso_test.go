@@ -214,3 +214,26 @@ func TestAssembleTreeStagingDirCarriesRunID(t *testing.T) {
 		t.Fatalf("staging dir %q must start with %q", base, want)
 	}
 }
+
+// 受信 harness（guest 脚本/目录/控制文件）不能被项目 stage 覆盖，大小写不敏感。
+func TestStageRejectsReservedCIPaths(t *testing.T) {
+	for _, to := range []string{`C:\ci\run-step.ps1`, `C:\ci\PRE-CHECKS.PS1`, `C:\ci\stage-verify.ps1`, `C:\ci\watchdog.ps1`, `C:\ci\hashes.json`, `C:\ci\step.seq`} {
+		req := fixtureRequest(t)
+		req.StageEntries = append(req.StageEntries, StageEntry{From: "bin/app.exe", To: to})
+		if _, err := AssembleTree(req); err == nil {
+			t.Fatalf("stage target %q must be rejected (trusted harness)", to)
+		}
+	}
+}
+
+// 两个 stage 目标仅大小写不同：Windows 上会互相覆盖，必须在组装期拒绝。
+func TestStageRejectsCaseInsensitiveCollisions(t *testing.T) {
+	req := fixtureRequest(t)
+	req.StageEntries = append(req.StageEntries,
+		StageEntry{From: "bin/app.exe", To: `C:\ci\Tool.exe`},
+		StageEntry{From: "fixture/fx64.reg", To: `C:\ci\tool.exe`},
+	)
+	if _, err := AssembleTree(req); err == nil {
+		t.Fatal("case-insensitive stage collision must be rejected")
+	}
+}

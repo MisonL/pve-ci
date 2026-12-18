@@ -146,10 +146,16 @@ func TestSaveScansSecretsAndAudits(t *testing.T) {
 	ctx := context.Background()
 	s := openSource(t)
 	cases := map[string]string{
-		"pem":    "-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----\n",
-		"pve":    "PVEAPIToken=root@pam!ci=secret\n",
-		"bearer": "Authorization: Bearer abc\n",
-		"akia":   "AKIAABCDEFGHIJKLMNOP\n",
+		"pem":      "-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+		"pem-ec":   "-----BEGIN EC PRIVATE KEY-----\nAAA\n-----END EC PRIVATE KEY-----\n",
+		"pem-dsa":  "-----BEGIN DSA PRIVATE KEY-----\nAAA\n-----END DSA PRIVATE KEY-----\n",
+		"pem-enc":  "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+		"pem-pgp":  "-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAA\n-----END PGP PRIVATE KEY BLOCK-----\n",
+		"pve":      "PVEAPIToken=root@pam!ci=secret\n",
+		"bearer":   "Authorization: Bearer abc\n",
+		"akia":     "AKIAABCDEFGHIJKLMNOP\n",
+		"github":   "token: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+		"env-tok":  "PVE_CI_TOKEN=abcd1234efgh5678\n",
 	}
 	for name, body := range cases {
 		f, err := os.Open(testutil.MkTarBody(t, "s", body))

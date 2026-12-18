@@ -122,6 +122,20 @@ var forbiddenRootFiles = map[string]bool{
 	"unattend.xml":     true,
 }
 
+// reservedGuestCIPaths：控制器写入的受信 harness 与工作文件（小写比较）。
+// 项目 stage 绝不能覆盖它们：否则项目产物/CIS 能把预检或步骤执行器换掉。
+var reservedGuestCIPaths = map[string]bool{
+	"pre-checks.ps1":   true,
+	"run-step.ps1":     true,
+	"stage-verify.ps1": true,
+	"watchdog.ps1":     true,
+	"evidence":         true,
+	"logs":             true,
+	"lease":            true,
+	"step.seq":         true,
+	"hashes.json":      true,
+}
+
 // guestRelLayout 把 guest 目标映射为 ISO 内部布局：
 // C:\ci\X → /layout/ci/X；C:\X → /layout/C_/X（stage-verify.ps1 按同一规则还原）。
 func guestRelLayout(to string) (string, error) {
@@ -133,6 +147,9 @@ func guestRelLayout(to string) (string, error) {
 		base = n[len(`c:\ci\`):]
 		if base == "" || strings.Contains(base, `\`) {
 			return "", fmt.Errorf("stage target %q must be directly under C:\\ci\\", to)
+		}
+		if reservedGuestCIPaths[strings.ToLower(base)] {
+			return "", fmt.Errorf("stage target %q conflicts with trusted guest harness", to)
 		}
 		return "/layout/ci/" + base, nil
 	case strings.HasPrefix(lower, `c:\`):
@@ -219,6 +236,7 @@ func AssembleTree(req BuildRequest) (*StagingTree, error) {
 	}
 
 	// stage 文件
+	seenLower := map[string]string{}
 	for _, se := range req.StageEntries {
 		local := filepath.Join(req.RepoDir, se.From)
 		if _, err := os.Stat(local); err != nil {
@@ -228,6 +246,12 @@ func AssembleTree(req BuildRequest) (*StagingTree, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Windows 文件系统大小写不敏感：两个目标仅大小写不同会互相覆盖，必须在组装期拒绝。
+		lk := strings.ToLower(isoRel)
+		if prev, dup := seenLower[lk]; dup {
+			return nil, fmt.Errorf("stage targets %q and %q collide on Windows (case-insensitive)", prev, se.To)
+		}
+		seenLower[lk] = se.To
 		dst := filepath.Join(dir, strings.TrimPrefix(isoRel, "/"))
 		if err := copyFile(local, dst); err != nil {
 			return nil, err

@@ -328,3 +328,32 @@ func TestRedactPEMAfterQuotedFakeMarker(t *testing.T) {
 		}
 	}
 }
+
+// 前缀式凭据键（GITHUB_TOKEN=、ACCESS_TOKEN=、PVE_CI_TOKEN=）与常见 token 前缀
+// 必须按整值脱敏；Authorization: Basic、Cookie/Set-Cookie 同理。
+func TestRedactPrefixedKeysAndAuthHeaders(t *testing.T) {
+	cases := []struct{ in, secret string }{
+		{"GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "ghp_"},
+		{"ACCESS_TOKEN=abc123secretvalue\n", "abc123secretvalue"},
+		{"PVE_CI_TOKEN=pveci-token-value\n", "pveci-token-value"},
+		{"Authorization: Basic dXNlcjpwYXNz\n", "dXNlcjpwYXNz"},
+		{"Set-Cookie: session=abcdef; HttpOnly\n", "abcdef"},
+		{"Cookie: sid=deadbeef\n", "deadbeef"},
+		{"leaked ghp_abcdefghijklmnopqrstuvwxyz0123456789 here\n", "ghp_abcdefgh"},
+		{"leaked xoxb-1234567890-abcdefgh here\n", "xoxb-1234567890"},
+	}
+	for _, c := range cases {
+		out := string(Redact([]byte(c.in)))
+		if strings.Contains(out, c.secret) {
+			t.Fatalf("redact(%q) = %q leaks %q", c.in, out, c.secret)
+		}
+	}
+	// JSON 键名带前缀也要脱敏。
+	out := string(Redact([]byte(`{"GITHUB_TOKEN":"ghp_value","ACCESS_TOKEN":"acc","safe":"ok"}`)))
+	if strings.Contains(out, "ghp_value") || strings.Contains(out, `"acc"`) {
+		t.Fatalf("json prefixed keys leaked: %s", out)
+	}
+	if !strings.Contains(out, `"safe":"ok"`) {
+		t.Fatalf("non-secret field damaged: %s", out)
+	}
+}

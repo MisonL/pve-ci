@@ -54,10 +54,23 @@ func (s *Store) Open(ctx context.Context, tarSHA string) (*os.File, error) {
 var secretPatterns = []string{
 	"-----begin openssh private key-----",
 	"-----begin rsa private key-----",
+	"-----begin ec private key-----",
+	"-----begin dsa private key-----",
+	"-----begin encrypted private key-----",
 	"-----begin private key-----",
+	"-----begin pgp private key block-----",
 	"pveapitoken=",
+	"pve_ci_token=",
+	"github_token=",
+	"access_token=",
 	"bearer ",
 	"akia",
+	"ghp_",
+	"github_pat_",
+	"xoxb-",
+	"xoxp-",
+	"sk-ant-",
+	"sk-proj-",
 }
 
 // scanSecrets 按块扫描整个 tar 流。二进制快照可能整份没有换行，
