@@ -148,6 +148,11 @@ func guestRelLayout(to string) (string, error) {
 		if base == "" || strings.Contains(base, `\`) {
 			return "", fmt.Errorf("stage target %q must be directly under C:\\ci\\", to)
 		}
+		// Win32 会剥掉尾随的 '.' 和空格：C:\ci\run-step.ps1. 与 run-step.ps1 是同一文件。
+		// 这类别名必须直接拒绝，不能只做精确表匹配（否则可覆盖受信 guest harness）。
+		if base != strings.TrimRight(base, " .") || strings.ContainsAny(base, `:*?"<>|`) {
+			return "", fmt.Errorf("stage target %q has Windows-illegal trailing/invalid chars", to)
+		}
 		if reservedGuestCIPaths[strings.ToLower(base)] {
 			return "", fmt.Errorf("stage target %q conflicts with trusted guest harness", to)
 		}
@@ -156,6 +161,9 @@ func guestRelLayout(to string) (string, error) {
 		base = n[len(`c:\`):]
 		if base == "" || strings.Contains(base, `\`) {
 			return "", fmt.Errorf("stage target %q must be directly under C:\\", to)
+		}
+		if base != strings.TrimRight(base, " .") || strings.ContainsAny(base, `:*?"<>|`) {
+			return "", fmt.Errorf("stage target %q has Windows-illegal trailing/invalid chars", to)
 		}
 		return "/layout/C_/" + base, nil
 	}

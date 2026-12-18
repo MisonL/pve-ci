@@ -237,3 +237,23 @@ func TestStageRejectsCaseInsensitiveCollisions(t *testing.T) {
 		t.Fatal("case-insensitive stage collision must be rejected")
 	}
 }
+
+func TestStageRejectsTrailingDotAliases(t *testing.T) {
+	for _, to := range []string{
+		`C:\ci\pre-checks.ps1`,
+		`C:\ci\RUN-STEP.ps1`,
+		`C:\ci\watchdog.ps1`,
+		`C:\ci\hashes.json`,
+		`C:\ci\run-step.ps1.`,
+		`C:\ci\run-step.ps1 `,
+		`C:\ci\pre-checks.ps1..`,
+	} {
+		if _, err := guestRelLayout(to); err == nil {
+			t.Fatalf("trusted harness target accepted: %q", to)
+		}
+	}
+	// 合法目标仍然通过。
+	if _, err := guestRelLayout(`C:\ci\app.exe`); err != nil {
+		t.Fatalf("ordinary ci target rejected: %v", err)
+	}
+}

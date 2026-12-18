@@ -30,9 +30,7 @@ ok "$(run thin-water '')" "thin-water"
 MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-/mnt/pve/ci-mirror}
 MIRROR="$MIRROR_ROOT/ci-log-selftest.jsonl"
 rm -f "$MIRROR"
-ok "$(run mirror-put "$MIRROR
-5
-hello")" "mirror-put"
+ok "$(run mirror-put "$MIRROR 5"$'\n'hello)" "mirror-put"
 if [ "$(out mirror-get "$MIRROR
 ")" = "hello" ]; then pass=$((pass + 1)); else echo "FAIL: mirror-get round trip"; fail=$((fail + 1)); fi
 rm -f "$MIRROR"

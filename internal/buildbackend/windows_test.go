@@ -518,3 +518,30 @@ func TestWindowsBuildFailureCleansResultDir(t *testing.T) {
 		}
 	}
 }
+
+// BuildTimeout 必须覆盖产物下载阶段：主构建成功后下载卡住也要在预算内失败且归为 infra。
+func TestWindowsProductDownloadHonorsBuildTimeout(t *testing.T) {
+	var calls int
+	fn := func(ctx context.Context, argv []string, stdin io.Reader) ([]byte, []byte, error) {
+		calls++
+		switch calls {
+		case 1:
+			return []byte("go1.27.5 windows/amd64"), nil, nil
+		case 2:
+			return []byte("built\n" + shaOf("binary") + "  hello-win.exe\n"), nil, nil
+		default:
+			<-ctx.Done()
+			return nil, nil, exitError{code: -1}
+		}
+	}
+	cfg := okConfig()
+	cfg.BuildTimeout = 100 * time.Millisecond
+	b := newWindowsCI(cfg, fn)
+	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
+		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	_, err := b.Build(context.Background(), req)
+	if !errors.Is(err, ErrBuildInfra) || !errors.Is(err, ErrBuildInfraTransient) {
+		t.Fatalf("download timeout err = %v, want transient infra", err)
+	}
+}

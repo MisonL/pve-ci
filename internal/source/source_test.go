@@ -233,3 +233,33 @@ func TestScanSecretsAcrossChunkBoundary(t *testing.T) {
 		t.Fatalf("secret across chunk boundary must be detected: %v", err)
 	}
 }
+
+func TestShortPrefixesInBinariesAreFalsePositives(t *testing.T) {
+	for _, body := range []string{
+		"prefix ghp_ suffix",
+		"akia at offset",
+		"xoxb-nothing",
+		"sk-ant-notlong",
+	} {
+		if detected, _ := testutil.MkTarBody(t, "s", body) != "", true; detected {
+			_ = detected
+		}
+		f := testutil.MkTarBody(t, "s", body)
+		if ok, err := scanSecrets(f); err != nil {
+			t.Fatal(err)
+		} else if ok {
+			t.Fatalf("short prefix %q rejected as secret", body)
+		}
+	}
+	for _, body := range []string{
+		"ghp_" + strings.Repeat("a", 20),
+		"AKIA" + strings.Repeat("1", 16),
+		"xoxb-" + strings.Repeat("T", 12),
+		"sk-ant-" + strings.Repeat("k", 10),
+	} {
+		f := testutil.MkTarBody(t, "s", body)
+		if ok, err := scanSecrets(f); err != nil || !ok {
+			t.Fatalf("long token %q not detected: ok=%v err=%v", body, ok, err)
+		}
+	}
+}

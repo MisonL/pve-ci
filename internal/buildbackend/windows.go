@@ -402,7 +402,7 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
 	}
 	if len(prod) > 0 {
-		if err := w.downloadProducts(ctx, runDir, manifestData, res.ProductsDir); err != nil {
+		if err := w.downloadProducts(bctx, runDir, manifestData, res.ProductsDir); err != nil {
 			return Result{}, err
 		}
 	}

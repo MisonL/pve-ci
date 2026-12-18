@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/MisonL/pve-ci/internal/schema"
@@ -64,13 +65,16 @@ var secretPatterns = []string{
 	"github_token=",
 	"access_token=",
 	"bearer ",
-	"akia",
-	"ghp_",
-	"github_pat_",
-	"xoxb-",
-	"xoxp-",
-	"sk-ant-",
-	"sk-proj-",
+}
+
+// 短前缀必须有足够长的 token 体才算凭据：4 字节子串（如 ghp_ / akia）在二进制快照里
+// 随机命中的概率不低，会把合法快照误杀成 ErrSecretDetected。
+var secretRegexps = []*regexp.Regexp{
+	regexp.MustCompile(`akia[0-9a-z]{16}`),
+	regexp.MustCompile(`ghp_[a-z0-9]{20,}`),
+	regexp.MustCompile(`github_pat_[a-z0-9_]{20,}`),
+	regexp.MustCompile(`xox[abp]-[a-z0-9-]{10,}`),
+	regexp.MustCompile(`sk-(?:ant|proj)-[a-z0-9_-]{8,}`),
 }
 
 // scanSecrets 按块扫描整个 tar 流。二进制快照可能整份没有换行，
@@ -104,6 +108,11 @@ func scanSecrets(path string) (bool, error) {
 			hay := string(lower[:len(win)])
 			for _, p := range secretPatterns {
 				if strings.Contains(hay, p) {
+					return true, nil
+				}
+			}
+			for _, re := range secretRegexps {
+				if re.MatchString(hay) {
 					return true, nil
 				}
 			}
