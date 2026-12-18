@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,11 +25,8 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]store.Project, 0, len(projects))
 	for _, p := range projects {
-		if sub.TokenProject != "" && p.ID != sub.TokenProject {
-			continue
-		}
-		if sub.TokenProject == "" && effectiveOrgRole(sub) != "admin" {
-			if _, err := s.cfg.Store.ProjectRole(r.Context(), sub.ID, p.ID); err != nil {
+		if !s.isOrgAdmin(sub) {
+			if _, ok := s.projectRole(r.Context(), sub, p.ID); !ok {
 				continue
 			}
 		}
@@ -54,8 +52,15 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	if body.Name == "" {
 		body.Name = body.ID
 	}
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), body.ID); gerr == nil {
+		writeErr(w, http.StatusConflict, "project_exists", "project already exists")
+		return
+	} else if !errors.Is(gerr, store.ErrNotFound) {
+		s.internalErr(w, r, "createProject", gerr)
+		return
+	}
 	if err := s.cfg.Store.CreateProject(r.Context(), body.ID, body.Name); err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "project_exists", err.Error())
+		s.internalErr(w, r, "createProject", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "create_project", body.ID, "ok", nil)
@@ -69,6 +74,13 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "delete_project", gerr)
+		return
+	}
 	if err := s.cfg.Store.DeleteProject(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, store.ErrProjectBusy):
@@ -113,14 +125,35 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "addMember", gerr)
+		return
+	}
+	if body.UserID == "" {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_member", "userId is required")
+		return
+	}
 	switch body.Role {
 	case "viewer", "runner", "maintainer", "admin":
 	default:
 		writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown project role")
 		return
 	}
+	if cur, err := s.cfg.Store.ProjectRole(r.Context(), body.UserID, id); err == nil &&
+		cur == "admin" && body.Role != "admin" && !s.isOrgAdmin(sub) {
+		if ok, cerr := s.hasOtherAdmin(r.Context(), id, body.UserID); cerr != nil {
+			s.internalErr(w, r, "addMember", cerr)
+			return
+		} else if !ok {
+			writeErr(w, http.StatusConflict, "last_admin", "cannot demote the last project admin; transfer admin first")
+			return
+		}
+	}
 	if err := s.cfg.Store.AddMember(r.Context(), id, body.UserID, body.Role); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_member", err.Error())
+		s.internalErr(w, r, "addMember", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "add_member", id, "ok", map[string]any{"userId": body.UserID, "role": body.Role})
@@ -135,12 +168,42 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := r.PathValue("uid")
-	if err := s.cfg.Store.RemoveMember(r.Context(), id, uid); err != nil {
+	cur, err := s.cfg.Store.ProjectRole(r.Context(), uid, id)
+	if err != nil {
 		writeErr(w, http.StatusNotFound, "not_found", "member not found")
+		return
+	}
+	if cur == "admin" && !s.isOrgAdmin(sub) {
+		ok, cerr := s.hasOtherAdmin(r.Context(), id, uid)
+		if cerr != nil {
+			s.internalErr(w, r, "removeMember", cerr)
+			return
+		}
+		if !ok {
+			writeErr(w, http.StatusConflict, "last_admin", "cannot remove the last project admin; transfer admin first")
+			return
+		}
+	}
+	if err := s.cfg.Store.RemoveMember(r.Context(), id, uid); err != nil {
+		s.internalErr(w, r, "removeMember", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "remove_member", id, "ok", map[string]any{"userId": uid})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// hasOtherAdmin 报告项目里除 uid 外是否还有 admin 成员（最后一名 admin 不可被移除/降级，spec §12.4）。
+func (s *Server) hasOtherAdmin(ctx context.Context, projectID, uid string) (bool, error) {
+	members, err := s.cfg.Store.ListMembers(ctx, projectID)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range members {
+		if m.Role == "admin" && m.UserID != uid {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +244,7 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.cfg.Store.PutCIConfig(r.Context(), id, sha, strconv.Itoa(probe.SchemaVersion), raw); err != nil {
-		writeErr(w, http.StatusBadRequest, "config_rejected", err.Error())
+		s.internalErr(w, r, "publishConfig", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "publish_config", id, "ok", map[string]any{"sha": sha})
@@ -219,13 +282,24 @@ func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
 		return
 	}
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "createProjectToken", gerr)
+		return
+	}
 	var body struct{ Role string }
 	if !readJSON(w, r, &body) {
 		return
 	}
 	tid, plain, err := s.cfg.Auth.CreateToken(r.Context(), sub, id, body.Role, 90*24*time.Hour)
 	if err != nil {
-		writeErr(w, http.StatusForbidden, "forbidden", err.Error())
+		if errors.Is(err, auth.ErrForbidden) {
+			writeErr(w, http.StatusForbidden, "forbidden", "token role exceeds issuer role")
+			return
+		}
+		s.internalErr(w, r, "createProjectToken", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "create_token", id, "ok", map[string]any{"role": body.Role})
@@ -237,6 +311,13 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
 		writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		return
+	}
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "listProjectTokens", gerr)
 		return
 	}
 	toks, err := s.cfg.Store.ListTokens(r.Context(), id)
@@ -280,7 +361,7 @@ func (s *Server) adminAddCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.cfg.Store.CreateCluster(r.Context(), body.ID, body.Node); err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "cluster_exists", err.Error())
+		s.internalErr(w, r, "adminAddCluster", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, store.Cluster{ID: body.ID, Node: body.Node})

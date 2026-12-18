@@ -357,3 +357,24 @@ func TestRedactPrefixedKeysAndAuthHeaders(t *testing.T) {
 		t.Fatalf("non-secret field damaged: %s", out)
 	}
 }
+
+// api_key / apiKey 形态的凭据同样要脱敏（文本与 JSON 键名两种）。
+func TestRedactAPIKeyForms(t *testing.T) {
+	for _, c := range []struct{ in, secret string }{
+		{"api_key=abc123secretvalue\n", "abc123secretvalue"},
+		{"apikey: abc123secretvalue\n", "abc123secretvalue"},
+		{"OPENAI_API_KEY=abc123secretvalue\n", "abc123secretvalue"},
+	} {
+		out := string(Redact([]byte(c.in)))
+		if strings.Contains(out, c.secret) {
+			t.Fatalf("redact(%q) = %q leaks %q", c.in, out, c.secret)
+		}
+	}
+	out := string(Redact([]byte(`{"api_key":"v1secret","apiKey":"v2secret","safe":"ok"}`)))
+	if strings.Contains(out, "v1secret") || strings.Contains(out, "v2secret") {
+		t.Fatalf("json api_key leaked: %s", out)
+	}
+	if !strings.Contains(out, `"safe":"ok"`) {
+		t.Fatalf("non-secret field damaged: %s", out)
+	}
+}

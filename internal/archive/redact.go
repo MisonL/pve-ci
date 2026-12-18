@@ -39,14 +39,14 @@ var redactions = []struct {
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`}, // user:pass@host
 	{regexp.MustCompile(`(?i)\b(LTAI[0-9A-Za-z]{8,}|AKIA[0-9A-Z]{12,})\b`), `[REDACTED-AK]`},
 	// 转义引号值（\"..."，文本里出现 JSON 字符串片段时）：整段替换成裸占位符。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret))(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
 	// = / : 后的引号值（单引号或双引号）：整个值替换，值里的转义与标点都算值的一部分。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret))(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
 	// 裸值：止于空白和 CSV/JSON 分隔符；] 不算分隔符，重复脱敏才幂等。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret))(\s*[=:]\s*)[^\s"',}]+`), `${1}${2}[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)[^\s"',}]+`), `${1}${2}[REDACTED]`},
 	// 文本里出现的 JSON 键值形态（键带引号）：只替换值，保留引号结构；转义引号不算结束。
 	// 放在引号值规则之后：它替换出的 "..." 不会再被引号值规则当成裸引号值。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret))("\s*[=:]\s*)"(?:\\.|[^"\\\n])*"`), `$1$2"[REDACTED]"`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))("\s*[=:]\s*)"(?:\\.|[^"\\\n])*"`), `$1$2"[REDACTED]"`},
 	{regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`), `[REDACTED-IP]`},
 	{regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5}\b`), `[REDACTED-MAC]`},
 	{regexp.MustCompile(`\bS-1-5-21(?:-\d+){2,4}\b`), `[REDACTED-SID]`},
@@ -55,7 +55,7 @@ var redactions = []struct {
 
 // sensitiveKeyRe 命中以敏感词结尾的 JSON 键名（token/password/passwd/secret，含 access_token、apiToken、client_secret），
 // 不误伤 tokens/token_count/secretary 这类非密钥字段。
-var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret)$`)
+var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret|api_?key)$`)
 
 // Redact 返回脱敏后的内容（不修改输入）。
 //   - 整份是合法 JSON（对象/数组/字符串）：结构化重写，只改字符串值/键，原始排版保留；

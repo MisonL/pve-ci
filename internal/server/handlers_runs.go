@@ -19,6 +19,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/auth"
+	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/worker"
 )
@@ -45,6 +46,14 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if key == "" {
 		writeErr(w, http.StatusUnprocessableEntity, "idempotency_required", "Idempotency-Key header is required")
+		return
+	}
+	if !schema.ValidProjectSlug(body.Project) {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_project", "invalid project id")
+		return
+	}
+	if body.TarSHA == "" || body.ConfigSHA == "" {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_request", "tarSha and configSha are required")
 		return
 	}
 	if !s.can(r.Context(), sub, body.Project, auth.ActionSubmitRun) {
@@ -75,7 +84,8 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "unknown_snapshot_or_config", "snapshot or ci config not found")
 		return
 	case err != nil:
-		writeErr(w, http.StatusBadRequest, "submit_failed", err.Error())
+		// worker/store 的原始错误可能带节点地址或 schema 细节：只进日志，不回显。
+		s.internalErrCode(w, r, "submitRun", "submit_failed", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "submit_run", run.ID, "ok", map[string]any{"project": run.Project, "idempotent": !created})

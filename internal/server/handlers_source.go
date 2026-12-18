@@ -43,8 +43,14 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, source.ErrUnsupportedEntry):
 		writeErr(w, http.StatusBadRequest, "unsupported_entry", err.Error())
 		return
+	case errors.Is(err, source.ErrSecretDetected):
+		// spec §1291：命中固定模式密钥返回 400 secret_detected（审计已由 source.Save 写入）。
+		writeErr(w, http.StatusBadRequest, "secret_detected", "snapshot contains secrets")
+		return
 	case err != nil:
-		writeErr(w, http.StatusBadRequest, "invalid_snapshot", err.Error())
+		// 解包截断等客户端错误与磁盘/存储错误混在一起：详情只进服务端日志，不回显路径。
+		s.logf("uploadSnapshot %s: %v", project, err)
+		writeErr(w, http.StatusBadRequest, "invalid_snapshot", "invalid snapshot archive")
 		return
 	}
 	s.audit(r.Context(), sub.ID, "snapshot_upload", project, "ok", map[string]any{"tarSha": row.TarSHA})

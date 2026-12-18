@@ -49,12 +49,15 @@ type Config struct {
 	Source    *source.Store
 	Now       func() time.Time
 	RateLimit int
+	// Log 是服务端日志出口（生产为轮转后的 server.log）；nil 时回落 os.Stderr。
+	Log io.Writer
 }
 
 type Server struct {
 	cfg Config
 	mux *http.ServeMux
 	now func() time.Time
+	log *log.Logger
 
 	mu         sync.Mutex
 	rates      map[string][]time.Time
@@ -72,7 +75,11 @@ func New(cfg Config) (*Server, error) {
 	if err := checkTLS(cfg.Addr, cfg.TLSCert, cfg.TLSKey); err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, now: cfg.Now, mux: http.NewServeMux(), rates: map[string][]time.Time{}}
+	if cfg.Log == nil {
+		cfg.Log = os.Stderr
+	}
+	s := &Server{cfg: cfg, now: cfg.Now, mux: http.NewServeMux(), rates: map[string][]time.Time{},
+		log: log.New(cfg.Log, "pve-ci server: ", log.LstdFlags)}
 	s.routes()
 	return s, nil
 }
@@ -333,7 +340,20 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 		return role, true
 	}
 	if sub.TokenRole != "" && sub.TokenProject == "" {
-		return effectiveOrgRole(sub), true // 组织级 PAT（已按当前组织角色封顶）
+		// 组织级 PAT 同样不是成员关系的豁免（spec §12.1）：只有 org admin 全局覆盖，
+		// 其余仍按项目成员角色与有效组织角色（已按当前组织角色封顶）取较小者。
+		if effectiveOrgRole(sub) == "admin" {
+			return "admin", true
+		}
+		cur, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
+		if err != nil {
+			return "", false
+		}
+		role := effectiveOrgRole(sub)
+		if auth.RoleRank(cur) < auth.RoleRank(role) {
+			role = cur
+		}
+		return role, true
 	}
 	role, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
 	if err != nil {
@@ -361,7 +381,7 @@ func effectiveOrgRole(sub *auth.Subject) string {
 // can 判定项目内动作：org admin 覆盖一切，其余一律按「有效项目角色」判定。
 // 项目成员关系是权限的唯一事实来源（spec §12.1）：org runner 被显式降为项目 viewer 时，
 // 提交/取消等动作必须跟着降下来，不能回落到组织角色。
-// 组织级 PAT 没有成员关系，projectRole 直接给出其（已封顶的）组织角色。
+// 组织级 PAT 只在成员项目内生效：角色取成员角色与（已封顶的）组织角色的较小者，org admin 除外。
 func (s *Server) can(ctx context.Context, sub *auth.Subject, project string, a auth.Action) bool {
 	if sub == nil {
 		return false
@@ -399,9 +419,16 @@ func (s *Server) internalErr(w http.ResponseWriter, r *http.Request, op string, 
 }
 
 func (s *Server) internalErrCode(w http.ResponseWriter, r *http.Request, op, code string, err error) {
-	red := archive.Redact([]byte(err.Error()))
-	log.Printf("pve-ci server: %s %s: %s", op, r.URL.Path, strings.TrimSpace(string(red)))
+	s.logf("%s %s: %v", op, r.URL.Path, err)
 	writeErr(w, http.StatusInternalServerError, code, "internal error")
+}
+
+// logf 是服务端日志唯一出口：写 cfg.Log（生产为轮转后的 server.log），并且一律先脱敏，
+// 免得错误文本里的 PVE token / 口令进日志。
+func (s *Server) logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	red := archive.Redact([]byte(strings.TrimSpace(msg)))
+	s.log.Println(string(red))
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -482,7 +509,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 func loginOriginAllowed(r *http.Request) bool {
 	check := func(raw string) bool {
 		u, err := url.Parse(raw)
-		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return false
+		}
+		return sameHost(u.Scheme, u.Host, r.Host)
 	}
 	if o := r.Header.Get("Origin"); o != "" {
 		return check(o)
@@ -491,6 +521,23 @@ func loginOriginAllowed(r *http.Request) bool {
 		return check(ref)
 	}
 	return true
+}
+
+// sameHost 比较 Origin 的 host[:port] 与请求 Host：省略默认端口时等价
+// （https 的 :443 / http 的 :80），其他端口必须逐字相等。
+func sameHost(scheme, originHost, reqHost string) bool {
+	def := "80"
+	if scheme == "https" {
+		def = "443"
+	}
+	return normalizeHost(originHost, def) == normalizeHost(reqHost, def)
+}
+
+func normalizeHost(host, defaultPort string) string {
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		return strings.ToLower(h) + ":" + port
+	}
+	return strings.ToLower(host) + ":" + defaultPort
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {

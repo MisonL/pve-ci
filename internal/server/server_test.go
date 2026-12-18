@@ -53,6 +53,7 @@ type serverFx struct {
 	tokDirs string
 	lockTok *lock.Token
 	dir     string
+	logBuf  *bytes.Buffer
 }
 
 func newServerFx(t *testing.T) *serverFx {
@@ -99,8 +100,9 @@ func newServerFx(t *testing.T) *serverFx {
 		Now: time.Now, Sleep: func(context.Context, time.Duration) error { return nil },
 	}, worker.Config{Cluster: "c1", InstanceID: "test", QueueDeadline: time.Hour, RunDeadline: time.Hour})
 
+	logBuf := &bytes.Buffer{}
 	s, err := New(Config{Addr: "127.0.0.1:0", StateDir: dir, Store: st, Auth: authr,
-		Worker: wk, Source: source.NewStore(dir, st), Now: time.Now})
+		Worker: wk, Source: source.NewStore(dir, st), Now: time.Now, Log: logBuf})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +111,7 @@ func newServerFx(t *testing.T) *serverFx {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lockTok.Release() })
-	return &serverFx{t: t, s: s, st: st, auth: authr, adminID: adminID, dir: dir, lockTok: lockTok}
+	return &serverFx{t: t, s: s, st: st, auth: authr, adminID: adminID, dir: dir, lockTok: lockTok, logBuf: logBuf}
 }
 
 func (fx *serverFx) login(name, pw string) (string, string) {
@@ -1102,5 +1104,232 @@ func TestProjectMembershipIsPermissionCeiling(t *testing.T) {
 	}
 	if rec := fx.doWithCSRF("POST", "/v1/runs", tok, csrf, "k-ceiling-2", body); rec.Code != http.StatusAccepted {
 		t.Fatalf("project runner must submit: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 组织级 PAT 不是成员关系的豁免：非 admin 的组织级 PAT 仍以项目成员关系为准（spec §12.1）。
+func TestOrgPATRequiresProjectMembership(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	if err := fx.st.CreateUserRow(ctx, "urunner", "UR", "h", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	sub := &auth.Subject{ID: "urunner", Name: "UR", OrgRole: "admin"}
+	_, orgPAT, err := fx.auth.CreateToken(ctx, sub, "", "runner", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 用户被降为 runner：此时它持有的是一枚 runner 组织级 PAT，且不是 p1/p2 成员。
+	if err := fx.st.SetUserOrgRole(ctx, "urunner", "runner"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/runs?project=p1", "", orgPAT, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("org PAT without membership must be denied: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/projects", "", orgPAT, "", ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"p1"`) {
+		t.Fatalf("org PAT without membership must not list p1: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := fx.st.AddMember(ctx, "p1", "urunner", "runner"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/runs?project=p1", "", orgPAT, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("org PAT with membership must work: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/runs?project=p2", "", orgPAT, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("org PAT must stay scoped to member projects: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 最后一名项目 admin 不能直接移除或降级（spec §12.4），org admin 可强制接管。
+func TestLastProjectAdminProtected(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	solo, err := fx.auth.CreateUser(ctx, "solo", "pw-solo-1234", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper, err := fx.auth.CreateUser(ctx, "helper", "pw-helper-123", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(ctx, "p1", solo, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	soloSub := &auth.Subject{ID: solo, Name: "solo", OrgRole: "runner"}
+	_, soloPAT, err := fx.auth.CreateToken(ctx, soloSub, "p1", "admin", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("DELETE", "/v1/projects/p1/members/"+solo, "", soloPAT, "", ""); rec.Code != http.StatusConflict {
+		t.Fatalf("last admin removal must be refused with 409: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("POST", "/v1/projects/p1/members", "", soloPAT, "", fmt.Sprintf(`{"userId":%q,"role":"viewer"}`, solo)); rec.Code != http.StatusConflict {
+		t.Fatalf("last admin demotion must be refused with 409: %d %s", rec.Code, rec.Body.String())
+	}
+	// 先转移：加第二名 admin 后可移除自己。
+	if rec := fx.do("POST", "/v1/projects/p1/members", "", soloPAT, "", fmt.Sprintf(`{"userId":%q,"role":"admin"}`, helper)); rec.Code != http.StatusOK {
+		t.Fatalf("add admin: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("DELETE", "/v1/projects/p1/members/"+solo, "", soloPAT, "", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("removing admin after transfer must succeed: %d %s", rec.Code, rec.Body.String())
+	}
+	// 剩下 helper 是最后一名 admin：org admin 可强制接管移除。
+	if rec := fx.do("DELETE", "/v1/projects/p1/members/"+helper, "", fx.adminPAT(), "", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("org admin force removal must succeed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 项目 PAT 的成员关系被移除后，GET /v1/projects 不得再列出该项目。
+func TestProjectPATListsOnlyMemberProjects(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	uid, err := fx.auth.CreateUser(ctx, "devp", "pw-devp-1234", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(ctx, "p1", uid, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	devSub := &auth.Subject{ID: uid, Name: "devp", OrgRole: "runner"}
+	_, pat, err := fx.auth.CreateToken(ctx, devSub, "p1", "admin", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/projects", "", pat, "", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"p1"`) {
+		t.Fatalf("member project PAT must list p1: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := fx.st.RemoveMember(ctx, "p1", uid); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/projects", "", pat, "", ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"p1"`) {
+		t.Fatalf("detached project PAT must not list p1: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 上传含固定模式密钥的快照必须返回 spec §1291 规定的 400 secret_detected，而不是 invalid_snapshot。
+func TestSnapshotSecretDetectedCode(t *testing.T) {
+	fx := newServerFx(t)
+	tok, csrf := fx.login("admin", "pw-admin-1")
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	body := []byte("PVEAPIToken=root@pam!ci=01234567-89ab-cdef-0123-456789abcdef\n")
+	_ = tw.WriteHeader(&tar.Header{Name: "deploy/secret.txt", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write(body)
+	_ = tw.Close()
+	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader(buf.Bytes()))
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.Header.Set("X-Project", "p1")
+	rec := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"secret_detected"`) {
+		t.Fatalf("secret upload: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "01234567-89ab") {
+		t.Fatalf("secret echoed back: %s", rec.Body.String())
+	}
+}
+
+// 未创建的项目不能写成员/令牌，也不能被静默 204 删除：一律 404，且不留下孤儿行。
+func TestUnknownProjectRejected(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	admin := fx.adminPAT()
+	if rec := fx.do("POST", "/v1/projects/ghost/members", "", admin, "", `{"userId":"u_x","role":"admin"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("addMember on unknown project: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := fx.st.ProjectRole(ctx, "u_x", "ghost"); err == nil {
+		t.Fatal("orphan member row created for unknown project")
+	}
+	if rec := fx.do("POST", "/v1/projects/ghost/tokens", "", admin, "", `{"role":"admin"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("create token on unknown project: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/projects/ghost/tokens", "", admin, "", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("list tokens on unknown project: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("DELETE", "/v1/projects/ghost", "", admin, "", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("delete unknown project: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 客户端错误不得回显 worker/store 内部错误文本；非法项目 slug 在入口被拦下。
+func TestSubmitBadProjectNoRawError(t *testing.T) {
+	fx := newServerFx(t)
+	admin := fx.adminPAT()
+	rec := fx.do("POST", "/v1/runs", "", admin, "k-bad-slug", `{"project":"Bad Slug!","tarSha":"tar1","configSha":"cfg1"}`)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"bad_project"`) {
+		t.Fatalf("bad project slug: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "worker:") {
+		t.Fatalf("internal worker text leaked: %s", rec.Body.String())
+	}
+}
+
+// 重名用户必须 409 user_exists，不泄露 SQLite 约束文本。
+func TestDuplicateUserNoSchemaLeak(t *testing.T) {
+	fx := newServerFx(t)
+	admin := fx.adminPAT()
+	body := `{"name":"dup","password":"pw-dup-12345","orgRole":"runner"}`
+	if rec := fx.do("POST", "/v1/admin/users", "", admin, "", body); rec.Code != http.StatusCreated {
+		t.Fatalf("create user: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := fx.do("POST", "/v1/admin/users", "", admin, "", body)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"code":"user_exists"`) {
+		t.Fatalf("duplicate user: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(strings.ToLower(rec.Body.String()), "constraint") {
+		t.Fatalf("schema text leaked: %s", rec.Body.String())
+	}
+}
+
+// login CSRF 校验对默认端口等价：Origin 带 :443 与 Host 不带端口视为同源。
+func TestLoginOriginDefaultPortMatches(t *testing.T) {
+	fx := newServerFx(t)
+	post := func(origin, referer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "https://ci.example.test/v1/login", strings.NewReader(`{"name":"admin","password":"pw-admin-1"}`))
+		req.Host = "ci.example.test"
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		rec := httptest.NewRecorder()
+		fx.s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post("https://ci.example.test:443", ""); rec.Code != http.StatusOK {
+		t.Fatalf("default-port origin must match host: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("https://ci.example.test", ""); rec.Code != http.StatusOK {
+		t.Fatalf("plain origin must match host: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("https://ci.example.test:8443", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("other port origin must be rejected: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("https://evil.example.test", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin must be rejected: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 500 详情脱敏后写进可注入的轮转日志 writer（生产为 server.log），响应体固定 internal error。
+func TestInternalErrLoggedRedactedToConfiguredWriter(t *testing.T) {
+	fx := newServerFx(t)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/v1/runs?token=PVEAPIToken=root@pam!leak=abc", nil)
+	req.Host = "ci.example.test"
+	fx.s.internalErrCode(rec, req, "listRuns", "internal", errors.New("open /var/lib/pve-ci/state.db: PVEAPIToken=root@pam!leak=abc"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status: %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "state.db") || strings.Contains(rec.Body.String(), "root@pam") {
+		t.Fatalf("response leaked internals: %s", rec.Body.String())
+	}
+	line := fx.logBuf.String()
+	if !strings.Contains(line, "listRuns") {
+		t.Fatalf("op not logged to configured writer: %q", line)
+	}
+	if strings.Contains(line, "root@pam!leak") {
+		t.Fatalf("secret not redacted in log: %q", line)
 	}
 }

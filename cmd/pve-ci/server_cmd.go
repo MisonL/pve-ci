@@ -155,7 +155,7 @@ func runServer(args []string) int {
 	}
 	srv, err := server.New(server.Config{
 		Addr: listen, TLSCert: cert, TLSKey: kpath, StateDir: dir,
-		Store: st, Auth: authr, Worker: wk, Source: src,
+		Store: st, Auth: authr, Worker: wk, Source: src, Log: logW,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server:", err)

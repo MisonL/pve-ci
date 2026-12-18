@@ -2,7 +2,11 @@
 package server
 
 import (
+	"errors"
 	"net/http"
+
+	"github.com/MisonL/pve-ci/internal/auth"
+	"github.com/MisonL/pve-ci/internal/store"
 )
 
 func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -19,6 +23,10 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
+	if body.Name == "" {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_name", "name is required")
+		return
+	}
 	if len(body.Password) < 8 {
 		writeErr(w, http.StatusUnprocessableEntity, "weak_password", "password must be at least 8 characters")
 		return
@@ -29,9 +37,20 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
 		return
 	}
+	if _, gerr := s.cfg.Store.GetUserByName(r.Context(), body.Name); gerr == nil {
+		writeErr(w, http.StatusConflict, "user_exists", "user already exists")
+		return
+	} else if !errors.Is(gerr, store.ErrNotFound) {
+		s.internalErr(w, r, "adminCreateUser", gerr)
+		return
+	}
 	id, err := s.cfg.Auth.CreateUser(r.Context(), body.Name, body.Password, body.OrgRole)
 	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, "user_rejected", err.Error())
+		if errors.Is(err, auth.ErrForbidden) {
+			writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
+			return
+		}
+		s.internalErr(w, r, "adminCreateUser", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "create_user", body.Name, "ok", map[string]any{"orgRole": body.OrgRole})
