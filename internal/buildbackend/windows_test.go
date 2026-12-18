@@ -131,10 +131,11 @@ func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
 
 func TestWindowsBuildClassification(t *testing.T) {
 	ctx := context.Background()
+	// 没有 PVECI-BUILDFAIL/PVECI-INFRA 标记的非零退出无法证明是编译失败：按 infra 处理。
 	exit1Exec := &fakeExec{steps: []fakeStep{{stdout: "go1.27.5 windows/amd64"}, {err: testutil.ExitErr(1)}}}
 	exit1 := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, exit1Exec.fn)
-	if _, err := exit1.Build(ctx, okRequest(t)); !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) {
-		t.Fatalf("exit1: %v", err)
+	if _, err := exit1.Build(ctx, okRequest(t)); !errors.Is(err, ErrBuildInfra) || errors.Is(err, ErrBuildFailed) {
+		t.Fatalf("unmarked exit1 must be infra, got %v", err)
 	}
 	if !exit1Exec.cleanedRunDir("20261216T010203-demo-abcd") {
 		t.Fatal("cleanup on build failure")
@@ -425,5 +426,95 @@ func TestWindowsBuildUsesSystemTar(t *testing.T) {
 	joined := strings.Join(ex.sshArgvs[0], " ")
 	if !strings.Contains(joined, `%SystemRoot%\System32\tar.exe`) {
 		t.Errorf("download must use system tar, argv: %s", joined)
+	}
+}
+
+// 构建超时：BuildTimeout 杀掉的 ssh 是 ExitError(-1)；必须按构建 ctx 判成
+// build_infra_failed(transient)，并靠 run.pid + taskkill /T 杀远端进程树。
+func TestWindowsBuildTimeoutKillsTreeByPID(t *testing.T) {
+	var mu sync.Mutex
+	var argvs [][]string
+	calls := 0
+	fn := func(ctx context.Context, argv []string, stdin io.Reader) ([]byte, []byte, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		argvs = append(argvs, append([]string(nil), argv...))
+		mu.Unlock()
+		switch n {
+		case 1:
+			return []byte("go1.27.5 windows/amd64"), nil, nil
+		case 2:
+			<-ctx.Done() // 模拟长构建被 BuildTimeout 终止
+			return nil, nil, exitError{code: -1}
+		case 3:
+			return []byte("4242\n"), nil, nil // 读 run.pid
+		default:
+			return nil, nil, nil // taskkill
+		}
+	}
+	cfg := okConfig()
+	cfg.BuildTimeout = 100 * time.Millisecond
+	b := newWindowsCI(cfg, fn)
+	_, err := b.Build(context.Background(), okRequest(t))
+	if !errors.Is(err, ErrBuildInfra) || !errors.Is(err, ErrBuildInfraTransient) || errors.Is(err, ErrBuildFailed) {
+		t.Fatalf("timeout err = %v, want build_infra_failed transient", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var sawPIDRead, sawTaskkill bool
+	for _, argv := range argvs {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(decodeEncodedCommands(argv), "run.pid") {
+			sawPIDRead = true
+		}
+		if strings.Contains(joined, "taskkill /T /F /PID 4242") {
+			sawTaskkill = true
+		}
+	}
+	if !sawPIDRead || !sawTaskkill {
+		t.Fatalf("kill must read run.pid then taskkill /T (pid-read=%v taskkill=%v), argvs=%v",
+			sawPIDRead, sawTaskkill, argvs)
+	}
+}
+
+// decodeEncodedCommands 把 ssh argv 里的 PowerShell -EncodedCommand 解开，
+// 方便对远端脚本内容做断言（编码后 argv 里看不到明文）。
+func decodeEncodedCommands(argv []string) string {
+	var out strings.Builder
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] != "-EncodedCommand" {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(argv[i+1])
+		if err != nil {
+			continue
+		}
+		u := make([]uint16, len(raw)/2)
+		for j := range u {
+			u[j] = uint16(raw[2*j]) | uint16(raw[2*j+1])<<8
+		}
+		out.WriteString(string(utf16.Decode(u)))
+	}
+	return out.String()
+}
+
+// 失败的 Build 不能把本地临时 resultDir 留在 /tmp（ProductsDir/日志目录都在里面）。
+func TestWindowsBuildFailureCleansResultDir(t *testing.T) {
+	runID := "20261216T010203-demo-clean"
+	pattern := filepath.Join(os.TempDir(), "pve-ci-build-"+runID+"-*")
+	before, _ := filepath.Glob(pattern)
+	ex := &fakeExec{steps: []fakeStep{{stdout: "go1.27.5 windows/amd64"}, {err: testutil.ExitErr(1)}}}
+	b := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, ex.fn)
+	req := Request{RunID: runID, Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"), CIJSON: []byte(`{"build":[]}`)}
+	if _, err := b.Build(context.Background(), req); err == nil {
+		t.Fatal("expected build error")
+	}
+	after, _ := filepath.Glob(pattern)
+	for _, dir := range after {
+		if !slices.Contains(before, dir) {
+			t.Fatalf("failed build leaked temp dir %s", dir)
+		}
 	}
 }

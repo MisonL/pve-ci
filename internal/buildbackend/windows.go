@@ -187,8 +187,14 @@ func (w *windowsCI) classify(ctx context.Context, err error, stdout, stderr []by
 		if bytes.Contains(stdout, []byte("PVECI-INFRA")) {
 			return fmt.Errorf("%w: %w: %v %s", ErrBuildInfra, ErrBuildInfraTransient, err, tailText([]byte(bothText(stdout, stderr)), 400))
 		}
-		// 编译器把诊断写在 stderr：build-failed run 没有归档可查，这条信息是唯一证据。
-		return fmt.Errorf("%w: %v %s", ErrBuildFailed, err, tailText([]byte(bothText(stdout, stderr)), 400))
+		// 只有明确的构建标记才判 build_failed（编译/守卫失败不重试）。
+		// 其余非零退出（PowerShell 崩溃、远端脚本出错、环境缺工具）无法证明是编译失败，
+		// 按 infra 处理并保留 stderr 证据。
+		if bytes.Contains(stdout, []byte("PVECI-BUILDFAIL")) || bytes.Contains(stdout, []byte("PVECI-MISSING")) {
+			return fmt.Errorf("%w: %v %s", ErrBuildFailed, err, tailText([]byte(bothText(stdout, stderr)), 400))
+		}
+		return fmt.Errorf("%w: unexpected remote exit %d: %v %s", ErrBuildInfra, code, err,
+			tailText([]byte(bothText(stdout, stderr)), 400))
 	}
 	return fmt.Errorf("%w: %v", ErrBuildInfra, err)
 }
@@ -333,6 +339,14 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
 	}
+	// 失败路径由后端清掉本地临时目录；成功时路径交给调用方（runner）在复制进
+	// 内容寻址存储后删除。
+	buildOK := false
+	defer func() {
+		if !buildOK {
+			_ = os.RemoveAll(resultDir)
+		}
+	}()
 	res := Result{
 		ProductsDir:    filepath.Join(resultDir, "products"),
 		ManifestPath:   filepath.Join(resultDir, "manifest.sha256"),
@@ -363,7 +377,9 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		if bctx.Err() != nil {
 			w.killRun(context.WithoutCancel(ctx), req.RunID)
 		}
-		return Result{}, w.classify(ctx, err, stdout, stderr)
+		// 必须用构建自己的 ctx 分类：BuildTimeout 杀 ssh 得到的是 ExitError(-1)，
+		// 用父 ctx 分类会把超时误判成 build_failed（不可重试）。
+		return Result{}, w.classify(bctx, err, stdout, stderr)
 	}
 	if sha, ok := shaLine(stdout); ok {
 		want, err := fileSHA(req.SourceTar)
@@ -390,6 +406,7 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 			return Result{}, err
 		}
 	}
+	buildOK = true
 	return res, nil
 }
 
@@ -406,6 +423,8 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string) []string {
 	b.WriteString("if (Test-Path -LiteralPath $rd) { Remove-Item -LiteralPath $rd -Recurse -Force }\n")
 	b.WriteString("New-Item -ItemType Directory -Path $rd | Out-Null\n")
 	b.WriteString("New-Item -ItemType Directory -Path $src | Out-Null\n")
+	// 记下远端脚本 PID：超时杀进程树靠它，而不是在（EncodedCommand 的）命令行里找 runID。
+	b.WriteString("$PID | Set-Content -LiteralPath (Join-Path $rd 'run.pid')\n")
 	b.WriteString("$tar = Join-Path $rd 'src.tar'\n")
 	b.WriteString("$fs = [IO.File]::Create($tar)\n")
 	b.WriteString("[Console]::OpenStandardInput().CopyTo($fs)\n")
@@ -453,10 +472,24 @@ func (w *windowsCI) downloadProducts(ctx context.Context, runDir string, manifes
 	return extractProducts(stdout, manifestData, dir)
 }
 
+// killRun 超时后杀远端构建进程树：脚本把自身 PID 写进 run.pid，
+// 用 taskkill /T /F 连同 Git Bash/编译器子进程一起终止
+// （EncodedCommand 的命令行里不含 runID，按 CommandLine 匹配永远找不到进程）。
 func (w *windowsCI) killRun(ctx context.Context, runID string) {
-	script := "$ErrorActionPreference = 'SilentlyContinue'\n" +
-		"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + runID + "*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }\n"
-	_, _, _ = w.exec(ctx, w.sshArgv(psCommand(script)...), nil)
+	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	pidPath := w.runDir(runID) + `\run.pid`
+	script := "$ErrorActionPreference = 'Stop'\n" +
+		"Get-Content -LiteralPath '" + psQuote(pidPath) + "'\n"
+	out, _, err := w.exec(kctx, w.sshArgv(psCommand(script)...), nil)
+	if err != nil {
+		return
+	}
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if perr != nil || pid <= 0 {
+		return
+	}
+	_, _, _ = w.exec(kctx, w.sshArgv("taskkill /T /F /PID "+strconv.Itoa(pid)), nil)
 }
 
 func (w *windowsCI) cleanup(ctx context.Context, runDir, runID string) {
