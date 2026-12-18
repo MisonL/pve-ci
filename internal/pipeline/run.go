@@ -335,8 +335,14 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				}
 			}
 		}
-		ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)})
-		ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
+		if jerr := ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)}); jerr != nil {
+			// 终态事实没写进去就不能回报成功（exit 4/infra 之外的内部失败）：让调用方失败并走恢复。
+			if v.ErrorKind == nil {
+				v.ErrorKind = strp("journal:verdict_final")
+			}
+			return &v, cliexit.Infra
+		}
+		_ = ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
 		if d.Cache != nil && fullKeyUsed != "" && v.Status != verdict.StatusNoChange {
 			evidence := "this-run"
 			if rerr := d.Cache.Record(CacheEntry{FullKey: fullKeyUsed, PreKey: v.PreKey, RunID: v.RunID,

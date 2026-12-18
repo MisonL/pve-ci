@@ -1304,3 +1304,13 @@ func TestLocalArtifactsCleanedWhenPrepareFails(t *testing.T) {
 		t.Fatalf("staging temp dir must be cleaned after prepare failure (stat err=%v)", err)
 	}
 }
+
+// verdict_final 写不进账本/存储就不能回报成功：终端事实缺失会让 run 永远停在非终态。
+func TestVerdictFinalJournalFailureIsNotSwallowed(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.J = failingJournal{typ: "verdict_final"}
+	_, code := fx.run(t, RunOptions{})
+	if code == 0 {
+		t.Fatal("verdict_final journal failure must yield a non-zero exit")
+	}
+}
