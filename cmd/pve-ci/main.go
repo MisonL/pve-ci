@@ -311,34 +311,67 @@ func runReap(args []string) int {
 		fmt.Fprintf(os.Stderr, "reap: execute: %v\n", err)
 		return 20
 	}
-	var isosDeleted []string
-	var isoErr error
-	var prunedProducts []string
-	var prodErr error
-	if !dryRun {
-		isosDeleted, isoErr = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
-		if isoErr != nil {
-			fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", isoErr)
-		}
-		// 常驻 server 由持 cache 实例的 gcLoop 独占产物 GC；本地 CLI 模式没有 server，
-		// 这里已持 stateDir 排他锁，可安全重开 cache.jsonl 回收未被引用且过窗的产物。
-		prunedProducts, prodErr = localProductsGC(paths.StateDir(), cfg, time.Now())
-		if prodErr != nil {
-			fmt.Fprintf(os.Stderr, "reap: products gc: %v\n", prodErr)
-		}
-	}
+	after := reapAfterExecute(dryRun, paths.StateDir(), cfg, time.Now(),
+		func() ([]string, error) { return pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO) },
+		localProductsGC)
 	if *jsonOut {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})
+		_ = json.NewEncoder(os.Stdout).Encode(reapJSON(dryRun, plan, rep, after))
 	} else {
 		for _, a := range plan {
 			fmt.Printf("vm %d  %-7s %s\n", a.VMID, a.Class, a.Reason)
 		}
-		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v prunedProducts=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted, prunedProducts)
+		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v prunedProducts=%v\n",
+			dryRun, rep.Destroyed, rep.Waiting, rep.Errors, after.ISOs, after.Products)
 	}
-	if !dryRun && (len(rep.Errors) > 0 || isoErr != nil || prodErr != nil) {
+	return reapExitCode(dryRun, rep, after)
+}
+
+// reapAftermath 汇总 ReapExecute 之后的清理结果（孤儿 ISO、本地产物 GC）与其错误。
+type reapAftermath struct {
+	ISOs       []string
+	Products   []string
+	ISOErr     error
+	ProductErr error
+}
+
+// reapAfterExecute 在 ReapExecute 之后做资源清理。dry-run 一律跳过（预览不得删任何东西）；
+// 两步的错误都保留在返回值里交给 reapExitCode，绝不静默吞掉。
+func reapAfterExecute(dryRun bool, stateDir string, cfg *config.Config, now time.Time,
+	orphanISOs func() ([]string, error), gcProducts func(string, *config.Config, time.Time) ([]string, error)) reapAftermath {
+	var a reapAftermath
+	if dryRun {
+		return a
+	}
+	a.ISOs, a.ISOErr = orphanISOs()
+	if a.ISOErr != nil {
+		fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", a.ISOErr)
+	}
+	// 常驻 server 由持 cache 实例的 gcLoop 独占产物 GC；本地 CLI 模式没有 server，
+	// 调用方已持 stateDir 排他锁，可安全重开 cache.jsonl 回收未被引用且过窗的产物。
+	a.Products, a.ProductErr = gcProducts(stateDir, cfg, now)
+	if a.ProductErr != nil {
+		fmt.Fprintf(os.Stderr, "reap: products gc: %v\n", a.ProductErr)
+	}
+	return a
+}
+
+// reapExitCode：执行模式下 destroy 错误、ISO 扫描错误、产物 GC 错误都要非零退出。
+func reapExitCode(dryRun bool, rep pipeline.ExecReport, a reapAftermath) int {
+	if !dryRun && (len(rep.Errors) > 0 || a.ISOErr != nil || a.ProductErr != nil) {
 		return 20
 	}
 	return 0
+}
+
+// reapJSON 是 --json 的载荷：清理结果必须出现在输出里，调度器据此判断残留。
+func reapJSON(dryRun bool, plan []pipeline.Action, rep pipeline.ExecReport, a reapAftermath) map[string]any {
+	return map[string]any{
+		"dryRun":         dryRun,
+		"plan":           plan,
+		"exec":           rep,
+		"isosDeleted":    a.ISOs,
+		"prunedProducts": a.Products,
+	}
 }
 
 // runVMDestroy 是逃生舱：唯一常态使用 exit 4 的命令（未确认即预览）。
