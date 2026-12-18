@@ -35,7 +35,7 @@ RE_TIMEOUT_3='^[0-9]{1,3}$'
 RE_TIMEOUT_4='^[0-9]{1,4}$'
 RE_ARGC='^[0-9]{1,2}$'
 RE_PID='^[0-9]{1,10}$'
-RE_UPID='^UPID:[A-Za-z0-9:.-]+$'
+RE_UPID='^UPID:[A-Za-z0-9:@!._-]+$'
 RE_COUNT='^[0-9]{1,10}$'
 RE_OFFSET='^[0-9]{1,15}$'
 RE_SIZE='^[0-9]{1,12}$'
@@ -82,6 +82,15 @@ check_single_line() {
 
 check_tail() {
 	case "$1" in *..*) die "dot-dot not allowed" 65 ;; esac
+}
+
+# guest 文件读取只允许 C:\ci\ 之内（证据/日志目录）；正反斜杠都接受，.. 一律拒绝。
+check_guest_ci_path() {
+	case "$1" in *..*) die "dot-dot not allowed" 65 ;; esac
+	case "$1" in
+	[Cc]:\\ci\\* | [Cc]:/ci/*) ;;
+	*) die "guest path outside C:\\ci" 65 ;;
+	esac
 }
 
 check_volid() {
@@ -212,7 +221,16 @@ qm-destroy)
 	read_line vmid; read_line skiplock
 	expect_eof
 	check_vmid "$vmid"
-	case "$skiplock" in 0) exec qm destroy "$vmid" --purge ;; 1) exec qm destroy "$vmid" --purge --skiplock ;; *) die "bad skiplock flag" 65 ;; esac
+	case "$skiplock" in
+	0) exec qm destroy "$vmid" --purge ;;
+	1)
+		# skiplock 绕过 PVE 锁保护：仅对带 pve-ci 所有权标记（description 前缀）的 VM 放行。
+		cfg=$(qm config "$vmid" 2>/dev/null) || die "skiplock refused: VM config unavailable" 66
+		case "$cfg" in *"description: pve-ci "*) ;; *) die "skiplock refused: VM lacks pve-ci marker" 66 ;; esac
+		exec qm destroy "$vmid" --purge --skiplock
+		;;
+	*) die "bad skiplock flag" 65 ;;
+	esac
 	;;
 qm-unlock)
 	read_line vmid; expect_eof; check_vmid "$vmid"
@@ -298,7 +316,7 @@ pvesh-get)
 		vm=${p#/nodes/*/qemu/}; vm=${vm%%/*}; check_vmid "$vm"
 		read_line file; read_line count; read_line offset
 		expect_eof
-		check_tail "$file"
+		check_guest_ci_path "$file"
 		[[ $count =~ $RE_COUNT ]] || die "bad count" 65
 		[ "$count" -ge 1 ] && [ "$count" -le 16777216 ] || die "count out of range" 65
 		[[ $offset =~ $RE_OFFSET ]] || die "bad offset" 65
@@ -390,7 +408,11 @@ mirror-put)
 	check_tail "$p"
 	check_mirror_path "$p"
 	[[ $len =~ $RE_LEN ]] || die "bad length" 65
+	# 短帧（stdin 提前 EOF）时 dd 仍会以 0 退出并留下半截追加：用文件大小差值证明写满。
+	if [ -e "$p" ]; then before=$(stat -c %s -- "$p") || die "stat failed" 66; else before=0; fi
 	dd of="$p" bs=1M count="$len" iflag=count_bytes,fullblock oflag=append conv=notrunc status=none || die "append failed" 66
+	after=$(stat -c %s -- "$p") || die "stat failed" 66
+	[ $((after - before)) -eq "$len" ] || die "short append" 66
 	echo OK
 	exit 0
 	;;

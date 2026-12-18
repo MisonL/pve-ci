@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -110,7 +111,9 @@ func TestWrapperValidatesArguments(t *testing.T) {
 	}
 	bin := t.TempDir()
 	for name, body := range map[string]string{
-		"qm":    "#!/bin/sh\nprintf '%s\\n' \"qm $*\"\n",
+		"qm": "#!/bin/sh\n" +
+			"if [ \"$1\" = config ] && [ \"$2\" = 955 ]; then printf 'description: pve-ci run=r1 tok=0 ts=1\\n'; exit 0; fi\n" +
+			"printf '%s\\n' \"qm $*\"\n",
 		"pvesh": "#!/bin/sh\nprintf '%s\\n' \"pvesh $*\"\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
@@ -151,6 +154,22 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"pvesh-node-status", "pvesh-get", "/nodes/" + short + "/status\n", 0, "pvesh get /nodes/" + short + "/status"},
 		{"pvesh-extra-line", "pvesh-get", "/nodes/" + short + "/status\nextra\n", 65, "extra input line"},
 		{"pvesh-bad-path", "pvesh-get", "/nodes/" + short + "/evil\n", 66, "pvesh path not allowed"},
+		// 所有权标记在上游验签，但宿主 wrapper 也把 file-read 限制在 C:\ci\ 下（纵深防御）。
+		{"file-read-ci-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\evidence\\prechecks.json\n100\n0\n", 0,
+			"pvesh get /nodes/" + short + "/qemu/912/agent/file-read --file C:\\ci\\evidence\\prechecks.json --count 100 --offset 0"},
+		{"file-read-forward-slash-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:/ci/logs/s1.out.log\n100\n0\n", 0,
+			"--file C:/ci/logs/s1.out.log"},
+		{"file-read-outside-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\Windows\\win.ini\n100\n0\n", 65, "guest path outside C:\\ci"},
+		{"file-read-dotdot-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\..\\Windows\\win.ini\n100\n0\n", 65, "dot-dot not allowed"},
+		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
+		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
+			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},
+		{"pvesh-task-upid-at", "pvesh-get", "/nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status\n", 0,
+			"/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},
+		// skiplock 只对带 pve-ci 标记的 CI VM 放行。
+		{"destroy-noskiplock", "qm-destroy", "950\n0\n", 0, "qm destroy 950 --purge"},
+		{"destroy-skiplock-unmarked-refused", "qm-destroy", "950\n1\n", 66, "skiplock refused"},
+		{"destroy-skiplock-marked-ok", "qm-destroy", "955\n1\n", 0, "qm destroy 955 --purge --skiplock"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,5 +215,44 @@ func TestWrapperDDUsesFullblock(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no dd lines found in wrapper")
+	}
+}
+
+// mirror-put 短帧：参数说 len=10 但 stdin 只给 3 字节，wrapper 必须失败退出而不是打印 OK。
+// 依赖 GNU dd/stat（PVE 宿主是 Debian），macOS 默认工具不兼容时跳过。
+func TestWrapperMirrorPutShortFrameFails(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	wrapper, err := filepath.Abs(wrapperScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	src, err := os.ReadFile(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patched := strings.Replace(string(src), "MIRROR_ROOT=/mnt/pve/ci-mirror", "MIRROR_ROOT="+root, 1)
+	if patched == string(src) {
+		t.Fatal("MIRROR_ROOT line not found in wrapper")
+	}
+	w := filepath.Join(root, "pve-ci-host")
+	if err := os.WriteFile(w, []byte(patched), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "ci-log-short.jsonl")
+	cmd := exec.Command("bash", "-c", `id() { echo 0; }; export PATH="$1:$PATH"; . "$2"`, "_", t.TempDir(), w)
+	cmd.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=mirror-put")
+	cmd.Stdin = strings.NewReader(target + " 10\nabc")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("short frame must fail, output=%q", out)
+	}
+	if strings.Contains(string(out), "OK") {
+		t.Fatalf("short frame must not print OK: %q", out)
+	}
+	if fi, serr := os.Stat(target); serr == nil && fi.Size() == 10 {
+		t.Fatal("short frame reported full length")
 	}
 }
