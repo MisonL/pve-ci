@@ -79,9 +79,13 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		// 标记可能来自旧副本，绝不销毁；读分配失败同样保守跳过。
 		alloc, aerr := w.d.Store.AllocationOf(ctx, w.cfg.Cluster, vm.VMID)
 		if aerr != nil && !errors.Is(aerr, store.ErrNotFound) {
+			acts = append(acts, Action{VMID: vm.VMID, RunID: id, Kind: "skip",
+				Reason: "allocation-read-error", Err: aerr.Error()})
 			continue
 		}
 		if aerr == nil && (alloc.RunID != id || errors.Is(rerr, store.ErrNotFound)) {
+			acts = append(acts, Action{VMID: vm.VMID, RunID: id, Kind: "skip",
+				Reason: "allocation-held-by:" + alloc.RunID})
 			continue
 		}
 		acts = append(acts, Action{VMID: vm.VMID, RunID: id, Kind: "destroy", Reason: reason})
@@ -91,6 +95,9 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 	}
 	for i := range acts {
 		a := &acts[i]
+		if a.Kind != "destroy" {
+			continue // skip（分配冲突/读失败等）：只报告不执行
+		}
 		// 执行前复核：config 仍带同一有效标记，才允许销毁。
 		cfg, cerr := w.d.Transport.QmConfig(ctx, a.VMID)
 		if cerr != nil {
@@ -141,6 +148,7 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			if aerr := w.d.Store.AppendAudit(ctx, "system", "reap_destroy_issued", a.RunID, "ok",
 				map[string]any{"vmid": a.VMID, "reason": a.Reason}); aerr != nil {
 				a.Err = "reap_destroy_issued audit: " + aerr.Error()
+				w.reapFailed(ctx, a, a.Err)
 				continue
 			}
 		}

@@ -269,8 +269,10 @@ func (w *Worker) deleteRunISO(ctx context.Context, runID string, epoch int) (boo
 	if strings.TrimSpace(string(out)) != "GONE" {
 		return false, errors.New("reconcile: iso still present")
 	}
-	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: runID, Epoch: epoch,
-		Type: "iso_deleted", Data: mustJSON(map[string]any{"volid": volid})})
+	if _, aerr := w.d.Store.AppendEvent(ctx, store.Event{RunID: runID, Epoch: epoch,
+		Type: "iso_deleted", Data: mustJSON(map[string]any{"volid": volid})}); aerr != nil {
+		return true, fmt.Errorf("iso_deleted event: %w", aerr)
+	}
 	return true, nil
 }
 

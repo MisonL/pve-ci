@@ -1612,8 +1612,11 @@ func TestReapSkipsOrphanWithConflictingAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(acts) != 0 {
-		t.Fatalf("vmid allocated to another run must not be reaped: %+v", acts)
+	if len(acts) != 1 || acts[0].Kind != "skip" || acts[0].Err != "" {
+		t.Fatalf("vmid allocated to another run must be a visible skip, not destroy: %+v", acts)
+	}
+	if !strings.Contains(acts[0].Reason, "allocation-held-by") {
+		t.Fatalf("skip reason = %q", acts[0].Reason)
 	}
 	if fx.tr.destroyCalls != 0 {
 		t.Fatalf("destroy called %d times on allocated vmid", fx.tr.destroyCalls)

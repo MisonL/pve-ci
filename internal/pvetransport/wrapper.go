@@ -796,7 +796,11 @@ func MirrorRoot(cfg *config.Config) string {
 }
 
 func (t *SSHTransport) validMirrorPath(path string) error {
-	if !strings.HasPrefix(path, MirrorRoot(t.cfg)+"/ci-log-") || !strings.HasSuffix(path, ".jsonl") || hasDotDot(path) {
+	root := MirrorRoot(t.cfg)
+	if root == "" {
+		return fmt.Errorf("%w: mirrorRoot not configured", ErrTokenInvalid)
+	}
+	if !strings.HasPrefix(path, root+"/ci-log-") || !strings.HasSuffix(path, ".jsonl") || hasDotDot(path) {
 		return fmt.Errorf("%w: mirror path %q", ErrTokenInvalid, path)
 	}
 	return nil

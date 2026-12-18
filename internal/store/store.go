@@ -551,9 +551,10 @@ func (s *Store) Events(ctx context.Context, runID string, afterSeq int64) ([]Eve
 	return s.queryEvents(ctx, `SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND seq>? ORDER BY epoch, seq`, runID, afterSeq)
 }
 
-// EventsAfter 是带 epoch 的游标：接管后新 epoch 的 seq 从 1 重新开始，旧游标 (seq only)
-// 会永远跳过 seq 不大于旧序号的后续事件。返回 epoch > afterEpoch 的全部事件，
-// 加上同 epoch 内 seq > afterSeq 的事件。
+// EventsAfter 是带 epoch 的游标：seq 在 run 内跨 epoch 全局单调（见 AppendEvent），
+// epoch 游标用于显式表达"已消费到某个 epoch 的某个 seq"。返回 epoch > afterEpoch
+// 的全部事件，加上同 epoch 内 seq > afterSeq 的事件；旧客户端只带 after=<seq>
+// 仍走 Events 的全局 seq 语义。
 func (s *Store) EventsAfter(ctx context.Context, runID string, afterEpoch, afterSeq int64) ([]Event, error) {
 	return s.queryEvents(ctx,
 		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND (epoch>? OR (epoch=? AND seq>?)) ORDER BY epoch, seq`,
