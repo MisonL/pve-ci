@@ -100,7 +100,7 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	runs, err := s.cfg.Store.ListRuns(r.Context(), project, 50)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listRuns", err)
 		return
 	}
 	out := make([]map[string]any, 0, len(runs))
@@ -153,7 +153,7 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
 		evs, err = s.cfg.Store.Events(r.Context(), run.ID, after)
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "getEvents", err)
 		return
 	}
 	out := make([]map[string]any, 0, len(evs))
@@ -225,19 +225,19 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	tmp, err := os.CreateTemp("", "pveci-artifact-*.tar")
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "getArtifact", err)
 		return
 	}
 	defer os.Remove(tmp.Name())
 	sha, err := writeArchiveTar(dir, tmp)
 	if err != nil {
 		_ = tmp.Close()
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "getArtifact", err)
 		return
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		_ = tmp.Close()
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "getArtifact", err)
 		return
 	}
 	defer tmp.Close()
@@ -307,7 +307,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.cfg.Store.RequestCancel(r.Context(), run.ID); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "cancelRun", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "cancel_run", run.ID, "ok", nil)
@@ -377,7 +377,7 @@ func (s *Server) listClusters(w http.ResponseWriter, r *http.Request) {
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listClusters", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, clusters)

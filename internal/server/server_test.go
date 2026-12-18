@@ -992,3 +992,115 @@ func TestDeleteProjectWithActiveRunRefused(t *testing.T) {
 		t.Fatalf("project must remain: %v", err)
 	}
 }
+
+// 500 响应不得回显存储层/文件系统原始错误文本（路径、权限、SQL 片段等实现细节）。
+func TestInternalErrorDoesNotLeakStoreDetails(t *testing.T) {
+	fx := newServerFx(t)
+	r := fx.completedRunWithArchive("x")
+	run, err := fx.st.GetRun(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, ok := fx.s.archiveDir(run)
+	if !ok {
+		t.Fatal("archive missing")
+	}
+	logPath := filepath.Join(dir, "steps", "s1.log")
+	if err := os.Chmod(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(logPath, 0o600) })
+	rec := fx.do("GET", "/v1/runs/"+r+"/artifacts/1", "", fx.adminPAT(), "", "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, leak := range []string{"permission denied", "s1.log", dir, "open"} {
+		if strings.Contains(strings.ToLower(body), strings.ToLower(leak)) {
+			t.Fatalf("500 response leaks raw error detail %q: %s", leak, body)
+		}
+	}
+	var out struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Code != "internal" || out.Message != "internal error" {
+		t.Fatalf("unexpected error body: %+v", out)
+	}
+}
+
+// 登录接口防 login CSRF：跨站 Origin/Referer 一律 403 且不发 Set-Cookie；同源与无头 CLI 放行。
+func TestLoginRejectsCrossOrigin(t *testing.T) {
+	fx := newServerFx(t)
+	body := `{"name":"admin","password":"pw-admin-1"}`
+	post := func(origin, referer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/login", strings.NewReader(body))
+		req.Host = "ci.example.test"
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		rec := httptest.NewRecorder()
+		fx.s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	for _, tc := range []struct{ name, origin, referer string }{
+		{"cross-origin", "https://evil.example", ""},
+		{"null-origin", "null", ""},
+		{"cross-referer", "", "https://evil.example/form"},
+	} {
+		rec := post(tc.origin, tc.referer)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: want 403, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+		if sc := rec.Header().Get("Set-Cookie"); sc != "" {
+			t.Fatalf("%s: rejected login must not set cookie: %s", tc.name, sc)
+		}
+	}
+	if rec := post("https://ci.example.test", ""); rec.Code != http.StatusOK {
+		t.Fatalf("same-origin login must pass: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("", "https://ci.example.test/login"); rec.Code != http.StatusOK {
+		t.Fatalf("same-host referer login must pass: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("", ""); rec.Code != http.StatusOK {
+		t.Fatalf("headerless cli login must pass: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 项目成员关系是权限的唯一事实来源（spec §12.1）：org runner 被显式降为该项目 viewer 后，
+// 项目内提交必须被拒；成员角色升回 runner 才恢复。组织角色不得越过成员关系授权。
+func TestProjectMembershipIsPermissionCeiling(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	u, err := fx.st.GetUserByName(ctx, "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: "tar2", ContentSHA: "content2", Actor: u.ID, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(ctx, "p1", u.ID, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	tok, csrf := fx.login("runner", "pw-runner1")
+	if rec := fx.doWithCSRF("GET", "/v1/runs?project=p1", tok, csrf, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("viewer must read runs: %d %s", rec.Code, rec.Body.String())
+	}
+	body := `{"project":"p1","tarSha":"tar2","configSha":"cfg1","flags":{}}`
+	rec := fx.doWithCSRF("POST", "/v1/runs", tok, csrf, "k-ceiling", body)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "submit_run role required") {
+		t.Fatalf("project viewer must be denied submit despite org runner: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := fx.st.AddMember(ctx, "p1", u.ID, "runner"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.doWithCSRF("POST", "/v1/runs", tok, csrf, "k-ceiling-2", body); rec.Code != http.StatusAccepted {
+		t.Fatalf("project runner must submit: %d %s", rec.Code, rec.Body.String())
+	}
+}

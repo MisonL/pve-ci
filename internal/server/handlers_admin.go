@@ -19,7 +19,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	projects, err := s.cfg.Store.ListProjects(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listProjects", err)
 		return
 	}
 	out := make([]store.Project, 0, len(projects))
@@ -70,11 +70,14 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	if err := s.cfg.Store.DeleteProject(r.Context(), id); err != nil {
-		if errors.Is(err, store.ErrProjectBusy) {
+		switch {
+		case errors.Is(err, store.ErrProjectBusy):
 			writeErr(w, http.StatusConflict, "project_busy", "project still has non-terminal runs")
-			return
+		case errors.Is(err, store.ErrProjectHeld):
+			writeErr(w, http.StatusConflict, "project_busy", "project still holds active VM allocations")
+		default:
+			s.internalErr(w, r, "delete_project", err)
 		}
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	}
 	s.audit(r.Context(), sub.ID, "delete_project", id, "ok", nil)
@@ -90,7 +93,7 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	members, err := s.cfg.Store.ListMembers(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listMembers", err)
 		return
 	}
 	if members == nil {
@@ -161,7 +164,7 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	} else if perr != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", perr.Error())
+		s.internalErr(w, r, "publishConfig", perr)
 		return
 	}
 	sha := sha256Hex(raw)
@@ -196,7 +199,7 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 	cfgs, err := s.cfg.Store.ListCIConfigs(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listConfigs", err)
 		return
 	}
 	out := make([]map[string]any, 0, len(cfgs))
@@ -238,7 +241,7 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	toks, err := s.cfg.Store.ListTokens(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listProjectTokens", err)
 		return
 	}
 	if toks == nil {
@@ -291,7 +294,7 @@ func (s *Server) adminListTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	toks, err := s.cfg.Store.ListTokens(r.Context(), "")
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "adminListTokens", err)
 		return
 	}
 	if toks == nil {
@@ -313,7 +316,7 @@ func (s *Server) adminReap(w http.ResponseWriter, r *http.Request) {
 	dry := r.URL.Query().Get("execute") != "true"
 	acts, err := s.cfg.Worker.Reap(r.Context(), dry)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "reap_failed", err.Error())
+		s.internalErrCode(w, r, "adminReap", "reap_failed", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "reap", "host", "ok", map[string]any{"dryRun": dry, "actions": len(acts)})
@@ -329,14 +332,14 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "capacity", err)
 		return
 	}
 	out := map[string][]store.Allocation{}
 	for _, c := range clusters {
 		allocs, aerr := s.cfg.Store.Allocations(r.Context(), c.ID)
 		if aerr != nil {
-			writeErr(w, http.StatusInternalServerError, "internal", aerr.Error())
+			s.internalErr(w, r, "capacity", aerr)
 			return
 		}
 		out[c.ID] = allocs
@@ -352,7 +355,7 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.cfg.Store.ListAudit(r.Context(), 200)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		s.internalErr(w, r, "listAudit", err)
 		return
 	}
 	if rows == nil {

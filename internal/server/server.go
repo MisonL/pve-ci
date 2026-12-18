@@ -11,14 +11,17 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
@@ -355,22 +358,22 @@ func effectiveOrgRole(sub *auth.Subject) string {
 	return sub.OrgRole
 }
 
+// can 判定项目内动作：org admin 覆盖一切，其余一律按「有效项目角色」判定。
+// 项目成员关系是权限的唯一事实来源（spec §12.1）：org runner 被显式降为项目 viewer 时，
+// 提交/取消等动作必须跟着降下来，不能回落到组织角色。
+// 组织级 PAT 没有成员关系，projectRole 直接给出其（已封顶的）组织角色。
 func (s *Server) can(ctx context.Context, sub *auth.Subject, project string, a auth.Action) bool {
 	if sub == nil {
 		return false
 	}
-	role := effectiveOrgRole(sub)
-	if role == "admin" && sub.TokenProject == "" {
+	if s.isOrgAdmin(sub) {
 		return true
 	}
 	pr, ok := s.projectRole(ctx, sub, project)
 	if !ok {
 		return false
 	}
-	if auth.ProjectAllowed(pr, a) {
-		return true
-	}
-	return auth.Allowed(role, a)
+	return auth.ProjectAllowed(pr, a)
 }
 
 func (s *Server) isOrgAdmin(sub *auth.Subject) bool {
@@ -387,6 +390,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"code": code, "message": msg})
+}
+
+// internalErr 是 500 的统一出口：原始错误（可能含存储路径、SQL 片段等实现细节）
+// 脱敏后只写服务端日志，响应体固定为 "internal error"。
+func (s *Server) internalErr(w http.ResponseWriter, r *http.Request, op string, err error) {
+	s.internalErrCode(w, r, op, "internal", err)
+}
+
+func (s *Server) internalErrCode(w http.ResponseWriter, r *http.Request, op, code string, err error) {
+	red := archive.Redact([]byte(err.Error()))
+	log.Printf("pve-ci server: %s %s: %s", op, r.URL.Path, strings.TrimSpace(string(red)))
+	writeErr(w, http.StatusInternalServerError, code, "internal error")
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -426,6 +441,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // ---------- login / logout ----------
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if !loginOriginAllowed(r) {
+		writeErr(w, http.StatusForbidden, "forbidden", "cross-origin login rejected")
+		return
+	}
 	var body struct {
 		Name     string `json:"name"`
 		Password string `json:"password"`
@@ -456,6 +475,22 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		resp["user"] = map[string]string{"id": sub.ID, "name": sub.Name, "orgRole": sub.OrgRole}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// loginOriginAllowed 防 login CSRF：浏览器跨站 POST 必带 Origin（或至少 Referer），
+// host 与本请求 Host 不一致（含 "null"）即拒绝；无头 CLI 两者都不带，放行。
+func loginOriginAllowed(r *http.Request) bool {
+	check := func(raw string) bool {
+		u, err := url.Parse(raw)
+		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		return check(o)
+	}
+	if ref := r.Header.Get("Referer"); ref != "" {
+		return check(ref)
+	}
+	return true
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
