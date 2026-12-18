@@ -313,20 +313,16 @@ func runReap(args []string) int {
 	}
 	var isosDeleted []string
 	var isoErr error
-	var prunedProducts []string
 	if !dryRun {
 		isosDeleted, isoErr = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
 		if isoErr != nil {
 			fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", isoErr)
 		}
-		window := productGCWindow(cfg)
-		var perr error
-		prunedProducts, perr = pruneProducts(paths.StateDir(), window, time.Now(), nil)
-		if perr != nil {
-			fmt.Fprintf(os.Stderr, "reap: products GC: %v\n", perr)
-		}
-		isoErr = errors.Join(isoErr, perr)
 	}
+	// 产物 GC 由持有 cache 实例的常驻 server 独占：这里重新打开 cache.jsonl
+	// 会在 server 压缩时读到旧快照，误删仍被缓存命中的产物（证据链断裂）。
+	// CLI reap 仅负责 VM/ISO 回收，不碰 products。
+	var prunedProducts []string
 	if *jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})
 	} else {

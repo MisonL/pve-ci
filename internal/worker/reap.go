@@ -131,7 +131,11 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			continue
 		}
 		if aerr == nil && (alloc.RunID != a.RunID || orphan) {
-			a.Err = "vmid allocated to another run: " + alloc.RunID
+			if orphan {
+				a.Err = "orphan run row missing but vmid allocation still exists: " + alloc.RunID
+			} else {
+				a.Err = "vmid allocated to another run: " + alloc.RunID
+			}
 			w.reapFailed(ctx, a, a.Err)
 			continue
 		}

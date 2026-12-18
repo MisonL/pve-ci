@@ -416,9 +416,3 @@ func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
 }
-
-// configGone 判断 qm config 错误是否明确表示 VM 已不存在（传输错误不算）。
-func configGone(err error) bool {
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "does not exist") || strings.Contains(s, "no such")
-}
