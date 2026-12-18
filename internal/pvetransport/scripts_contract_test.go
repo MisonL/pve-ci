@@ -205,8 +205,14 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"iso-put-extra-params-refused", "iso-put", "hdd:iso/ci-abc.iso 10 extra\n", 65, "bad iso-put params"},
 		{"iso-put-double-space-refused", "iso-put", "hdd:iso/ci-abc.iso  10\n", 65, "bad iso-put params"},
 		{"mirror-put-tab-params-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl\t1\n", 65, "bad mirror-put params"},
+		{"mirror-put-extra-params-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1 extra\n", 65, "bad mirror-put params"},
 		{"mirror-put-leading-space-refused", "mirror-put", " /mnt/pve/ci-mirror/ci-log-a.jsonl 1\n", 65, "bad mirror-put params"},
 		{"mirror-put-double-space-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl  1\n", 65, "bad mirror-put params"},
+		// 数值字段：只接受纯数字（最多 13 位，与 controller reSizeDigits 同宽），上限 1TiB 与 maxIsoBytes 一致。
+		{"iso-put-non-digit-size-refused", "iso-put", "hdd:iso/ci-abc.iso 1x\n", 65, "bad size"},
+		{"iso-put-size-out-of-range", "iso-put", "hdd:iso/ci-abc.iso 1099511627777\n", 65, "size out of range"},
+		{"mirror-put-non-digit-length-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl -1\n", 65, "bad length"},
+		{"mirror-put-length-out-of-range", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1099511627777\n", 65, "length out of range"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},
@@ -304,7 +310,12 @@ func TestWrapperMirrorPutShortFrameFails(t *testing.T) {
 }
 
 // mirror-put 的参数不得做路径展开：通配符路径必须按字面拒绝，且不能改动既有日志。
+// 依赖 GNU stat（PVE 宿主与 CI 都是 Debian/Ubuntu）；macOS 默认 stat 不支持 -c，
+// wrapper 会在 stat 处先失败，测不到路径展开回归——非 Linux 跳过。
 func TestWrapperMirrorPutRejectsGlob(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (stat -c)")
+	}
 	wrapper, err := filepath.Abs(wrapperScriptPath)
 	if err != nil {
 		t.Fatal(err)
@@ -328,11 +339,17 @@ func TestWrapperMirrorPutRejectsGlob(t *testing.T) {
 	}
 	glob := filepath.Join(root, "ci-log-*.jsonl")
 	cmd := exec.Command("bash", "-c", `id() { echo 0; }; export PATH="$1:$PATH"; . "$2"`, "_", t.TempDir(), w)
+	// CWD 必须落在有匹配文件的临时目录里：否则即使实现退化回 set -- 的路径展开，
+	// 通配符也因 CWD 无匹配而保持字面量，测试照样绿、抓不到回归。
+	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=mirror-put")
 	cmd.Stdin = strings.NewReader(glob + " 3\nabc")
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("glob mirror path must fail, output=%q", out)
+	}
+	if !strings.Contains(string(out), "bad mirror path") {
+		t.Fatalf("glob must be rejected by the mirror path predicate, got %q", out)
 	}
 	kept, rerr := os.ReadFile(victim)
 	if rerr != nil || string(kept) != "keepme\n" {

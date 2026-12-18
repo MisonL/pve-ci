@@ -38,10 +38,11 @@ RE_PID='^[0-9]{1,10}$'
 RE_UPID='^UPID:[A-Za-z0-9:@!._-]+$'
 RE_COUNT='^[0-9]{1,10}$'
 RE_OFFSET='^[0-9]{1,15}$'
-RE_SIZE='^[0-9]{1,12}$'
-RE_LEN='^[0-9]{1,12}$'
+RE_SIZE='^[0-9]{1,13}$'  # 上限 1TiB，与 controller maxIsoBytes 同宽
+RE_LEN='^[0-9]{1,13}$'
 RE_SINCE='^[0-9A-Za-z: -]{1,64}$'
 RE_MIRROR_NAME='^ci-log-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$'
+MAX_BYTES=1099511627776  # 1TiB，与 controller maxIsoBytes 一致
 RE_PROBE_NAME='^ci-log-probe-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$'
 
 die() { local msg=$1 code=${2:-65}; echo "$msg" >&2; exit "$code"; }
@@ -427,12 +428,16 @@ iso-put)
 	IFS=' ' read -r volid size extra <<<"$params"
 	[ -n "${volid:-}" ] && [ -n "${size:-}" ] && [ -z "${extra:-}" ] || die "bad iso-put params" 65
 	[[ $size =~ $RE_SIZE ]] || die "bad size" 65
+	[ "$size" -le "$MAX_BYTES" ] || die "size out of range" 65
 	check_volid "$volid"
 	rp=$(realpath_target "$(pvesm path "$volid")") || exit $?
 	check_iso_path "$rp"
 	dd of="$rp" bs=1M count="$size" iflag=count_bytes,fullblock status=none || { rm -f -- "$rp"; die "write failed" 66; }
 	actual=$(stat -c %s -- "$rp") || die "stat failed" 66
 	if [ "$actual" != "$size" ]; then rm -f -- "$rp"; die "size mismatch" 66; fi
+	# bash 变量存不下 NUL：参数行里若有 NUL，read 会把行截断、多余字节混进正文，
+	# 写出的文件长度仍可能“正确”。写完必须确认 stdin 已耗尽。
+	if IFS= read -r -N 1 _extra; then rm -f -- "$rp"; die "framed payload overrun" 65; fi
 	echo "$rp"
 	exit 0
 	;;
@@ -455,11 +460,13 @@ mirror-put)
 	check_tail "$p"
 	check_mirror_path "$p"
 	[[ $len =~ $RE_LEN ]] || die "bad length" 65
+	[ "$len" -le "$MAX_BYTES" ] || die "length out of range" 65
 	# 短帧（stdin 提前 EOF）时 dd 仍会以 0 退出并留下半截追加：用文件大小差值证明写满。
 	if [ -e "$p" ]; then before=$(stat -c %s -- "$p") || die "stat failed" 66; else before=0; fi
 	dd of="$p" bs=1M count="$len" iflag=count_bytes,fullblock oflag=append conv=notrunc status=none || die "append failed" 66
 	after=$(stat -c %s -- "$p") || die "stat failed" 66
 	[ $((after - before)) -eq "$len" ] || die "short append" 66
+	if IFS= read -r -N 1 _extra; then die "framed payload overrun" 65; fi
 	echo OK
 	exit 0
 	;;

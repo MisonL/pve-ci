@@ -23,7 +23,9 @@ var sharedMatrix = []struct {
 	{`C:\ci\logs\a+b-1_c.log`, true, `C:\ci\logs\a+b-1_c.log`},
 	// 严格 ASCII 白名单（段内 [A-Za-z0-9._+-]）：非 ASCII 段与含空格段一律拒绝，
 	// 否则 Go 接受的路径到了 reGuestArg / wrapper 参数元组处会变成另一种错误。
-	{`C:\ci\logs/中文.txt`, false, ""},
+	// 注：这些行不能带前向斜杠——bash 会先命中 "must use backslashes" 而测不到字符白名单。
+	{`C:\ci\logs\中文.txt`, false, ""},
+	{`C:\ci\logs/ok.log`, true, `C:\ci\logs\ok.log`},
 	{`C:\ci\logs\é.txt`, false, ""},
 	{`C:\ci\logs\a b.log`, false, ""},
 	{`C:\ci\logs\a~b.log`, false, ""},

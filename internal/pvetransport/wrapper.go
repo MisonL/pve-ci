@@ -108,10 +108,11 @@ var wrapperVerbs = map[string]verbSpec{
 }
 
 var (
-	reDigits = regexp.MustCompile(`^[0-9]{1,12}$`)
-	reSince  = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
-	reIP     = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
-	reHost   = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
+	// 与 wrapper 的 RE_SIZE/RE_LEN 同宽：maxIsoBytes=1TiB 是 13 位。
+	reSizeDigits = regexp.MustCompile(`^[0-9]{1,13}$`)
+	reSince      = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
+	reIP         = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
+	reHost       = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
 )
 
 // validateSlot 校验某行；t 提供配置常量上下文。
@@ -190,9 +191,9 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 			return fmt.Errorf("%w: offset %q", ErrTokenInvalid, line)
 		}
 	case slotSize, slotLength:
-		// 纯数字：与 wrapper 的 RE_SIZE/RE_LEN 同一语法（+10、-0、010 会被宿主拒掉，
-		// 在控制器就拦住，避免同一输入两侧结论不同）。
-		if !reDigits.MatchString(line) {
+		// 纯数字且位数与 wrapper 的 RE_SIZE/RE_LEN 一致（+10、-0 会被宿主拒掉，在控制器
+		// 就拦住，避免同一输入两侧结论不同）。
+		if !reSizeDigits.MatchString(line) {
 			return fmt.Errorf("%w: size %q", ErrTokenInvalid, line)
 		}
 		n, err := strconv.ParseInt(line, 10, 64)

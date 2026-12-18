@@ -625,14 +625,16 @@ func TestHostVerbFramedParamsStrict(t *testing.T) {
 			t.Errorf("%s tab params err = %v, want ErrTokenInvalid", verb, err)
 		}
 	}
-	for _, in := range []string{
-		" hdd:iso/ci-abc.iso 10\n",
-		"hdd:iso/ci-abc.iso 10 \n",
-		"hdd:iso/ci-abc.iso  10\n",
-		"hdd:iso/ci-abc.iso\n",
+	for _, tc := range []struct{ verb, in string }{
+		{"iso-put", " hdd:iso/ci-abc.iso 10\n"},
+		{"iso-put", "hdd:iso/ci-abc.iso 10 \n"},
+		{"iso-put", "hdd:iso/ci-abc.iso  10\n"},
+		{"iso-put", "hdd:iso/ci-abc.iso\n"},
+		{"iso-put", "hdd:iso/ci-abc.iso 10 extra\n"},
+		{"mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1 extra\n"},
 	} {
-		if _, err := tr.HostVerb(context.Background(), "iso-put", strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
-			t.Errorf("iso-put %q err = %v, want ErrTokenInvalid", in, err)
+		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(tc.in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("%s %q err = %v, want ErrTokenInvalid", tc.verb, tc.in, err)
 		}
 	}
 	if len(rec.calls) != 0 {
@@ -695,5 +697,29 @@ func TestMirrorPredicatesCoverRootAndHostVerb(t *testing.T) {
 	}
 	if len(rec.calls) != 0 {
 		t.Fatalf("invalid mirror paths must not reach exec: %v", rec.calls)
+	}
+}
+
+// framed 载荷的数值上限与行式槽位一致：HostVerb 直连也不能发出超过 ISO 上限的尺寸。
+func TestFramedSizeUpperBound(t *testing.T) {
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	for _, tc := range []struct{ verb, head, n string }{
+		{"iso-put", "hdd:iso/ci-abc.iso ", "1099511627777"},
+		{"mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl ", "9999999999999"},
+	} {
+		in := tc.head + tc.n + "\n"
+		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("%s size %s err = %v, want ErrTokenInvalid", tc.verb, tc.n, err)
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("oversized framed params must not reach exec: %v", rec.calls)
+	}
+	// 边界内的仍然放行。
+	ok := &recorder{scripts: []script{{}}}
+	tr2 := newWithExec(testConfig(), ok.exec)
+	if _, err := tr2.HostVerb(context.Background(), "iso-put", strings.NewReader("hdd:iso/ci-abc.iso 1099511627776\n")); err != nil {
+		t.Errorf("max-size iso-put rejected: %v", err)
 	}
 }
