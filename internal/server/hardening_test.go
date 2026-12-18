@@ -22,7 +22,7 @@ func TestNewHTTPServerLogsErrorsToRedactedWriter(t *testing.T) {
 	if srv.ErrorLog == nil {
 		t.Fatal("ErrorLog must be wired so net/http server errors land in the server log")
 	}
-	srv.ErrorLog.Printf("TLS handshake error from 10.0.0.9:443: PVEAPIToken=root@pam!ci=abc")
+	srv.ErrorLog.Printf("TLS handshake error from 192.0.2.9:443: PVEAPIToken=root@pam!ci=abc")
 	if !strings.Contains(buf.String(), "TLS handshake error") {
 		t.Fatalf("log line missing: %q", buf.String())
 	}
