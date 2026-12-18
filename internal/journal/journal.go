@@ -46,10 +46,17 @@ func toMap(data any) (map[string]any, error) {
 	return m, nil
 }
 
-type ledgerView struct{ l *ledger.Ledger }
+type ledgerView struct {
+	l     *ledger.Ledger
+	runID string
+}
 
-// NewLedger 适配 v1 JSONL 账本。
+// NewLedger 适配 v1 JSONL 账本（事件不带 runID，旧调用方自行筛选）。
 func NewLedger(l *ledger.Ledger) View { return &ledgerView{l: l} }
+
+// NewLedgerRun 适配 v3 的临时账本影子：事件必须携带 runID，
+// 否则 mirrorEvidence 按 RunID 过滤时会得到空载荷。
+func NewLedgerRun(l *ledger.Ledger, runID string) View { return &ledgerView{l: l, runID: runID} }
 
 func (v *ledgerView) Append(_ context.Context, typ string, data any) error {
 	if err := journalFault(); err != nil {
@@ -59,7 +66,7 @@ func (v *ledgerView) Append(_ context.Context, typ string, data any) error {
 	if err != nil {
 		return err
 	}
-	return v.l.Append(ledger.Event{Type: typ, OwnerEpoch: v.l.CurrentEpoch(), Data: m})
+	return v.l.Append(ledger.Event{Type: typ, RunID: v.runID, OwnerEpoch: v.l.CurrentEpoch(), Data: m})
 }
 
 func (v *ledgerView) Events() ([]ledger.Event, error) { return v.l.Events() }

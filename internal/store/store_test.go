@@ -100,8 +100,8 @@ func TestQueueFollowerAndLeaseFence(t *testing.T) {
 	if _, err := s.TransitionRun(ctx, leader.ID, "queued", "running", leader.Epoch); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ActiveRunByKey(ctx, "demo", "pk", "{}"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("running leader must not merge: %v", err)
+	if got, err := s.ActiveRunByKey(ctx, "demo", "pk", "{}"); err != nil || got.ID != leader.ID {
+		t.Fatalf("running leader must remain the merge target: %v %v", got, err)
 	}
 	if _, err := s.TransitionRun(ctx, leader.ID, "running", "queued", leader.Epoch); !errors.Is(err, ErrStateConflict) {
 		t.Fatalf("from-state guard: %v", err)
@@ -246,5 +246,52 @@ func TestMigrateIdempotentAndVersion(t *testing.T) {
 	}
 	if v, err := st.SchemaVersion(ctx); err != nil || v != 1 {
 		t.Fatalf("version = %d, %v", v, err)
+	}
+}
+
+// 幂等键 TTL 24h：过期后同 key 可重用（同 body 新建 run，不同 body 不再 conflict）。
+func TestIdempotencyKeyExpiresAfter24h(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s, err := Open(t.TempDir()+"/state.db", Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if _, created, err := s.CreateRun(ctx, mkRun(runA)); err != nil || !created {
+		t.Fatalf("first: %v %v", created, err)
+	}
+	now = now.Add(25 * time.Hour)
+	p := mkRun(runB)
+	p.RequestHash = "rh2"
+	if r2, created, err := s.CreateRun(ctx, p); err != nil || !created || r2.ID != runB {
+		t.Fatalf("after TTL diff body must create new run: created=%v err=%v", created, err)
+	}
+	now = now.Add(25 * time.Hour)
+	p3 := mkRun("20261216T010203-demo-ijkl")
+	if r3, created, err := s.CreateRun(ctx, p3); err != nil || !created || r3.ID != p3.ID {
+		t.Fatalf("after TTL same body must create new run: created=%v err=%v", created, err)
+	}
+}
+
+// ClaimLease 后崩溃（queued 行带未过期租约）不得堵住队列：NextQueued 跳过它。
+func TestNextQueuedSkipsRunWithActiveLease(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	if _, _, err := s.CreateRun(ctx, mkRun(runA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimLease(ctx, "run", runA, "inst-1", 10*time.Minute, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.NextQueued(ctx, "c1", now); !errors.Is(err, ErrNoSlot) {
+		t.Fatalf("queued run with active lease must be skipped: %v", err)
+	}
+	if r, err := s.NextQueued(ctx, "c1", now.Add(11*time.Minute)); err != nil || r.ID != runA {
+		t.Fatalf("after lease expiry: %v %v", r, err)
 	}
 }

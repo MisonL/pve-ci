@@ -113,6 +113,7 @@ type Deps struct {
 	StateDir      string
 	PreflightFn   func(ctx context.Context) error
 	IdentityFn    func(ctx context.Context) (IdentityResult, error)
+	IdentityStage func(stageManifestSHA string) string
 	BuildFn       func(ctx context.Context) (string, error)
 	StepRunner    func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (StepOutcome, error)
 	RandomNonce   func() string
@@ -215,6 +216,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	v := verdict.Verdict{
 		SchemaVersion: verdict.SchemaVersion,
 		RunID:         runIDFrom(d),
+		Action:        "done",
 		Evidence:      "this-run",
 		Flags: verdict.Flags{
 			KeepOnFailure: opts.KeepOnFailure || opts.NoDestroy,
@@ -246,12 +248,18 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		isoInfo staging.ISOInfo
 	)
 	preparedOK := false
+	buildTransient := false
 
 	finalize := func() (*verdict.Verdict, int) {
 		if class != "" {
 			v.Status = verdict.StatusFailed
 			v.FailureClass = strp(class)
-			v.Retryable = isInfraClass(class)
+			// retryable 只由重试预算决定（一期仅 build_infra_failed），
+			// 且构建基础设施失败里只有 SSH/传输/超时类子类可重试（spec §25.5）。
+			v.Retryable = verdict.IsRetryableClass(class)
+			if class == verdict.FCBuildInfraFailed && !buildTransient {
+				v.Retryable = false
+			}
 		} else if v.Status == "" {
 			v.Status = verdict.StatusPassed
 		}
@@ -317,12 +325,28 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		if v.Status == verdict.StatusFailed && v.NextAction == nil {
 			v.NextAction = strp("inspect-logs")
 		}
+		// 归档在 teardown 之前封存（保证日志耐久），但归档里的 verdict 必须反映最终判定：
+		// teardown/保留现场结果确定后重写 verdict.json 并重新封存。
+		if v.Archive != "" {
+			if aerr := refreshArchiveVerdict(d, &v); aerr != nil {
+				_ = ev(ledger.TypeUnknownOp, map[string]any{"op": "archive_verdict", "err": aerr.Error()})
+				if v.ErrorKind == nil {
+					v.ErrorKind = strp("evidence:archive-verdict")
+				}
+			}
+		}
 		ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)})
 		ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
 		if d.Cache != nil && fullKeyUsed != "" && v.Status != verdict.StatusNoChange {
 			evidence := "this-run"
-			_ = d.Cache.Record(CacheEntry{FullKey: fullKeyUsed, PreKey: v.PreKey, RunID: v.RunID,
-				TerminalAt: d.now().UTC(), Status: string(v.Status), Evidence: evidence, ProductsSHA: productsUsed})
+			if rerr := d.Cache.Record(CacheEntry{FullKey: fullKeyUsed, PreKey: v.PreKey, RunID: v.RunID,
+				TerminalAt: d.now().UTC(), Status: string(v.Status), Evidence: evidence, ProductsSHA: productsUsed}); rerr != nil {
+				// 缓存持久化失败不可静默：该 key 已被 taint（本进程内不再命中），并记事件暴露。
+				_ = ev(ledger.TypeUnknownOp, map[string]any{"op": "cache_record", "err": rerr.Error()})
+				if v.Status != verdict.StatusPassed && v.ErrorKind == nil {
+					v.ErrorKind = strp("cache_record: " + rerr.Error())
+				}
+			}
 		}
 		if err := d.Emit.Final(&v); err != nil {
 			return &v, cliexit.Infra
@@ -376,10 +400,14 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	v.Timings.Build = int64(d.now().Sub(buildStart).Seconds())
 	if err != nil {
 		switch {
+		case ctx.Err() != nil || errors.Is(err, context.Canceled):
+			// 用户取消优先于任何构建分类；否则取消会被当成可重试 infra 再跑一轮。
+			class = verdict.FCCancelled
 		case errors.Is(err, buildbackend.ErrBuildFailed):
 			class = verdict.FCBuildFailed
 		case errors.Is(err, buildbackend.ErrBuildInfra):
 			class = verdict.FCBuildInfraFailed
+			buildTransient = errors.Is(err, buildbackend.ErrBuildInfraTransient)
 		default:
 			class = verdict.FCInfraFailed
 		}
@@ -524,6 +552,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			default:
 				class = verdict.FCInfraFailed
 			}
+			if len(out.Stdout) > 0 || len(out.AppLog) > 0 {
+				collected = append(collected, stepEvidence{id: st.ID, stdout: out.Stdout, appLog: out.AppLog})
+			}
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: state, Attempt: attempt,
 				DurationMs: stepMs, Log: "steps/" + st.ID + ".log"})
 			// 步骤失败的原因必须进 verdict：只看 status=failed 分不出超时、断言失败还是 guest 报错。
@@ -539,6 +570,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			} else {
 				class = verdict.FCInfraFailed
 			}
+			if len(out.Stdout) > 0 || len(out.AppLog) > 0 {
+				collected = append(collected, stepEvidence{id: st.ID, stdout: out.Stdout, appLog: out.AppLog})
+			}
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt, Log: "steps/" + st.ID + ".log"})
 			break
 		}
@@ -552,6 +586,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 					class = verdict.FCAborted
 				} else {
 					class = verdict.FCInfraFailed
+				}
+				if len(out.Stdout) > 0 || len(out.AppLog) > 0 {
+					collected = append(collected, stepEvidence{id: st.ID, stdout: out.Stdout, appLog: out.AppLog})
 				}
 				v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "failed", Attempt: attempt,
 					DurationMs: stepMs, Log: "steps/" + st.ID + ".log"})
@@ -709,6 +746,10 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	isoInfo = iso
 	ev(ledger.TypeISOBuilt, map[string]any{"sha": iso.SHA256})
+	// identity 要绑定 stage manifest（spec D8）：ISO 组装完成后才有这个摘要。
+	if d.IdentityStage != nil && iso.ManifestSHA != "" {
+		v.Identity = d.IdentityStage(iso.ManifestSHA)
+	}
 	if err := staging.UploadAndVerify(ctx, d.T, d.Cfg.Storage.ISO, iso); err != nil {
 		return fail(fmt.Errorf("iso upload: %w", err))
 	}
@@ -1051,7 +1092,8 @@ func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
 	if strings.TrimSpace(string(out)) != "GONE" {
 		return false, fmt.Errorf("iso still present")
 	}
-	_ = d.L.Append(ledger.Event{Type: ledger.TypeISODeleted, RunID: runID, OwnerEpoch: d.L.CurrentEpoch()})
+	// 完成事件必须走统一 journal（v3 即 SQLite）；只写临时账本会随 run 结束被删掉。
+	_ = d.journalAppend(ledger.TypeISODeleted, map[string]any{"runId": runID, "path": path})
 	return true, nil
 }
 
@@ -1059,6 +1101,31 @@ func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
 func heartbeatLease(ctx context.Context, d Deps, vmid int) {
 	script := "$ts=(Get-Date).ToUniversalTime().ToString('o');[IO.File]::WriteAllText('C:\\ci\\lease',$ts)"
 	_, _ = d.T.GuestExecSync(ctx, vmid, 30, []string{"powershell", "-NoProfile", "-EncodedCommand", encodePS(script)})
+}
+
+// refreshArchiveVerdict：用最终 verdict 重写归档内的 verdict.json 并重新封存（Seal 幂等）。
+// 归档本身在 teardown 前封存（日志耐久），但归档判定不能停在 teardown 前的 passed 推断。
+func refreshArchiveVerdict(d Deps, v *verdict.Verdict) error {
+	if v.Archive == "" || d.StateDir == "" {
+		return nil
+	}
+	dir := filepath.Join(d.StateDir, filepath.FromSlash(v.Archive))
+	b, err := json.MarshalIndent(struct {
+		RunID        string          `json:"runId"`
+		Status       string          `json:"status"`
+		FailureClass *string         `json:"failureClass,omitempty"`
+		ErrorKind    *string         `json:"errorKind,omitempty"`
+		Retryable    bool            `json:"retryable"`
+		Cleanup      verdict.Cleanup `json:"cleanup"`
+		NextAction   *string         `json:"nextAction,omitempty"`
+	}{v.RunID, string(v.Status), v.FailureClass, v.ErrorKind, v.Retryable, v.Cleanup, v.NextAction}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "verdict.json"), b, 0o600); err != nil {
+		return err
+	}
+	return archive.Seal(dir)
 }
 
 // writeRunArchive：steps 日志/prechecks/attestation 落盘 → TruncateNonAssert → Seal。

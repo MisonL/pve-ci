@@ -62,6 +62,15 @@ func parseMarker(desc string) (marker, bool) {
 	return marker{kind: m[1], id: m[2], tok: m[3], ts: time.Unix(unix, 0).UTC()}, true
 }
 
+// MarkerTime 返回标记里的时间戳（调用方必须先 VerifyMarker 通过才可采信）。
+func MarkerTime(desc string) (time.Time, bool) {
+	m, ok := parseMarker(desc)
+	if !ok {
+		return time.Time{}, false
+	}
+	return m.ts, true
+}
+
 // purpose 把标记绑定到具体 vmid：复制到别的 VM 上 HMAC 即失效。
 func (m marker) purpose(vmid int) string {
 	return m.kind + "=" + m.id + ":" + strconv.Itoa(vmid) + ":" + strconv.FormatInt(m.ts.Unix(), 10)

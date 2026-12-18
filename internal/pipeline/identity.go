@@ -21,6 +21,8 @@ type IdentityInputs struct {
 	TemplateDigest   string
 	PVEVersion       string
 	MachineType      string
+	CPUModel         string
+	VMConfigSHA      string
 	BuildEnvSHA      string
 	ProductsSHA      string
 }
@@ -33,6 +35,20 @@ func writeField(h hash.Hash, s string) {
 func writeFieldB(h hash.Hash, b []byte) {
 	fmt.Fprintf(h, "%d:", len(b))
 	h.Write(b)
+}
+
+// EnvFingerprint 是执行环境的闭合哈希（spec §13.1）：
+// 模板摘要 + PVE/QEMU 版本 + machine type + CPU 型号 + VM 配置摘要。
+// 结果缓存必须绑定它，否则 PVE 升级或机器类型变化后旧绿仍会命中。
+func EnvFingerprint(in IdentityInputs) string {
+	h := sha256.New()
+	writeField(h, "envFingerprint/v1")
+	writeField(h, in.TemplateDigest)
+	writeField(h, in.PVEVersion)
+	writeField(h, in.MachineType)
+	writeField(h, in.CPUModel)
+	writeField(h, in.VMConfigSHA)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Compute 返回 (preKey, fullKey, identity)。
@@ -48,25 +64,18 @@ func Compute(in IdentityInputs) (string, string, string) {
 	writeField(pre, in.TemplateDigest)
 	preKey := hex.EncodeToString(pre.Sum(nil))
 
+	envFP := EnvFingerprint(in)
 	full := sha256.New()
-	writeField(full, "fullKey/v1")
+	writeField(full, "fullKey/v2")
 	writeField(full, preKey)
 	writeField(full, in.ProductsSHA)
+	writeField(full, envFP)
 	writeField(full, in.BuildEnvSHA)
 	fullKey := hex.EncodeToString(full.Sum(nil))
 
 	idh := sha256.New()
-	writeField(idh, "identity/v1")
-	writeField(idh, in.GitHead)
-	writeField(idh, in.TrackedDiff)
-	writeField(idh, in.WorktreeSnapshot)
+	writeField(idh, "identity/v2")
+	writeField(idh, fullKey)
 	writeField(idh, in.StageManifestSHA)
-	writeFieldB(idh, in.CIJSONRaw)
-	writeField(idh, in.CLIVersion)
-	writeField(idh, in.GuestScriptsSHA)
-	writeField(idh, in.TemplateDigest)
-	writeField(idh, in.PVEVersion)
-	writeField(idh, in.MachineType)
-	writeField(idh, in.BuildEnvSHA)
 	return preKey, fullKey, hex.EncodeToString(idh.Sum(nil))
 }

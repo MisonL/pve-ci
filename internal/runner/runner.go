@@ -4,6 +4,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -113,7 +114,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	if r.d.Store != nil {
 		primary = journal.NewStore(r.d.Store, req.RunID, req.Epoch, now)
 	}
-	j := newDualJournal(primary, journal.NewLedger(tempL))
+	j := newDualJournal(primary, journal.NewLedgerRun(tempL, req.RunID))
 
 	// 单 run 取证读取预算：pipeline 与 guest step 共享同一个累计额度。
 	tr := pvetransport.NewReadBudget(r.d.T, pvetransport.RunReadBudget)
@@ -140,16 +141,22 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		idIn = in
 		pre, full, id := pipeline.Compute(in)
 		idPre, idFull = pre, full
-		idEnvFP = in.TemplateDigest + ":" + in.PVEVersion
+		idEnvFP = pipeline.EnvFingerprint(in)
 		idBuild = in.BuildEnvSHA
 		return pipeline.IdentityResult{PreKey: pre, FullKey: full, Identity: id,
 			SourceSHA: in.WorktreeSnapshot, TemplateDigest: in.TemplateDigest}, nil
 	}
+	deps.RandomNonce = randomNonce
 	deps.FullKeyFn = func(productsSHA string) string {
-		in := idIn
-		in.ProductsSHA = productsSHA
-		_, full, _ := pipeline.Compute(in)
+		idIn.ProductsSHA = productsSHA
+		_, full, _ := pipeline.Compute(idIn)
+		idFull = full
 		return full
+	}
+	deps.IdentityStage = func(stageManifestSHA string) string {
+		idIn.StageManifestSHA = stageManifestSHA
+		_, _, id := pipeline.Compute(idIn)
+		return id
 	}
 	deps.BuildFn = func(ctx context.Context) (string, error) {
 		if r.d.Backend == nil {
@@ -161,11 +168,21 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return "", err
 		}
+		// 构建守卫（编译/守卫失败不重试，spec §6.4）：v3 server 路径此前只在本地 CLI 执行，
+		// 这里补齐所有已发布守卫；失败必须映射 build_failed（exit 10）。
+		if gerr := checkBuildGuards(ci, res.ProductsDir, req.SourceDir); gerr != nil {
+			_ = os.RemoveAll(res.ProductsDir)
+			return "", fmt.Errorf("%w: %v", buildbackend.ErrBuildFailed, gerr)
+		}
 		productsDir = res.ProductsDir
 		return pipeline.StoreProducts(r.d.ProductsRoot, ci, res.ProductsDir)
 	}
 	if r.d.ProductsExist != nil {
 		deps.ProductsExist = r.d.ProductsExist
+	} else if r.d.ProductsRoot != "" {
+		// 生产接线必须启用产物存在性 + 哈希校验，否则 cache 命中会在产物丢失时返回 no_change。
+		root := r.d.ProductsRoot
+		deps.ProductsExist = func(sha string) bool { return pipeline.ProductsExist(root, sha) }
 	}
 	// v3 的 ISO stage 文件来自构建产物目录（构建发生在 VM 之前，目录此时已就绪）。
 	if r.d.ISOBuild == nil {
@@ -229,6 +246,50 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 		TemplateDigest: hex.EncodeToString(tplSum[:]), PVEVersion: st.PVEVersion,
 		MachineType: "q35", BuildEnvSHA: buildEnv,
 	}, nil
+}
+
+// randomNonce 生成每轮唯一的取证 nonce；随机源不可用时退回纳秒时间戳（仍唯一性优先）。
+func randomNonce() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("nonce-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// checkBuildGuards 执行 ci.json buildGuards（spec §5.5 闭集）。
+// productsDir 是构建回传的产物树，sourceDir 是解包的源码树；逐根尝试，
+// 让只引用产物或只引用源码的守卫都能在正确的根下求值。
+func checkBuildGuards(ci *ciproj.Project, productsDir, sourceDir string) error {
+	if len(ci.BuildGuards) == 0 {
+		return nil
+	}
+	var roots []string
+	if productsDir != "" {
+		roots = append(roots, productsDir)
+	}
+	if sourceDir != "" {
+		roots = append(roots, sourceDir)
+	}
+	if len(roots) == 0 {
+		return fmt.Errorf("buildGuards declared but no products/source tree available")
+	}
+	for _, g := range ci.BuildGuards {
+		var lastErr error
+		ok := false
+		for _, root := range roots {
+			if err := assert.Check(g, root); err != nil {
+				lastErr = err
+				continue
+			}
+			ok = true
+			break
+		}
+		if !ok {
+			return fmt.Errorf("buildGuard %s: %w", g.Type, lastErr)
+		}
+	}
+	return nil
 }
 
 // guestAssetsSHA 对内置 guest 脚本集合做稳定摘要。

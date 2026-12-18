@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
@@ -80,5 +81,49 @@ func TestTempLedgerCleanupRemovesFile(t *testing.T) {
 		if strings.HasSuffix(m, "runner-20261216T010101-demo-abcd.jsonl") {
 			t.Fatalf("ledger left behind: %s", m)
 		}
+	}
+}
+
+// 每轮 nonce 必须唯一（server 路径此前固定 nonce-unset，取证绑定失效）。
+func TestRandomNonceUnique(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		n := randomNonce()
+		if len(n) != 32 {
+			t.Fatalf("nonce %q length = %d, want 32 hex", n, len(n))
+		}
+		if seen[n] {
+			t.Fatalf("duplicate nonce %q", n)
+		}
+		seen[n] = true
+	}
+}
+
+// buildGuards 必须在 server 构建路径执行：产物根与源码根都要能求值，失败必须报错。
+func TestBuildGuardsRunAgainstProductsAndSource(t *testing.T) {
+	products := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(products, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(products, "bin", "x.bin"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("same"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "b.txt"), []byte("same"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ci := &ciproj.Project{BuildGuards: []assert.GuardSpec{
+		{Type: "filesExist", Paths: []string{"bin/x.bin"}},
+		{Type: "textEqualAcross", A: assert.TextRef{File: "a.txt", Regex: "(?s)(.*)"}, B: assert.TextRef{File: "b.txt", Regex: "(?s)(.*)"}},
+	}}
+	if err := checkBuildGuards(ci, products, src); err != nil {
+		t.Fatalf("guards: %v", err)
+	}
+	bad := &ciproj.Project{BuildGuards: []assert.GuardSpec{{Type: "filesExist", Paths: []string{"bin/missing.exe"}}}}
+	if err := checkBuildGuards(bad, products, src); err == nil {
+		t.Fatal("missing product must fail the guard check")
 	}
 }

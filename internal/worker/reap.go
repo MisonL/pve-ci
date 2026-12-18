@@ -4,6 +4,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
@@ -19,6 +20,9 @@ type Action struct {
 	// Err 非空表示执行失败（保留分配、未写 destroyed），由调用方展示。
 	Err string
 }
+
+// orphanReapGrace：DB 里找不到 run 行的 VM 至少存活这么久才允许回收（标记时间起算）。
+const orphanReapGrace = 15 * time.Minute
 
 // Reap 列出可回收的 VM；dryRun 只判定不执行（零 PVE 写）。
 // 三期证据：HMAC 有效 → 标记绑定本 vmid → 重读 config 复核（执行前）。
@@ -61,6 +65,12 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 		}
 		reason := "terminal-run"
 		if errors.Is(rerr, store.ErrNotFound) {
+			// 孤儿 run（DB 无记录）：标记必须超过保护窗口才回收。
+			// 状态库恢复/回滚期间 DB 可能缺行，立即销毁会误删仍在使用的 VM（spec §15.3）。
+			ts, tok := pipeline.MarkerTime(descOf(cfg))
+			if !tok || w.d.Now().Sub(ts) < orphanReapGrace {
+				continue
+			}
 			reason = "orphan-run"
 		} else if run.State == "unreachable" {
 			reason = "unreachable-run"
@@ -110,6 +120,10 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			a.Err = "destroy unverified: VM still present"
 			w.reapFailed(ctx, a, a.Err)
 			continue // 销毁未证实，保留分配
+		} else if !configGone(cerr) {
+			a.Err = "destroy unverified: " + cerr.Error()
+			w.reapFailed(ctx, a, a.Err)
+			continue
 		}
 		if rerr == nil {
 			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroyed",

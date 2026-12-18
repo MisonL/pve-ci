@@ -39,6 +39,9 @@ var (
 	ErrBuildFailed = errors.New("buildbackend: build failed")
 	// ErrBuildInfra marks a host/transport failure (retryable as infra).
 	ErrBuildInfra = errors.New("buildbackend: build infrastructure failure")
+	// ErrBuildInfraTransient additionally marks SSH/transport/timeout failures
+	// that the retry budget covers (spec §25.5: only those may be retried).
+	ErrBuildInfraTransient = errors.New("buildbackend: transient infrastructure failure")
 )
 
 // ExecFn runs one process. stdout/stderr are captured whole.

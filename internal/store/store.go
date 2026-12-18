@@ -13,6 +13,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
 //go:embed schema.sql
@@ -235,9 +237,10 @@ func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (*Run, bool, e
 	expires := now.Add(24 * time.Hour)
 
 	var existingRun, existingHash string
+	// TTL 24h：过期键视为未命中并允许覆盖（spec §11.3）。
 	err = tx.QueryRowContext(ctx,
-		`SELECT run_id, request_hash FROM idempotency_key WHERE actor=? AND project_id=? AND key=?`,
-		p.Actor, p.Project, p.IdempotencyKey).Scan(&existingRun, &existingHash)
+		`SELECT run_id, request_hash FROM idempotency_key WHERE actor=? AND project_id=? AND key=? AND expires_at > ?`,
+		p.Actor, p.Project, p.IdempotencyKey, now.UnixNano()).Scan(&existingRun, &existingHash)
 	switch {
 	case err == nil:
 		if existingHash != p.RequestHash {
@@ -264,7 +267,10 @@ func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (*Run, bool, e
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO idempotency_key(actor, project_id, key, request_hash, run_id, created_at, expires_at)
-		 VALUES(?,?,?,?,?,?,?)`,
+		 VALUES(?,?,?,?,?,?,?)
+		 ON CONFLICT(actor, project_id, key) DO UPDATE SET
+		   request_hash=excluded.request_hash, run_id=excluded.run_id,
+		   created_at=excluded.created_at, expires_at=excluded.expires_at`,
 		p.Actor, p.Project, p.IdempotencyKey, p.RequestHash, p.ID, now.UnixNano(), expires.UnixNano()); err != nil {
 		return nil, false, err
 	}
@@ -297,7 +303,8 @@ func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) erro
 		}
 		root = next
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to=''`, root, followerID)
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to=''
+		AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state IN ('queued','running') AND attached_to='')`, root, followerID, root)
 	if err != nil {
 		return err
 	}
@@ -342,9 +349,33 @@ func (s *Store) TransitionRun(ctx context.Context, id, from, to string, epoch in
 	return s.GetRun(ctx, id)
 }
 
+// SetVerdict 写入终态 verdict，并统一补齐契约字段（schemaVersion/runId/action）。
+// worker 的 classVerdict/lostVerdict、reconcile/reap 收口与 pipeline 输出都走这里，
+// 避免某一入口只写 status/failureClass 而破坏客户端契约。
 func (s *Store) SetVerdict(ctx context.Context, id string, raw []byte) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET verdict_json=? WHERE id=?`, raw, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET verdict_json=? WHERE id=?`, normalizeVerdictJSON(id, raw), id)
 	return err
+}
+
+func normalizeVerdictJSON(runID string, raw []byte) []byte {
+	m := map[string]any{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return raw
+	}
+	if v, ok := m["schemaVersion"].(float64); !ok || v == 0 {
+		m["schemaVersion"] = verdict.SchemaVersion
+	}
+	if v, _ := m["runId"].(string); v == "" {
+		m["runId"] = runID
+	}
+	if v, _ := m["action"].(string); v == "" {
+		m["action"] = "done"
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return b
 }
 
 func (s *Store) RequestCancel(ctx context.Context, id string) error {
@@ -363,8 +394,12 @@ func (s *Store) CancelRequested(ctx context.Context, id string) (bool, error) {
 
 // NextQueued returns the highest effective-priority queued leader.
 func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
+	// 排除仍有未过期租约的 queued run：崩溃可能在 ClaimLease 与 queued→running 之间，
+	// 其长 TTL 租约若仍参与选取会堵住整个队列（ErrLeaseBusy → 本轮空转，反复到租约过期）。
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runCols+` FROM runs WHERE cluster=? AND state='queued' AND attached_to=''`, cluster)
+		`SELECT `+runCols+` FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to=''
+		 AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?)`,
+		cluster, now.UnixNano())
 	if err != nil {
 		return nil, err
 	}
@@ -393,12 +428,31 @@ func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (
 
 func (s *Store) ActiveRunByKey(ctx context.Context, project, preKey, flagsJSON string) (*Run, error) {
 	run, err := scanRun(s.db.QueryRowContext(ctx,
-		`SELECT `+runCols+` FROM runs WHERE project=? AND pre_key=? AND flags_json=? AND attached_to='' AND state='queued' ORDER BY created_at LIMIT 1`,
+		`SELECT `+runCols+` FROM runs WHERE project=? AND pre_key=? AND flags_json=? AND attached_to='' AND state IN ('queued','running') ORDER BY created_at LIMIT 1`,
 		project, preKey, flagsJSON))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return run, err
+}
+
+// QueuedFollowers 返回所有仍挂在 leader 名下、等待终态的 follower。
+func (s *Store) QueuedFollowers(ctx context.Context) ([]*Run, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+runCols+` FROM runs WHERE state='queued' AND attached_to<>'' ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) FollowersOf(ctx context.Context, leaderID string) ([]*Run, error) {
@@ -449,9 +503,11 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// seq 在 run 内全局单调（跨 epoch 连续）：客户端用 after=<seq> 增量拉取时
+	// epoch 2 从 1 重新编号会漏事件（spec §25.6 事件按 (run_id,epoch,seq) 唯一，不要求按 epoch 归零）。
 	var maxSeq sql.NullInt64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT max(seq) FROM event WHERE run_id=? AND epoch=?`, ev.RunID, ev.Epoch).Scan(&maxSeq); err != nil {
+		`SELECT max(seq) FROM event WHERE run_id=?`, ev.RunID).Scan(&maxSeq); err != nil {
 		return 0, err
 	}
 	seq := maxSeq.Int64 + 1
@@ -715,6 +771,25 @@ func (s *Store) ListCIConfigs(ctx context.Context, project string) ([]CIConfigRo
 			return nil, err
 		}
 		r.CreatedAt = dbToTime(at)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// NonTerminalRuns 返回全部非终态 run（不按项目/条数截断），供 Reconcile 收敛。
+func (s *Store) NonTerminalRuns(ctx context.Context) ([]*Run, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+runCols+` FROM runs WHERE state IN ('running','unreachable') ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()

@@ -56,56 +56,55 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 	for _, a := range allocs {
 		allocOf[a.RunID] = a
 	}
-	projects, err := w.d.Store.ListProjects(ctx)
+	// 直接扫全部非终态 run：按项目列表 + 每项目 500 条上限会漏掉项目已删/历史很长的 run。
+	runs, err := w.d.Store.NonTerminalRuns(ctx)
 	if err != nil {
 		return rep, err
 	}
-	for _, proj := range projects {
-		runs, rerr := w.d.Store.ListRuns(ctx, proj.ID, 500)
-		if rerr != nil {
-			return rep, rerr
-		}
-		for _, run := range runs {
-			switch run.State {
-			case "running":
-				if w.leaseAlive(ctx, run.ID, now) {
-					continue
-				}
-				rid, lost, aerr := w.adoptOrAbort(ctx, run, present, allocOf)
-				if aerr != nil {
-					return rep, aerr
-				}
-				if lost {
-					rep.Lost = append(rep.Lost, rid)
-				} else {
-					rep.Aborted = append(rep.Aborted, rid)
-				}
-			case "unreachable":
-				// 崩溃遗留在 unreachable（adoptOrAbort/Reap 中途退出）：VM 不在场时直接收口；
-				// VM 还在的交给本轮后面的 reapListed 销毁并收敛。
-				if w.leaseAlive(ctx, run.ID, now) {
-					continue
-				}
-				alloc, ok := allocOf[run.ID]
-				if ok {
-					if _, exists := present[alloc.VMID]; exists {
-						continue
-					}
-				}
-				raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)")
-				if serr := w.d.Store.SetVerdict(ctx, run.ID, raw); serr != nil {
-					return rep, serr
-				}
-				if _, terr := w.d.Store.TransitionRun(ctx, run.ID, "unreachable", "done", run.Epoch); terr != nil && !errors.Is(terr, store.ErrStateConflict) {
-					return rep, terr
-				}
-				w.copyToFollowers(ctx, run.ID, raw)
-				if ok {
-					_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
-				}
-				rep.Aborted = append(rep.Aborted, run.ID)
+	for _, run := range runs {
+		switch run.State {
+		case "running":
+			if w.leaseAlive(ctx, run.ID, now) {
+				continue
 			}
+			rid, lost, aerr := w.adoptOrAbort(ctx, run, present, allocOf)
+			if aerr != nil {
+				return rep, aerr
+			}
+			if lost {
+				rep.Lost = append(rep.Lost, rid)
+			} else {
+				rep.Aborted = append(rep.Aborted, rid)
+			}
+		case "unreachable":
+			// 崩溃遗留在 unreachable（adoptOrAbort/Reap 中途退出）：VM 不在场时直接收口；
+			// VM 还在的交给本轮后面的 reapListed 销毁并收敛。
+			if w.leaseAlive(ctx, run.ID, now) {
+				continue
+			}
+			alloc, ok := allocOf[run.ID]
+			if ok {
+				if _, exists := present[alloc.VMID]; exists {
+					continue
+				}
+			}
+			raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)")
+			if serr := w.d.Store.SetVerdict(ctx, run.ID, raw); serr != nil {
+				return rep, serr
+			}
+			if _, terr := w.d.Store.TransitionRun(ctx, run.ID, "unreachable", "done", run.Epoch); terr != nil && !errors.Is(terr, store.ErrStateConflict) {
+				return rep, terr
+			}
+			w.copyToFollowers(ctx, run.ID, raw)
+			if ok {
+				_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
+			}
+			rep.Aborted = append(rep.Aborted, run.ID)
 		}
+	}
+	// 挂在已终态/丢失 leader 上的 follower 每轮都收敛一次（attach 竞态与等待上限）。
+	if ferr := w.settleQueuedFollowers(ctx, now); ferr != nil {
+		return rep, ferr
 	}
 	// 终态 run 的残留 VM / 分配由 Reap 收口；这里只汇总。
 	acts, aerr := w.reapListed(ctx, false, vms)
@@ -301,8 +300,26 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	kind, id, ok := pipeline.VerifyMarker(w.d.Key, descOf(cfg), alloc.VMID)
 	if !ok || kind != "run" || id != run.ID {
-		// 标记对不上：保留现场，等人工；不销毁别人的 VM。
-		return run.ID, false, nil
+		// 无法证明归属：绝不改动 VM。run 记 aborted 并写事件+审计（暴露给运维）后停止每轮重试；
+		// 分配保留，等人工确认 VM 归属（宁可泄漏到有人处理，也不误删别人的 VM）。
+		raw := classVerdict(verdict.FCAborted, "orphaned: VM marker mismatch (kept for manual inspection)")
+		if serr := w.d.Store.SetVerdict(ctx, run.ID, raw); serr != nil {
+			return run.ID, false, serr
+		}
+		done, terr := w.d.Store.TransitionRun(ctx, run.ID, "running", "done", run.Epoch)
+		if terr != nil && !errors.Is(terr, store.ErrStateConflict) {
+			return run.ID, false, terr
+		}
+		ep := run.Epoch
+		if done != nil {
+			ep = done.Epoch
+		}
+		_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: ep, Type: "abandon",
+			Data: mustJSON(map[string]any{"vmid": alloc.VMID, "reason": "marker-mismatch", "orphaned": true})})
+		_ = w.d.Store.AppendAudit(ctx, "system", "orphaned_vm", run.ID, "warn",
+			map[string]any{"vmid": alloc.VMID, "reason": "marker mismatch"})
+		w.copyToFollowers(ctx, run.ID, raw)
+		return run.ID, true, nil
 	}
 	// 先置 unreachable，再接管 teardown（顺序保证外部观察者看到"正在收敛"）。
 	unreach, err := w.d.Store.TransitionRun(ctx, run.ID, "running", "unreachable", run.Epoch)
@@ -319,6 +336,9 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	if _, cerr := w.d.Transport.QmConfig(ctx, alloc.VMID); cerr == nil {
 		return run.ID, false, errors.New("reconcile: VM still present after destroy")
+	} else if !configGone(cerr) {
+		// 传输错误 ≠ 已消失：销毁未证实，留给下一轮/人工。
+		return run.ID, false, fmt.Errorf("reconcile: destroy unverified: %v", cerr)
 	}
 	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
 		Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID})})
@@ -362,4 +382,10 @@ func descOf(cfg []byte) string {
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+// configGone 判断 qm config 错误是否明确表示 VM 已不存在（传输错误不算）。
+func configGone(err error) bool {
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "does not exist") || strings.Contains(s, "no such")
 }

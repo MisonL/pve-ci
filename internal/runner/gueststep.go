@@ -34,10 +34,21 @@ func RunGuestStep(ctx context.Context, tr pvetransport.Transport, vmid int, st c
 	r := &qga.Runner{T: tr, PollInterval: 2 * time.Second}
 	res, err := r.RunStep(ctx, vmid, qga.StepExec{ID: st.ID, Args: args, Timeout: st.TimeoutDuration()})
 	if err != nil {
-		if strings.Contains(err.Error(), "timeout") {
-			return pipeline.StepOutcome{}, fmt.Errorf("%w: %v", pipeline.ErrStepTimeout, err)
+		// 失败路径也尽量收回已产出的日志：verdict.steps[].log 指向 steps/<id>.log，
+		// 超时/断言失败的归档若缺它，排障时只看到 404。
+		out := pipeline.StepOutcome{}
+		if so, rerr := ReadGuestLog(ctx, tr, vmid, `C:\ci\logs\`+st.ID+`.out.log`); rerr == nil {
+			out.Stdout = so
 		}
-		return pipeline.StepOutcome{}, err
+		if st.LogPath != "" {
+			if al, rerr := ReadGuestLog(ctx, tr, vmid, st.LogPath); rerr == nil {
+				out.AppLog = al
+			}
+		}
+		if strings.Contains(err.Error(), "timeout") {
+			return out, fmt.Errorf("%w: %v", pipeline.ErrStepTimeout, err)
+		}
+		return out, err
 	}
 	out := pipeline.StepOutcome{ExitCode: res.ExitCode, Files: map[string][]byte{}}
 	stdout, err := ReadGuestLog(ctx, tr, vmid, `C:\ci\logs\`+st.ID+`.out.log`)

@@ -34,6 +34,9 @@ type Cache struct {
 	mu      sync.Mutex
 	path    string
 	entries []CacheEntry
+	// tainted：持久化失败过的 key。本进程内绝不再命中（防旧绿盖住新红）；
+	// 直到同 key 成功写入一条新记录才解除。
+	tainted map[string]bool
 }
 
 func OpenCache(path string) (*Cache, error) {
@@ -119,18 +122,30 @@ func (c *Cache) Record(e CacheEntry) error {
 	if err != nil {
 		return err
 	}
+	// 内存先落条目：即使持久化失败，本进程内新状态（尤其新红）也必须压过旧绿。
+	fail := func(werr error) error {
+		c.entries = append(c.entries, e)
+		if c.tainted == nil {
+			c.tainted = map[string]bool{}
+		}
+		c.tainted[e.FullKey] = true
+		return werr
+	}
 	f, err := os.OpenFile(c.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer f.Close()
 	if _, err := f.Write(append(b, '\n')); err != nil {
-		return err
+		return fail(err)
 	}
 	if err := f.Sync(); err != nil {
-		return err
+		return fail(err)
 	}
 	c.entries = append(c.entries, e)
+	if c.tainted != nil {
+		delete(c.tainted, e.FullKey)
+	}
 	return nil
 }
 
@@ -147,6 +162,9 @@ func (c *Cache) Entries() []CacheEntry {
 func (c *Cache) Lookup(fullKey string, maxAge time.Duration, now time.Time, productsExist bool) (CacheHit, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.tainted[fullKey] {
+		return CacheHit{}, false
+	}
 	var best *CacheEntry
 	for i := range c.entries {
 		e := &c.entries[i]

@@ -228,14 +228,26 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		if _, rerr := w.d.Store.RecordAttempt(context.WithoutCancel(ctx), run.ID, stateOfClass(class), errText); rerr != nil {
 			return Outcome{}, rerr
 		}
-		// 只有构建基础设施失败按预算重试（复用同一 vmid，不重建 VM）。
-		if class != verdict.FCBuildInfraFailed || attempt == maxAttempts {
+		// 只有构建基础设施失败里可重试的子类（SSH/传输/超时）按预算重试（复用同一 vmid）。
+		retryable := class == verdict.FCBuildInfraFailed && res.Verdict != nil && res.Verdict.Retryable
+		if !retryable || attempt == maxAttempts {
 			break
 		}
-		if serr := w.d.Sleep(ctx, time.Duration(attempt)*2*time.Second); serr != nil {
+		// 用户取消优先于重试：sleep 前后都重查，避免取消后还跑一轮构建。
+		if ctx.Err() != nil || w.cancelRequested(ctx, run.ID) {
+			class = verdict.FCCancelled
+			outcomeRaw = classVerdict(class, "cancel requested during build retry")
+			break
+		}
+		if serr := w.d.Sleep(ctx, buildRetryBackoff(attempt)); serr != nil {
 			// 运行中被取消：按取消收口，不再重试。
 			class = verdict.FCCancelled
 			outcomeRaw = classVerdict(class, "cancel during build retry backoff")
+			break
+		}
+		if w.cancelRequested(ctx, run.ID) {
+			class = verdict.FCCancelled
+			outcomeRaw = classVerdict(class, "cancel requested during build retry")
 			break
 		}
 	}
@@ -267,6 +279,14 @@ func (w *Worker) attempt(ctx context.Context, run *store.Run, vmid int, srcDir, 
 		RunID: run.ID, Project: run.Project, SourceDir: srcDir, SourceTar: srcTar,
 		ContentSHA: run.ContentSHA, CIConfig: cfgRaw, VMID: vmid, Epoch: run.Epoch, Flags: flags,
 	})
+}
+
+// buildRetryBackoff：重试预算退避（spec §25.5：30s / 2m）。
+func buildRetryBackoff(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 30 * time.Second
+	}
+	return 2 * time.Minute
 }
 
 func (w *Worker) runDeadline() time.Duration {
@@ -352,9 +372,51 @@ func (w *Worker) copyToFollowers(ctx context.Context, leaderID string, raw []byt
 		return
 	}
 	for _, f := range followers {
-		_ = w.d.Store.SetVerdict(ctx, f.ID, raw)
+		if f.State != "queued" {
+			continue // 已由取消/等待上限等路径收口
+		}
+		out := raw
+		if f.CancelRequested {
+			// follower 的取消必须赢过 leader 的 verdict，否则取消接口返回 200 却不生效。
+			out = classVerdict(verdict.FCCancelled, "cancel requested while attached")
+		}
+		_ = w.d.Store.SetVerdict(ctx, f.ID, out)
 		_, _ = w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch)
 	}
+}
+
+// settleQueuedFollowers 收敛挂靠遗留：attach 与 leader 终态的竞态、leader 崩溃走 reconcile
+// 时错过 copyToFollowers，以及 attach 等待上限（spec §13.3）。每轮 Reconcile 调一次。
+func (w *Worker) settleQueuedFollowers(ctx context.Context, now time.Time) error {
+	fs, err := w.d.Store.QueuedFollowers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, f := range fs {
+		leader, lerr := w.d.Store.GetRun(ctx, f.AttachedTo)
+		var raw []byte
+		switch {
+		case f.CancelRequested:
+			raw = classVerdict(verdict.FCCancelled, "cancel requested while attached")
+		case errors.Is(lerr, store.ErrNotFound):
+			raw = classVerdict(verdict.FCAborted, "leader run missing")
+		case lerr != nil:
+			return lerr
+		case leader.State == "done" && len(leader.VerdictJSON) > 0:
+			raw = leader.VerdictJSON
+		case !f.Deadline.IsZero() && !now.Before(f.Deadline):
+			raw = classVerdict(verdict.FCQueueRefused, "attach wait deadline passed")
+		default:
+			continue
+		}
+		if serr := w.d.Store.SetVerdict(ctx, f.ID, raw); serr != nil {
+			return serr
+		}
+		if _, terr := w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch); terr != nil && !errors.Is(terr, store.ErrStateConflict) {
+			return terr
+		}
+	}
+	return nil
 }
 
 // vmLeftBehind 判断 verdict 是否表明 VM 仍存在：分配过 vmid 且未证实销毁。
@@ -369,7 +431,8 @@ func vmLeftBehind(raw []byte) bool {
 		} `json:"cleanup"`
 	}
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return false
+		// 解析不了就无法证明 VM 已销毁：保守保留分配（宁可晚释放，也不让号段提前复用）。
+		return true
 	}
 	return v.VM.VMID != 0 && !v.Cleanup.Destroyed
 }
@@ -433,6 +496,19 @@ func decodeFlags(raw string) pipeline.RunOptions {
 		_ = json.Unmarshal([]byte(raw), &f)
 	}
 	return pipeline.RunOptions{KeepOnFailure: f.KeepOnFailure, NoDestroy: f.NoDestroy, Force: f.Force}
+}
+
+// coalesceWanted：flags.coalesce 默认 true；显式 false 时请求独立排队（spec §13.3）。
+func coalesceWanted(raw string) bool {
+	var f struct {
+		Coalesce *bool `json:"coalesce"`
+	}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &f); err != nil {
+			return true // flags 合法性由提交入口校验；这里保守按默认合并
+		}
+	}
+	return f.Coalesce == nil || *f.Coalesce
 }
 
 // ErrSnapshotForbidden：提交者既不是快照所有者也不是组织管理员。

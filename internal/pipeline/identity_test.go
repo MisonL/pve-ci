@@ -38,8 +38,8 @@ func TestPreKeyBindsWorktreeNotHead(t *testing.T) {
 	if pa != pa2 {
 		t.Fatal("identity must be deterministic")
 	}
-	// 任一字段变化 → 相应键必须变化（ProductsSHA 按设计只进 fullKey：
-	// preKey 构建前必可算，identity 的产物覆盖已由 StageManifestSHA 承担）
+	// 任一字段变化 → 相应键必须变化（ProductsSHA 只进 fullKey/identity：
+	// preKey 构建前必可算；fullKey 绑定执行环境 envFingerprint（PVE/QEMU/machine/CPU/VM 配置））
 	mutations := []struct {
 		mut           func(*IdentityInputs)
 		pre, full, id bool
@@ -51,10 +51,12 @@ func TestPreKeyBindsWorktreeNotHead(t *testing.T) {
 		{func(i *IdentityInputs) { i.CLIVersion = "x" }, true, true, true},
 		{func(i *IdentityInputs) { i.GuestScriptsSHA = "x" }, true, true, true},
 		{func(i *IdentityInputs) { i.TemplateDigest = "x" }, true, true, true},
-		{func(i *IdentityInputs) { i.PVEVersion = "x" }, false, false, true},
-		{func(i *IdentityInputs) { i.MachineType = "x" }, false, false, true},
+		{func(i *IdentityInputs) { i.PVEVersion = "x" }, false, true, true},
+		{func(i *IdentityInputs) { i.MachineType = "x" }, false, true, true},
+		{func(i *IdentityInputs) { i.CPUModel = "x" }, false, true, true},
+		{func(i *IdentityInputs) { i.VMConfigSHA = "x" }, false, true, true},
 		{func(i *IdentityInputs) { i.BuildEnvSHA = "x" }, false, true, true},
-		{func(i *IdentityInputs) { i.ProductsSHA = "x" }, false, true, false},
+		{func(i *IdentityInputs) { i.ProductsSHA = "x" }, false, true, true},
 	}
 	for idx, m := range mutations {
 		c := baseInputs()

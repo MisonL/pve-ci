@@ -168,7 +168,7 @@ func (w *windowsCI) EnvFingerprint(ctx context.Context) (string, error) {
 	if err != nil {
 		// The probe touches no project code: every failure is host/transport infra.
 		detail := tailText(append(append([]byte{}, out...), errOut...), 400)
-		return "", fmt.Errorf("%w: env fingerprint: %v %s", ErrBuildInfra, err, detail)
+		return "", fmt.Errorf("%w: %w: env fingerprint: %v %s", ErrBuildInfra, ErrBuildInfraTransient, err, detail)
 	}
 	sum := sha256.Sum256(append(bytes.TrimSpace(out), bytes.TrimSpace(errOut)...))
 	return hex.EncodeToString(sum[:]), nil
@@ -177,15 +177,15 @@ func (w *windowsCI) EnvFingerprint(ctx context.Context) (string, error) {
 // classify maps a transport/process failure onto the build failure classes.
 func (w *windowsCI) classify(ctx context.Context, err error, stdout, stderr []byte) error {
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w: timeout", ErrBuildInfra)
+		return fmt.Errorf("%w: %w: timeout", ErrBuildInfra, ErrBuildInfraTransient)
 	}
 	if code, ok := exitCode(err); ok {
 		// OpenSSH uses 255 for its own connection/auth failures.
 		if code == 255 {
-			return fmt.Errorf("%w: ssh: %v %s", ErrBuildInfra, err, tailText(stderr, 400))
+			return fmt.Errorf("%w: %w: ssh: %v %s", ErrBuildInfra, ErrBuildInfraTransient, err, tailText(stderr, 400))
 		}
 		if bytes.Contains(stdout, []byte("PVECI-INFRA")) {
-			return fmt.Errorf("%w: %v %s", ErrBuildInfra, err, tailText([]byte(bothText(stdout, stderr)), 400))
+			return fmt.Errorf("%w: %w: %v %s", ErrBuildInfra, ErrBuildInfraTransient, err, tailText([]byte(bothText(stdout, stderr)), 400))
 		}
 		// 编译器把诊断写在 stderr：build-failed run 没有归档可查，这条信息是唯一证据。
 		return fmt.Errorf("%w: %v %s", ErrBuildFailed, err, tailText([]byte(bothText(stdout, stderr)), 400))
@@ -371,11 +371,11 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 			return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
 		}
 		if sha != want {
-			return Result{}, fmt.Errorf("%w: source sha mismatch remote=%s local=%s", ErrBuildInfra, sha, want)
+			return Result{}, fmt.Errorf("%w: %w: source sha mismatch remote=%s local=%s", ErrBuildInfra, ErrBuildInfraTransient, sha, want)
 		}
 	}
 	if bytes.Contains(stdout, []byte("PVECI-INFRA")) {
-		return Result{}, fmt.Errorf("%w: %s", ErrBuildInfra, tailText(stdout, 400))
+		return Result{}, fmt.Errorf("%w: %w: %s", ErrBuildInfra, ErrBuildInfraTransient, tailText(stdout, 400))
 	}
 	if bytes.Contains(stdout, []byte("PVECI-BUILDFAIL")) || bytes.Contains(stdout, []byte("PVECI-MISSING")) {
 		// 同上：编译诊断在 stderr，缺失的产物名也一样；没有 stderr 的话 verdict 只剩 marker。
@@ -526,7 +526,7 @@ func extractProducts(stream, manifestData []byte, dir string) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("%w: products tar: %v", ErrBuildInfra, err)
+			return fmt.Errorf("%w: %w: products tar: %v", ErrBuildInfra, ErrBuildInfraTransient, err)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
@@ -545,7 +545,7 @@ func extractProducts(stream, manifestData []byte, dir string) error {
 		}
 		var buf bytes.Buffer
 		if _, err := io.Copy(&buf, tr); err != nil {
-			return fmt.Errorf("%w: products tar: %v", ErrBuildInfra, err)
+			return fmt.Errorf("%w: %w: products tar: %v", ErrBuildInfra, ErrBuildInfraTransient, err)
 		}
 		sum := sha256.Sum256(buf.Bytes())
 		if hex.EncodeToString(sum[:]) != expect {

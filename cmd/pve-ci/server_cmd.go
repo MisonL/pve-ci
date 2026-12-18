@@ -154,12 +154,8 @@ func runServer(args []string) int {
 	httpSrv := server.NewHTTPServer(listen, srv.Handler())
 
 	go gcLoop(ctx, dir, logW)
-	go func() {
-		if werr := wk.Run(ctx); werr != nil {
-			fmt.Fprintln(os.Stderr, "server: worker:", werr)
-			cancel()
-		}
-	}()
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- wk.Run(ctx) }()
 	errCh := make(chan error, 1)
 	go func() {
 		if cert != "" && kpath != "" {
@@ -168,9 +164,28 @@ func runServer(args []string) int {
 		}
 		errCh <- httpSrv.ListenAndServe()
 	}()
+	exit := 0
 	select {
 	case <-ctx.Done():
-		// SIGTERM：先 cancel（worker 停新活、运行中的 run 走取消），再等 StopGrace。
+		// SIGTERM/SIGINT：先取消（worker 停新活、运行中的 run 走取消），再等 worker
+		// 完成 teardown（最多 stopGrace），不能只等 HTTP 关闭就把进程退掉。
+		select {
+		case werr := <-workerDone:
+			if werr != nil {
+				fmt.Fprintln(os.Stderr, "server: worker:", werr)
+				exit = 20
+			}
+		case <-time.After(*stopGrace):
+			fmt.Fprintln(os.Stderr, "server: worker did not stop within stop-grace")
+		}
+	case werr := <-workerDone:
+		// worker 循环异常退出：必须以非 0 退出，否则 systemd Restart=on-failure 不会重启，
+		// 控制器停摆且 queued/running run 无人收敛。
+		if werr != nil {
+			fmt.Fprintln(os.Stderr, "server: worker:", werr)
+			exit = 20
+		}
+		cancel()
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintln(os.Stderr, "server: listen:", err)
@@ -180,7 +195,7 @@ func runServer(args []string) int {
 	shutCtx, shcancel := context.WithTimeout(context.Background(), *stopGrace)
 	defer shcancel()
 	_ = httpSrv.Shutdown(shutCtx)
-	return 0
+	return exit
 }
 
 // gcLoop 每 6 小时跑一次归档 GC（保留 14 天；失败归档按天保留，2GiB 水位才回收非 steps）。

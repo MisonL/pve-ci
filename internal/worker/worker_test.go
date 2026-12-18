@@ -226,7 +226,8 @@ func (fx *workerFx) seedRunning(t *testing.T, id string) *store.Run {
 }
 
 func classVerdictResult(class string) runner.Result {
-	return runner.Result{Verdict: &verdict.Verdict{Status: verdict.StatusFailed, FailureClass: &class}}
+	return runner.Result{Verdict: &verdict.Verdict{Status: verdict.StatusFailed, FailureClass: &class,
+		Retryable: verdict.IsRetryableClass(class)}}
 }
 
 // ---------- tests ----------
@@ -300,10 +301,12 @@ func TestCoalesceUsesServerComputedPreKey(t *testing.T) {
 	}
 }
 
-// 重试预算只覆盖 build_infra_failed（≤2 次重试，共 3 次尝试）。
+// 重试预算只覆盖 build_infra_failed 的可重试子类（≤2 次重试，共 3 次尝试，退避 30s/2m）。
 func TestRetryBudgetOnlyForBuildInfra(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
+	var sleeps []time.Duration
+	fx.w.d.Sleep = func(_ context.Context, d time.Duration) error { sleeps = append(sleeps, d); return nil }
 	fx.fr.fn = func(context.Context, runner.Request) (runner.Result, error) {
 		return classVerdictResult(verdict.FCBuildInfraFailed), nil
 	}
@@ -317,6 +320,23 @@ func TestRetryBudgetOnlyForBuildInfra(t *testing.T) {
 	}
 	if n != 3 {
 		t.Fatalf("infra attempts: %d, want 3", n)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 30*time.Second || sleeps[1] != 2*time.Minute {
+		t.Fatalf("backoff = %v, want [30s 2m]", sleeps)
+	}
+	// build_infra_failed 但非 SSH/传输/超时子类（Retryable=false）：不重试。
+	fx3 := newWorkerFx(t)
+	fx3.fr.fn = func(context.Context, runner.Request) (runner.Result, error) {
+		v := classVerdictResult(verdict.FCBuildInfraFailed).Verdict
+		v.Retryable = false
+		return runner.Result{Verdict: v}, nil
+	}
+	run3 := fx3.submitSameSource("k1")
+	if _, err := fx3.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n3, _ := fx3.st.Attempts(ctx, run3.ID); n3 != 1 {
+		t.Fatalf("non-transient infra attempts: %d, want 1", n3)
 	}
 
 	fx2 := newWorkerFx(t)
@@ -354,7 +374,8 @@ func TestReapOnlyHmacMarked(t *testing.T) {
 	ctx := context.Background()
 	fx := newWorkerFx(t)
 	fx.tr.vms = []pvetransport.VMRow{{VMID: 950, Status: "stopped"}, {VMID: 951, Status: "stopped"}}
-	fx.tr.configs[950] = "description: " + pipeline.RunMarker(fx.key, "20261216T010101-p1-bbbb", 950, fx.now) + "\n"
+	// 孤儿 run（DB 无记录）要过保护窗口才会进回收清单，这里用一小时前的标记。
+	fx.tr.configs[950] = "description: " + pipeline.RunMarker(fx.key, "20261216T010101-p1-bbbb", 950, fx.now.Add(-time.Hour)) + "\n"
 	fx.tr.configs[951] = "description: run=r1:951:1 tok=deadbeef ts=1\n"
 	acts, err := fx.w.Reap(ctx, true)
 	if err != nil || len(acts) != 1 || acts[0].VMID != 950 {
@@ -481,7 +502,23 @@ func TestLeaderVerdictCopiedToFollowers(t *testing.T) {
 	if la.State != "done" || fb.State != "done" {
 		t.Fatalf("states leader=%s follower=%s", la.State, fb.State)
 	}
-	if string(fb.VerdictJSON) != string(la.VerdictJSON) {
+	// 契约字段按行落 runId；业务结论（status/failureClass/evidence）必须一致。
+	var lv, fv struct {
+		RunID        string `json:"runId"`
+		Status       string `json:"status"`
+		FailureClass string `json:"failureClass"`
+		Evidence     string `json:"evidence"`
+	}
+	if err := json.Unmarshal(la.VerdictJSON, &lv); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fb.VerdictJSON, &fv); err != nil {
+		t.Fatal(err)
+	}
+	if lv.RunID != a.ID || fv.RunID != b.ID {
+		t.Fatalf("runId leader=%q follower=%q", lv.RunID, fv.RunID)
+	}
+	if lv.Status != fv.Status || lv.FailureClass != fv.FailureClass || lv.Evidence != fv.Evidence {
 		t.Fatalf("follower verdict %s != leader %s", fb.VerdictJSON, la.VerdictJSON)
 	}
 }
@@ -1259,5 +1296,156 @@ func TestReconcileSweepsLocalStagingArtifacts(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("must not touch %s: %v", p, err)
 		}
+	}
+}
+
+// attach 与 leader 终态竞态：follower 已挂上但 leader 先终态、copy 错过，Reconcile 必须收敛。
+func TestStuckAttachedFollowerSettlesAfterLeaderDone(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	a := fx.submitSameSource("k1")
+	b := fx.submitSameSource("k2")
+	if b.AttachedTo != a.ID {
+		t.Fatalf("precondition attach: %q want %q", b.AttachedTo, a.ID)
+	}
+	// 模拟 leader 已终态，但 copyToFollowers 没跑到。
+	if err := fx.st.SetVerdict(ctx, a.ID, []byte(`{"status":"passed","runId":"`+a.ID+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, a.ID, "queued", "done", a.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.RunOnce(ctx); err != nil { // Reconcile 内 settleQueuedFollowers
+		t.Fatal(err)
+	}
+	b2, err := fx.st.GetRun(ctx, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b2.State != "done" || !strings.Contains(string(b2.VerdictJSON), "passed") {
+		t.Fatalf("follower state=%s verdict=%s", b2.State, b2.VerdictJSON)
+	}
+}
+
+// follower 的取消必须赢过 leader 的 verdict。
+func TestFollowerCancelWinsOverLeaderVerdict(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	a := fx.submitSameSource("k1")
+	b := fx.submitSameSource("k2")
+	if b.AttachedTo != a.ID {
+		t.Fatal("precondition attach")
+	}
+	if err := fx.st.RequestCancel(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := fx.st.GetRun(ctx, b.ID)
+	if b2.State != "done" || !strings.Contains(string(b2.VerdictJSON), "cancelled") {
+		t.Fatalf("cancelled follower state=%s verdict=%s", b2.State, b2.VerdictJSON)
+	}
+	a2, _ := fx.st.GetRun(ctx, a.ID)
+	if a2.State != "done" || !strings.Contains(string(a2.VerdictJSON), "passed") {
+		t.Fatalf("leader state=%s verdict=%s", a2.State, a2.VerdictJSON)
+	}
+}
+
+// 同内容请求在 leader 已 running 时也应合并；else 会多跑一次构建并破坏「同输入合并」承诺。
+func TestSameContentAttachesToRunningLeader(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	a := fx.submitSameSource("k1")
+	if _, err := fx.st.TransitionRun(ctx, a.ID, "queued", "running", a.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	b := fx.submitSameSource("k2")
+	if b.AttachedTo != a.ID {
+		t.Fatalf("attached_to=%q, want running leader %q", b.AttachedTo, a.ID)
+	}
+}
+
+// coalesce:false 显式关闭合并（spec §13.3）：同内容也各自排队。
+func TestCoalesceFalseSkipsAttach(t *testing.T) {
+	fx := newWorkerFx(t)
+	a := fx.submit("tar1", `{"coalesce":false}`, "k1")
+	b := fx.submit("tar1", `{"coalesce":false}`, "k2")
+	if a.ID == b.ID {
+		t.Fatal("distinct idempotency keys must create distinct runs")
+	}
+	if b.AttachedTo != "" {
+		t.Fatalf("coalesce=false attached to %q", b.AttachedTo)
+	}
+}
+
+// 错误路径 verdict 也必须带契约字段（schemaVersion/runId/action），否则客户端解析不一致。
+func TestErrorPathVerdictsAreNormalized(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.w.cfg.QueueDeadline = time.Minute
+	run := fx.submitSameSource("k1")
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		SchemaVersion int    `json:"schemaVersion"`
+		RunID         string `json:"runId"`
+		Action        string `json:"action"`
+		FailureClass  string `json:"failureClass"`
+	}
+	if err := json.Unmarshal(r.VerdictJSON, &v); err != nil {
+		t.Fatalf("verdict json: %v (%s)", err, r.VerdictJSON)
+	}
+	if v.SchemaVersion != verdict.SchemaVersion || v.RunID != run.ID || v.Action != "done" {
+		t.Fatalf("verdict contract fields = %+v", v)
+	}
+	if v.FailureClass != verdict.FCQueueRefused {
+		t.Fatalf("failureClass=%q, want queue_refused", v.FailureClass)
+	}
+}
+
+// 归属不可证（标记不符）：保留 VM 与分配，run 记 orphaned 终态并写审计，不再每轮重试。
+func TestReconcileMarkerMismatchOrphansRun(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.seedRunning(t, "20261216T010101-p1-eeee")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, "some-other-run", vmid, fx.now) + "\n"
+	rep, err := fx.w.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lost) != 1 || rep.Lost[0] != run.ID {
+		t.Fatalf("report=%+v", rep)
+	}
+	if fx.tr.destroyCalls != 0 {
+		t.Fatalf("foreign VM must not be destroyed (destroyCalls=%d)", fx.tr.destroyCalls)
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State != "done" || !strings.Contains(string(got.VerdictJSON), "orphaned") {
+		t.Fatalf("state=%s verdict=%s", got.State, got.VerdictJSON)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept for manual inspection: %+v", allocs)
+	}
+	if n, err := fx.st.CountAudit(ctx, "orphaned_vm"); err != nil || n != 1 {
+		t.Fatalf("orphaned_vm audit rows=%d err=%v", n, err)
+	}
+}
+
+// vmLeftBehind 解析失败按「可能残留」处理：保留分配比提前复用号段安全。
+func TestVMLeftBehindUnparseableKeepsAllocation(t *testing.T) {
+	if !vmLeftBehind([]byte("not json")) {
+		t.Fatal("unparseable verdict must conservatively keep the allocation")
 	}
 }
