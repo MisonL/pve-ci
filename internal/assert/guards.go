@@ -20,7 +20,10 @@ type TextRef struct {
 }
 
 type GuardSpec struct {
-	Type     string   `json:"type"`
+	Type string `json:"type"`
+	// Root 指定守卫在哪个树上求值：""/"products" = 构建产物（默认），"source" = 源码快照。
+	// 默认产物根防止源码快照里的同名旧文件替产物通过守卫。
+	Root     string   `json:"root,omitempty"`
 	Paths    []string `json:"paths,omitempty"`
 	Manifest string   `json:"manifest,omitempty"`
 	File     string   `json:"file,omitempty"`

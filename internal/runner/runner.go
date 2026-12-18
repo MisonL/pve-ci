@@ -234,8 +234,18 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 	}
 	var st struct {
 		PVEVersion string `json:"pveversion"`
+		CPUInfo    struct {
+			Model string `json:"model"`
+		} `json:"cpuinfo"`
 	}
 	_ = json.Unmarshal(nodeOut, &st)
+	// VM 配置摘要：绑定 ci.json 的 vm 段（模板/CPU/内存/网络等执行环境），
+	// 与模板摘要、CPU 型号一起进入 EnvFingerprint。
+	var vmSum [sha256.Size]byte
+	if ci != nil {
+		vmCfg, _ := json.Marshal(ci.VM)
+		vmSum = sha256.Sum256(vmCfg)
+	}
 	buildEnv := ""
 	if r.d.Backend != nil {
 		if fp, ferr := r.d.Backend.EnvFingerprint(ctx); ferr == nil {
@@ -251,7 +261,8 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 		GitHead: "", TrackedDiff: "", WorktreeSnapshot: srcSHA,
 		CIJSONRaw: req.CIConfig, CLIVersion: version.Version, GuestScriptsSHA: guestSHA,
 		TemplateDigest: hex.EncodeToString(tplSum[:]), PVEVersion: st.PVEVersion,
-		MachineType: "q35", BuildEnvSHA: buildEnv,
+		MachineType: "q35", CPUModel: st.CPUInfo.Model, VMConfigSHA: hex.EncodeToString(vmSum[:]),
+		BuildEnvSHA: buildEnv,
 	}, nil
 }
 
@@ -265,35 +276,27 @@ func randomNonce() string {
 }
 
 // checkBuildGuards 执行 ci.json buildGuards（spec §5.5 闭集）。
-// productsDir 是构建回传的产物树，sourceDir 是解包的源码树；逐根尝试，
-// 让只引用产物或只引用源码的守卫都能在正确的根下求值。
+// 默认在构建产物树上求值；g.Root=="source" 时才读源码快照。
+// 绝不"任一树通过即绿"：源码快照里的旧文件不能替产物通过守卫。
 func checkBuildGuards(ci *ciproj.Project, productsDir, sourceDir string) error {
 	if len(ci.BuildGuards) == 0 {
 		return nil
 	}
-	var roots []string
-	if productsDir != "" {
-		roots = append(roots, productsDir)
-	}
-	if sourceDir != "" {
-		roots = append(roots, sourceDir)
-	}
-	if len(roots) == 0 {
-		return fmt.Errorf("buildGuards declared but no products/source tree available")
-	}
 	for _, g := range ci.BuildGuards {
-		var lastErr error
-		ok := false
-		for _, root := range roots {
-			if err := assert.Check(g, root); err != nil {
-				lastErr = err
-				continue
-			}
-			ok = true
-			break
+		var root string
+		switch g.Root {
+		case "", "products":
+			root = productsDir
+		case "source":
+			root = sourceDir
+		default:
+			return fmt.Errorf("buildGuard %s: unknown root %q", g.Type, g.Root)
 		}
-		if !ok {
-			return fmt.Errorf("buildGuard %s: %w", g.Type, lastErr)
+		if root == "" {
+			return fmt.Errorf("buildGuard %s: root %q tree not available", g.Type, g.Root)
+		}
+		if err := assert.Check(g, root); err != nil {
+			return fmt.Errorf("buildGuard %s: %w", g.Type, err)
 		}
 	}
 	return nil

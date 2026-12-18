@@ -119,10 +119,28 @@ func TestBuildGuardsRunAgainstProductsAndSource(t *testing.T) {
 	}
 	ci := &ciproj.Project{BuildGuards: []assert.GuardSpec{
 		{Type: "filesExist", Paths: []string{"bin/x.bin"}},
-		{Type: "textEqualAcross", A: assert.TextRef{File: "a.txt", Regex: "(?s)(.*)"}, B: assert.TextRef{File: "b.txt", Regex: "(?s)(.*)"}},
+		{Type: "textEqualAcross", Root: "source", A: assert.TextRef{File: "a.txt", Regex: "(?s)(.*)"}, B: assert.TextRef{File: "b.txt", Regex: "(?s)(.*)"}},
 	}}
 	if err := checkBuildGuards(ci, products, src); err != nil {
 		t.Fatalf("guards: %v", err)
+	}
+	// 默认根是产物树：产物里没有、只有源码里有的文件不能把守卫放绿。
+	onlyInSource := &ciproj.Project{BuildGuards: []assert.GuardSpec{
+		{Type: "filesExist", Paths: []string{"a.txt"}},
+	}}
+	if err := checkBuildGuards(onlyInSource, products, src); err == nil {
+		t.Fatal("default guard root must be the products tree, not the source snapshot")
+	}
+	// 显式 source 根才允许读源码快照；未知根直接报错。
+	if err := checkBuildGuards(&ciproj.Project{BuildGuards: []assert.GuardSpec{
+		{Type: "filesExist", Root: "source", Paths: []string{"a.txt"}},
+	}}, products, src); err != nil {
+		t.Fatalf("source-rooted guard: %v", err)
+	}
+	if err := checkBuildGuards(&ciproj.Project{BuildGuards: []assert.GuardSpec{
+		{Type: "filesExist", Root: "elsewhere", Paths: []string{"bin/x.bin"}},
+	}}, products, src); err == nil {
+		t.Fatal("unknown guard root must fail closed")
 	}
 	bad := &ciproj.Project{BuildGuards: []assert.GuardSpec{{Type: "filesExist", Paths: []string{"bin/missing.exe"}}}}
 	if err := checkBuildGuards(bad, products, src); err == nil {
@@ -143,5 +161,31 @@ func TestGuestStepTransportTimeoutIsNotStepTimeout(t *testing.T) {
 	}
 	if errors.Is(err, pipeline.ErrStepTimeout) {
 		t.Fatalf("transport i/o timeout must not map to step timeout: %v", err)
+	}
+}
+
+// EnvFingerprint 的 CPUModel / VMConfigSHA 必须有真实来源，不能恒为空串。
+func TestIdentityInputsPopulateCPUModelAndVMConfig(t *testing.T) {
+	tr := pvetransport.NewFake().
+		On("QmConfig", []byte("name: tpl\n"), nil).
+		On("PveshGet", []byte(`{"pveversion":"pve-manager/9.3.1/x","cpuinfo":{"model":"Intel Xeon Gold 6248R"}}`), nil)
+	cfg := &config.Config{}
+	cfg.VMID.Template = 899
+	r := New(Deps{T: tr, Cfg: cfg})
+	ci := &ciproj.Project{VM: ciproj.VMSpec{CPU: 2, MemoryMiB: 2048}}
+	in, err := r.identityInputs(context.Background(), ci, Request{RunID: "r1", ContentSHA: "src1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.CPUModel != "Intel Xeon Gold 6248R" {
+		t.Fatalf("CPUModel = %q", in.CPUModel)
+	}
+	if len(in.VMConfigSHA) != 64 {
+		t.Fatalf("VMConfigSHA = %q, want sha256 hex", in.VMConfigSHA)
+	}
+	if pipeline.EnvFingerprint(in) == pipeline.EnvFingerprint(pipeline.IdentityInputs{
+		TemplateDigest: in.TemplateDigest, PVEVersion: in.PVEVersion, MachineType: in.MachineType,
+	}) {
+		t.Fatal("env fingerprint must change with CPU model / VM config")
 	}
 }

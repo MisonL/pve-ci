@@ -303,5 +303,12 @@ func Parse(raw []byte, source string) (*Project, error) {
 			return nil, fmt.Errorf("stage.from %q must be a repo-relative path (no absolute/..)", se.From)
 		}
 	}
+	for _, g := range p.BuildGuards {
+		switch g.Root {
+		case "", "products", "source":
+		default:
+			return nil, fmt.Errorf("buildGuard %s: root %q must be products or source", g.Type, g.Root)
+		}
+	}
 	return &p, nil
 }
