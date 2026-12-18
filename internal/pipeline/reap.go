@@ -186,11 +186,14 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 				continue
 			}
 		}
-		// 意图先写后执行：journal 失败时不停机、不销毁。
-		if ierr := writeJournal(l, j, "", ledger.TypeDestroyIssued, map[string]any{"vmid": a.VMID, "by": "reap"}); ierr != nil {
+		volids := volidsFromConfig(cfgOut)
+		// 意图先写后执行：journal 失败时不停机、不销毁。卷清单随意图持久化，
+		// 后续 reconcile 在 VM 消失后才能核对 thin 存储残留（空清单会零迭代误判通过）。
+		if ierr := writeJournal(l, j, "", ledger.TypeDestroyIssued, map[string]any{
+			"vmid": a.VMID, "volids": toAny(volids), "by": "reap",
+		}); ierr != nil {
 			return rep, fmt.Errorf("reap %d: destroy intent: %w", a.VMID, ierr)
 		}
-		volids := volidsFromConfig(cfgOut)
 		// 保现场的 VM 仍在运行，qm destroy 会拒绝（真机：VM is running - destroy failed）；
 		// 保留窗口已过，先强制停机。已停机的 VM 这里可能报错，交给 destroy 兜底。
 		_, _ = t.QmStop(ctx, a.VMID)

@@ -227,3 +227,64 @@ func TestReconcileAdoptIntentGate(t *testing.T) {
 		t.Fatal("destroy must not run after a failed adopt intent")
 	}
 }
+
+// adopt 卷残留失败后必须留下带 volids 的 destroy_issued；下一轮 VM 消失仍要核卷，
+// 绝不能直接写 lost（否则孤儿 thin 卷被永久遗忘，ledger 还声称已销毁）。
+func TestReconcileAdoptResidueSurvivesNextRound(t *testing.T) {
+	k := testKey(t)
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	clk.wall = clk.wall.Add(10 * time.Minute)
+	cfgText := []byte("description: " + RunMarker(k, testRunID, 912, clk.wall) +
+		"\nscsi0: local-lvm:vm-912-disk-0,size=32G\n")
+
+	f1 := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{{VMID: 912, Status: "running"}}, nil).
+		On("QmConfig", cfgText, nil).
+		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
+		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
+		On("QmConfig", nil, errors.New("configuration file does not exist")).
+		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
+	if _, err := Reconcile(context.Background(), f1, l, clk, testConfig(), k); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := l.View()
+	rs := view.Runs[testRunID]
+	if rs.Terminal {
+		t.Fatal("adopt with volume residue must not terminalize the run")
+	}
+	var sawVolids bool
+	for _, ev := range rs.Events {
+		if ev.Type == ledger.TypeLost {
+			t.Fatal("unproven destroy wrote lost on round 1")
+		}
+		if ev.Type == ledger.TypeDestroyIssued {
+			if raw, ok := ev.Data["volids"].([]any); ok && len(raw) == 1 {
+				sawVolids = true
+			}
+		}
+	}
+	if !sawVolids {
+		t.Fatalf("destroy intent must record volume list for later proof: %+v", rs.Events)
+	}
+
+	// 第二轮（租约再次过期）：VM 不在实况里，但卷仍残留 → 继续 Residues，不得 lost/freed。
+	clk.wall = clk.wall.Add(10 * time.Minute)
+	f2 := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{}, nil).
+		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
+	rep, err := Reconcile(context.Background(), f2, l, clk, testConfig(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lost) != 0 || len(rep.Freed) != 0 || len(rep.Residues[testRunID]) == 0 {
+		t.Fatalf("round 2 must keep residue unresolved: %+v", rep)
+	}
+	view, _ = l.View()
+	for _, ev := range view.Runs[testRunID].Events {
+		if ev.Type == ledger.TypeLost {
+			t.Fatal("round 2 terminalized an unproven destroy as lost")
+		}
+	}
+}

@@ -165,8 +165,15 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 				if err := appendEvent(ledger.TypeAdopt, map[string]any{"vmid": vmid, "action": "adopt_teardown"}); err != nil {
 					return rep, err
 				}
-				// 认领 = 执行收尾：stop → destroy → config-gone + 卷残留证明；失败留待 supervisor 重试
+				// 认领 = 执行收尾：stop → destroy → config-gone + 卷残留证明；失败留待下一轮/人工。
+				// 意图必须先落账（带卷清单）：残留未证实时下一轮 VM 已消失，只能靠这里记下的
+				// destroy_issued + volids 继续核卷，否则会被当成无证明的 lost 收口。
 				volids := volidsFromConfig(cfgOut)
+				if err := appendEvent(ledger.TypeDestroyIssued, map[string]any{
+					"vmid": vmid, "volids": toAny(volids), "by": "adopt",
+				}); err != nil {
+					return rep, err
+				}
 				_, _ = t.QmStop(ctx, vmid)
 				if _, derr := t.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: vmid}); derr == nil {
 					if _, cerr := t.QmConfig(ctx, vmid); cerr != nil && isConfigGone(cerr) {

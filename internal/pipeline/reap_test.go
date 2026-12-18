@@ -338,3 +338,40 @@ func TestReapExecuteRequiresDestroyProof(t *testing.T) {
 		})
 	}
 }
+
+// ReapExecute 的 destroy_issued 意图必须带 volids：后续 reconcile 在 VM 已消失时
+// 靠它核对 thin 存储残留；空清单会零迭代误判"无残留"。
+func TestReapExecuteDestroyIntentRecordsVolids(t *testing.T) {
+	k := testKey(t)
+	ts := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	desc := markerDesc(k, "run", testRunID, 912, ts)
+	purpose := markerPurpose("run", testRunID, 912, ts)
+	cfgText := []byte("description: " + desc + "\nscsi0: local-lvm:vm-912-disk-0,size=32G\n")
+	acts := []Action{{VMID: 912, Class: "destroy", Purpose: purpose, Reason: "test"}}
+	l, _, _ := newLedger(t)
+	f := pvetransport.NewFake().
+		On("QmConfig", cfgText, nil).
+		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
+		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
+		On("QmConfig", nil, errors.New("configuration file does not exist")).
+		On("PveshGet", []byte("[]"), nil)
+	rep, err := ReapExecute(context.Background(), f, l, acts, false, k, testConfig())
+	if err != nil || len(rep.Destroyed) != 1 {
+		t.Fatalf("rep=%+v err=%v", rep, err)
+	}
+	evs, err := l.Events()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		if ev.Type != ledger.TypeDestroyIssued {
+			continue
+		}
+		raw, _ := ev.Data["volids"].([]any)
+		if len(raw) != 1 || raw[0] != "local-lvm:vm-912-disk-0" {
+			t.Fatalf("destroy_issued volids = %#v", ev.Data["volids"])
+		}
+		return
+	}
+	t.Fatal("destroy_issued event missing")
+}
