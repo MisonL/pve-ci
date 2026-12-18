@@ -69,12 +69,12 @@ ISO_DIR=$MIRROR_ROOT/template/iso
 ISO=$ISO_DIR/$ISO_NAME
 mkdir -p "$ISO_DIR"
 if [ -e "$ISO" ]; then echo "selftest: $ISO already exists, refusing"; exit 1; fi
-ok "$(run iso-path "hdd:iso/ci-selftest-missing-$STAMP.iso\n")" "iso-path before upload"
-ok "$(run iso-alloc "hdd:iso/$ISO_NAME\n100000\n")" "iso-alloc"
+ok "$(run iso-path "hdd:iso/ci-selftest-missing-$STAMP.iso"$'\n')" "iso-path before upload"
+ok "$(run iso-alloc "hdd:iso/$ISO_NAME"$'\n100000\n')" "iso-alloc"
 if [ "$(stat -c %s "$ISO" 2>/dev/null)" = "100000" ]; then pass=$((pass + 1)); else echo "FAIL: iso-alloc size"; fail=$((fail + 1)); fi
-bad "$(run iso-alloc "hdd:iso/$ISO_NAME\n100000\n")" "iso-alloc existing"
-ok "$(run iso-put "hdd:iso/$ISO_NAME 5\nhello")" "iso-put"
-ok "$(run iso-path "hdd:iso/$ISO_NAME\n")" "iso-path"
+bad "$(run iso-alloc "hdd:iso/$ISO_NAME"$'\n100000\n')" "iso-alloc existing"
+ok "$(run iso-put "hdd:iso/$ISO_NAME 5"$'\nhello')" "iso-put"
+ok "$(run iso-path "hdd:iso/$ISO_NAME"$'\n')" "iso-path"
 ok "$(run iso-delete "$ISO
 ")" "iso-delete"
 
@@ -95,6 +95,6 @@ bad "$(run qm-guest-exec $'950\n0\n0\n65\nx\n')" "guest exec argc over 64"
 bad "$(run qm-guest-exec $'950\n0\n0\n1\na;b\n')" "guest exec bad arg"
 bad "$(run qm-guest-exec-status $'950\nabc\n')" "bad pid"
 bad "$(run pvesh-get $'/nodes/'"$NODE"$'/status\nextra\n')" "pvesh extra line"
-ok "$(run iso-put "hdd:iso/ci-selftest2-$STAMP.iso 10\nhi")" "iso-put size mismatch"
+bad "$(run iso-put "hdd:iso/ci-selftest2-$STAMP.iso 10"$'\nhi')" "iso-put size mismatch"
 echo "selftest: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
