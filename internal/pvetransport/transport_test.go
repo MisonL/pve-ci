@@ -497,3 +497,43 @@ func TestValidGuestPathRejectsWin32Aliases(t *testing.T) {
 		}
 	}
 }
+
+// 发给 wrapper 的 guest 路径必须是规范形式（评审第 4 轮：两侧谓词不一致）。
+func TestFileReadSendsCanonicalPath(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: `{"result":{"buffer":"","truncated":false,"bytes-read":0}}`}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	if _, err := tr.FileRead(context.Background(), 912, `C:/CI/logs/r1.log`, 0, 1024); err != nil {
+		t.Fatalf("FileRead: %v", err)
+	}
+	if !strings.Contains(rec.calls[0].stdin, "\nC:\\ci\\logs\\r1.log\n") {
+		t.Fatalf("stdin must carry canonical path: %q", rec.calls[0].stdin)
+	}
+}
+
+// 镜像日志名限定为 ci-log-<id>.jsonl：通配符、空白、分隔符一律拒绝（wrapper 侧同一谓词）。
+func TestMirrorPathNameIsStrict(t *testing.T) {
+	cfg := testConfig()
+	cfg.MirrorRoot = "/mnt/pve/ci-mirror"
+	rec := &recorder{}
+	tr := newWithExec(cfg, rec.exec)
+	for _, bad := range []string{
+		"/mnt/pve/ci-mirror/ci-log-*.jsonl",
+		"/mnt/pve/ci-mirror/ci-log-a b.jsonl",
+		"/mnt/pve/ci-mirror/sub/ci-log-a.jsonl",
+		"/mnt/pve/ci-mirror/ci-log-..jsonl",
+		"/mnt/pve/ci-mirror/ci-log-a?.jsonl",
+		"/other/ci-log-a.jsonl",
+	} {
+		if err := tr.LogMirrorPut(context.Background(), bad, []byte("x")); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("LogMirrorPut(%q) err = %v, want ErrTokenInvalid", bad, err)
+		}
+	}
+	for _, ok := range []string{
+		"/mnt/pve/ci-mirror/ci-log-20261219T010203-p1-abcd.jsonl",
+		"/mnt/pve/ci-mirror/ci-log-probe-1700000000.jsonl",
+	} {
+		if err := tr.validMirrorPath(ok); err != nil {
+			t.Errorf("validMirrorPath(%q) = %v, want nil", ok, err)
+		}
+	}
+}

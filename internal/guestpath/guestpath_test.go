@@ -1,0 +1,140 @@
+package guestpath
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// sharedMatrix 是 Go 谓词与 host wrapper bash 谓词共用的路径矩阵（评审第 4 轮逐项复核）。
+// 两侧必须对同一输入给出一致结论：Go 侧 Validate/Normalize，bash 侧 check_guest_ci_path。
+var sharedMatrix = []struct {
+	in   string
+	ok   bool
+	norm string // ok 时的规范化结果
+}{
+	{`C:\ci\logs\ok.log`, true, `C:\ci\logs\ok.log`},
+	{`c:/ci/logs/ok.log`, true, `C:\ci\logs\ok.log`},
+	{`C:\CI\logs\ok.log`, true, `C:\ci\logs\ok.log`},
+	{`C:\ci\logs\a..b.log`, true, `C:\ci\logs\a..b.log`},
+	{`C:\ci\logs\a.txt`, true, `C:\ci\logs\a.txt`},
+	{`C:\ci\logs/中文.txt`, true, `C:\ci\logs\中文.txt`},
+	{`C:\ci\`, true, `C:\ci\`},
+	{`C:\ci\logs\a.log.`, false, ""},
+	{`C:\ci\folder \a.log`, false, ""},
+	{`C:\ci\folder.\a.log`, false, ""},
+	{`C:\ci\..\Windows\win.ini`, false, ""},
+	{`C:\ci\logs\..\a.log`, false, ""},
+	{`\\server\share\a.txt`, false, ""},
+	{`\\?\C:\ci\a.txt`, false, ""},
+	{`\ci\logs\a.txt`, false, ""},
+	{`C:\ci\logs\a[1].log`, false, ""},
+	{`C:\ci\logs\a*.log`, false, ""},
+	{`C:\ci\logs\a?.log`, false, ""},
+	{`C:\ci\logs\cost$1.log`, false, ""},
+	{`C:\ci\logs\a&b.log`, false, ""},
+	{`C:\ci\logs\a;b.log`, false, ""},
+	{`C:\ci\logs\a'b.log`, false, ""},
+	{"C:\\ci\\logs\\a`b.log", false, ""},
+	{`C:\ci\logs\a"b.log`, false, ""},
+	{`C:\ci\logs\a|b.log`, false, ""},
+	{`C:\ci\logs\a>b.log`, false, ""},
+	{`C:\ci\logs\a<b.log`, false, ""},
+	{"C:\\ci\\logs\\a\tb.txt", false, ""},
+	{"C:\\ci\\logs\\a\nb.txt", false, ""},
+	{`C:\ci`, false, ""},
+	{``, false, ""},
+}
+
+func TestValidateAndNormalizeMatrix(t *testing.T) {
+	for _, c := range sharedMatrix {
+		err := Validate(c.in)
+		if c.ok && err != nil {
+			t.Errorf("Validate(%q) = %v, want nil", c.in, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("Validate(%q) = nil, want error", c.in)
+		}
+		norm, nerr := Normalize(c.in)
+		if c.ok {
+			if nerr != nil || norm != c.norm {
+				t.Errorf("Normalize(%q) = (%q, %v), want (%q, nil)", c.in, norm, nerr, c.norm)
+			}
+		} else if nerr == nil {
+			t.Errorf("Normalize(%q) = (%q, nil), want error", c.in, norm)
+		}
+	}
+}
+
+// 宿主 wrapper 的 check_guest_ci_path 必须与 Go 谓词逐项一致：
+// Go 接受的输入经 Normalize 后 bash 必接受；Go 拒绝的输入 bash 必拒绝；
+// 非规范形式（前向斜杠、大小写变体）bash 一律拒绝（归一化只在 Go 侧做一次）。
+func TestBashWrapperParity(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash unavailable")
+	}
+	src, err := os.ReadFile("../../deploy/pve-host/pve-ci-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := extractBashFunc(t, string(src), "check_guest_ci_path")
+	run := func(p string) int {
+		script := "die() { echo \"$1\" >&2; exit \"${2:-65}\"; }\n" + fn + "\ncheck_guest_ci_path \"$1\"\n"
+		cmd := exec.Command("bash", "-c", script, "_", p)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			if ee.ExitCode() == 65 {
+				return 65
+			}
+		}
+		t.Fatalf("bash harness for %q: %v (%s)", p, err, out)
+		return -1
+	}
+	for _, c := range sharedMatrix {
+		goOK := Validate(c.in) == nil
+		norm := c.in
+		if goOK {
+			norm = c.norm
+		}
+		if goOK {
+			if code := run(norm); code != 0 {
+				t.Errorf("go accepts %q (canonical %q) but bash rejects with %d", c.in, norm, code)
+			}
+		} else {
+			if code := run(c.in); code == 0 {
+				t.Errorf("go rejects %q but bash accepts it", c.in)
+			}
+		}
+	}
+	for _, nc := range []string{`C:/ci/logs/ok.log`, `C:\CI\logs\ok.log`, `C:\ci\logs/ok.log`} {
+		if code := run(nc); code == 0 {
+			t.Errorf("bash must reject non-canonical form %q", nc)
+		}
+	}
+}
+
+func extractBashFunc(t *testing.T, src, name string) string {
+	t.Helper()
+	lines := strings.Split(src, "\n")
+	start := -1
+	for i, l := range lines {
+		if l == name+"() {" {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("bash function %s not found in wrapper", name)
+	}
+	for i := start + 1; i < len(lines); i++ {
+		if lines[i] == "}" {
+			return strings.Join(lines[start:i+1], "\n")
+		}
+	}
+	t.Fatalf("bash function %s not terminated", name)
+	return ""
+}

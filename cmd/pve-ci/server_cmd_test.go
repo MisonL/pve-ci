@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/store"
 )
 
@@ -111,5 +112,40 @@ func TestArchiveRefsProtectNonTerminalAndRetainedRuns(t *testing.T) {
 	}
 	if refs[expired.ID] {
 		t.Fatalf("expired retain run %s must not be referenced: %v", expired.ID, refs)
+	}
+}
+
+// CLI 本地 reap 没有常驻 server：产物 GC 必须由 reap 在持锁期间自己执行（评审第 4 轮）。
+// 保留窗沿用 productGCWindow 的 7 天下限，缓存引用与 age 判定复用 pruneProducts。
+func TestLocalProductsGCAppliesWindowFloor(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name string
+		age  time.Duration
+	}{
+		{"young", 3 * 24 * time.Hour},
+		{"old", 8 * 24 * time.Hour},
+	} {
+		d := filepath.Join(dir, "products", c.name)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "f.bin"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := now.Add(-c.age)
+		if err := os.Chtimes(d, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.Config{}
+	cfg.Reuse.MaxCacheAgeHours = 1 // 低于 7 天下限：仍应按 7 天窗口保留 young
+	removed, err := localProductsGC(dir, cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != "old" {
+		t.Fatalf("removed = %v, want [old]", removed)
 	}
 }

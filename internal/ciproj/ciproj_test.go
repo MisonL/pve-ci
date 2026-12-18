@@ -158,3 +158,36 @@ func TestBuildEnvNameRejected(t *testing.T) {
 		t.Fatalf("err = %v, want invalid env name", err)
 	}
 }
+
+// logPath/stdoutLog 走与 guest 读路径同一谓词：Win32 别名与通配符在配置期就拒绝，并归一成规范形式。
+func TestLogPathAliasesRejectedAndNormalized(t *testing.T) {
+	for _, bad := range []string{
+		`C:\ci\..\Users\Public\run.log`,
+		`C:\ci\logs\run.log.`,
+		`C:\ci\logs\run.log `,
+		`C:\ci\logs\a*.log`,
+		`C:\ci\logs\a[1].log`,
+	} {
+		esc := strings.ReplaceAll(bad, `\`, `\\`)
+		cfg := replaceOnce(t, validJSON, `"timeout": "2m", "expectedExitCodes": [0] }`,
+			`"timeout": "2m", "expectedExitCodes": [0], "logPath": "`+esc+`" }`)
+		if _, err := load(t, cfg); err == nil {
+			t.Errorf("logPath %q must be rejected at config time", bad)
+		}
+	}
+	cfg := replaceOnce(t, validJSON, `"timeout": "2m", "expectedExitCodes": [0] }`,
+		`"timeout": "2m", "expectedExitCodes": [0], "logPath": "c:/CI/logs/run.log" }`)
+	p, err := load(t, cfg)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	found := ""
+	for _, st := range p.Steps {
+		if st.LogPath != "" {
+			found = st.LogPath
+		}
+	}
+	if found != `C:\ci\logs\run.log` {
+		t.Fatalf("logPath = %q, want canonical C:\\ci\\logs\\run.log", found)
+	}
+}

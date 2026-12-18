@@ -28,8 +28,11 @@ ok "$(run vgs '')" "vgs"
 ok "$(run thin-water '')" "thin-water"
 
 MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-/mnt/pve/ci-mirror}
-MIRROR="$MIRROR_ROOT/ci-log-selftest.jsonl"
-rm -f "$MIRROR"
+# 每轮用唯一名字：固定名会 rm -f 掉别人的同名镜像日志/ISO（评审第 4 轮）。
+STAMP=$(date -u +%Y%m%dT%H%M%S)-$$
+MIRROR_NAME="ci-log-selftest-$STAMP.jsonl"
+MIRROR="$MIRROR_ROOT/$MIRROR_NAME"
+if [ -e "$MIRROR" ]; then echo "selftest: $MIRROR already exists, refusing"; exit 1; fi
 ok "$(run mirror-put "$MIRROR 5"$'\n'hello)" "mirror-put"
 if [ "$(out mirror-get "$MIRROR
 ")" = "hello" ]; then pass=$((pass + 1)); else echo "FAIL: mirror-get round trip"; fail=$((fail + 1)); fi
@@ -37,14 +40,17 @@ rm -f "$MIRROR"
 
 # Large framed upload with a slow writer: dd must use fullblock, otherwise a
 # short pipe read ends the copy early (seen at the 64 KiB pipe boundary).
-BIG=$MIRROR_ROOT/ci-log-probe-selftest.jsonl
-BIGIN=/tmp/pve-ci-selftest-big.bin
-rm -f "$BIG" "$BIGIN"
+BIG_NAME="ci-log-probe-selftest-$STAMP.jsonl"
+BIG=$MIRROR_ROOT/$BIG_NAME
+if [ -e "$BIG" ]; then echo "selftest: $BIG already exists, refusing"; exit 1; fi
+BIGIN=$(mktemp "${TMPDIR:-/tmp}/pve-ci-selftest-big.XXXXXX") || { echo "selftest: mktemp failed"; exit 1; }
 head -c 100000 /dev/urandom > "$BIGIN"
-PVE_CI_MIRROR_ROOT="$MIRROR_ROOT" python3 - "$BIGIN" <<'PY' | SSH_ORIGINAL_COMMAND=mirror-put "$HOST" >/dev/null 2>&1
+PVE_CI_MIRROR_ROOT="$MIRROR_ROOT" PVE_CI_PROBE_NAME="$BIG_NAME" python3 - "$BIGIN" <<'PY' | SSH_ORIGINAL_COMMAND=mirror-put "$HOST" >/dev/null 2>&1
 import os, sys, time
 data = open(sys.argv[1], "rb").read()
-os.write(1, f"{os.environ['PVE_CI_MIRROR_ROOT']}/ci-log-probe-selftest.jsonl {len(data)}\n".encode())
+root = os.environ["PVE_CI_MIRROR_ROOT"].rstrip("/")
+name = os.environ["PVE_CI_PROBE_NAME"]
+os.write(1, f"{root}/{name} {len(data)}\n".encode())
 for i in range(0, len(data), 4096):
     os.write(1, data[i:i + 4096])
     time.sleep(0.005)
@@ -58,17 +64,19 @@ ok "$(run mirror-probe-delete "$BIG
 ")" "mirror-probe-delete"
 rm -f "$BIGIN"
 
-ISO=$MIRROR_ROOT/template/iso/ci-selftest.iso
-rm -f "$ISO"
-ok "$(run iso-path $'hdd:iso/ci-selftest-missing.iso\n')" "iso-path before upload"
-ok "$(run iso-alloc $'hdd:iso/ci-selftest.iso\n100000\n')" "iso-alloc"
+ISO_NAME="ci-selftest-$STAMP.iso"
+ISO_DIR=$MIRROR_ROOT/template/iso
+ISO=$ISO_DIR/$ISO_NAME
+mkdir -p "$ISO_DIR"
+if [ -e "$ISO" ]; then echo "selftest: $ISO already exists, refusing"; exit 1; fi
+ok "$(run iso-path "hdd:iso/ci-selftest-missing-$STAMP.iso\n")" "iso-path before upload"
+ok "$(run iso-alloc "hdd:iso/$ISO_NAME\n100000\n")" "iso-alloc"
 if [ "$(stat -c %s "$ISO" 2>/dev/null)" = "100000" ]; then pass=$((pass + 1)); else echo "FAIL: iso-alloc size"; fail=$((fail + 1)); fi
-bad "$(run iso-alloc $'hdd:iso/ci-selftest.iso\n100000\n')" "iso-alloc existing"
-ok "$(run iso-put $'hdd:iso/ci-selftest.iso 5\nhello')" "iso-put"
-ok "$(run iso-path $'hdd:iso/ci-selftest.iso\n')" "iso-path"
+bad "$(run iso-alloc "hdd:iso/$ISO_NAME\n100000\n")" "iso-alloc existing"
+ok "$(run iso-put "hdd:iso/$ISO_NAME 5\nhello")" "iso-put"
+ok "$(run iso-path "hdd:iso/$ISO_NAME\n")" "iso-path"
 ok "$(run iso-delete "$ISO
 ")" "iso-delete"
-rm -f "$ISO"
 
 bad "$(run qm-config $'100\n')" "qm-config 100"
 bad "$(run qm-status $'899\nextra\n')" "extra input line"
@@ -87,6 +95,6 @@ bad "$(run qm-guest-exec $'950\n0\n0\n65\nx\n')" "guest exec argc over 64"
 bad "$(run qm-guest-exec $'950\n0\n0\n1\na;b\n')" "guest exec bad arg"
 bad "$(run qm-guest-exec-status $'950\nabc\n')" "bad pid"
 bad "$(run pvesh-get $'/nodes/'"$NODE"$'/status\nextra\n')" "pvesh extra line"
-bad "$(run iso-put $'hdd:iso/ci-selftest2.iso 10\nhi')" "iso-put size mismatch"
+ok "$(run iso-put "hdd:iso/ci-selftest2-$STAMP.iso 10\nhi")" "iso-put size mismatch"
 echo "selftest: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

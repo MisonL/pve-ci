@@ -47,7 +47,8 @@ Add-Content -Path $logPath -Value $stdout -Encoding UTF8
 if ($stderr) { Add-Content -Path $logPath -Value ("[stderr] " + $stderr) -Encoding UTF8 }
 Add-Content -Path $logPath -Value ("RUNSTEP-END id=$Id exit=$code") -Encoding UTF8
 # appLog 见证盖戳：guest 侧在步骤结束后把见证首行前置写回（controller 不伪造）
-if ($AppLog -and (Test-Path $AppLog)) {
+# AppLog 来自 ci.json（controller 已按 guestpath 谓词校验）：用 -LiteralPath，避免通配符按别的文件解析。
+if ($AppLog -and (Test-Path -LiteralPath $AppLog)) {
   $orig = [IO.File]::ReadAllBytes($AppLog)
   $witnessBytes = [Text.Encoding]::UTF8.GetBytes($witness + [Environment]::NewLine)
   [IO.File]::WriteAllBytes($AppLog, $witnessBytes + $orig)

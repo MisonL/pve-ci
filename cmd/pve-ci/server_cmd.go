@@ -271,6 +271,12 @@ func productGCWindow(cfg *config.Config) time.Duration {
 	return window
 }
 
+// localProductsGC 在 CLI 本地 reap 的 --execute 路径（已持 stateDir 排他锁、无常驻 server
+// writer）里回收内容寻址产物：此时重新打开 cache.jsonl 不会读到压缩中间态。
+func localProductsGC(stateDir string, cfg *config.Config, now time.Time) ([]string, error) {
+	return pruneProducts(stateDir, productGCWindow(cfg), now, nil)
+}
+
 // pruneProducts 删除 products/<sha> 中未被缓存保留窗引用且 mtime 超过 window 的目录。
 // cache 必须是当前 writer 持有的实例：重新打开 cache.jsonl 会在 writer 压缩文件时
 // 读到压缩中途/旧快照，误删仍被缓存命中的产物。nil 留给旧调用方（离线 reap 路径），

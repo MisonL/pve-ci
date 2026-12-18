@@ -87,7 +87,10 @@ func TestMirrorProbeDeleteGuarded(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := string(b)
-	if !strings.Contains(body, "ci-log-probe-*.jsonl") || !strings.Contains(body, "bad probe path") {
+	if !strings.Contains(body, "RE_PROBE_NAME='^ci-log-probe-") || !strings.Contains(body, "$pname =~ $RE_PROBE_NAME") {
+		t.Fatal("probe delete must match a strict name regex, not a glob")
+	}
+	if !strings.Contains(body, "bad probe path") {
 		t.Fatal("probe delete must be path-guarded in the wrapper")
 	}
 }
@@ -157,14 +160,25 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		// 所有权标记在上游验签，但宿主 wrapper 也把 file-read 限制在 C:\ci\ 下（纵深防御）。
 		{"file-read-ci-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\evidence\\prechecks.json\n100\n0\n", 0,
 			"pvesh get /nodes/" + short + "/qemu/912/agent/file-read --file C:\\ci\\evidence\\prechecks.json --count 100 --offset 0"},
-		{"file-read-forward-slash-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:/ci/logs/s1.out.log\n100\n0\n", 0,
-			"--file C:/ci/logs/s1.out.log"},
+		// controller 侧已归一化，wrapper 只接受规范形式：前向斜杠/大小写 ci/混用分隔符一律拒绝。
+		{"file-read-forward-slash-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:/ci/logs/s1.out.log\n100\n0\n", 65,
+			"guest path outside C:\\ci"},
+		{"file-read-uppercase-ci-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\CI\\logs\\s1.out.log\n100\n0\n", 65,
+			"guest path outside C:\\ci"},
+		{"file-read-mixed-separator-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs/a.txt\n100\n0\n", 65,
+			"guest path must use backslashes"},
+		{"file-read-inner-dotdot-ok", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\a..b.log\n100\n0\n", 0,
+			"--file C:\\ci\\logs\\a..b.log"},
+		{"file-read-glob-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\a*.log\n100\n0\n", 65,
+			"forbidden char"},
+		{"file-read-question-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\logs\\a?.log\n100\n0\n", 65,
+			"forbidden char"},
 		{"file-read-outside-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\Windows\\win.ini\n100\n0\n", 65, "guest path outside C:\\ci"},
 		{"file-read-dotdot-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\..\\Windows\\win.ini\n100\n0\n", 65, "dot-dot not allowed"},
 		// 尾随 '.'/空格 的路径段在 Win32 会被剥掉；'['/']' 是 PowerShell 通配符字符类：都拒绝。
 		{"file-read-trailing-dot-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\run-step.ps1.\n100\n0\n", 65, "trailing dot/space"},
 		{"file-read-trailing-space-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\foo \n100\n0\n", 65, "trailing dot/space"},
-		{"file-read-wildcard-bracket-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\app[1].exe\n100\n0\n", 65, "wildcard char"},
+		{"file-read-wildcard-bracket-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\app[1].exe\n100\n0\n", 65, "forbidden char"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},
@@ -258,5 +272,45 @@ func TestWrapperMirrorPutShortFrameFails(t *testing.T) {
 	}
 	if fi, serr := os.Stat(target); serr == nil && fi.Size() == 10 {
 		t.Fatal("short frame reported full length")
+	}
+}
+
+// mirror-put 的参数不得做路径展开：通配符路径必须按字面拒绝，且不能改动既有日志。
+func TestWrapperMirrorPutRejectsGlob(t *testing.T) {
+	wrapper, err := filepath.Abs(wrapperScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	src, err := os.ReadFile(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patched := strings.Replace(string(src), "MIRROR_ROOT=/mnt/pve/ci-mirror", "MIRROR_ROOT="+root, 1)
+	if patched == string(src) {
+		t.Fatal("MIRROR_ROOT line not found in wrapper")
+	}
+	w := filepath.Join(root, "pve-ci-host")
+	if err := os.WriteFile(w, []byte(patched), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(root, "ci-log-real.jsonl")
+	if err := os.WriteFile(victim, []byte("keepme\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	glob := filepath.Join(root, "ci-log-*.jsonl")
+	cmd := exec.Command("bash", "-c", `id() { echo 0; }; export PATH="$1:$PATH"; . "$2"`, "_", t.TempDir(), w)
+	cmd.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=mirror-put")
+	cmd.Stdin = strings.NewReader(glob + " 3\nabc")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("glob mirror path must fail, output=%q", out)
+	}
+	kept, rerr := os.ReadFile(victim)
+	if rerr != nil || string(kept) != "keepme\n" {
+		t.Fatalf("glob path must not append into an existing log: %q %v", kept, rerr)
+	}
+	if fi, serr := os.Stat(filepath.Join(root, "ci-log-*.jsonl")); serr == nil && fi.Size() > 0 {
+		t.Fatal("wildcard-named file written")
 	}
 }

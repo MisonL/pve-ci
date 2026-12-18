@@ -60,11 +60,14 @@ scripts/acceptance/gen-log.sh /var/lib/pve-ci 60
 systemctl restart pve-ci.service
 ls /var/lib/pve-ci/logs/            # 期望 server-*.log.gz，且留存份数 ≤5
 
-# 备份/恢复演练（隔离 LXC）
+# 备份/恢复演练（隔离 LXC）：备份集是 sets/<stamp>/（ci.db + state/ 同一集合），
+# 完整脚本见 deploy/lxc/install.md §5「恢复演练」（先验证后切换、失败即回滚）。
+# 旧的顶层 /var/backups/pve-ci/ci-<stamp>.db 布局已移除，别再按它恢复。
 systemctl stop pve-ci.service
-cp /var/backups/pve-ci/ci-<stamp>.db /var/lib/pve-ci/ci.db
-sqlite3 /var/lib/pve-ci/ci.db 'PRAGMA integrity_check;'     # ok
-pve-ci server migrate --state-dir /var/lib/pve-ci           # 对比 hmacFingerprint
+SET=/var/backups/pve-ci/sets/<stamp>
+[ -s "$SET/ci.db" ] && [ -s "$SET/state/reap-hmac.key" ] || { echo "incomplete set" >&2; exit 1; }
+sqlite3 "$SET/ci.db" 'PRAGMA integrity_check;'              # ok
+# ……按 install.md §5 在临时目录组装新状态目录并校验，全部通过后才 mv 切换 /var/lib/pve-ci
 systemctl start pve-ci.service
 
 # 升级/回滚：替换二进制 → server migrate → 启动；回滚换回上一版二进制

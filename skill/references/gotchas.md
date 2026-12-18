@@ -8,4 +8,7 @@
 - destroy 后 config 消失不代表卷已回收；以卷清单核对为准。
 - 别在 Mac 睡眠/断电窗口跑长任务；supervisor 每分钟兜底，但 run 优先。
 - 同一步骤集内禁止多步共用同一 logPath：见证头可校验，但正文串味会污染 notContains 断言（引擎无法区分内容归属）。
+- guest 路径命名契约：`stage.to`、`logPath`、`stdoutLog` 与 guest 读路径共用同一谓词（`internal/guestpath`），
+  只接受 `C:\ci\` 下的规范路径；`..` 段、段尾 `.`/空格、以及 `: * ? " < > | [ ]`、控制字符一律在配置期拒绝
+  （`[ ]` 在 Windows 合法，但 PowerShell 按通配符解释会读错文件，契约不支持）。换名，别指望转义。
 - products 内容寻址存储的 GC 保留窗 = max(default.json 的 maxCacheAgeHours, 7 天)：若把 ci.json 的缓存窗调得更长，请同步调大 default.json，否则产物可能被 GC 提前回收导致 no_change 失效（不会假绿，只会变慢）。

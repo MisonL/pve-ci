@@ -3,7 +3,8 @@ package pvetransport
 import (
 	"fmt"
 	"regexp"
-	"strings"
+
+	"github.com/MisonL/pve-ci/internal/guestpath"
 )
 
 // 全部正则都只接受不含 shell 元字符的字符类；任何不匹配都返回 ErrTokenInvalid。
@@ -36,27 +37,11 @@ func ValidStepID(s string) error {
 	return nil
 }
 
-// ValidGuestPath 只放行 C:\ci\ 前缀（大小写归一、拒绝 ..）——spec §5.6-B。
+// ValidGuestPath 只放行 C:\ci\ 之内、无 Win32 别名与元字符的路径——spec §5.6-B。
+// 谓词本体在 internal/guestpath，与宿主 wrapper 的 check_guest_ci_path 同一套规则。
 func ValidGuestPath(s string) error {
-	n := strings.ToLower(strings.ReplaceAll(s, "/", `\`))
-	if !strings.HasPrefix(n, `c:\ci\`) {
-		return fmt.Errorf("%w: guest path %q outside C:\\ci\\", ErrTokenInvalid, s)
-	}
-	for _, seg := range strings.Split(n, `\`) {
-		if seg == ".." {
-			return fmt.Errorf("%w: guest path %q contains ..", ErrTokenInvalid, s)
-		}
-		// Win32 会剥掉段尾的 '.'/' '（C:\ci\a.ps1. 与 a.ps1 是同一文件），别名一律拒绝。
-		if seg != strings.TrimRight(seg, " .") {
-			return fmt.Errorf("%w: guest path %q has trailing dot/space", ErrTokenInvalid, s)
-		}
-	}
-	for _, r := range s {
-		if r == '\n' || r == '\r' || r == '"' || r == '\'' || r == ';' || r == '$' ||
-			r == '&' || r == '|' || r == '<' || r == '>' || r == '`' || r == '*' ||
-			r == '[' || r == ']' || r == 0 {
-			return fmt.Errorf("%w: guest path %q has forbidden char %q", ErrTokenInvalid, s, r)
-		}
+	if err := guestpath.Validate(s); err != nil {
+		return fmt.Errorf("%w: %v", ErrTokenInvalid, err)
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/assert"
+	"github.com/MisonL/pve-ci/internal/guestpath"
 	"github.com/MisonL/pve-ci/internal/staging"
 )
 
@@ -278,14 +279,17 @@ func Parse(raw []byte, source string) (*Project, error) {
 		if st.FailureKind == "infra" && !strings.HasSuffix(st.ID, "-setup") {
 			return nil, fmt.Errorf("step %s: failureKind=infra only for setup steps", st.ID)
 		}
-		for _, lp := range []string{st.LogPath, st.StdoutLog} {
-			if lp == "" {
+		for _, lp := range []*string{&st.LogPath, &st.StdoutLog} {
+			if *lp == "" {
 				continue
 			}
-			norm := strings.ToLower(strings.ReplaceAll(lp, "/", `\`))
-			if !strings.HasPrefix(norm, `c:\ci\`) {
-				return nil, fmt.Errorf("step %s: log path %q must be under C:\\ci\\", st.ID, lp)
+			// 与 guest 读路径同一谓词：.. 段、尾随 '.'/' '、通配符/元字符、控制字符都拒绝，
+			// 并归一成规范形式（反斜杠、C:\ci\）。否则 guest 侧能写到 C:\ci 之外。
+			norm, err := guestpath.Normalize(*lp)
+			if err != nil {
+				return nil, fmt.Errorf("step %s: log path %q rejected: %v", st.ID, *lp, err)
 			}
+			*lp = norm
 		}
 		for _, need := range st.Needs {
 			idx, ok := seen[need]

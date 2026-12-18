@@ -313,24 +313,29 @@ func runReap(args []string) int {
 	}
 	var isosDeleted []string
 	var isoErr error
+	var prunedProducts []string
+	var prodErr error
 	if !dryRun {
 		isosDeleted, isoErr = pipeline.ReapOrphanISOs(context.Background(), tr, l, cfg.Storage.ISO)
 		if isoErr != nil {
 			fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", isoErr)
 		}
+		// 常驻 server 由持 cache 实例的 gcLoop 独占产物 GC；本地 CLI 模式没有 server，
+		// 这里已持 stateDir 排他锁，可安全重开 cache.jsonl 回收未被引用且过窗的产物。
+		prunedProducts, prodErr = localProductsGC(paths.StateDir(), cfg, time.Now())
+		if prodErr != nil {
+			fmt.Fprintf(os.Stderr, "reap: products gc: %v\n", prodErr)
+		}
 	}
-	// 产物 GC 由持有 cache 实例的常驻 server 独占：这里重新打开 cache.jsonl
-	// 会在 server 压缩时读到旧快照，误删仍被缓存命中的产物（证据链断裂）。
-	// 所以 CLI reap 只报 VM/ISO 结果，不再输出恒为空的 prunedProducts 字段。
 	if *jsonOut {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted})
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})
 	} else {
 		for _, a := range plan {
 			fmt.Printf("vm %d  %-7s %s\n", a.VMID, a.Class, a.Reason)
 		}
-		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted)
+		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v prunedProducts=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted, prunedProducts)
 	}
-	if !dryRun && (len(rep.Errors) > 0 || isoErr != nil) {
+	if !dryRun && (len(rep.Errors) > 0 || isoErr != nil || prodErr != nil) {
 		return 20
 	}
 	return 0

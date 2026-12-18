@@ -41,6 +41,8 @@ RE_OFFSET='^[0-9]{1,15}$'
 RE_SIZE='^[0-9]{1,12}$'
 RE_LEN='^[0-9]{1,12}$'
 RE_SINCE='^[0-9A-Za-z: -]{1,64}$'
+RE_MIRROR_NAME='^ci-log-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$'
+RE_PROBE_NAME='^ci-log-probe-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$'
 
 die() { local msg=$1 code=${2:-65}; echo "$msg" >&2; exit "$code"; }
 
@@ -84,21 +86,22 @@ check_tail() {
 	case "$1" in *..*) die "dot-dot not allowed" 65 ;; esac
 }
 
-# guest 文件读取只允许 C:\ci\ 之内（证据/日志目录）；正反斜杠都接受，.. 一律拒绝。
+# guest 文件读取只允许 C:\ci\ 之内（证据/日志目录）。controller 先经 guestpath.Normalize
+# 归一成规范形式（反斜杠、C:\ci\ 前缀）再发来；wrapper 只接受规范形式：前向斜杠、
+# 'ci' 大小写变体、.. 段、段尾 '.'/' '、通配符/元字符、控制字符一律拒绝。
+# 谓词与 internal/guestpath 同一套（矩阵测试逐项对拍）。
 check_guest_ci_path() {
-	case "$1" in *..*) die "dot-dot not allowed" 65 ;; esac
+	local q
+	case "$1" in [Cc]:\\ci\\*) ;; *) die "guest path outside C:\\ci" 65 ;; esac
+	case "$1" in */*) die "guest path must use backslashes" 65 ;; esac
+	case "$1" in *[[:cntrl:]]*) die "control char in guest path" 65 ;; esac
 	case "$1" in
-	[Cc]:\\ci\\* | [Cc]:/ci/*) ;;
-	*) die "guest path outside C:\\ci" 65 ;;
+	*'"'* | *"'"* | *';'* | *'$'* | *'&'* | *'|'* | *'<'* | *'>'* | *'`'* | *'*'* | *'?'* | *'['* | *']'*)
+		die "forbidden char in guest path" 65 ;;
 	esac
-	# '['/']' 是 PowerShell 通配符字符类，按字面路径会读错文件。
-	case "$1" in
-	*'['* | *']'*) die "wildcard char in guest path" 65 ;;
-	esac
-	# Win32 会剥掉路径段尾随的 '.'/' '：C:\ci\a.ps1. 与 a.ps1 是同一个文件。
-	case "$1" in
-	*"." | *" " | *"."/* | *"."\\* | *" "/* | *" "\\*) die "trailing dot/space in guest path" 65 ;;
-	esac
+	q=/${1//\\//}/
+	case "$q" in *"/../"*) die "dot-dot not allowed" 65 ;; esac
+	case "$q" in *'.'/* | *' '/*) die "trailing dot/space in guest path" 65 ;; esac
 }
 
 check_volid() {
@@ -128,7 +131,11 @@ check_iso_path() {
 }
 
 check_mirror_path() {
-	case "$1" in "$MIRROR_ROOT"/ci-log-*.jsonl) ;; *) die "bad mirror path" 66 ;; esac
+	local name
+	case "$1" in "$MIRROR_ROOT"/*) ;; *) die "bad mirror path" 66 ;; esac
+	name=${1#"$MIRROR_ROOT"/}
+	case "$name" in */* | *..*) die "bad mirror path" 66 ;; esac
+	[[ $name =~ $RE_MIRROR_NAME ]] || die "bad mirror path" 66
 }
 
 ip_to_int() {
@@ -410,9 +417,10 @@ iso-delete)
 	;;
 mirror-put)
 	read_line params
-	set -- $params
-	[ $# -eq 2 ] || die "bad mirror-put params" 65
-	p=$1; len=$2
+	# 不做未引用的字段拆分/路径展开（set -- $params 会把通配符展开成既有文件名）。
+	case "$params" in ' '* | *' ' | *$'\t'*) die "bad mirror-put params" 65 ;; esac
+	IFS=' ' read -r p len extra <<<"$params"
+	[ -n "${p:-}" ] && [ -n "${len:-}" ] && [ -z "${extra:-}" ] || die "bad mirror-put params" 65
 	check_tail "$p"
 	check_mirror_path "$p"
 	[[ $len =~ $RE_LEN ]] || die "bad length" 65
@@ -433,7 +441,10 @@ mirror-get)
 mirror-probe-delete)
 	read_line p; expect_eof
 	check_tail "$p"
-	case "$p" in "$MIRROR_ROOT"/ci-log-probe-*.jsonl) ;; *) die "bad probe path" 66 ;; esac
+	case "$p" in "$MIRROR_ROOT"/*) ;; *) die "bad probe path" 66 ;; esac
+	pname=${p#"$MIRROR_ROOT"/}
+	case "$pname" in */* | *..*) die "bad probe path" 66 ;; esac
+	[[ $pname =~ $RE_PROBE_NAME ]] || die "bad probe path" 66
 	rm -- "$p"
 	if [ -e "$p" ]; then echo STILL_THERE; exit 1; fi
 	echo GONE

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/guestpath"
 )
 
 // 行式载荷与 framed 载荷的上限。
@@ -649,15 +650,17 @@ func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string,
 	if err := t.checkCI(vmid); err != nil {
 		return FileReadResult{}, err
 	}
-	if err := ValidGuestPath(guestPath); err != nil {
-		return FileReadResult{}, err
+	norm, err := guestpath.Normalize(guestPath)
+	if err != nil {
+		return FileReadResult{}, fmt.Errorf("%w: %v", ErrTokenInvalid, err)
 	}
 	if offset < 0 || count < 1 || count > fileReadChunkMax {
 		return FileReadResult{}, fmt.Errorf("%w: offset %d count %d", ErrTokenInvalid, offset, count)
 	}
 	pveshPath := fmt.Sprintf("/nodes/%s/qemu/%d/agent/file-read", t.cfg.Node, vmid)
+	// wrapper 只接受规范形式（反斜杠、C:\ci\ 前缀）；归一化只在 Go 侧做。
 	out, err := t.hostVerb(ctx, "FileRead", "pvesh-get", strings.NewReader(stdinOf(
-		pveshPath, guestPath, strconv.FormatInt(count, 10), strconv.FormatInt(offset, 10))))
+		pveshPath, norm, strconv.FormatInt(count, 10), strconv.FormatInt(offset, 10))))
 	if err != nil {
 		return FileReadResult{}, err
 	}
@@ -800,11 +803,16 @@ func (t *SSHTransport) validMirrorPath(path string) error {
 	if root == "" {
 		return fmt.Errorf("%w: mirrorRoot not configured", ErrTokenInvalid)
 	}
-	if !strings.HasPrefix(path, root+"/ci-log-") || !strings.HasSuffix(path, ".jsonl") || hasDotDot(path) {
+	// 文件名限定为生成的 run ID / probe ID 字符集：拒绝通配符、空白、分隔符与 ..，
+	// 与 wrapper 的 RE_MIRROR_NAME 同一谓词（段内不允许出现路径分隔符或 shell 元字符）。
+	name := strings.TrimPrefix(path, root+"/")
+	if name == path || hasDotDot(name) || strings.ContainsAny(name, `/\ "'>$&|<>`+"`") || !reMirrorName.MatchString(name) {
 		return fmt.Errorf("%w: mirror path %q", ErrTokenInvalid, path)
 	}
 	return nil
 }
+
+var reMirrorName = regexp.MustCompile(`^ci-log-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$`)
 
 func (t *SSHTransport) LogMirrorPut(ctx context.Context, path string, content []byte) error {
 	if err := t.validMirrorPath(path); err != nil {
