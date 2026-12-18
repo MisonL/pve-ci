@@ -862,3 +862,90 @@ func TestSnapshotPathEscapeCode(t *testing.T) {
 		t.Fatalf("path escape: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// 项目级 PAT 的角色是硬上限：admin 签发的 viewer 项目 PAT 不得写配置/加成员/签令牌/提 run。
+func TestProjectPATRoleIsHardCeiling(t *testing.T) {
+	fx := newServerFx(t)
+	viewer := fx.patFor("p1", "viewer")
+	cases := []struct {
+		method, path, body string
+	}{
+		{"POST", "/v1/projects/p1/ci-configs", `{"schemaVersion":2,"project":"p1","repoDir":".","build":[],"stage":[]}`},
+		{"POST", "/v1/projects/p1/members", `{"userId":"u_x","role":"admin"}`},
+		{"POST", "/v1/projects/p1/tokens", `{"role":"admin"}`},
+		{"POST", "/v1/runs", fx.submitBody(false)},
+	}
+	for _, c := range cases {
+		rec := fx.do(c.method, c.path, "", viewer, "k-"+c.path, c.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with viewer PAT: %d %s", c.method, c.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// 出口 JSON 必须是 camelCase（UI 与 CLI 都按 id/projectId/role 读），
+// 且令牌哈希绝不能出现在任何响应里。
+func TestAPIJSONIsCamelCaseAndHidesSecrets(t *testing.T) {
+	fx := newServerFx(t)
+	admin := fx.adminPAT()
+	_ = fx.patFor("p1", "runner")
+	if err := fx.st.AddMember(context.Background(), "p1", fx.adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := fx.do("GET", "/v1/admin/tokens", "", admin, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tokens: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "SecretHash") || strings.Contains(body, "secretHash") || strings.Contains(body, "Sha256") {
+		t.Fatalf("token response must not expose hashes: %s", body)
+	}
+	var toks []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &toks); err != nil || len(toks) == 0 {
+		t.Fatalf("tokens json: %v %s", err, body)
+	}
+	for _, k := range []string{"id", "projectId", "subject", "role"} {
+		if _, ok := toks[0][k]; !ok {
+			t.Fatalf("token field %q missing (camelCase required): %s", k, body)
+		}
+	}
+
+	rec = fx.do("GET", "/v1/projects", "", admin, "", "")
+	var projects []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &projects); err != nil || len(projects) == 0 {
+		t.Fatalf("projects json: %v %s", err, rec.Body.String())
+	}
+	if _, ok := projects[0]["id"]; !ok {
+		t.Fatalf("project must use camelCase id: %s", rec.Body.String())
+	}
+
+	rec = fx.do("GET", "/v1/projects/p1/members", "", admin, "", "")
+	var members []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &members); err != nil || len(members) == 0 {
+		t.Fatalf("members json: %v %s", err, rec.Body.String())
+	}
+	if _, ok := members[0]["userId"]; !ok {
+		t.Fatalf("member must use camelCase userId: %s", rec.Body.String())
+	}
+
+	rec = fx.do("GET", "/v1/clusters", "", admin, "", "")
+	var clusters []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &clusters); err != nil || len(clusters) == 0 {
+		t.Fatalf("clusters json: %v %s", err, rec.Body.String())
+	}
+	if _, ok := clusters[0]["node"]; !ok {
+		t.Fatalf("cluster must use camelCase node: %s", rec.Body.String())
+	}
+
+	rec = fx.do("GET", "/v1/audit", "", admin, "", "")
+	var audit []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &audit); err != nil || len(audit) == 0 {
+		t.Fatalf("audit json: %v %s", err, rec.Body.String())
+	}
+	for _, k := range []string{"at", "actor", "action", "target", "result"} {
+		if _, ok := audit[0][k]; !ok {
+			t.Fatalf("audit field %q missing: %s", k, rec.Body.String())
+		}
+	}
+}

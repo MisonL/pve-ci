@@ -314,10 +314,11 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 			return "", false
 		}
 		// 每次请求重算成员角色：成员被移除或降级后 token 立即失效/降权。
-		// 组织管理员不因“不是项目成员”而降权，他们本就拥有全部项目权限。
+		// 组织管理员不因“不是项目成员”而降权，他们本就拥有全部项目权限；
+		// 这里看真实组织角色，token 自身仍以签发角色为上限。
 		cur, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
 		if err != nil {
-			if effectiveOrgRole(sub) == "admin" {
+			if sub.OrgRole == "admin" {
 				return sub.TokenRole, true
 			}
 			return "", false
@@ -338,13 +339,14 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 	return role, true
 }
 
-// effectiveOrgRole：组织级 PAT 的使用角色是签发时登记的角色，而不是用户的真实 OrgRole。
+// effectiveOrgRole：任何 PAT 的使用角色都以签发时登记的角色为硬上限，
+// 并再以用户当前组织角色为上限（降级后旧 PAT 立即降权）。
+// 项目级 PAT 绝不能再回落到用户的真实 OrgRole（否则 admin 签发的 viewer token 可写一切）。
 func effectiveOrgRole(sub *auth.Subject) string {
 	if sub == nil {
 		return ""
 	}
-	if sub.TokenProject == "" && sub.TokenRole != "" {
-		// 组织级 PAT：以用户当前组织角色为上限（降级后旧 PAT 立即降权）。
+	if sub.TokenRole != "" {
 		if auth.RoleRank(sub.OrgRole) < auth.RoleRank(sub.TokenRole) {
 			return sub.OrgRole
 		}

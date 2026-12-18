@@ -20,11 +20,16 @@ type Session struct {
 	UA, IP                          string
 }
 
-// Token is a personal access token row.
+// Token is a personal access token row. SecretHash 永不进 JSON 响应。
 type Token struct {
-	ID, ProjectID, Subject, Role, SecretHash string
-	CreatedAt, ExpiresAt                     time.Time
-	RevokedAt                                time.Time
+	ID         string    `json:"id"`
+	ProjectID  string    `json:"projectId"`
+	Subject    string    `json:"subject"`
+	Role       string    `json:"role"`
+	SecretHash string    `json:"-"`
+	CreatedAt  time.Time `json:"createdAt"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+	RevokedAt  time.Time `json:"revokedAt,omitempty"`
 }
 
 func (s *Store) CreateUserRow(ctx context.Context, id, name, passwordHash, orgRole string) error {

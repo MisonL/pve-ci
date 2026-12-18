@@ -422,24 +422,39 @@ func (a *Authenticator) CreateToken(ctx context.Context, issuer *Subject, projec
 	if issuer == nil {
 		return "", "", ErrForbidden
 	}
+	// 签发者自身的有效角色（PAT 以登记角色为硬上限）。
+	eff := issuer.OrgRole
+	if issuer.TokenRole != "" && RoleRank(issuer.TokenRole) < RoleRank(eff) {
+		eff = issuer.TokenRole
+	}
 	if projectID != "" {
 		if RoleRank(role) == 0 || !isProjectRole(role) {
 			return "", "", ErrForbidden
 		}
-		pr, err := a.st.ProjectRole(ctx, issuer.ID, projectID)
-		if err != nil && issuer.OrgRole != "admin" {
+		// 项目级 PAT 只能在自己的项目里继续签发，且不得越出自身角色。
+		if issuer.TokenProject != "" && issuer.TokenProject != projectID {
 			return "", "", ErrForbidden
+		}
+		pr, err := a.st.ProjectRole(ctx, issuer.ID, projectID)
+		if err != nil {
+			if eff != "admin" {
+				return "", "", ErrForbidden
+			}
+			pr = "admin" // org admin 不是项目成员也能签发（组织级覆盖）
+		}
+		if issuer.TokenProject != "" && RoleRank(issuer.TokenRole) < RoleRank(pr) {
+			pr = issuer.TokenRole
 		}
 		// Project admins may issue at most their own project role; org admins
 		// may issue any project role (org-level override).
-		if issuer.OrgRole != "admin" && (pr != "admin" || RoleRank(role) > RoleRank(pr)) {
+		if eff != "admin" && (pr != "admin" || RoleRank(role) > RoleRank(pr)) {
 			return "", "", ErrForbidden
 		}
 	} else {
 		if !isOrgRole(role) {
 			return "", "", ErrForbidden
 		}
-		if issuer.OrgRole != "admin" || RoleRank(role) > RoleRank(issuer.OrgRole) {
+		if eff != "admin" || RoleRank(role) > RoleRank(eff) {
 			return "", "", ErrForbidden
 		}
 	}

@@ -89,6 +89,9 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
+	if members == nil {
+		members = []store.Member{}
+	}
 	writeJSON(w, http.StatusOK, members)
 }
 
@@ -181,8 +184,10 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
-	if !s.can(r.Context(), sub, id, auth.ActionReadRun) && !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "read access required")
+	// ci.json 内含 env 等运行配置：只对可发布配置的角色（maintainer+）开放原文。
+	if !s.can(r.Context(), sub, id, auth.ActionPublishConfig) {
+		s.auditDenied(r, sub.ID, "list_configs", id)
+		writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
 		return
 	}
 	cfgs, err := s.cfg.Store.ListCIConfigs(r.Context(), id)
@@ -190,7 +195,14 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, cfgs)
+	out := make([]map[string]any, 0, len(cfgs))
+	for _, c := range cfgs {
+		out = append(out, map[string]any{
+			"project": c.Project, "sha": c.SHA, "schemaVersion": c.SchemaVersion,
+			"raw": json.RawMessage(c.Raw), "createdAt": c.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
@@ -224,6 +236,9 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
+	}
+	if toks == nil {
+		toks = []store.Token{}
 	}
 	writeJSON(w, http.StatusOK, toks)
 }
@@ -274,6 +289,9 @@ func (s *Server) adminListTokens(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
+	}
+	if toks == nil {
+		toks = []store.Token{}
 	}
 	writeJSON(w, http.StatusOK, toks)
 }
@@ -332,6 +350,9 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
+	}
+	if rows == nil {
+		rows = []store.AuditRow{}
 	}
 	writeJSON(w, http.StatusOK, rows)
 }

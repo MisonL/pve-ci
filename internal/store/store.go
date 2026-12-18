@@ -90,39 +90,61 @@ type CreateRunParams struct {
 	Deadline time.Time
 }
 
-type Project struct{ ID, Name string }
-type Member struct{ ProjectID, UserID, Role string }
-type Cluster struct{ ID, Node string }
+type Project struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type Member struct {
+	ProjectID string `json:"projectId"`
+	UserID    string `json:"userId"`
+	Role      string `json:"role"`
+}
+
+type Cluster struct {
+	ID   string `json:"id"`
+	Node string `json:"node"`
+}
+
 type AuditRow struct {
-	At             time.Time
-	Actor, Action  string
-	Target, Result string
-	DetailJSON     string
+	At         time.Time `json:"at"`
+	Actor      string    `json:"actor"`
+	Action     string    `json:"action"`
+	Target     string    `json:"target"`
+	Result     string    `json:"result"`
+	DetailJSON string    `json:"detailJson,omitempty"`
 }
 
 type SnapshotRow struct {
-	Project, TarSHA, ContentSHA, Actor string
-	Size                               int64
-	CreatedAt                          time.Time
+	Project    string    `json:"project"`
+	TarSHA     string    `json:"tarSha"`
+	ContentSHA string    `json:"contentSha"`
+	Actor      string    `json:"actor"`
+	Size       int64     `json:"size"`
+	CreatedAt  time.Time `json:"createdAt"`
 }
 
 type CIConfigRow struct {
-	Project, SHA, SchemaVersion string
-	Raw                         []byte
-	CreatedAt                   time.Time
+	Project       string    `json:"project"`
+	SHA           string    `json:"sha"`
+	SchemaVersion string    `json:"schemaVersion"`
+	Raw           []byte    `json:"-"`
+	CreatedAt     time.Time `json:"createdAt"`
 }
 
 type Lease struct {
-	Kind, Resource, InstanceID string
-	Epoch                      int
-	ExpiresAt                  time.Time
+	Kind       string    `json:"kind"`
+	Resource   string    `json:"resource"`
+	InstanceID string    `json:"instanceId"`
+	Epoch      int       `json:"epoch"`
+	ExpiresAt  time.Time `json:"expiresAt"`
 }
 
 type Allocation struct {
-	Cluster string
-	VMID    int
-	RunID   string
-	State   string
+	Cluster string `json:"cluster"`
+	VMID    int    `json:"vmid"`
+	RunID   string `json:"runId"`
+	State   string `json:"state"`
 }
 
 // Open opens (creating if needed) the state database at path.

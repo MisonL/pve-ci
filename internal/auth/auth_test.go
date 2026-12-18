@@ -193,3 +193,51 @@ func TestLoginFailureAuditRateLimited(t *testing.T) {
 		t.Fatalf("same-minute failure must not add a row: %d", n)
 	}
 }
+
+// spec §25.3 签发上限：PAT 自身角色是硬上限，项目 PAT 只能在本项目内签发，
+// 组织级 PAT 只有仍为 org admin 才能签发。
+func TestProjectPATIssuanceCappedByTokenRole(t *testing.T) {
+	a, _ := newAuth(t)
+	ctx := context.Background()
+	admin := &auth.Subject{ID: "u_admin", Name: "admin", OrgRole: "admin"}
+	_, plain, err := a.CreateToken(ctx, admin, "p1", "maintainer", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := a.Authenticate(ctx, "", plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.CreateToken(ctx, sub, "p1", "viewer", time.Hour); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("maintainer PAT must not issue tokens (project admin only): %v", err)
+	}
+	// project admin 的 PAT 可以在本项目内低于自身角色签发。
+	_, adminPlain, err := a.CreateToken(ctx, admin, "p1", "admin", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSub, err := a.Authenticate(ctx, "", adminPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.CreateToken(ctx, adminSub, "p1", "viewer", time.Hour); err != nil {
+		t.Fatalf("project admin PAT may issue below its role in-project: %v", err)
+	}
+	if _, _, err := a.CreateToken(ctx, adminSub, "p2", "viewer", time.Hour); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("project PAT must not issue for another project: %v", err)
+	}
+	if _, _, err := a.CreateToken(ctx, adminSub, "p1", "admin", time.Hour); err != nil {
+		t.Fatalf("project admin PAT may issue project admin in-project: %v", err)
+	}
+	_, orgPlain, err := a.CreateToken(ctx, admin, "", "viewer", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgSub, err := a.Authenticate(ctx, "", orgPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.CreateToken(ctx, orgSub, "", "admin", time.Hour); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("org PAT below admin must not issue tokens: %v", err)
+	}
+}
