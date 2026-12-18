@@ -100,8 +100,9 @@ func TestBashWrapperParity(t *testing.T) {
 	}
 	fn := extractBashFunc(t, string(src), "check_guest_ci_path")
 	run := func(p string) int {
-		// NUL 无法穿过 exec/env 边界（ssh 参数以 C 字符串传递，bash 变量也存不下 NUL），
-		// Go 侧仍必须拒绝它：这类输入永远到不了 bash，等价于“bash 也拒绝”。
+		// NUL 过不了 exec/env 边界（ssh 参数按 C 字符串传递），bash 变量也存不下 NUL；
+		// 而且 bash 的 read 遇到 NUL 是截断行而不是拒绝——若 Go 也放行，wrapper 会读到
+		// 另一个被截短的路径。所以 NUL 只能靠 Go 拒绝；这类输入到不了 bash，按“bash 也拒绝”计。
 		if strings.ContainsRune(p, 0) {
 			return 65
 		}

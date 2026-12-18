@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/guestpath"
 )
 
 func testConfig() *config.Config {
@@ -540,17 +541,33 @@ func TestMirrorPathNameIsStrict(t *testing.T) {
 
 // 严格 ASCII guest 路径白名单与 argv token 谓词自洽：凡 guestpath 接受的规范路径，
 // 作为 qm guest-exec 的单个 argv 元素也必须被 reGuestArg 接受（否则调用方拿到两类错误）。
+// 样本从白名单字符全集生成，而不是写死几个路径：白名单以后若放宽，这里会立即暴露分叉。
 func TestValidGuestPathImpliesValidGuestArg(t *testing.T) {
-	for _, p := range []string{
-		`C:\ci\logs\ok.log`, `C:\ci\logs\a..b.log`, `C:\ci\logs\.hidden`,
-		`C:\ci\logs\a+b-1_c.log`, `C:\ci\run-step.ps1`, `C:\ci\`,
-	} {
-		if err := ValidGuestPath(p); err != nil {
-			t.Fatalf("ValidGuestPath(%q) = %v", p, err)
+	var segs []string
+	for _, r := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-" {
+		segs = append(segs, string(r), "a"+string(r)+"b")
+	}
+	segs = append(segs, "a..b.log", ".hidden", "run-step.ps1", "a-b_c+d", "--", "._")
+	checked := 0
+	check := func(in string) {
+		norm, err := guestpath.Normalize(in)
+		if err != nil {
+			return
 		}
-		if err := validGuestArg(p); err != nil {
-			t.Errorf("validGuestArg(%q) = %v, want nil (guestpath accepted)", p, err)
+		checked++
+		if err := validGuestArg(norm); err != nil {
+			t.Errorf("validGuestArg(%q) = %v, want nil (guestpath accepted %q)", norm, err, in)
 		}
+	}
+	check(`C:\ci\`)
+	for _, s1 := range segs {
+		check(`C:\ci\` + s1)
+		for _, s2 := range []string{"x", `logs\ok.log`} {
+			check(`C:\ci\` + s1 + `\` + s2)
+		}
+	}
+	if checked < 200 {
+		t.Fatalf("too few accepted samples: %d", checked)
 	}
 }
 

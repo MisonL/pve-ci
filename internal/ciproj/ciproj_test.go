@@ -191,3 +191,51 @@ func TestLogPathAliasesRejectedAndNormalized(t *testing.T) {
 		t.Fatalf("logPath = %q, want canonical C:\\ci\\logs\\run.log", found)
 	}
 }
+
+// assert 里的 guest 路径（fileExists/fileAbsent/recordProbe/powershell.script）在配置期就要
+// 过与 guest 读路径同一套谓词：否则提交能过、VM 拉起来跑完步骤才在 probe 阶段报 infra。
+func withAssert(t *testing.T, a string) (*Project, error) {
+	t.Helper()
+	cfg := strings.Replace(validJSON,
+		`{ "id": "selftest", "run": { "shell": "cmd", "command": "C:\\ci\\selftest-amd64.exe" },
+      "timeout": "2m", "expectedExitCodes": [0] }`,
+		`{ "id": "selftest", "run": { "shell": "cmd", "command": "C:\\ci\\selftest-amd64.exe" },
+      "timeout": "2m", "expectedExitCodes": [0], "assert": `+a+` }`, 1)
+	if cfg == validJSON {
+		t.Fatal("fixture replace failed")
+	}
+	return load(t, cfg)
+}
+
+func TestAssertGuestPathsValidatedAtParse(t *testing.T) {
+	for _, tc := range []struct{ name, assert, want string }{
+		{"fileExists non-ascii", `{"fileExists": ["C:\\ci\\logs\\中文.log"]}`, "assert path"},
+		{"fileAbsent space", `{"fileAbsent": ["C:\\ci\\a b.log"]}`, "assert path"},
+		{"fileExists dotdot", `{"fileExists": ["C:\\ci\\..\\Windows\\win.ini"]}`, "assert path"},
+		{"recordProbe dotdot", `{"recordProbe": "..\\x.json"}`, "recordProbe"},
+		{"recordProbe space", `{"recordProbe": "bad name.json"}`, "recordProbe"},
+		{"powershell space", `{"powershell": {"script": "a b.ps1", "expectExit": 0}}`, "powershell.script"},
+		{"powershell colon", `{"powershell": {"script": "a:b.ps1", "expectExit": 0}}`, "powershell.script"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := withAssert(t, tc.assert); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+	p, err := withAssert(t, `{"fileExists": ["c:/ci/evidence/ok.json"], "recordProbe": "probe-1.json",
+		"powershell": {"script": "checks/a.ps1", "expectExit": 0}}`)
+	if err != nil {
+		t.Fatalf("valid assert rejected: %v", err)
+	}
+	a := p.Steps[1].Assert
+	if a.FileExists[0] != `C:\ci\evidence\ok.json` {
+		t.Errorf("fileExists not normalized: %q", a.FileExists[0])
+	}
+	if a.RecordProbe != "probe-1.json" {
+		t.Errorf("recordProbe = %q", a.RecordProbe)
+	}
+	if a.Powershell.Script != `checks\a.ps1` {
+		t.Errorf("powershell.script = %q", a.Powershell.Script)
+	}
+}

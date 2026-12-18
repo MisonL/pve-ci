@@ -291,6 +291,38 @@ func Parse(raw []byte, source string) (*Project, error) {
 			}
 			*lp = norm
 		}
+		if st.Assert != nil {
+			// assert 里落进 guest 的路径也在配置期用同一套 guestpath 谓词校验并归一：
+			// fileExists/fileAbsent 直接作为 file-read 路径；recordProbe 拼到 C:\ci\evidence\ 下；
+			// powershell.script 拼到 C:\ci\ 下。否则提交能过，VM 拉起来、步骤跑完才在 probe
+			// 阶段报 infra（消耗一次真机 run）。
+			a := st.Assert
+			for _, list := range [][]string{a.FileExists, a.FileAbsent} {
+				for j, gp := range list {
+					norm, err := guestpath.Normalize(gp)
+					if err != nil {
+						return nil, fmt.Errorf("step %s: assert path %q rejected: %v", st.ID, gp, err)
+					}
+					list[j] = norm
+				}
+			}
+			if a.RecordProbe != "" {
+				const probeBase = `C:\ci\evidence\`
+				norm, err := guestpath.Normalize(probeBase + a.RecordProbe)
+				if err != nil {
+					return nil, fmt.Errorf("step %s: assert.recordProbe %q rejected: %v", st.ID, a.RecordProbe, err)
+				}
+				a.RecordProbe = strings.TrimPrefix(norm, probeBase)
+			}
+			if a.Powershell != nil && a.Powershell.Script != "" {
+				const scriptBase = `C:\ci\`
+				norm, err := guestpath.Normalize(scriptBase + a.Powershell.Script)
+				if err != nil {
+					return nil, fmt.Errorf("step %s: assert.powershell.script %q rejected: %v", st.ID, a.Powershell.Script, err)
+				}
+				a.Powershell.Script = strings.TrimPrefix(norm, scriptBase)
+			}
+		}
 		for _, need := range st.Needs {
 			idx, ok := seen[need]
 			if !ok || idx >= i {

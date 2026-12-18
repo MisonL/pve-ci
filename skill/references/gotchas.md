@@ -9,12 +9,17 @@
 - 别在 Mac 睡眠/断电窗口跑长任务；supervisor 每分钟兜底，但 run 优先。
 - 同一步骤集内禁止多步共用同一 logPath：见证头可校验，但正文串味会污染 notContains 断言（引擎无法区分内容归属）。
 - guest 路径命名契约分两套谓词，不要混用：
-  - `logPath`、`stdoutLog` 与 guest 读路径（file-read/FileReadAll）共用 `internal/guestpath`：只接受
-    `C:\ci\` 下规范路径，每段严格 ASCII 白名单 `[A-Za-z0-9._+-]`——`..` 段、空段、段尾 `.`/空格、
-    冒号（Win32 备用数据流）、空格、非 ASCII、控制字符以及 `` " ' ; $ & | < > ` * ? [ ] `` 一律拒绝；
-    这条路径会作为 `qm guest-exec` 的 argv 元素原样发送，所以比 Windows 文件系统的合法字符集更严。
+  - `logPath`、`stdoutLog`、`assert.fileExists`/`fileAbsent`、`assert.recordProbe`（拼在
+    `C:\ci\evidence\` 下）、`assert.powershell.script`（拼在 `C:\ci\` 下）与 guest 读路径
+    （file-read/FileReadAll）都在 ci.json 解析期过 `internal/guestpath`：只接受 `C:\ci\` 下规范路径，
+    每段严格 ASCII 白名单 `[A-Za-z0-9._+-]`——`..` 段、空段、段尾 `.`/空格、冒号（Win32 备用数据流）、
+    空格、非 ASCII、控制字符以及 `` " ' ; $ & | < > ` * ? [ ] `` 一律拒绝。区别只在传输层：
+    `logPath` 作为 `qm guest-exec` 的 `-AppLog` argv 元素发送（白名单是 argv 谓词 `reGuestArg` 的子集），
+    guest 读路径走 `pvesh` 的 `agent/file-read`，两边共用同一白名单。
   - `stage.to`（ISO 内布局，由 `internal/staging` 校验，不经过 guest argv）允许 `C:\ci\` 或 `C:\`
     下的单层文件名，显式拒绝 `: * ? " < > | [ ]` 与段尾 `.`/空格（`[ ]` 在 Windows 合法，但 PowerShell
-    按通配符解释会读错文件）；中间带空格或非 ASCII 的 `stage.to` 能上传，但**读它时** guest 读路径谓词
-    会拒绝——所以 `stage.to` 也请用白名单字符，别指望转义。冒号在两套谓词里都拒绝。
+    按通配符解释会读错文件），并拒绝覆盖受信 guest harness 的保留名（`run-step.ps1`、`stage-verify.ps1`、
+    `pre-checks.ps1`、`watchdog.ps1`、`evidence`、`logs`、`lease`、`step.seq`、`hashes.json`）。
+    中间带空格或非 ASCII 的 `stage.to` 能上传，但**读它时** guest 读路径谓词会拒绝——所以 `stage.to`
+    也请用白名单字符，别指望转义。冒号在两套谓词里都拒绝。
 - products 内容寻址存储的 GC 保留窗 = max(default.json 的 maxCacheAgeHours, 7 天)：若把 ci.json 的缓存窗调得更长，请同步调大 default.json，否则产物可能被 GC 提前回收导致 no_change 失效（不会假绿，只会变慢）。

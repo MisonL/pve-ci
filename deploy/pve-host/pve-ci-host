@@ -91,8 +91,9 @@ check_tail() {
 # 'ci' 大小写变体、.. 段、空段、段尾 '.'/' '、通配符/元字符、控制字符一律拒绝。
 # 每段只允许严格 ASCII 白名单 [A-Za-z0-9._+-]，显式列字符（不用区域相关的范围匹配），
 # 与 internal/guestpath 同一套（矩阵测试逐项对拍）。
-# NUL 无法穿过 SSH_ORIGINAL_COMMAND 环境变量与 bash 变量（会被截断/剥掉），
-# Go 侧仍拒绝所有控制字符；这里能看到的只有 0x01-0x1f/0x7f。
+# NUL 过不了 exec/env 边界（C 字符串在 NUL 处截断），bash 变量也存不下 NUL；即便真有
+# NUL 混进来，bash 的 read 也只会把该行截断而不是拒绝——所以 NUL 只能由 Go 侧拒绝
+# （白名单对所有控制字符生效）；这里能看到的控制字符是 0x01-0x1f 与 0x7f。
 check_guest_ci_path() {
 	local p=$1 rest seg
 	case "$p" in [Cc]:\\ci\\*) ;; *) die "guest path outside C:\\ci" 65 ;; esac
@@ -402,8 +403,9 @@ iso-alloc)
 iso-put)
 	# framed: params line "<volid> <size>", then exactly size bytes.
 	read_line params
-	# 不做未引用的字段拆分/路径展开；严格单空格两字段（制表符/前导尾随/多余字段拒绝）。
-	case "$params" in ' '* | *' ' | *$'\t'*) die "bad iso-put params" 65 ;; esac
+	# 不做未引用的字段拆分/路径展开；严格单空格两字段（制表符/前导尾随/连续空格/多余字段拒绝，
+	# 与 controller 的 validateFramed 同口径：read 会折叠连续空格，必须显式拦掉）。
+	case "$params" in ' '* | *' ' | *$'\t'* | *'  '*) die "bad iso-put params" 65 ;; esac
 	IFS=' ' read -r volid size extra <<<"$params"
 	[ -n "${volid:-}" ] && [ -n "${size:-}" ] && [ -z "${extra:-}" ] || die "bad iso-put params" 65
 	[[ $size =~ $RE_SIZE ]] || die "bad size" 65
@@ -429,7 +431,7 @@ iso-delete)
 mirror-put)
 	read_line params
 	# 不做未引用的字段拆分/路径展开（set -- $params 会把通配符展开成既有文件名）。
-	case "$params" in ' '* | *' ' | *$'\t'*) die "bad mirror-put params" 65 ;; esac
+	case "$params" in ' '* | *' ' | *$'\t'* | *'  '*) die "bad mirror-put params" 65 ;; esac
 	IFS=' ' read -r p len extra <<<"$params"
 	[ -n "${p:-}" ] && [ -n "${len:-}" ] && [ -z "${extra:-}" ] || die "bad mirror-put params" 65
 	check_tail "$p"

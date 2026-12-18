@@ -198,8 +198,10 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		// framed 参数行：多空格/制表符/前导尾随空格与缺字段一律拒绝（Go 侧严格同形）。
 		{"iso-put-tab-params-refused", "iso-put", "hdd:iso/ci-abc.iso\t10\n", 65, "bad iso-put params"},
 		{"iso-put-extra-params-refused", "iso-put", "hdd:iso/ci-abc.iso 10 extra\n", 65, "bad iso-put params"},
+		{"iso-put-double-space-refused", "iso-put", "hdd:iso/ci-abc.iso  10\n", 65, "bad iso-put params"},
 		{"mirror-put-tab-params-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl\t1\n", 65, "bad mirror-put params"},
 		{"mirror-put-leading-space-refused", "mirror-put", " /mnt/pve/ci-mirror/ci-log-a.jsonl 1\n", 65, "bad mirror-put params"},
+		{"mirror-put-double-space-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl  1\n", 65, "bad mirror-put params"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},
@@ -336,53 +338,77 @@ func TestWrapperMirrorPutRejectsGlob(t *testing.T) {
 	}
 }
 
-// scanSelftestNewlineEscapes 找出 selftest.sh 里不在 $'...' 内的 `\n`：
-// bash 只在 ANSI-C 引用 $'...' 里解释 `\n`；写进普通双引号（或裸写）会变成字面
-// 反斜杠+n，stdin 元组静默错位。heredoc（<<'PY' ... PY）内容按 Python 原样处理。
+// scanSelftestNewlineEscapes 找出 selftest.sh 里不在引号安全区内的 `\n`：
+// bash 只在 ANSI-C 引用 $'...' 里解释 `\n`；写进普通双引号或裸写会变成字面反斜杠+n，
+// stdin 元组静默错位。单引号 '...' 是字面量（printf '%s\n' 等合法用法），视作安全区；
+// heredoc（<<TAG / <<'TAG' / <<-TAG ... TAG）正文按被嵌套语言处理，整段跳过；
+// 行内注释（# 前为行首或空白）不扫描。
 func scanSelftestNewlineEscapes(src string) []string {
 	var bad []string
-	inHeredoc := false
+	heredocTag := ""
+	heredocStrip := false
+	reHeredoc := regexp.MustCompile(`<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)(['"]?)`)
 	for i, line := range strings.Split(src, "\n") {
-		if inHeredoc {
-			if line == "PY" {
-				inHeredoc = false
+		if heredocTag != "" {
+			cand := line
+			if heredocStrip {
+				cand = strings.TrimLeft(cand, "\t")
+			}
+			if cand == heredocTag {
+				heredocTag = ""
 			}
 			continue
 		}
-		if strings.Contains(line, "<<'PY'") {
-			inHeredoc = true
+		if m := reHeredoc.FindStringSubmatch(line); m != nil && m[2] == m[4] {
+			heredocTag = m[3]
+			heredocStrip = m[1] == "-"
 		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		// 本行所有 $'...' 区间（[start,end) 字节偏移）。
-		var spans [][2]int
-		for j := 0; j+1 < len(line); j++ {
-			if line[j] != '$' || line[j+1] != '\'' {
-				continue
+		// 计算本行安全区间（$'...' 与 '...'），同时找行内注释起点。
+		var safe [][2]int
+		commentAt := len(line)
+		for j := 0; j < len(line); j++ {
+			c := line[j]
+			if c == '#' && (j == 0 || line[j-1] == ' ' || line[j-1] == '\t') {
+				commentAt = j
+				break
 			}
-			k := j + 2
-			for k < len(line) && line[k] != '\'' {
-				if line[k] == '\\' {
+			if c == '$' && j+1 < len(line) && line[j+1] == '\'' {
+				k := j + 2
+				for k < len(line) && line[k] != '\'' {
+					if line[k] == '\\' {
+						k++
+					}
 					k++
 				}
-				k++
-			}
-			spans = append(spans, [2]int{j + 2, k})
-			j = k
-		}
-		for j := 0; j+1 < len(line); j++ {
-			if line[j] != '\\' || line[j+1] != 'n' {
+				if k < len(line) {
+					safe = append(safe, [2]int{j, k + 1})
+					j = k
+				}
 				continue
 			}
-			inside := false
-			for _, sp := range spans {
-				if j >= sp[0] && j < sp[1] {
-					inside = true
-					break
+			if c == '\'' {
+				k := strings.IndexByte(line[j+1:], '\'')
+				if k >= 0 {
+					safe = append(safe, [2]int{j, j + 2 + k})
+					j = j + 1 + k
+				}
+				continue
+			}
+		}
+		code := line[:commentAt]
+		inSafe := func(pos int) bool {
+			for _, sp := range safe {
+				if pos >= sp[0] && pos < sp[1] {
+					return true
 				}
 			}
-			if !inside {
+			return false
+		}
+		for j := 0; j+1 < len(code); j++ {
+			if code[j] != '\\' || code[j+1] != 'n' {
+				continue
+			}
+			if !inSafe(j) {
 				bad = append(bad, fmt.Sprintf("line %d: \\n outside $'...' (use ANSI-C quoting): %s", i+1, strings.TrimSpace(line)))
 			}
 			j++
@@ -408,8 +434,14 @@ func TestSelftestNewlinesUseAnsiCQuoting(t *testing.T) {
 	if bad := scanSelftestNewlineEscapes(sample); len(bad) != 1 {
 		t.Fatalf("scanner missed double-quoted \\n: %v", bad)
 	}
-	good := "ok \"$(run qm-config $'899\\n')\" \"x\"\nhd <<'PY'\nprint(f\"{x}\\n\")\nPY\n"
+	good := "ok \"$(run qm-config $'899\\n')\" \"x\"\n" +
+		"printf '%s\\n' \"$x\"\necho hi # trailing \\n comment\n" +
+		"hd <<-'PY'\nprint(f\"{x}\\n\")\n\tPY\n"
 	if bad := scanSelftestNewlineEscapes(good); len(bad) != 0 {
-		t.Fatalf("scanner false positive on $'...' / heredoc: %v", bad)
+		t.Fatalf("scanner false positive on $'...' / single quotes / heredoc / comment: %v", bad)
+	}
+	badHeredoc := "hd <<EOF\nline \\n inside\nEOF\nok \"$(run x \"899\\n\")\" \"y\"\n"
+	if bad := scanSelftestNewlineEscapes(badHeredoc); len(bad) != 1 {
+		t.Fatalf("scanner must skip unquoted heredoc body and still catch code \\n: %v", bad)
 	}
 }

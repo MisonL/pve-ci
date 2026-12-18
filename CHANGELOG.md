@@ -29,9 +29,12 @@
 
 ### Changed
 
-- ci.json 的 guest 路径接受集收紧：`logPath`/`stdoutLog` 与 guest 读路径统一为严格 ASCII 段白名单
-  `[A-Za-z0-9._+-]`，非 ASCII、空格、冒号（含 Win32 备用数据流）、空段在配置校验期即被拒
-  （`config_invalid`）；宿主 wrapper 同口径，`selftest.sh` 的 `\n` 统一用 `$'...'`。
+- ci.json 的 guest 路径接受集收紧（行为收紧，旧配置需改名）：`logPath`/`stdoutLog`、
+  `assert.fileExists`/`fileAbsent`/`recordProbe`/`powershell.script` 与 guest 读路径统一为严格
+  ASCII 段白名单 `[A-Za-z0-9._+-]`。含非 ASCII、空格、冒号（Win32 备用数据流）或空段的路径
+  会在 ci.json 解析时被拒绝（`run submit` / 服务端执行该配置时归类 `config_invalid`，本地 CLI
+  为 schema 校验失败），不再等到拉起 VM、跑完步骤后才在 probe 阶段报 infra。宿主 wrapper
+  同口径（`selftest.sh` 的 `\n` 统一用 `$'...'`）。
 - 端到端在真实 PVE + Windows 模板上跑通：verdict `passed`、teardown 销毁与 ISO 删除均在账本留痕。
 - v3 一期真机验收（hello-win）：正向链路、负向矩阵（`test_failed`/`build_failed`/`build_infra_failed`/
   `queue_refused`/`config_invalid`/`cancelled`/journal 注入失败）、崩溃接管、同内容合并与不同内容串行、
