@@ -247,6 +247,10 @@ func TestStageRejectsTrailingDotAliases(t *testing.T) {
 		`C:\ci\run-step.ps1.`,
 		`C:\ci\run-step.ps1 `,
 		`C:\ci\pre-checks.ps1..`,
+		// PowerShell 通配符字符类：guest 侧按字面路径找不到文件（stage-verify 退出码 4）。
+		`C:\ci\app[1].exe`,
+		`C:\ci\app[.exe`,
+		`C:\app[1].exe`,
 	} {
 		if _, err := guestRelLayout(to); err == nil {
 			t.Fatalf("trusted harness target accepted: %q", to)

@@ -91,6 +91,14 @@ check_guest_ci_path() {
 	[Cc]:\\ci\\* | [Cc]:/ci/*) ;;
 	*) die "guest path outside C:\\ci" 65 ;;
 	esac
+	# '['/']' 是 PowerShell 通配符字符类，按字面路径会读错文件。
+	case "$1" in
+	*'['* | *']'*) die "wildcard char in guest path" 65 ;;
+	esac
+	# Win32 会剥掉路径段尾随的 '.'/' '：C:\ci\a.ps1. 与 a.ps1 是同一个文件。
+	case "$1" in
+	*"." | *" " | *"."/* | *"."\\* | *" "/* | *" "\\*) die "trailing dot/space in guest path" 65 ;;
+	esac
 }
 
 check_volid() {

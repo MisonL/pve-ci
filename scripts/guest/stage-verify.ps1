@@ -3,22 +3,22 @@
 param([string]$Nonce = "")
 $ErrorActionPreference = "Stop"
 $cd = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=5" |
-  Where-Object { Test-Path (Join-Path $_.DeviceID "manifest.sha256") } |
+  Where-Object { Test-Path -LiteralPath (Join-Path $_.DeviceID "manifest.sha256") } |
   Select-Object -First 1
 if (-not $cd) { exit 2 }
 $root = $cd.DeviceID + "\"
 $manifestPath = Join-Path $root "manifest.sha256"
-if (-not (Test-Path $manifestPath)) { exit 3 }
+if (-not (Test-Path -LiteralPath $manifestPath)) { exit 3 }
 $hashes = [ordered]@{}
-foreach ($line in Get-Content $manifestPath) {
+foreach ($line in Get-Content -LiteralPath $manifestPath) {
   if (-not $line.Trim()) { continue }
   $parts = $line -split "  "
   if ($parts.Count -ne 2) { exit 3 }
   $expected = $parts[0].ToLower()
   $rel = $parts[1].TrimStart("/")
   $src = Join-Path $root ($rel -replace "/", "\")
-  if (-not (Test-Path $src)) { exit 4 }
-  $actual = (Get-FileHash -Algorithm SHA256 -Path $src).Hash.ToLower()
+  if (-not (Test-Path -LiteralPath $src)) { exit 4 }
+  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $src).Hash.ToLower()
   if ($actual -ne $expected) { exit 5 }
   $hashes[$rel] = $actual
 }
@@ -29,11 +29,11 @@ foreach ($rel in $hashes.Keys) {
   if ($rel -like "layout/ci/*") { $dest = "C:\ci\" + $rel.Substring("layout/ci/".Length) }
   elseif ($rel -like "layout/C_/*") { $dest = "C:\" + $rel.Substring("layout/C_/".Length) }
   elseif ($rel -like "guest/*") { $dest = "C:\ci\" + $rel.Substring("guest/".Length) }
-  if ($dest) { Copy-Item -Force $src $dest }
+  if ($dest) { Copy-Item -Force -LiteralPath $src -Destination $dest }
 }
 $out = @{ nonce = $Nonce; machineGuid = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Cryptography").MachineGuid; files = $hashes } |
   ConvertTo-Json -Depth 4
 $tmp = "C:\ci\hashes.json.tmp"
-Set-Content -Path $tmp -Value $out -Encoding UTF8
-Move-Item -Force $tmp "C:\ci\hashes.json"
+Set-Content -LiteralPath $tmp -Value $out -Encoding UTF8
+Move-Item -Force -LiteralPath $tmp -Destination "C:\ci\hashes.json"
 exit 0

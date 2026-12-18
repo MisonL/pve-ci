@@ -46,10 +46,15 @@ func ValidGuestPath(s string) error {
 		if seg == ".." {
 			return fmt.Errorf("%w: guest path %q contains ..", ErrTokenInvalid, s)
 		}
+		// Win32 会剥掉段尾的 '.'/' '（C:\ci\a.ps1. 与 a.ps1 是同一文件），别名一律拒绝。
+		if seg != strings.TrimRight(seg, " .") {
+			return fmt.Errorf("%w: guest path %q has trailing dot/space", ErrTokenInvalid, s)
+		}
 	}
 	for _, r := range s {
 		if r == '\n' || r == '\r' || r == '"' || r == '\'' || r == ';' || r == '$' ||
-			r == '&' || r == '|' || r == '<' || r == '>' || r == '`' || r == '*' || r == 0 {
+			r == '&' || r == '|' || r == '<' || r == '>' || r == '`' || r == '*' ||
+			r == '[' || r == ']' || r == 0 {
 			return fmt.Errorf("%w: guest path %q has forbidden char %q", ErrTokenInvalid, s, r)
 		}
 	}

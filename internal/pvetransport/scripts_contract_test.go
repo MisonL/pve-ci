@@ -161,6 +161,10 @@ func TestWrapperValidatesArguments(t *testing.T) {
 			"--file C:/ci/logs/s1.out.log"},
 		{"file-read-outside-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\Windows\\win.ini\n100\n0\n", 65, "guest path outside C:\\ci"},
 		{"file-read-dotdot-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\..\\Windows\\win.ini\n100\n0\n", 65, "dot-dot not allowed"},
+		// 尾随 '.'/空格 的路径段在 Win32 会被剥掉；'['/']' 是 PowerShell 通配符字符类：都拒绝。
+		{"file-read-trailing-dot-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\run-step.ps1.\n100\n0\n", 65, "trailing dot/space"},
+		{"file-read-trailing-space-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\foo \n100\n0\n", 65, "trailing dot/space"},
+		{"file-read-wildcard-bracket-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\app[1].exe\n100\n0\n", 65, "wildcard char"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},

@@ -242,6 +242,28 @@ func TestBackupScriptAgeRemovesPlaintextState(t *testing.T) {
 	}
 }
 
+// 备份目标路径含单引号时，sqlite `.backup '<path>'` 的 SQL 单引号必须转义，否则备份直接失败。
+func TestBackupScriptHandlesSingleQuoteInDest(t *testing.T) {
+	requireBackupTools(t)
+	state := t.TempDir()
+	seedState(t, state)
+	dest := filepath.Join(t.TempDir(), "it's a backup")
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	if out, err := exec.Command("sh", script, state, dest).CombinedOutput(); err != nil {
+		t.Fatalf("backup with quoted dest path: %v %s", err, out)
+	}
+	sets := backupSets(t, dest)
+	if len(sets) != 1 {
+		t.Fatalf("want one backup set, got %v", sets)
+	}
+	if _, err := os.Stat(filepath.Join(sets[0], "ci.db")); err != nil {
+		t.Fatalf("set missing ci.db: %v", err)
+	}
+}
+
 func requireBackupTools(t *testing.T) {
 	t.Helper()
 	for _, bin := range []string{"sh", "sqlite3", "rsync"} {

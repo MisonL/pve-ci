@@ -26,7 +26,10 @@ mkdir -p "$TMP"
 trap 'rm -rf -- "$TMP"' EXIT INT TERM
 
 # 1) SQLite 一致性备份 + 完整性校验（写事务进行中也可用）。
-sqlite3 "$STATE_DIR/ci.db" ".backup '$TMP/ci.db'"
+# sqlite3 的 dot 命令自己解析参数：路径里的单引号会提前结束引号（`''` 不是它的转义），
+# 备份目标因此不能用引号包裹路径。改成进入临时目录、只传相对文件名，彻底绕开解析差异。
+STATE_ABS=$(cd -- "$STATE_DIR" && pwd)
+( cd -- "$TMP" && sqlite3 "$STATE_ABS/ci.db" ".backup ci.db" )
 sqlite3 "$TMP/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "backup: integrity_check failed" >&2; exit 1; }
 chmod 600 "$TMP/ci.db"
 

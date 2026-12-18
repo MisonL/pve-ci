@@ -241,9 +241,6 @@ func TestShortPrefixesInBinariesAreFalsePositives(t *testing.T) {
 		"xoxb-nothing",
 		"sk-ant-notlong",
 	} {
-		if detected, _ := testutil.MkTarBody(t, "s", body) != "", true; detected {
-			_ = detected
-		}
 		f := testutil.MkTarBody(t, "s", body)
 		if ok, err := scanSecrets(f); err != nil {
 			t.Fatal(err)

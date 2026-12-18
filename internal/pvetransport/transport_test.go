@@ -477,3 +477,23 @@ func TestZeroArgVerbsSendNoStdin(t *testing.T) {
 		}
 	}
 }
+
+// guest 路径校验与 Win32/PowerShell 语义对齐：尾随 '.'/' ' 段与 '['/']' 通配符一律拒绝。
+func TestValidGuestPathRejectsWin32Aliases(t *testing.T) {
+	for _, bad := range []string{
+		`C:\ci\run-step.ps1.`,
+		`C:\ci\foo `,
+		`C:\ci\a.\b.log`,
+		`C:\ci\app[1].exe`,
+		`C:\ci\app].log`,
+	} {
+		if err := ValidGuestPath(bad); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("ValidGuestPath(%q) err = %v, want ErrTokenInvalid", bad, err)
+		}
+	}
+	for _, ok := range []string{`C:\ci\logs\r1.log`, `C:\ci\evidence\prechecks.json`} {
+		if err := ValidGuestPath(ok); err != nil {
+			t.Errorf("ValidGuestPath(%q) rejected: %v", ok, err)
+		}
+	}
+}
