@@ -49,7 +49,8 @@ func TestRunStepAppLogContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, must := range []string{"$AppLog", "WriteAllBytes"} {
+	// -LiteralPath 防通配符：AppLog 来自 ci.json，即使上游校验漏了也不得被 PS 当通配符解析。
+	for _, must := range []string{"$AppLog", "WriteAllBytes", "Test-Path -LiteralPath $AppLog"} {
 		if !bytes.Contains(b, []byte(must)) {
 			t.Errorf("run-step.ps1 missing %q", must)
 		}

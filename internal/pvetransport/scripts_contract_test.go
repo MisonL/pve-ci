@@ -1,6 +1,7 @@
 package pvetransport
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -332,5 +333,83 @@ func TestWrapperMirrorPutRejectsGlob(t *testing.T) {
 	}
 	if fi, serr := os.Stat(filepath.Join(root, "ci-log-*.jsonl")); serr == nil && fi.Size() > 0 {
 		t.Fatal("wildcard-named file written")
+	}
+}
+
+// scanSelftestNewlineEscapes 找出 selftest.sh 里不在 $'...' 内的 `\n`：
+// bash 只在 ANSI-C 引用 $'...' 里解释 `\n`；写进普通双引号（或裸写）会变成字面
+// 反斜杠+n，stdin 元组静默错位。heredoc（<<'PY' ... PY）内容按 Python 原样处理。
+func scanSelftestNewlineEscapes(src string) []string {
+	var bad []string
+	inHeredoc := false
+	for i, line := range strings.Split(src, "\n") {
+		if inHeredoc {
+			if line == "PY" {
+				inHeredoc = false
+			}
+			continue
+		}
+		if strings.Contains(line, "<<'PY'") {
+			inHeredoc = true
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		// 本行所有 $'...' 区间（[start,end) 字节偏移）。
+		var spans [][2]int
+		for j := 0; j+1 < len(line); j++ {
+			if line[j] != '$' || line[j+1] != '\'' {
+				continue
+			}
+			k := j + 2
+			for k < len(line) && line[k] != '\'' {
+				if line[k] == '\\' {
+					k++
+				}
+				k++
+			}
+			spans = append(spans, [2]int{j + 2, k})
+			j = k
+		}
+		for j := 0; j+1 < len(line); j++ {
+			if line[j] != '\\' || line[j+1] != 'n' {
+				continue
+			}
+			inside := false
+			for _, sp := range spans {
+				if j >= sp[0] && j < sp[1] {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				bad = append(bad, fmt.Sprintf("line %d: \\n outside $'...' (use ANSI-C quoting): %s", i+1, strings.TrimSpace(line)))
+			}
+			j++
+		}
+	}
+	return bad
+}
+
+// selftest.sh 的 stdin 元组必须用 $'...\n' 写换行：wrapper 按行读参数，双引号里的
+// "\n" 会拼成一个含字面反斜杠的行，负向用例可能靠前缀命中而假绿。
+func TestSelftestNewlinesUseAnsiCQuoting(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "deploy", "pve-host", "selftest.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bad := scanSelftestNewlineEscapes(string(src)); len(bad) > 0 {
+		for _, b := range bad {
+			t.Errorf("selftest.sh %s", b)
+		}
+	}
+	// 扫描器自身要对坏样本敏感：普通双引号里的真正换行转义必须被抓出来。
+	sample := "set -u\nok \"$(run qm-config \"899\\n\")\" \"x\"\n"
+	if bad := scanSelftestNewlineEscapes(sample); len(bad) != 1 {
+		t.Fatalf("scanner missed double-quoted \\n: %v", bad)
+	}
+	good := "ok \"$(run qm-config $'899\\n')\" \"x\"\nhd <<'PY'\nprint(f\"{x}\\n\")\nPY\n"
+	if bad := scanSelftestNewlineEscapes(good); len(bad) != 0 {
+		t.Fatalf("scanner false positive on $'...' / heredoc: %v", bad)
 	}
 }
