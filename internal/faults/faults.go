@@ -1,5 +1,8 @@
 // Package faults gates deliberate fault injection behind two environment
-// variables so a stray variable cannot break production runs.
+// variables so a stray variable cannot break production runs. This is an
+// acceptance-test hook (see deploy/lxc/acceptance-phase1.md), not a remote
+// control: it requires local control of the service environment, and the
+// server logs a WARNING on startup whenever it is armed.
 package faults
 
 import "os"

@@ -1105,7 +1105,10 @@ func deleteISO(ctx context.Context, d Deps, runID string) (bool, error) {
 		return false, fmt.Errorf("iso still present")
 	}
 	// 完成事件必须走统一 journal（v3 即 SQLite）；只写临时账本会随 run 结束被删掉。
-	_ = d.journalAppend(ledger.TypeISODeleted, map[string]any{"runId": runID, "path": path})
+	// 事件写不下去 = 审计链缺环：ISO 虽已删除，也必须把失败暴露给调用方（不静默吞掉）。
+	if jerr := d.journalAppend(ledger.TypeISODeleted, map[string]any{"runId": runID, "path": path}); jerr != nil {
+		return true, fmt.Errorf("iso_deleted event: %w", jerr)
+	}
 	return true, nil
 }
 
@@ -1174,8 +1177,10 @@ func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, failureClas
 		return err
 	}
 	// 归档自带 verdict（GC 用 status 区分失败归档，失败按天保留）。
-	// 本函数在 finalize 之前运行，v.Status 还没赋值，必须从 class/checks 推出。
-	status := verdict.StatusPassed
+	// 本函数在 teardown/finalize 之前运行：此时只能确认"失败"或"待定"，
+	// 绝不能先写 passed——refreshArchiveVerdict 若失败，passed 会让 GC 把
+	// 清理失败的证据当成功归档整份删除。pending 由 classifyArchive 按未知保守保留。
+	status := "pending"
 	if failureClass != "" || !(v.Checks.HashReconcile && v.Checks.PreChecks) {
 		status = verdict.StatusFailed
 	}

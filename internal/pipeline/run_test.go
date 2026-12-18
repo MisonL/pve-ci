@@ -1237,8 +1237,8 @@ func TestAllocVMInjectionSkipsScan(t *testing.T) {
 	}
 }
 
-// 归档在 finalize 前写入，verdict.json 必须自己带上 status/failureClass，
-// 否则 GC 会把失败归档当成功归档到期删除。
+// 归档在 finalize 前写入：明确失败写 failed；尚不能确认的写 pending（绝不预写 passed），
+// 由 refreshArchiveVerdict 在 teardown 后写最终判定。
 func TestArchiveVerdictRecordsStatus(t *testing.T) {
 	fx := newRunFx(t)
 	checks := verdict.Checks{HashReconcile: true, PreChecks: true}
@@ -1275,8 +1275,8 @@ func TestArchiveVerdictRecordsStatus(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "passed" || got.FailureClass != "" {
-		t.Fatalf("passed archive verdict = %+v", got)
+	if got.Status != "pending" || got.FailureClass != "" {
+		t.Fatalf("pre-final archive verdict = %+v, want pending", got)
 	}
 }
 

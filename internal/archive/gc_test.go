@@ -224,3 +224,27 @@ func TestGCRespectsPinnedArchives(t *testing.T) {
 		t.Fatalf("pinned archive removed under pressure: gone=%v err=%v", gone, err)
 	}
 }
+
+// 封存后未被最终 verdict 刷新的 pending 归档按未知保守保留：不得当成功归档整份删。
+func TestGCPendingArchiveIsNotTreatedAsPassed(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	d := mkArchive(t, dir, "pending-old", old, false)
+	if err := os.WriteFile(filepath.Join(d, "verdict.json"), []byte(`{"status":"pending"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(d, old, old); err != nil {
+		t.Fatal(err)
+	}
+	gone, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d); err != nil {
+		t.Fatalf("pending archive must survive: gone=%v err=%v", gone, err)
+	}
+	if _, err := os.Stat(filepath.Join(d, "verdict.json")); err != nil {
+		t.Fatal("pending verdict file must survive pressure reclaim")
+	}
+}

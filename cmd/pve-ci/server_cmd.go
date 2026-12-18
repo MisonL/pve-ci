@@ -54,6 +54,16 @@ func runServer(args []string) int {
 		fmt.Fprintln(os.Stderr, "server:", err)
 		return 30
 	}
+	// 故障注入是验收用的显式开关；一旦被设置必须留在启动日志里，绝不静默生效。
+	if os.Getenv("PVE_CI_FAULT_ALLOW") == "1" {
+		fmt.Fprintf(os.Stderr, "server: WARNING fault injection armed (PVE_CI_FAULT=%q)\n", os.Getenv("PVE_CI_FAULT"))
+	}
+	// 证据镜像的挂载根必须显式配置：server 模式没有 preflight 兜底，空 mirrorRoot
+	// 会让 mirrorEvidence 每次 run 都被宿主 wrapper 拒绝，证据静默丢失（fail closed）。
+	if cfg.MirrorRoot == "" {
+		fmt.Fprintln(os.Stderr, "server: mirrorRoot is required (see deploy/lxc/config.example.json)")
+		return 30
+	}
 	dir := *stateDir
 	if dir == "" {
 		dir = paths.StateDir()
@@ -153,7 +163,7 @@ func runServer(args []string) int {
 	}
 	httpSrv := server.NewHTTPServer(listen, srv.Handler())
 
-	go gcLoop(ctx, dir, cfg, cache, logW)
+	go gcLoop(ctx, dir, cfg, st, cache, logW)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- wk.Run(ctx) }()
 	errCh := make(chan error, 1)
@@ -200,14 +210,31 @@ func runServer(args []string) int {
 
 // gcLoop 每 6 小时跑一次：归档 GC（成功归档保留 30 天，失败/未知归档按天保留，2GiB 水位才回收非 steps）
 // 与产物 GC（内容寻址 products/ 按缓存引用 + 保留窗清理；spec §25.7 / §22.2）。
-func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, cache *pipeline.Cache, logW *logging.Writer) {
+// nonTerminalArchiveRefs 列出仍被非终态 run（running/unreachable）占据的归档目录名。
+// 这些 run 仍需归档证据（adopt/人工核对），GC 不得整份回收。
+func nonTerminalArchiveRefs(ctx context.Context, st *store.Store) (map[string]bool, error) {
+	runs, err := st.NonTerminalRuns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	refs := make(map[string]bool, len(runs))
+	for _, r := range runs {
+		refs[r.ID] = true
+	}
+	return refs, nil
+}
+
+func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.Store, cache *pipeline.Cache, logW *logging.Writer) {
 	t := time.NewTicker(6 * time.Hour)
 	defer t.Stop()
 	for {
 		now := time.Now()
-		gone, err := archive.Collect(stateDir, 30*24*time.Hour, now, map[string]bool{},
-			func() (int64, error) { return diskFree(stateDir) }, 2<<30)
-		if err != nil {
+		// 取引用集失败时本轮跳过归档 GC（宁可不删，不能误删仍需要证据的归档）。
+		refs, rerr := nonTerminalArchiveRefs(ctx, st)
+		if rerr != nil {
+			fmt.Fprintf(logW, "archive gc: refs: %v (skipped)\n", rerr)
+		} else if gone, err := archive.Collect(stateDir, 30*24*time.Hour, now, refs,
+			func() (int64, error) { return diskFree(stateDir) }, 2<<30); err != nil {
 			fmt.Fprintf(logW, "archive gc: %v\n", err)
 		} else if len(gone) > 0 {
 			fmt.Fprintf(logW, "archive gc: reclaimed %d archives\n", len(gone))

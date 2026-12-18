@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/MisonL/pve-ci/internal/store"
 )
 
 // v3 server 周期 GC 必须清理 products：缓存窗内被引用的保留，超窗未引用且过期才删。
@@ -39,5 +42,36 @@ func TestPruneProductsRespectsCacheRefsAndAge(t *testing.T) {
 	}
 	if len(removed) != 1 || removed[0] != "oldsha" {
 		t.Fatalf("removed = %v, want [oldsha]", removed)
+	}
+}
+
+// 非终态 run 的归档必须进入 GC 引用集，压力下也不能被整份回收。
+func TestNonTerminalArchiveRefsProtectsEvidence(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := st.CreateRun(ctx, store.CreateRunParams{
+		ID: "20261216T010101-p1-refs", Project: "p1", Actor: "u1", Cluster: "c1", PreKey: "pk",
+		TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}", IdempotencyKey: "refs", RequestHash: "rh-refs",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := nonTerminalArchiveRefs(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refs[run.ID] {
+		t.Fatalf("non-terminal run %s missing from archive refs: %v", run.ID, refs)
 	}
 }

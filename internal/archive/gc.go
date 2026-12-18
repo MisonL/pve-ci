@@ -125,10 +125,16 @@ func classifyArchive(dir string) archiveState {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return archiveUnknown
 	}
-	if v.Status == "passed" && v.FailureClass == "" {
+	switch {
+	case v.Status == "passed" && v.FailureClass == "":
 		return archivePassed
+	case v.Status == "failed" || v.FailureClass != "":
+		return archiveFailed
+	default:
+		// pending（封存后未被最终 verdict 刷新）或未知状态：按未知保守保留，
+		// 绝不因为 teardown 前还看不出失败就整份删除。
+		return archiveUnknown
 	}
-	return archiveFailed
 }
 
 func removeNonSteps(dir string) error {
