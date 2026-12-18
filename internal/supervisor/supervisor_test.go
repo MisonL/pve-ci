@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/lock"
 	"github.com/MisonL/pve-ci/internal/pipeline"
@@ -302,5 +303,101 @@ func TestSupervisorRefusesUnsignedAndForeignVmidMarker(t *testing.T) {
 				t.Fatalf("%s: must alert", name)
 			}
 		})
+	}
+}
+
+// destroy_issued 必须记下卷清单：崩溃重启后 VM 已消失时，下一轮才能核对 thin 残留。
+func TestTickDestroyIssuedRecordsVolids(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+	if _, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := l.Events()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Type != ledger.TypeDestroyIssued || e.RunID != "r1" {
+			continue
+		}
+		raw, ok := e.Data["volids"].([]any)
+		if !ok {
+			t.Fatalf("destroy_issued volids = %#v", e.Data["volids"])
+		}
+		if len(raw) != 1 || raw[0] != "local-lvm:vm-912-disk-0" {
+			t.Fatalf("destroy_issued volids = %v", raw)
+		}
+		return
+	}
+	t.Fatal("destroy_issued event for r1 missing")
+}
+
+// 写证据失败（destroyed/lost）不得吞：保持非终态、不报 Lost、给告警。
+type failingView struct {
+	inner journal.View
+	fail  string
+}
+
+func (f failingView) Append(ctx context.Context, typ string, data any) error {
+	if typ == f.fail {
+		return errors.New("journal down")
+	}
+	return f.inner.Append(ctx, typ, data)
+}
+func (f failingView) Events() ([]ledger.Event, error) { return f.inner.Events() }
+func (f failingView) CurrentEpoch() int               { return f.inner.CurrentEpoch() }
+func (f failingView) RetainUntil() time.Time          { return f.inner.RetainUntil() }
+
+func TestTickEvidenceIntentFailureKeepsRunNonTerminal(t *testing.T) {
+	for _, failType := range []string{ledger.TypeDestroyed, ledger.TypeLost} {
+		t.Run(failType, func(t *testing.T) {
+			l, clk, dir := setup(t)
+			w := mkWorld(t, dir, pvetransport.VMRow{VMID: 912, Status: "running"})
+			j := failingView{inner: journal.NewLedgerRun(l, "r1"), fail: failType}
+			rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: w.key, J: j})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failType == ledger.TypeDestroyed && len(rep.Destroyed) != 1 {
+				t.Fatalf("destroyed = %v", rep.Destroyed)
+			}
+			if len(rep.Lost) != 0 {
+				t.Fatalf("failed %s intent must not report lost: %v", failType, rep.Lost)
+			}
+			if len(rep.Alerts) == 0 {
+				t.Fatalf("failed %s intent must alert", failType)
+			}
+			view, err := l.View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.Runs["r1"].Terminal {
+				t.Fatalf("run must stay non-terminal after failed %s intent", failType)
+			}
+		})
+	}
+}
+
+// VM 已不在场但 thin 仍有该 vmid 的卷：supervisor 不得直接写 lost，须告警并保持非终态。
+func TestTickVMGoneWithResidueKeepsRunNonTerminal(t *testing.T) {
+	l, clk, dir := setup(t)
+	w := &tinyWorld{key: nil}
+	key, _ := secrets.LoadOrCreate(filepath.Join(dir, "reap-hmac.key"))
+	w.key = key
+	w.thinContent = `[{"volid":"local-lvm:vm-912-disk-0"}]`
+	rep, err := Tick(context.Background(), Deps{T: w, L: l, Cfg: cfg(), StateDir: dir, Now: clk.Now, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lost) != 0 {
+		t.Fatalf("residue must block lost: %v", rep.Lost)
+	}
+	if len(rep.Alerts) == 0 {
+		t.Fatal("residue must alert")
+	}
+	view, _ := l.View()
+	if view.Runs["r1"].Terminal || view.VMIDsAllocated[912] != "r1" {
+		t.Fatalf("run/alloc must stay: terminal=%v alloc=%v", view.Runs["r1"].Terminal, view.VMIDsAllocated)
 	}
 }

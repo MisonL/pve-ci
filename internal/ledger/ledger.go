@@ -309,7 +309,10 @@ func (l *Ledger) viewLocked() (*View, error) {
 				rs.CreatedWall = ev.TS
 				rs.CreatedMonoNS = ev.MonoNS
 			}
-			if st, ok := statusByType[ev.Type]; ok {
+			if st, ok := statusByType[ev.Type]; ok && !rs.Terminal {
+				// 终态是吸收态：reap/崩溃恢复之后补写的销毁证据（destroy_issued 等）
+				// 必须留在该 run 的事件流里供 reconcile 读，但不得把已终态 run 翻回非终态，
+				// 否则 supervisor/reconcile 会再次接管一个已经结束的 run。
 				rs.Status = st
 				rs.Terminal = terminalStatuses[st]
 			}

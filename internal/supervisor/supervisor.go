@@ -143,7 +143,9 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 				_ = d.intent(ledger.TypeAbandon, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch())
 				continue
 			}
-			if ierr := d.intent(ledger.TypeDestroyIssued, runID, map[string]any{"vmid": vmid}, tok.Epoch()); ierr != nil {
+			volids := pipeline.VolidsFromConfig(cfgOut)
+			// 意图带卷清单：崩溃重启后 VM 已消失，下一轮靠它核 thin 残留。
+			if ierr := d.intent(ledger.TypeDestroyIssued, runID, map[string]any{"vmid": vmid, "volids": volids}, tok.Epoch()); ierr != nil {
 				return rep, fmt.Errorf("destroy intent for %d: %w", vmid, ierr)
 			}
 			_, _ = d.T.QmStop(ctx, vmid)
@@ -153,17 +155,48 @@ func Tick(ctx context.Context, d Deps) (Report, error) {
 				continue
 			}
 			// 销毁必须被证明（config 消失 + 卷无残留）；未证实同样不写 lost。
-			if perr := d.destroyProof(ctx, vmid, pipeline.VolidsFromConfig(cfgOut)); perr != nil {
+			if perr := d.destroyProof(ctx, vmid, volids); perr != nil {
 				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroy %d unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
 				continue
 			}
 			rep.Destroyed = append(rep.Destroyed, vmid)
-			_ = d.intent(ledger.TypeDestroyed, runID, map[string]any{"vmid": vmid}, tok.Epoch())
+			// destroyed 是销毁证明：写失败不得吞，保持非终态等下一轮。
+			if ierr := d.intent(ledger.TypeDestroyed, runID, map[string]any{"vmid": vmid}, tok.Epoch()); ierr != nil {
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("destroyed intent for %d: %v (run %s kept non-terminal)", vmid, ierr, runID))
+				continue
+			}
+		} else if vmid != 0 {
+			// VM 不在场：仍须证明 thin 存储无该 vmid 的磁盘残留，否则不写 lost。
+			if perr := d.absentProof(ctx, vmid); perr != nil {
+				rep.Alerts = append(rep.Alerts, fmt.Sprintf("vm %d gone but residue unproven: %v (run %s kept non-terminal)", vmid, perr, runID))
+				continue
+			}
 		}
-		_ = d.intent(ledger.TypeLost, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch())
+		if ierr := d.intent(ledger.TypeLost, runID, map[string]any{"vmid": vmid, "by": "supervisor"}, tok.Epoch()); ierr != nil {
+			rep.Alerts = append(rep.Alerts, fmt.Sprintf("lost intent for %s: %v", runID, ierr))
+			continue
+		}
 		rep.Lost = append(rep.Lost, runID)
 	}
 	return rep, nil
+}
+
+// absentProof：VM 已不在场（读不到 config）时证明 thin 存储无该 vmid 的磁盘残留。
+// thin 未配置、查询失败或发现 vm-<vmid>-disk-* 卷都算未证实。
+func (d *Deps) absentProof(ctx context.Context, vmid int) error {
+	if d.Cfg == nil || d.Cfg.Storage.Thin == "" {
+		return errors.New("thin storage not configured for residue check")
+	}
+	content, err := d.T.PveshGet(ctx,
+		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: d.Cfg.Storage.Thin})
+	if err != nil {
+		return fmt.Errorf("residue check: %w", err)
+	}
+	pat := fmt.Sprintf("vm-%d-disk-", vmid)
+	if strings.Contains(string(content), pat) {
+		return fmt.Errorf("residue: %s*", pat)
+	}
+	return nil
 }
 
 // destroyProof 核验销毁已落地：config 明确消失 + 原磁盘卷在 thin 存储中无残留。

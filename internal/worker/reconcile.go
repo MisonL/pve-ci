@@ -71,13 +71,16 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 			if aerr != nil {
 				return rep, aerr
 			}
+			if rid == "" {
+				continue // 未能定论（如残留未证实）：保留非终态与分配
+			}
 			if lost {
 				rep.Lost = append(rep.Lost, rid)
 			} else {
 				rep.Aborted = append(rep.Aborted, rid)
 			}
 		case "unreachable":
-			// 崩溃遗留在 unreachable（adoptOrAbort/Reap 中途退出）：VM 不在场时直接收口；
+			// 崩溃遗留在 unreachable（adoptOrAbort/Reap 中途退出）：VM 不在场且证明无卷残留后才收口；
 			// VM 还在的交给本轮后面的 reapListed 销毁并收敛。
 			if w.leaseAlive(ctx, run.ID, now) {
 				continue
@@ -86,6 +89,10 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 			if ok {
 				if _, exists := present[alloc.VMID]; exists {
 					continue
+				}
+				if perr := w.absentVMProof(ctx, run.ID, alloc.VMID); perr != nil {
+					w.noteUnproven(ctx, run.ID, run.Epoch, alloc.VMID, "reconcile", perr)
+					continue // 残留未证实：保留非终态与分配，留给下一轮/人工
 				}
 			}
 			raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)")
@@ -114,8 +121,9 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 	for _, a := range acts {
 		rep.Reaped = append(rep.Reaped, a.RunID)
 	}
-	// 终态（或 run 行已不存在）的分配如果 VM 不在场，直接释放：
+	// 终态（或 run 行已不存在）的分配如果 VM 不在场且无卷残留，直接释放：
 	// clone/ISO 早失败的 run 会带着 vm.vmid 但从未建出 VM，不释放就会耗尽号段。
+	// 残留未证实（thin 查询失败/仍有 vm-<vmid>-disk-* 卷）时保留分配——否则 vmid 复用会撞卷名。
 	for _, al := range allocs {
 		if _, ok := present[al.VMID]; ok {
 			continue
@@ -126,6 +134,12 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 		}
 		if rerr == nil && run.State != "done" && run.State != "unreachable" {
 			continue // 活跃 run 的分配留给它自己
+		}
+		if perr := w.absentVMProof(ctx, al.RunID, al.VMID); perr != nil {
+			if rerr == nil {
+				w.noteUnproven(ctx, al.RunID, run.Epoch, al.VMID, "reconcile", perr)
+			}
+			continue
 		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, al.VMID, al.RunID)
 	}
@@ -297,7 +311,15 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 		return run.ID, false, nil
 	}
 	if _, exists := present[alloc.VMID]; !exists {
-		_, _ = w.finalizeRunning(ctx, run, classVerdict(verdict.FCAborted, "lease expired, VM absent"))
+		// VM 已不在场：不能读 config，只能凭事件记录 + thin 存储实况证明无卷残留。
+		// 未证实时保留非终态与分配（"" 让调用方不计入本轮结果），等下一轮/人工。
+		if perr := w.absentVMProof(ctx, run.ID, alloc.VMID); perr != nil {
+			w.noteUnproven(ctx, run.ID, run.Epoch, alloc.VMID, "reconcile", perr)
+			return "", false, nil
+		}
+		if _, err := w.finalizeRunning(ctx, run, classVerdict(verdict.FCAborted, "lease expired, VM absent")); err != nil {
+			return run.ID, false, err
+		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
 		return run.ID, false, nil
 	}
@@ -333,11 +355,12 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	if err != nil {
 		return run.ID, false, err
 	}
+	volids := pipeline.VolidsFromConfig(cfg)
+	// 意图先落账且带卷清单：崩溃后 VM 已消失时，下一轮只能靠这条记录复核 thin 残留。
 	if _, err := w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
-		Type: "destroy_issued", Data: mustJSON(map[string]any{"vmid": alloc.VMID, "by": "reconcile"})}); err != nil {
+		Type: "destroy_issued", Data: mustJSON(map[string]any{"vmid": alloc.VMID, "volids": volids, "by": "reconcile"})}); err != nil {
 		return run.ID, false, err
 	}
-	volids := pipeline.VolidsFromConfig(cfg)
 	_ = w.stopForDestroy(ctx, alloc.VMID)
 	if _, derr := w.d.Transport.QmDestroy(ctx, pvetransport.QmDestroyParams{VMID: alloc.VMID}); derr != nil {
 		return run.ID, false, derr
@@ -346,8 +369,11 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	if perr := w.destroyProof(ctx, alloc.VMID, volids); perr != nil {
 		return run.ID, false, fmt.Errorf("reconcile: %w", perr)
 	}
-	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
-		Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID})})
+	// destroyed 是终态唯一的销毁证明：写失败不得吞，保留 unreachable 与分配等下一轮收口。
+	if _, derr := w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
+		Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID})}); derr != nil {
+		return run.ID, false, fmt.Errorf("reconcile: destroyed event: %w", derr)
+	}
 	// 接管也要走完 teardown 的第二段：ISO 删除（失败不推翻 VM 已销毁的结论，巡检会重试）。
 	isoOK, isoErr := w.deleteRunISO(ctx, run.ID, unreach.Epoch)
 	if isoErr != nil {
@@ -399,6 +425,64 @@ func (w *Worker) destroyProof(ctx context.Context, vmid int, volids []string) er
 		}
 	}
 	return nil
+}
+
+// absentVMProof 证明「VM 已不在场」确实等于「无磁盘残留」：VM 消失后读不到 config，
+// 依据 run 事件里 destroy_issued 记过的 volids，以及 thin 存储内容里的 vm-<vmid>-disk-* 命名兜底。
+// thin 未配置、存储查询失败、事件读取失败、发现残留都返回错误（= 未证实）；
+// 调用方必须保留分配与非终态。
+func (w *Worker) absentVMProof(ctx context.Context, runID string, vmid int) error {
+	var volids []string
+	if runID != "" {
+		evs, err := w.d.Store.Events(ctx, runID, 0)
+		if err != nil {
+			return fmt.Errorf("destroy unverified: events: %w", err)
+		}
+		for _, e := range evs {
+			if e.Type != "destroy_issued" {
+				continue
+			}
+			var d struct {
+				VMID   int      `json:"vmid"`
+				Volids []string `json:"volids"`
+			}
+			if json.Unmarshal(e.Data, &d) != nil {
+				continue
+			}
+			if d.VMID != 0 && d.VMID != vmid {
+				continue
+			}
+			volids = append(volids, d.Volids...)
+		}
+	}
+	if w.d.Cfg == nil || w.d.Cfg.Storage.Thin == "" {
+		return errors.New("destroy unverified: thin storage not configured for residue check")
+	}
+	content, err := w.d.Transport.PveshGet(ctx,
+		pvetransport.PveshPath{Kind: pvetransport.PStorageContent, Storage: w.d.Cfg.Storage.Thin})
+	if err != nil {
+		return fmt.Errorf("residue-check: %w", err)
+	}
+	body := string(content)
+	for _, v := range volids {
+		if strings.Contains(body, v) {
+			return fmt.Errorf("residue:%s", v)
+		}
+	}
+	if vmid > 0 {
+		pat := fmt.Sprintf("vm-%d-disk-", vmid)
+		if strings.Contains(body, pat) {
+			return fmt.Errorf("residue:%s*", pat)
+		}
+	}
+	return nil
+}
+
+// noteUnproven 把「销毁未证实」留在事件流里：每轮一次，便于运维看到号段为何被保留。
+func (w *Worker) noteUnproven(ctx context.Context, runID string, epoch int, vmid int, by string, perr error) {
+	_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: runID, Epoch: epoch,
+		Type: "destroy_unverified",
+		Data: mustJSON(map[string]any{"vmid": vmid, "by": by, "error": perr.Error()})})
 }
 
 // descOf 提取 qm config 文本里的 description 行（标记所在处）。

@@ -185,3 +185,33 @@ func TestSeqMonotonicAcrossReopen(t *testing.T) {
 		t.Errorf("seq after reopen = %d, want 3", last.Seq)
 	}
 }
+
+// 已终态 run 之后补写的销毁证据（reap 的 destroy_issued）不得把 run 翻回非终态，
+// 但事件必须进入该 run 的事件流（reconcile 的 destroyIssued 要读得到）。
+func TestTerminalRunStaysTerminalAfterLateEvidence(t *testing.T) {
+	l, _, _, _ := newTestLedger(t)
+	_ = l.Append(Event{Type: TypeRunCreated, RunID: runID, OwnerEpoch: 1})
+	_ = l.Append(Event{Type: TypeVerdictFinal, RunID: runID, OwnerEpoch: 1, Data: map[string]any{"status": "passed"}})
+	_ = l.Append(Event{Type: TypeDestroyIssued, RunID: runID, OwnerEpoch: 1,
+		Data: map[string]any{"vmid": 912, "volids": []string{"local-lvm:vm-912-disk-0"}}})
+	v, err := l.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := v.Runs[runID]
+	if !rs.Terminal {
+		t.Fatalf("terminal run flipped non-terminal: status=%s", rs.Status)
+	}
+	if rs.Status != "finished" {
+		t.Fatalf("status = %s, want finished", rs.Status)
+	}
+	found := false
+	for _, ev := range rs.Events {
+		if ev.Type == TypeDestroyIssued {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("late destroy_issued missing from run events")
+	}
+}

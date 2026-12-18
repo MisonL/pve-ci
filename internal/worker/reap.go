@@ -139,10 +139,11 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
-		// intent 先落证据：写不下去就不销毁。孤儿 run 没有事件流，记审计。
+		volids := pipeline.VolidsFromConfig(cfg)
+		// intent 先落证据（带卷清单）：写不下去就不销毁。孤儿 run 没有事件流，记审计。
 		if rerr == nil {
 			if _, err := w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroy_issued",
-				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})}); err != nil {
+				Data: mustJSON(map[string]any{"vmid": a.VMID, "volids": volids, "by": "reap"})}); err != nil {
 				a.Err = "destroy_issued event: " + err.Error()
 				w.reapFailed(ctx, a, a.Err)
 				continue
@@ -165,14 +166,19 @@ func (w *Worker) reapListed(ctx context.Context, dryRun bool, rows []pvetranspor
 			w.reapFailed(ctx, a, a.Err)
 			continue
 		}
-		if perr := w.destroyProof(ctx, a.VMID, pipeline.VolidsFromConfig(cfg)); perr != nil {
+		if perr := w.destroyProof(ctx, a.VMID, volids); perr != nil {
 			a.Err = perr.Error()
 			w.reapFailed(ctx, a, a.Err)
 			continue // 销毁未证实，保留分配
 		}
 		if rerr == nil {
-			_, _ = w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroyed",
-				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})})
+			// destroyed 是终态唯一的销毁证明：写失败不得吞（保持分配与非终态，等下一轮收敛）。
+			if _, derr := w.d.Store.AppendEvent(ctx, store.Event{RunID: a.RunID, Epoch: run.Epoch, Type: "destroyed",
+				Data: mustJSON(map[string]any{"vmid": a.VMID, "by": "reap"})}); derr != nil {
+				a.Err = "destroyed event: " + derr.Error()
+				w.reapFailed(ctx, a, a.Err)
+				continue
+			}
 			if run.State == "unreachable" {
 				// 崩溃遗留在 unreachable 的 run：VM 已销毁，补 aborted 终态并同步 followers。
 				// 回收路径同样要删 ISO（teardown 第二段）；失败不推翻已证实的销毁。

@@ -371,7 +371,50 @@ func TestReapExecuteDestroyIntentRecordsVolids(t *testing.T) {
 		if len(raw) != 1 || raw[0] != "local-lvm:vm-912-disk-0" {
 			t.Fatalf("destroy_issued volids = %#v", ev.Data["volids"])
 		}
+		// RunID 必须归属到被回收的 run：否则 ledger View 的 RunState.Events 读不到这条意图。
+		if ev.RunID != testRunID {
+			t.Fatalf("destroy_issued RunID = %q, want %q", ev.RunID, testRunID)
+		}
 		return
 	}
 	t.Fatal("destroy_issued event missing")
+}
+
+// reap 写的 destroy_issued 必须归属到被回收的 run：ledger View 只把带 RunID 的事件挂进
+// RunState.Events，否则下一轮 reconcile 在 VM 消失后读不到卷清单，会把仍有 thin 残留的
+// run 当"无证明 lost"收口（孤儿卷被永久遗忘，账本却声称已销毁）。
+func TestReapDestroyIntentIsVisibleToReconcile(t *testing.T) {
+	k := testKey(t)
+	l, _, clk := newLedger(t)
+	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
+	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
+	ts := clk.wall
+	acts := []Action{{VMID: 912, Class: "destroy", Reason: "test",
+		Purpose: markerPurpose("run", testRunID, 912, ts)}}
+	cfgText := []byte("description: " + markerDesc(k, "run", testRunID, 912, ts) +
+		"\nscsi0: local-lvm:vm-912-disk-0,size=32G\n")
+	f := pvetransport.NewFake().
+		On("QmConfig", cfgText, nil).
+		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
+		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
+		On("QmConfig", nil, errors.New("configuration file does not exist")).
+		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
+	if _, err := ReapExecute(context.Background(), f, l, acts, false, k, testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	// 下一轮：VM 不在实况，卷仍残留 → 必须报 Residues，不得 lost。
+	clk.wall = clk.wall.Add(20 * time.Minute)
+	f2 := pvetransport.NewFake().
+		On("QmList", []pvetransport.VMRow{}, nil).
+		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
+	rep, err := Reconcile(context.Background(), f2, l, clk, testConfig(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Lost) != 0 {
+		t.Fatalf("residue-bearing run must not be terminalized as lost: %+v", rep)
+	}
+	if len(rep.Residues[testRunID]) == 0 {
+		t.Fatalf("reconcile did not read the reap destroy intent: %+v", rep)
+	}
 }

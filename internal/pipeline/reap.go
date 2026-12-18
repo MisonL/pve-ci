@@ -187,9 +187,15 @@ func ReapExecute(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger
 			}
 		}
 		volids := volidsFromConfig(cfgOut)
+		// 意图归属到被回收的 run（spare 无 run 归属）：ledger View 只把带 RunID 的事件
+		// 挂进 RunState.Events，reconcile 的 destroyIssued 才能在 VM 消失后读回卷清单。
+		runID := ""
+		if m.kind == "run" {
+			runID = m.id
+		}
 		// 意图先写后执行：journal 失败时不停机、不销毁。卷清单随意图持久化，
 		// 后续 reconcile 在 VM 消失后才能核对 thin 存储残留（空清单会零迭代误判通过）。
-		if ierr := writeJournal(l, j, "", ledger.TypeDestroyIssued, map[string]any{
+		if ierr := writeJournal(l, j, runID, ledger.TypeDestroyIssued, map[string]any{
 			"vmid": a.VMID, "volids": toAny(volids), "by": "reap",
 		}); ierr != nil {
 			return rep, fmt.Errorf("reap %d: destroy intent: %w", a.VMID, ierr)
@@ -373,7 +379,12 @@ func ReapOrphanISOs(ctx context.Context, t pvetransport.Transport, l *ledger.Led
 			perErrs = append(perErrs, fmt.Errorf("%s: resolve: %w", base, rerr))
 			continue
 		}
-		if ierr := writeJournal(l, j, "", ledger.TypeISODeleteIssued, map[string]any{"file": base, "by": "reap"}); ierr != nil {
+		// 孤儿 ISO 的意图归属到它文件名里的 runID：ledger View 只看带 RunID 的事件。
+		runID := ""
+		if m := reCIISO.FindStringSubmatch(isoStorage + ":iso/" + base); m != nil {
+			runID = m[2]
+		}
+		if ierr := writeJournal(l, j, runID, ledger.TypeISODeleteIssued, map[string]any{"file": base, "by": "reap"}); ierr != nil {
 			perErrs = append(perErrs, fmt.Errorf("%s: delete intent: %w", base, ierr))
 			continue
 		}

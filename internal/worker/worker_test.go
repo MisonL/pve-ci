@@ -186,6 +186,8 @@ func newWorkerFx(t *testing.T) *workerFx {
 	cfg.VMID.Template = 899
 	cfg.VMID.CIStart = 900
 	cfg.VMID.CIEnd = 999
+	// 生产配置强制 storage.thin（config.Load 校验）；夹具同样给出，销毁证明才会真的去核卷。
+	cfg.Storage.Thin = "local-lvm"
 	tr := newFastTransport()
 	tr.configs[899] = "name: tpl899\n"
 	fr := &fakeRunner{}
@@ -1624,4 +1626,214 @@ func TestReapSkipsOrphanWithConflictingAllocation(t *testing.T) {
 	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 || allocs[0].RunID != live.ID {
 		t.Fatalf("live allocation touched: %+v", allocs)
 	}
+}
+
+// 接管销毁的 destroy_issued 必须带卷清单：否则崩溃重启后 VM 已消失，下一轮无法复核残留。
+func TestReconcileAdoptDestroyIssuedRecordsVolids(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.seedRunning(t, "20261216T010101-p1-avol")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) +
+		"\nscsi0: local-lvm:vm-" + strconv.Itoa(vmid) + "-disk-0,size=32G\n"
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	volids := destroyIssuedData(t, fx, run.ID, vmid)
+	want := "local-lvm:vm-" + strconv.Itoa(vmid) + "-disk-0"
+	if len(volids) != 1 || volids[0] != want {
+		t.Fatalf("destroy_issued volids = %v, want [%s]", volids, want)
+	}
+}
+
+// reaper 的 destroy_issued 同样必须带卷清单。
+func TestReapDestroyIssuedRecordsVolids(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("krv")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := fx.st.GetRun(ctx, run.ID)
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: 950, Status: "stopped"}}
+	fx.tr.configs[950] = "description: " + pipeline.RunMarker(fx.key, run.ID, 950, fx.now) +
+		"\nscsi0: local-lvm:vm-950-disk-0,size=32G\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil || len(acts) != 1 || acts[0].Err != "" {
+		t.Fatalf("acts=%+v err=%v", acts, err)
+	}
+	volids := destroyIssuedData(t, fx, run.ID, 950)
+	if len(volids) != 1 || volids[0] != "local-lvm:vm-950-disk-0" {
+		t.Fatalf("destroy_issued volids = %v", volids)
+	}
+}
+
+// unreachable run 的 VM 已消失但 thin 仍有该 vmid 的卷：不得终态化、不得释放分配。
+func TestReconcileUnreachableAbsentVMWithResidueKeepsAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kur-res")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := fx.st.GetRun(ctx, run.ID)
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State != "unreachable" {
+		t.Fatalf("run with residue must stay unreachable, got %s", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept while residue exists: %+v", allocs)
+	}
+}
+
+// lease 过期、VM 不在场但 thin 残留该 vmid 的卷：不得置 aborted、不得释放分配。
+func TestReconcileAbsentVMWithResidueKeepsAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.seedRunning(t, "20261216T010101-p1-resa")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State == "done" {
+		t.Fatalf("run with residue must not be terminalized: %s", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept while residue exists: %+v", allocs)
+	}
+}
+
+// 终态 run 的分配在 VM 不在场但 thin 仍有残留时也不得释放（否则 vmid 复用会撞卷名）。
+func TestReconcileTerminalAllocationWithResidueKeepsVMID(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kres-term")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := fx.st.GetRun(ctx, run.ID)
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.thinContent = `[{"volid":"local-lvm:vm-` + strconv.Itoa(vmid) + `-disk-0"}]`
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("terminal allocation must be kept while residue exists: %+v", allocs)
+	}
+}
+
+// destroyed 事件写失败不得吞：reap 必须报告错误、保留分配与 unreachable 非终态。
+func TestReapDestroyedEventFailureKeepsAllocation(t *testing.T) {
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "event_fail_destroyed")
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("kevf")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := fx.st.GetRun(ctx, run.ID)
+	if _, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "stopped"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now) + "\n"
+	acts, err := fx.w.Reap(ctx, false)
+	if err != nil || len(acts) != 1 {
+		t.Fatalf("acts=%+v err=%v", acts, err)
+	}
+	if acts[0].Err == "" {
+		t.Fatal("destroyed event write failure must surface on the action")
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State != "unreachable" {
+		t.Fatalf("run must stay unreachable when destroyed evidence is missing, got %s", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be retained: %+v", allocs)
+	}
+}
+
+// destroyed 事件写失败不得吞：接管路径必须报错，run 保持 unreachable、分配保留。
+func TestReconcileAdoptDestroyedEventFailureKeepsAllocation(t *testing.T) {
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "event_fail_destroyed")
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.seedRunning(t, "20261216T010101-p1-kevd")
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Status: "running"}}
+	fx.tr.configs[vmid] = "description: " + pipeline.RunMarker(fx.key, run.ID, vmid, fx.now.Add(-time.Hour)) + "\n"
+	if _, err := fx.w.Reconcile(ctx); err == nil {
+		t.Fatal("destroyed event write failure must fail the reconcile pass")
+	}
+	got, _ := fx.st.GetRun(ctx, run.ID)
+	if got.State != "unreachable" {
+		t.Fatalf("run must stay unreachable, got %s", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be retained: %+v", allocs)
+	}
+}
+
+// destroyIssuedData 从事件流读取指定 vmid 的 destroy_issued 卷清单（缺事件则失败）。
+func destroyIssuedData(t *testing.T, fx *workerFx, runID string, vmid int) []string {
+	t.Helper()
+	evs, err := fx.st.Events(context.Background(), runID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Type != "destroy_issued" {
+			continue
+		}
+		var d struct {
+			VMID   int      `json:"vmid"`
+			Volids []string `json:"volids"`
+		}
+		if err := json.Unmarshal(e.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.VMID == vmid {
+			return d.Volids
+		}
+	}
+	t.Fatalf("destroy_issued event for vmid %d missing", vmid)
+	return nil
 }

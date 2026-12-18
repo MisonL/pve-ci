@@ -321,15 +321,14 @@ func runReap(args []string) int {
 	}
 	// 产物 GC 由持有 cache 实例的常驻 server 独占：这里重新打开 cache.jsonl
 	// 会在 server 压缩时读到旧快照，误删仍被缓存命中的产物（证据链断裂）。
-	// CLI reap 仅负责 VM/ISO 回收，不碰 products。
-	var prunedProducts []string
+	// 所以 CLI reap 只报 VM/ISO 结果，不再输出恒为空的 prunedProducts 字段。
 	if *jsonOut {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted, "prunedProducts": prunedProducts})
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"dryRun": dryRun, "plan": plan, "exec": rep, "isosDeleted": isosDeleted})
 	} else {
 		for _, a := range plan {
 			fmt.Printf("vm %d  %-7s %s\n", a.VMID, a.Class, a.Reason)
 		}
-		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v prunedProducts=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted, prunedProducts)
+		fmt.Printf("dryRun=%v destroyed=%v waiting=%v errors=%v isosDeleted=%v\n", dryRun, rep.Destroyed, rep.Waiting, rep.Errors, isosDeleted)
 	}
 	if !dryRun && (len(rep.Errors) > 0 || isoErr != nil) {
 		return 20
