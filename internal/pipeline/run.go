@@ -359,7 +359,7 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	}
 
 	// 1. reconcile 先行
-	if _, err := Reconcile(ctx, d.T, d.L, clockAdapter{d}, d.Cfg); err != nil {
+	if _, err := Reconcile(ctx, d.T, d.L, clockAdapter{d}, d.Cfg, d.HMACKey); err != nil {
 		class = verdict.FCInfraFailed
 		v.ErrorKind = strp("reconcile")
 		return finalize()

@@ -120,17 +120,18 @@ func TestReapOrphanISOs(t *testing.T) {
 
 // P2-6：adopt 必须执行收尾（stop+destroy+证明），而非只写事件。
 func TestAdoptExecutesTeardown(t *testing.T) {
+	k := testKey(t)
 	l, _, clk := newLedger(t)
 	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
 	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
 	clk.wall = clk.wall.Add(10 * time.Minute)
 	f := pvetransport.NewFake().
 		On("QmList", []pvetransport.VMRow{{VMID: 912, Status: "running"}}, nil).
-		On("QmConfig", []byte("description: pve-ci run="+testRunID+" tok=x ts=1\n"), nil).
+		On("QmConfig", []byte("description: "+RunMarker(k, testRunID, 912, time.Unix(1700000000, 0))+"\n"), nil).
 		On("QmStop", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmstop:912:root@pam:"), nil).
 		On("QmDestroy", pvetransport.TaskUPID("UPID:pve-node-1:1:2:3:qmdestroy:912:root@pam:"), nil).
 		On("QmConfig", nil, errors.New("configuration file does not exist"))
-	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), k)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}

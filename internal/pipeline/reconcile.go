@@ -14,6 +14,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
 type Report struct {
@@ -97,7 +98,7 @@ func taskSettled(ctx context.Context, t pvetransport.Transport, node, upid strin
 	return st.Status != "running", nil
 }
 
-func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, clk clock.Clock, cfg *config.Config, js ...journal.View) (Report, error) {
+func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, clk clock.Clock, cfg *config.Config, key *secrets.Key, js ...journal.View) (Report, error) {
 	j := firstJournal(js)
 	rep := Report{Residues: map[string][]string{}}
 	view, err := l.View()
@@ -128,7 +129,8 @@ func Reconcile(ctx context.Context, t pvetransport.Transport, l *ledger.Ledger, 
 			if err != nil {
 				return rep, fmt.Errorf("reconcile: read config %d: %w", vmid, err)
 			}
-			if strings.Contains(string(cfgOut), "run="+runID) {
+			kind, id, marked := VerifyMarker(key, descOfConfig(cfgOut), vmid)
+			if marked && kind == "run" && id == runID {
 				if _, upid, issued := destroyIssued(rs); issued {
 					settled, err := taskSettled(ctx, t, cfg.Node, upid)
 					if err != nil {

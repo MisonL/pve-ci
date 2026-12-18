@@ -198,6 +198,13 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		deps.AllocVM = func(context.Context) (int, error) { return id, nil }
 	}
 
+	// 构建产物已复制进内容寻址存储（StoreProducts）；ISO staging 在 Run 内完成，
+	// 之后回传的临时产物树不再有消费者，Run 返回即清理（成功/失败/取消都走这里）。
+	defer func() {
+		if productsDir != "" {
+			_ = os.RemoveAll(productsDir)
+		}
+	}()
 	v, _ := pipeline.Run(ctx, deps, ci, req.Flags)
 	res := Result{RunID: req.RunID, Verdict: v,
 		PreKey: idPre, FullKey: idFull, EnvFingerprint: idEnvFP, BuildEnv: idBuild}

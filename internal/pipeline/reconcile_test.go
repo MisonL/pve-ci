@@ -71,7 +71,7 @@ func TestCandidateVerdictLostNeverInheritsGreen(t *testing.T) {
 	clk.wall = clk.wall.Add(10 * time.Minute) // lease 失效
 
 	f := pvetransport.NewFake().On("QmList", []pvetransport.VMRow{}, nil)
-	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), testKey(t))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestResidueVolumesBlockLedgerRelease(t *testing.T) {
 		On("QmList", []pvetransport.VMRow{}, nil).
 		On("TaskStatus", []byte(`{"status":"stopped"}`), nil).
 		On("PveshGet", storageJSON("local-lvm:vm-912-disk-0"), nil)
-	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), testKey(t))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -117,12 +117,13 @@ func TestResidueVolumesBlockLedgerRelease(t *testing.T) {
 }
 
 func TestAdoptVsAbandon(t *testing.T) {
+	k := testKey(t)
 	cases := []struct {
 		name    string
 		cfgLine string
 		adopt   bool
 	}{
-		{"adopt", "description: pve-ci run=" + testRunID + " tok=abc\n", true},
+		{"adopt", "description: " + RunMarker(k, testRunID, 912, time.Unix(1700000000, 0)) + "\n", true},
 		{"abandon", "description: pve-ci run=other tok=abc\n", false},
 	}
 	for _, tc := range cases {
@@ -143,7 +144,7 @@ func TestAdoptVsAbandon(t *testing.T) {
 			} else {
 				f = fk
 			}
-			rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+			rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), k)
 			if err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
@@ -169,7 +170,7 @@ func TestTaskNotSettledKeepsLockPending(t *testing.T) {
 	f := pvetransport.NewFake().
 		On("QmList", []pvetransport.VMRow{}, nil).
 		On("TaskStatus", []byte(`{"status":"running"}`), nil)
-	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), testKey(t))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -195,7 +196,7 @@ func TestFreedVMIDAfterDestroyVerified(t *testing.T) {
 		On("QmList", []pvetransport.VMRow{}, nil).
 		On("TaskStatus", []byte(`{"status":"stopped"}`), nil).
 		On("PveshGet", storageJSON("local-lvm:vm-100-disk-0"), nil) // 本轮卷已消失
-	rep, err := Reconcile(context.Background(), f, l, clk, testConfig())
+	rep, err := Reconcile(context.Background(), f, l, clk, testConfig(), testKey(t))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -210,14 +211,15 @@ func TestFreedVMIDAfterDestroyVerified(t *testing.T) {
 
 // adopt 意图失败时不得停机/销毁他人 run 的 VM。
 func TestReconcileAdoptIntentGate(t *testing.T) {
+	k := testKey(t)
 	l, _, clk := newLedger(t)
 	seedRun(t, l, ledger.TypeRunCreated, map[string]any{"ttl": "60s"})
 	seedRun(t, l, ledger.TypeVMIDAllocated, map[string]any{"vmid": 912})
 	clk.wall = clk.wall.Add(10 * time.Minute)
 	f := pvetransport.NewFake().
 		On("QmList", []pvetransport.VMRow{{VMID: 912, Status: "running"}}, nil).
-		On("QmConfig", []byte("description: pve-ci run="+testRunID+" tok=x ts=1\n"), nil)
-	_, err := Reconcile(context.Background(), f, l, clk, testConfig(), failingJournal{typ: "adopt"})
+		On("QmConfig", []byte("description: "+RunMarker(k, testRunID, 912, time.Unix(1700000000, 0))+"\n"), nil)
+	_, err := Reconcile(context.Background(), f, l, clk, testConfig(), k, failingJournal{typ: "adopt"})
 	if err == nil {
 		t.Fatal("failed adopt intent must abort reconcile")
 	}

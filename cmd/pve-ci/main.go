@@ -140,7 +140,12 @@ func runStatus(args []string) int {
 			fmt.Fprintf(os.Stderr, "status: %v\n", err)
 			return 20
 		}
-		rep, err := pipeline.Reconcile(context.Background(), pvetransport.New(cfg), l, clock.System(), cfg)
+		key, kerr := loadHMACKey()
+		if kerr != nil {
+			fmt.Fprintf(os.Stderr, "status: hmac key: %v\n", kerr)
+			return 20
+		}
+		rep, err := pipeline.Reconcile(context.Background(), pvetransport.New(cfg), l, clock.System(), cfg, key)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "status: reconcile: %v\n", err)
 			return 20
