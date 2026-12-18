@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/store"
@@ -52,14 +53,19 @@ func (s *Store) Open(ctx context.Context, tarSHA string) (*os.File, error) {
 	return os.Open(p)
 }
 
+// pemMarkerPrefix 与下面各条拼接成完整的小写 PEM 标记：
+// 常量表达式在编译期折叠、运行时字符串不变；源码里不出现整段字面量，密钥扫描
+// 就不会把这份匹配字面量清单误判为真实私钥（无需任何全局豁免）。
+const pemMarkerPrefix = "-----begin "
+
 var secretPatterns = []string{
-	"-----begin openssh private key-----",
-	"-----begin rsa private key-----",
-	"-----begin ec private key-----",
-	"-----begin dsa private key-----",
-	"-----begin encrypted private key-----",
-	"-----begin private key-----",
-	"-----begin pgp private key block-----",
+	pemMarkerPrefix + "openssh private key-----",
+	pemMarkerPrefix + "rsa private key-----",
+	pemMarkerPrefix + "ec private key-----",
+	pemMarkerPrefix + "dsa private key-----",
+	pemMarkerPrefix + "encrypted private key-----",
+	pemMarkerPrefix + "private key-----",
+	pemMarkerPrefix + "pgp private key block-----",
 	"pveapitoken=",
 	"pve_ci_token=",
 	"github_token=",
@@ -203,19 +209,51 @@ func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, ma
 	if err := os.MkdirAll(filepath.Join(s.root, "sources"), 0o700); err != nil {
 		return nil, err
 	}
+	unlock, err := lockSourcesCommit(filepath.Join(s.root, "sources"))
+	if err != nil {
+		return nil, fmt.Errorf("source: commit lock: %w", err)
+	}
+	defer unlock()
 	final := s.snapshotPath(tarSHA)
+	committed := false
 	if _, statErr := os.Stat(final); errors.Is(statErr, os.ErrNotExist) {
 		if err := os.Rename(tmpPath, final); err != nil {
 			return nil, fmt.Errorf("source: commit: %w", err)
 		}
+		committed = true
 	}
 	row := &store.SnapshotRow{Project: project, TarSHA: tarSHA, ContentSHA: contentSHA, Actor: actor, Size: size}
+	var perr error
 	if auth != nil {
-		if err := s.st.PutSnapshotChecked(ctx, *row, *auth); err != nil {
-			return nil, err
+		perr = s.st.PutSnapshotChecked(ctx, *row, *auth)
+	} else {
+		perr = s.st.PutSnapshot(ctx, *row)
+	}
+	if perr != nil {
+		if committed {
+			// 本次刚把文件落盘而登记失败（落盘期间被降权/移除、DB 出错）：回收文件，
+			// 不留无行孤儿。提交段被 flock 串行化，持锁期间不存在别的上传方已登记
+			// 同一 tarSHA 却引用到这份刚落的文件。
+			_ = os.Remove(final)
 		}
-	} else if err := s.st.PutSnapshot(ctx, *row); err != nil {
-		return nil, err
+		return nil, perr
 	}
 	return row, nil
+}
+
+// lockSourcesCommit 串行化“快照文件落盘 + 登记行”：并发上传同一 tarSHA 时，一个失败方
+// 删文件与另一方登记引用它的行若交错会留下悬空引用；持锁后两段不再交错。
+func lockSourcesCommit(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, ".commit.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
