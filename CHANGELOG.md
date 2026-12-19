@@ -211,3 +211,9 @@
 - run id 语法只留一处事实来源：`pvetransport.ValidRunID` 改为委托 `schema.ValidRunID`，
   两边各自维护的正则此前会漂移（一边放宽、一边收紧时，客户端能拼出服务端拒绝的 id）。
   `TestValidRunIDAcceptsBothMintedShapes` 钉住两种真实形态（CLI 4 字符、服务端 8 hex）。
+
+- 发布 ci.json 时补三件事：拒绝 `project` 与 URL 项目不一致的配置（此前能发布，随后每轮 run
+  都 config_invalid；归档路径第一段也来自它）；校验失败文案先脱敏再回显（校验器会 `%q` 回显
+  duration/step id/path，被粘进来的 token/口令会跟着出去）；项目不存在按 404 而不是 400 报。
+- 删除项目的成功审计改在 GC 完成后的上下文里写：客户端在 GC 期间断开时，此前审计随
+  request 上下文取消一起丢掉（项目已删、账本里却没有删除记录）。

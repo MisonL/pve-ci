@@ -113,7 +113,8 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 				map[string]any{"removed": len(removed), "error": gcErr.Error()})
 		}
 	}
-	s.audit(r.Context(), sub.ID, "delete_project", id, "ok", nil)
+	// 删除已提交：审计不能因客户端在 GC 期间断开（r.Context 取消）而丢失。
+	s.audit(cleanupCtx, sub.ID, "delete_project", id, "ok", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -236,8 +237,28 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("unsupported schemaVersion %d (want 2)", probe.SchemaVersion))
 		return
 	}
-	if _, err := ciproj.Parse(raw, "publish"); err != nil {
-		writeErr(w, http.StatusBadRequest, "config_rejected", "invalid ci.json: "+err.Error())
+	// 校验器文案会回显 %q 原值（duration/step id/path 等）：这些值可能是被粘进来的
+	// token 或口令，回显前统一脱敏。
+	writeRejected := func(msg string) {
+		writeErr(w, http.StatusBadRequest, "config_rejected", string(archive.Redact([]byte(msg))))
+	}
+	doc, err := ciproj.Parse(raw, "publish")
+	if err != nil {
+		writeRejected("invalid ci.json: " + err.Error())
+		return
+	}
+	// 项目不存在先报 404（与既有契约一致），再谈 project 是否匹配。
+	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	} else if gerr != nil {
+		s.internalErr(w, r, "publishConfig", gerr)
+		return
+	}
+	// ci.json 的 project 会成为归档路径第一段，且 runner 要求它等于 run 所属项目；
+	// 发布时就拒绝不匹配的配置，别等到 run 期才 config_invalid。
+	if doc.Project != id {
+		writeRejected(fmt.Sprintf("ci.json project %q does not match the URL project", doc.Project))
 		return
 	}
 	actor := store.ProjectActor{ProjectID: id, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
