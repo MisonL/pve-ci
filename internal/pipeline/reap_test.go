@@ -527,3 +527,22 @@ func TestReapOrphanISOsSurfacesDeletedEventFailure(t *testing.T) {
 		t.Fatal("iso_deleted append failure must surface")
 	}
 }
+
+// 服务端 mint 的 run id 带 8 位 hex 后缀：孤儿巡检的正则此前只认 4 位后缀，
+// 这些 ISO 永远扫不到（残留一直堆在存储里）。
+func TestISOVolsAcceptsServerMintedEightHexSuffix(t *testing.T) {
+	content := []byte(`[
+	 {"volid":"hdd:iso/ci-20261219T231500-p1-aabbccdd.iso"},
+	 {"volid":"hdd:iso/ci-20261219T231500-p1-toolongsuffix.iso"}
+	]`)
+	vols, err := ISOVols(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vols) != 1 {
+		t.Fatalf("vols=%+v, want only the 8-hex-suffix ISO", vols)
+	}
+	if vols[0].RunID != "20261219T231500-p1-aabbccdd" {
+		t.Fatalf("%+v", vols[0])
+	}
+}

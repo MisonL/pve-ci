@@ -18,6 +18,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
+	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/secrets"
 )
 
@@ -272,7 +273,10 @@ func tasksSettledProof(ctx context.Context, t pvetransport.Transport) (bool, *pv
 }
 
 // 孤儿 ISO 巡检：存储里 ci-<runid>.iso 且该 run 无活动/保留引用 → 受控删除。
-var reCIISO = regexp.MustCompile(`^[a-z0-9-]+:iso/(ci-([0-9]{8}T[0-9]{6}-[a-z0-9]+-[a-z0-9]{4})\.iso)$`)
+// 正则只负责把文件名里的 run id 抠出来；是否合法交给 schema.ValidRunID（单一出处）：
+// 后缀 4 位（CLI mint）与 8 位 hex（服务端 mint）都是真的，此前只认 4 位会把服务端
+// 的孤儿 ISO 全漏掉。
+var reCIISO = regexp.MustCompile(`^[a-z0-9-]+:iso/(ci-(.+)\.iso)$`)
 
 // ISOVol 是 ISO 存储里一条本工具生成的镜像引用（文件名带 runID，可回溯归属）。
 type ISOVol struct {
@@ -291,7 +295,7 @@ func ISOVols(contentJSON []byte) ([]ISOVol, error) {
 	}
 	var out []ISOVol
 	for _, v := range vols {
-		if m := reCIISO.FindStringSubmatch(v.VolID); m != nil {
+		if m := reCIISO.FindStringSubmatch(v.VolID); m != nil && schema.ValidRunID(m[2]) {
 			out = append(out, ISOVol{VolID: v.VolID, RunID: m[2]})
 		}
 	}
