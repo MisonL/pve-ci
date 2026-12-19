@@ -26,6 +26,10 @@
   `watch-alerts.sh` 告警投递、cron 与 launchd 模板；Orca automations 作为可选适配器（`deploy/adapters/orca.md`）。
 - 示例项目 `examples/hello-win`：Windows 专属的十几行 Go 程序（`RtlGetVersion` 读真实内核版本），
   构建产物由 `peSubsystem` 守卫确认为 PE32+ 控制台程序，再进 guest 执行并断言输出。
+- server 模式新增 `pve-ci run list --project <p>` 与 `pve-ci run get --run-id <id>`（此前 CLI 只能
+  提交/等待/看日志，管理员看不到队列与历史），README 补 server 模式命令、退出码表与只读 Web UI 入口。
+- 源码快照回收：`sources/<tarSHA>.tar` 无任何项目引用且超过 7 天后由 GC 删除（引用计数跨项目），
+  删项目会顺带回收它遗留的孤儿文件；回收失败只记日志与审计，不影响删除结果。
 
 ### Changed
 
@@ -137,3 +141,25 @@
   （默认 2 分钟），执行期由心跳按 TTL/3 周期 `RenewLease` 续租；续租发现租约已不属于本实例时
   失败关闭——取消运行上下文，避免与接管者同时操作同一台 VM。worker 的 `StopGrace` 不再参与
   租约时长。
+- `run logs` 缺少 `--step` 时本地就报用法错误（exit 30），不再发出服务端必然 400 的请求；
+  `run wait` 默认总超时从 30s 改为 15m（原来几乎必然超时）。
+- `run submit` 现在把 `--keep-on-failure`/`--no-destroy` 与显式 `--coalesce=false` 透传给服务端
+  （默认仍不传 `coalesce`）。
+- server 模式下的 `status`/`audit` 在只有 `ci.db` 没有 `ledger.jsonl` 时打印 stderr 提示
+  （stdout 的 JSON 不变），避免管理员看到「看起来没有 run」。
+- 控制器单元失败会触发 `pve-ci-alert@pve-ci.service`（备份失败触发 `pve-ci-alert@pve-ci-backup.service`），
+  告警模板里的 `journalctl -u %i.service` 指向真实单元名——此前 controller 失败没有任何告警出口。
+- 发布 ci.json 时按 ciproj 解析校验（不合法返回 400 `config_rejected`），此前只检查 schemaVersion，
+  能发布一份永远跑不起来的配置。
+- server 启动时探一次 log mirror（put/get/探针删除），失败只告警并写审计，不再等到 run 里
+  以 unknown_op 静默暴露。
+- `watch-alerts.sh` 有了保留策略：只清理已投递成功的告警文件（默认 200 个 / 14 天），未投递的保留
+  待重试；「没有投递通道」的提示按文件只提示一次；`.delivered`/`.no-channel` 会剔除已不存在文件的记录。
+- 备份单元改用 `After=pve-ci.service`（在线 `sqlite3 .backup` 不需要 controller 运行，`Requires=`
+  会在停 controller 时把备份拉起来）；controller 单元 `TimeoutStopSec` 从 600 调到 660，覆盖
+  stop-grace 与 HTTP 关闭两段各 300s 的上界。
+- 验收脚本取步骤日志改用真实存在的非 builtin 步骤 `run-exe`（builtin 的 `pre-checks` 不产生步骤日志，
+  原来的 `--step prechecks` 必然 404）。
+- 文档修正：TLS 登录地址改用证书 CN（`hostname -f`）、集群节点名统一 `pve-node-a`、补源码 tar
+  生成命令；preflight 文档项数与 `repo`/`identity`/`hmac-key` 描述对齐代码；新增 `.gitattributes`
+  固定换行与二进制属性。

@@ -87,6 +87,10 @@ tar -C . -cf /tmp/src.tar examples/hello-win
 pve-ci snapshot upload --project hello-win --file /tmp/src.tar
 pve-ci run submit --project hello-win --tar-sha <sha> --config-sha <sha> --force
 pve-ci run wait --run-id <id> --timeout 15m
+
+# 查看（server 模式）：列 run、看单个 run；只读 Web UI 在 https://<host>:8165/（登录页 /login）
+pve-ci run list --project hello-win
+pve-ci run get --run-id <id>
 ```
 
 `config.example.json` 里的 `node` 是运行期 pvetransport 实际使用的节点名，集群记录应与它保持一致。
@@ -102,7 +106,7 @@ pve-ci run wait --run-id <id> --timeout 15m
 ## 5. 备份与恢复
 
 - 备份落点必须在独立卷/远端：`pve-ci-backup.timer` 每天 03:30 触发 `backup.service`；
-  服务失败由 `OnFailure=pve-ci-alert@backup.service` 记入 journal（`OnFailure=` 必须写在
+  服务失败由 `OnFailure=pve-ci-alert@pve-ci-backup.service` 记入 journal（`OnFailure=` 必须写在
   `[Unit]` 段——systemd 忽略其他段里的这个键）。
 - 独立卷的 LXC 做法：在 PVE 宿主上给 CT 挂一个宿主目录作 mp（备份随宿主存储走，
   与 CT rootfs 分离），例如

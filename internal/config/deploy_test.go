@@ -15,12 +15,13 @@ func TestLXCUnitsContract(t *testing.T) {
 		"pve-ci.service": {
 			"User=pve-ci", "StateDirectory=pve-ci", "StateDirectoryMode=0700",
 			"Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci", "Restart=on-failure",
-			"RestartSec=10", "TimeoutStopSec=600", "NoNewPrivileges=yes",
+			"RestartSec=10", "TimeoutStopSec=660", "NoNewPrivileges=yes",
 			"ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
-			"ReadWritePaths=/var/lib/pve-ci",
+			"ReadWritePaths=/var/lib/pve-ci", "OnFailure=pve-ci-alert@pve-ci.service",
 		},
-		"pve-ci-backup.service": {"ExecStart=/usr/local/lib/pve-ci/backup.sh", "OnFailure=pve-ci-alert@backup.service"},
+		"pve-ci-backup.service": {"ExecStart=/usr/local/lib/pve-ci/backup.sh", "OnFailure=pve-ci-alert@pve-ci-backup.service"},
 		"pve-ci-backup.timer":   {"Persistent=true"},
+		"pve-ci-alert@.service": {"journalctl -u %i.service"},
 	}
 	for name, needles := range musts {
 		p := filepath.Join("..", "..", "deploy", "lxc", name)
@@ -47,24 +48,28 @@ func TestLXCUnitsContract(t *testing.T) {
 }
 
 // OnFailure= 属于 [Unit] 段：写在 [Service] 下 systemd 会忽略并在 journal 里警告，
-// 「备份失败告警」整条失效（真机 journal 实测）。守护它必须落在 [Unit] 段内。
-func TestBackupOnFailureIsInUnitSection(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci-backup.service"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	unit := string(b)
-	unitIdx := strings.Index(unit, "[Unit]")
-	svcIdx := strings.Index(unit, "[Service]")
-	if unitIdx < 0 || svcIdx < 0 {
-		t.Fatalf("pve-ci-backup.service missing sections: %q", unit)
-	}
-	failIdx := strings.Index(unit, "OnFailure=")
-	if failIdx < 0 {
-		t.Fatal("OnFailure missing")
-	}
-	if !(failIdx > unitIdx && failIdx < svcIdx) {
-		t.Fatalf("OnFailure= must be in [Unit] section (systemd ignores it in [Service]); file:\n%s", unit)
+// 「失败告警」整条失效（真机 journal 实测）。守护它必须落在 [Unit] 段内。
+// 告警实例名用失败单元的真实名字（pve-ci / pve-ci-backup），
+// 这样模板里的 journalctl -u %i.service 指向真实存在的单元。
+func TestOnFailureIsInUnitSection(t *testing.T) {
+	for _, name := range []string{"pve-ci-backup.service", "pve-ci.service"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		unit := string(b)
+		unitIdx := strings.Index(unit, "[Unit]")
+		svcIdx := strings.Index(unit, "[Service]")
+		if unitIdx < 0 || svcIdx < 0 {
+			t.Fatalf("%s missing sections: %q", name, unit)
+		}
+		failIdx := strings.Index(unit, "OnFailure=pve-ci-alert@")
+		if failIdx < 0 {
+			t.Fatalf("%s: OnFailure=pve-ci-alert@... missing", name)
+		}
+		if !(failIdx > unitIdx && failIdx < svcIdx) {
+			t.Fatalf("%s: OnFailure= must be in [Unit] section (systemd ignores it in [Service]); file:\n%s", name, unit)
+		}
 	}
 }
 
