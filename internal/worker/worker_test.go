@@ -2038,3 +2038,99 @@ func TestSubmitRunIDFitsVMNameBudgetForLongProject(t *testing.T) {
 		t.Fatalf("run id %q makes VM name invalid: %v", run.ID, err)
 	}
 }
+
+// 崩溃恢复收口时不能丢销毁证明：run 已是 unreachable 且此前写过 destroy_issued
+// （我们确实下过销毁意图），下一轮缺席证明通过后收口——终态必须带 cleanup.destroyed=true
+// 与 destroyed 事件。此前这条路径直接收口，终态说「没销毁」，审计里也没有销毁证明。
+func TestReconcileFinalUnreachableKeepsDestroyEvidence(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("k-ev")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreach, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
+		Type: "destroy_issued", Data: []byte(`{"vmid":950}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "done" {
+		t.Fatalf("state=%s, want done", got.State)
+	}
+	if !strings.Contains(string(got.VerdictJSON), `"destroyed":true`) {
+		t.Fatalf("verdict must carry cleanup.destroyed=true after a recorded destroy intent: %s", got.VerdictJSON)
+	}
+	evs, err := fx.st.Events(ctx, run.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasDestroyed := false
+	for _, e := range evs {
+		if e.Type == "destroyed" {
+			hasDestroyed = true
+		}
+	}
+	if !hasDestroyed {
+		t.Fatalf("destroyed event missing after reconcile finalize: %+v", evs)
+	}
+}
+
+// destroyed 事件写不进去时不能收口：终态的唯一销毁证明缺失，保留非终态与分配，
+// 下一轮再收口（不能在没有销毁证明的情况下把 run 判成 done）。
+func TestReconcileFinalUnreachableKeepsRunWhenDestroyedEventFails(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("k-evf")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, run.State, "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreach, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", run.ID, 950, 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
+		Type: "destroy_issued", Data: []byte(`{"vmid":950}`)}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "event_fail_destroyed")
+
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "unreachable" {
+		t.Fatalf("state=%s, want unreachable (destroy proof missing)", got.State)
+	}
+	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
+		t.Fatalf("allocation must be kept while destroy proof is missing: %+v", allocs)
+	}
+}

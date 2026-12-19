@@ -95,7 +95,20 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 					continue // 残留未证实：保留非终态与分配，留给下一轮/人工
 				}
 			}
-			raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)")
+			// 此前写过 destroy_issued（我们确实下过销毁意图）且缺席证明已通过：
+			// 补写 destroyed 事件并带 cleanup.destroyed=true。此前这条路径直接收口，
+			// 终态说「没销毁」、审计里也没有销毁证明——adoptOrAbort 写 destroyed 失败后
+			// 「下一轮 absent 证明通过后收口」就落在这里。
+			cu := verdict.Cleanup{}
+			if ok && w.destroyIntentRecorded(ctx, run.ID) {
+				if _, aerr := w.d.Store.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: run.Epoch,
+					Type: "destroyed", Data: mustJSON(map[string]any{"vmid": alloc.VMID, "by": "reconcile"})}); aerr != nil {
+					w.noteUnproven(ctx, run.ID, run.Epoch, alloc.VMID, "reconcile", fmt.Errorf("destroyed event: %w", aerr))
+					continue // 证据写不进：保留非终态与分配，下一轮再收口
+				}
+				cu.Destroyed = true
+			}
+			raw := lostVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)", cu)
 			if _, ok, serr := w.d.Store.FinalizeRun(ctx, run.ID, "unreachable", run.Epoch, raw); serr != nil {
 				return rep, serr
 			} else if ok {
@@ -130,8 +143,11 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 		if rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
 			continue // 读失败不下结论，等下一轮
 		}
-		if rerr == nil && run.State != "done" && run.State != "unreachable" {
-			continue // 活跃 run 的分配留给它自己
+		if rerr == nil && run.State != "done" {
+			// 活跃或尚未收敛的 run（unreachable）：分配留给它自己——
+			// unreachable 由上面的分支收口（终态）后释放。提前释放会让下一轮
+			// 失去 vmid，销毁证明（destroyed 事件）就补不上了。
+			continue
 		}
 		if perr := w.absentVMProof(ctx, al.RunID, al.VMID); perr != nil {
 			if rerr == nil {
@@ -398,6 +414,22 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
 	w.copyToFollowers(ctx, run.ID, lostVerdict(verdict.FCAborted, "lost: leader died during run", cu))
 	return run.ID, true, nil
+}
+
+// destroyIntentRecorded 报告该 run 是否有 destroy_issued 事件（我们下过销毁意图）。
+// 崩溃后缺席证明通过时，用它区分「我们销毁的」（补 destroyed 证据）与「从没建出来」
+// （不能声称销毁）。
+func (w *Worker) destroyIntentRecorded(ctx context.Context, runID string) bool {
+	evs, err := w.d.Store.Events(ctx, runID, 0)
+	if err != nil {
+		return false
+	}
+	for _, e := range evs {
+		if e.Type == "destroy_issued" {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Worker) stopForDestroy(ctx context.Context, vmid int) error {
