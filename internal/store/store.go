@@ -432,9 +432,10 @@ func normalizeVerdictJSON(runID string, raw []byte) []byte {
 	if v, ok := m["schemaVersion"].(float64); !ok || v == 0 {
 		m["schemaVersion"] = verdict.SchemaVersion
 	}
-	if v, _ := m["runId"].(string); v == "" {
-		m["runId"] = runID
-	}
+	// runId 始终按行归属：follower 的 verdict 是从 leader 复制来的，复制的是 leader 的
+	// runId。此前只在 runId 为空时补，follower 的终态就带着 leader 的 id——读 follower
+	// verdict 的人会被告知错误的归属，而 runId 是事件/归档/缓存的关联键。
+	m["runId"] = runID
 	if v, _ := m["action"].(string); v == "" {
 		m["action"] = "done"
 	}
