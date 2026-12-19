@@ -89,6 +89,10 @@ func validName(s string) error {
 	return nil
 }
 
+// ValidVMName 导出 VM 名的契约：worker mint run id 时要保证 "ci-"+runID 能通过它，
+// 否则 clone 在控制器侧就被自己拒掉（run 直接失败）。
+func ValidVMName(s string) error { return validName(s) }
+
 func validSafeLine(s string) error {
 	if !reSafeLine.MatchString(s) {
 		return fmt.Errorf("%w: value %q", ErrTokenInvalid, s)

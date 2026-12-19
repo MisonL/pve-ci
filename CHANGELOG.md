@@ -50,6 +50,7 @@
 
 ### Fixed
 
+- 服务端 mint 的 run id 截项目 slug 到 8 字符（与 CLI 同口径）：此前不截，64 字符的项目名会让 `ci-<runID>` 超出 VM 名预算，clone 在控制器侧被自己拒、run 直接失败；同时导出 `pvetransport.ValidVMName` 供调用方复用同一套名字校验。
 - 孤儿 ISO 回收认服务端 mint 的 run id：正则此前只认 4 位后缀，服务端的 8 位 hex run id 匹配不上，ISO 永远回收不掉；改成只抠 run id，合法性交给 `schema.ValidRunID`。
 - 残留检查认全 PVE 卷形：此前只认块存储（`local-lvm:vm-912-disk-0`），目录型存储的卷（`local:912/vm-912-disk-0.qcow2`/`.raw`）被判成「卷已清」，随后把仍在使用的 vmid 释放掉，残留 VM 无人回收。两处正则（`reVMVolid`、`vmidVolRe`）同步放宽。
 - 控制器与宿主 wrapper 的参数谓词再对齐一批（同一输入两侧不再给出不同结论）：数字槽位改为

@@ -2010,3 +2010,31 @@ func TestSubmitRetriesOnRunIDCollision(t *testing.T) {
 		t.Fatalf("run id = %q, want retry suffix bbbb", run.ID)
 	}
 }
+
+// 长项目名（合法上限 64 字符）mint 的 run id 必须仍能拼出合法的 VM 名：
+// "ci-"+runID 超出 pvetransport 的名字预算时，clone 在控制器侧就被自己拒绝，
+// run 直接失败。服务端 mint 此前不截 slug（CLI 的 slugFromProject 截 8 字符）。
+func TestSubmitRunIDFitsVMNameBudgetForLongProject(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	proj := strings.Repeat("abcdefghij", 6) + "wxyz" // 64 字符，schema.ValidProjectSlug 通过
+	if err := fx.st.CreateProject(ctx, proj, proj); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: proj, TarSHA: "tarL", ContentSHA: "contentL", Actor: "u1", CreatedAt: fx.now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PutCIConfig(ctx, proj, "cfgL", "2", []byte(`{"schemaVersion":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := fx.w.Submit(ctx, SubmitParams{
+		Project: proj, Actor: "u1", TarSHA: "tarL", ConfigSHA: "cfgL",
+		FlagsJSON: "{}", IdempotencyKey: "k-long", RequestHash: "rh-k-long",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pvetransport.ValidVMName("ci-" + strings.ToLower(run.ID)); err != nil {
+		t.Fatalf("run id %q makes VM name invalid: %v", run.ID, err)
+	}
+}

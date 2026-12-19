@@ -57,8 +57,10 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 		return nil, false, err
 	}
 	now := w.d.Now()
-	// run id 语法只允许 [a-z0-9]+ 的项目段；项目 slug 里的连字符在这里去掉。
-	slug := strings.ReplaceAll(p.Project, "-", "")
+	// run id 语法只允许 [a-z0-9]+ 的项目段；项目 slug 里的连字符在这里去掉，
+	// 并截到 8 个字符（与 CLI 的 slugFromProject 同口径）——合法项目名最长 64 字符，
+	// 不截的话 "ci-"+runID 超出 VM 名预算（pvetransport.ValidVMName），clone 被自己拒绝。
+	slug := runIDSlug(p.Project)
 	// 4 字节随机后缀（32 bit；原 2 字节 16 bit 在同秒撞号概率不可忽略）：
 	// run id 是 ISO 名、work 目录、远端 runDir 的命名空间，撞号会删到别人的产物。
 	newID := func() string {
@@ -135,6 +137,18 @@ func (w *Worker) canUseSnapshot(ctx context.Context, actor, project string) bool
 func (w *Worker) isOrgAdmin(ctx context.Context, actor string) bool {
 	u, err := w.d.Store.GetUserByID(ctx, actor)
 	return err == nil && u.OrgRole == "admin"
+}
+
+// runIDSlug 把项目名折成 run id 的项目段：去连字符、小写、截 8 字符（空则 proj）。
+func runIDSlug(project string) string {
+	s := strings.ReplaceAll(strings.ToLower(project), "-", "")
+	if len(s) > 8 {
+		s = s[:8]
+	}
+	if s == "" {
+		s = "proj"
+	}
+	return s
 }
 
 // randHex 是 run id 随机后缀的默认随机源；测试通过 Deps.RandHex 注入撞号场景。
