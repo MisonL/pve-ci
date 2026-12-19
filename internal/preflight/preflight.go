@@ -227,6 +227,9 @@ func CheckHMACKey(keyFile string, offlineSafe bool) Item {
 	}
 }
 
+// probeCleanupTimeout 是探针清理（删掉刚写的探针文件）的独立预算。
+const probeCleanupTimeout = 20 * time.Second
+
 // CheckLogMirror：镜像通道真实 put/get 往返（挂载根不符或不可写时显性失败）。
 func CheckLogMirror(ctx context.Context, t pvetransport.Transport, cfg *config.Config, offlineSafe bool) Item {
 	if offlineSafe {
@@ -238,8 +241,12 @@ func CheckLogMirror(ctx context.Context, t pvetransport.Transport, cfg *config.C
 	if err := t.LogMirrorPut(ctx, probe, payload); err != nil {
 		return redactedItem(Item{ID: "log-mirror", State: "fail", Reason: err.Error()})
 	}
+	// 清理用独立的短超时上下文：探针预算耗尽或调用方取消后，探针文件仍必须删掉，
+	// 否则每次超时都在镜像根留一个 ci-log-probe-*.jsonl（无人回收）。
 	cleanup := func() string {
-		if out, cerr := t.LogMirrorProbeDelete(ctx, probe); cerr != nil || strings.TrimSpace(string(out)) != "GONE" {
+		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), probeCleanupTimeout)
+		defer ccancel()
+		if out, cerr := t.LogMirrorProbeDelete(cctx, probe); cerr != nil || strings.TrimSpace(string(out)) != "GONE" {
 			if cerr != nil {
 				return "probe cleanup failed: " + cerr.Error()
 			}

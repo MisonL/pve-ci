@@ -224,3 +224,10 @@
 - 上传临时文件（`.upload-*`）有 GC 了：上传进程被杀的残留此前永久堆在状态目录里。
   `source.PruneUploads` 按 24h 窗口回收，server 的 GC 循环每轮调用；
   快照清理遇到「统计时还在、删除时已经没了」不再当成失败（ENOENT 视为已消失）。
+
+- log mirror 启动探针的清理不再被调用方的 ctx 取消连坐：探针删除此前用同一个 ctx，
+  探针超时（宿主慢）时删除请求一起被取消，探针文件留在宿主上。现在清理用
+  `context.WithoutCancel` + 20s 独立超时（`TestLogMirrorProbeCleansUpAfterContextDeadline`）。
+- 启动探针的审计 result 改用统一词表（ok/denied/failed/error）：此前写的是 `fail`，
+  查审计时与其它入口对不上；探针超时放宽到 120s（3 个顺序 SSH 动词，单次 ConnectTimeout 10s，
+  60s 会让慢宿主上的探针必然超时）。

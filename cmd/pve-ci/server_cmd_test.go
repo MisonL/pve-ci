@@ -176,7 +176,8 @@ func TestMirrorStartupProbeFailureIsLoggedAndAudited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Action != "mirror_probe" || rows[0].Result != "fail" {
+	// 审计 result 用统一词表（ok/denied/failed/error）；preflight 的 state 词表另算（fail/warn/ok）。
+	if len(rows) != 1 || rows[0].Action != "mirror_probe" || rows[0].Result != "failed" {
 		t.Fatalf("probe failure audit = %+v", rows)
 	}
 }

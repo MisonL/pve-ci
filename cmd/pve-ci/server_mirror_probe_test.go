@@ -68,8 +68,8 @@ func TestServerStartupMirrorProbeDoesNotBlockStartup(t *testing.T) {
 		for _, r := range rows {
 			if r.Action == "mirror_probe" {
 				found = true
-				if r.Result != "fail" {
-					t.Fatalf("mirror_probe audit result = %q, want fail", r.Result)
+				if r.Result != "failed" {
+					t.Fatalf("mirror_probe audit result = %q, want failed (audit_log 统一词表：ok/denied/failed/error)", r.Result)
 				}
 			}
 		}

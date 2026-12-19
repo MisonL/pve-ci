@@ -291,7 +291,9 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.
 }
 
 // mirrorProbeTimeout 限制启动探针的最长占用时间（探针只是诊断，不能无限期挂着）。
-const mirrorProbeTimeout = 60 * time.Second
+// 探针是 3 个顺序 SSH 动词（put / get / probe-delete），单次 ConnectTimeout 10s：
+// 2 分钟覆盖慢宿主下三次往返，又不会拖到下次重启周期。
+const mirrorProbeTimeout = 120 * time.Second
 
 // startMirrorProbe 在后台跑一次 mirror 探针：PVE 不可达或卡住时不能挡住 HTTP 就绪。
 func startMirrorProbe(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, st *store.Store, logW io.Writer) {
@@ -311,9 +313,11 @@ func checkMirrorOnStartup(ctx context.Context, tr pvetransport.Transport, cfg *c
 	} else {
 		fmt.Fprintf(logW, "mirror probe: state=%s reason=%s\n", item.State, item.Reason)
 	}
+	// audit_log 的结果词表统一为 ok/denied/failed/error（其余入口同表）：预检的
+	// fail 状态落库时写成 failed。CheckLogMirror 只会给 ok/fail/skipped，无需空值兜底。
 	result := item.State
-	if result == "" {
-		result = "fail"
+	if result == "fail" {
+		result = "failed"
 	}
 	detail := map[string]any{"state": item.State}
 	if item.Reason != "" {
