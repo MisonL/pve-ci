@@ -114,6 +114,7 @@ func runAudit(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	since := fs.String("since", "7 days ago", "journalctl --since")
 	_ = fs.Parse(args)
+	printServerModeLedgerHint("audit")
 
 	cfg, err := loadConfig(filepath.Join(paths.ConfigDir(), "default.json"))
 	if err != nil {

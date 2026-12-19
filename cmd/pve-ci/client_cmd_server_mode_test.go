@@ -1,0 +1,244 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func newIPv4TestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("httptest server unavailable in this environment: %v", err)
+	}
+	srv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	srv.Start()
+	return srv
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+	_ = w.Close()
+	b, _ := io.ReadAll(r)
+	_ = r.Close()
+	return string(b)
+}
+
+func TestRunRemoteLogsRequiresStep(t *testing.T) {
+	var requests atomic.Int32
+	srv := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	stderr := captureStderr(t, func() {
+		code := runRemoteRun([]string{"logs", "--server", srv.URL, "--run-id", "r1"})
+		if code != 30 {
+			t.Errorf("run logs without step exit=%d, want 30", code)
+		}
+	})
+	if requests.Load() != 0 {
+		t.Fatalf("run logs without step sent %d request(s)", requests.Load())
+	}
+	if !strings.Contains(stderr, "--step <id>") {
+		t.Fatalf("stderr = %q, want --step <id> guidance", stderr)
+	}
+}
+
+func TestRunRemoteLogsRequiresStepBeforeClientSetup(t *testing.T) {
+	stderr := captureStderr(t, func() {
+		code := runRemoteRun([]string{"logs", "--run-id", "r1"})
+		if code != 30 {
+			t.Errorf("run logs without step exit=%d, want 30", code)
+		}
+	})
+	if !strings.Contains(stderr, "--step <id>") {
+		t.Fatalf("stderr = %q, want --step <id> guidance", stderr)
+	}
+}
+
+func TestRunRemoteListRequiresProjectAndGetRequiresRunID(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"list"}, "--project <project>"},
+		{[]string{"get"}, "--run-id <id>"},
+	} {
+		stderr := captureStderr(t, func() {
+			if code := runRemoteRun(tc.args); code != 30 {
+				t.Errorf("run %v exit=%d, want 30", tc.args, code)
+			}
+		})
+		if !strings.Contains(stderr, tc.want) {
+			t.Errorf("run %v stderr = %q, want %q", tc.args, stderr, tc.want)
+		}
+	}
+}
+
+func TestRemoteSubmitFlags(t *testing.T) {
+	flags := remoteSubmitFlags(true, true, true, false)
+	for key, want := range map[string]any{
+		"force":         true,
+		"keepOnFailure": true,
+		"noDestroy":     true,
+		"coalesce":      false,
+	} {
+		if flags[key] != want {
+			t.Errorf("flags[%q] = %#v, want %#v", key, flags[key], want)
+		}
+	}
+	if _, ok := remoteSubmitFlags(false, false, false, true)["coalesce"]; ok {
+		t.Fatal("default coalesce must be omitted")
+	}
+}
+
+func TestRunRemoteSubmitPassesFlags(t *testing.T) {
+	t.Run("explicit flags", func(t *testing.T) {
+		var body map[string]any
+		srv := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/runs" {
+				t.Fatalf("request = %s %s, want POST /v1/runs", r.Method, r.URL.Path)
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"runId":"r1","state":"queued"}`))
+		}))
+		defer srv.Close()
+
+		code := runRemoteRun([]string{
+			"submit", "--server", srv.URL, "--project", "p1", "--tar-sha", "tar", "--config-sha", "cfg",
+			"--keep-on-failure", "--no-destroy", "--coalesce=false", "--force",
+		})
+		if code != 0 {
+			t.Fatalf("run submit exit=%d, want 0", code)
+		}
+		flags, ok := body["flags"].(map[string]any)
+		if !ok {
+			t.Fatalf("flags = %#v, want object", body["flags"])
+		}
+		for key, want := range map[string]any{
+			"force":         true,
+			"keepOnFailure": true,
+			"noDestroy":     true,
+			"coalesce":      false,
+		} {
+			if flags[key] != want {
+				t.Errorf("flags[%q] = %#v, want %#v", key, flags[key], want)
+			}
+		}
+	})
+
+	t.Run("default omits coalesce", func(t *testing.T) {
+		var body map[string]any
+		srv := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"runId":"r1","state":"queued"}`))
+		}))
+		defer srv.Close()
+
+		code := runRemoteRun([]string{"submit", "--server", srv.URL, "--project", "p1", "--tar-sha", "tar", "--config-sha", "cfg"})
+		if code != 0 {
+			t.Fatalf("run submit exit=%d, want 0", code)
+		}
+		flags, ok := body["flags"].(map[string]any)
+		if !ok {
+			t.Fatalf("flags = %#v, want object", body["flags"])
+		}
+		if _, ok := flags["coalesce"]; ok {
+			t.Fatalf("default flags contain coalesce: %#v", flags)
+		}
+		if flags["force"] != false {
+			t.Fatalf("flags[force] = %#v, want false", flags["force"])
+		}
+	})
+}
+
+func TestServerModeLedgerHintRequiresCiDBWithoutLedger(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, command := range []string{"status", "audit"} {
+		t.Run(command, func(t *testing.T) {
+			stderr := captureStderr(t, func() { printServerModeLedgerHint(command) })
+			if !strings.Contains(stderr, "本地 ledger 为空/不存在") || !strings.Contains(stderr, "pve-ci run list") || !strings.Contains(stderr, "Web UI（`/`）") {
+				t.Fatalf("stderr = %q, want server mode guidance", stderr)
+			}
+		})
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "ledger.jsonl"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := captureStderr(t, func() { printServerModeLedgerHint("status") }); got != "" {
+		t.Fatalf("hint with existing ledger = %q, want empty", got)
+	}
+}
+
+func TestRunStatusServerModeHintPreservesJSON(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var code int
+	var stdout string
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() { code = runStatus([]string{"--json"}) })
+	})
+	if code != 0 {
+		t.Fatalf("runStatus exit=%d, want 0", code)
+	}
+	if strings.TrimSpace(stdout) != `{"runs":null}` {
+		t.Fatalf("stdout = %q, want {\"runs\":null}", stdout)
+	}
+	if !strings.Contains(stderr, "当前看起来是 v3 server 模式") {
+		t.Fatalf("stderr = %q, want server mode hint", stderr)
+	}
+}
+
+func TestRunAuditServerModeHint(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var code int
+	stderr := captureStderr(t, func() { code = runAudit([]string{"--json"}) })
+	if code != 40 {
+		t.Fatalf("runAudit exit=%d, want existing missing-config exit 40", code)
+	}
+	if !strings.Contains(stderr, "当前看起来是 v3 server 模式") {
+		t.Fatalf("stderr = %q, want server mode hint", stderr)
+	}
+}

@@ -53,10 +53,12 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 
 | 命令 | 作用 |
 | --- | --- |
-| `run` | 跑一轮完整回归，输出 verdict JSON |
-| `status` | 查看当前 run/租约；`--reconcile` 收敛账本 |
-| `logs --run-id <id>` | 读归档日志（默认脱敏视图） |
-| `reap` | 回收泄漏的 VM/锁；`--execute` 只给调度角色用 |
+| `run` | 本地（v1）模式跑一轮完整回归，输出 verdict JSON |
+| `run list --project <p>` | server（v3）模式列出该项目的 run |
+| `run get --run-id <id>` | server（v3）模式查看单个 run |
+| `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本 |
+| `logs --run-id <id>` | 本地（v1）模式读归档日志（默认脱敏视图） |
+| `reap` | 本地（v1）模式回收泄漏的 VM/锁；`--execute` 只给调度角色用 |
 | `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议 |
 | `precheck-wrapper` | 调度链前置：只有退出码 0 才触发真正的 run |
 | `template verify` | 核对模板 VM 的驱动/防火墙/无人值守状态 |
@@ -64,6 +66,26 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 | `supervisor tick\|install\|uninstall` | 定时清理与告警的看护进程 |
 | `audit` | 账本与归档的一致性核对 |
 | `skill install\|where\|check` | 安装随仓库分发的 agent skill |
+
+### server 模式（v3）
+
+server 模式使用 state 目录中的 SQLite `ci.db`。先登录，再通过远程 run 命令操作服务端：
+
+```bash
+pve-ci login --server https://<host>:8165 --name <account>
+pve-ci run submit --project <project> --tar-sha <sha> --config-sha <sha>
+pve-ci run wait --run-id <id> --timeout 15m
+pve-ci run logs --run-id <id> --step <step-id>
+pve-ci run events --run-id <id>
+pve-ci run artifacts --run-id <id> --out <archive.tar>
+pve-ci run cancel --run-id <id>
+pve-ci run list --project <project>
+pve-ci run get --run-id <id>
+```
+
+`run wait` 的退出码与 verdict 的 `failureClass` 和本地 `run` 使用同一张表。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`cancelled`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
+
+内嵌只读 Web UI 入口是 `https://<host>:8165/`，登录页是 `https://<host>:8165/login`。
 
 ## 项目配置
 
