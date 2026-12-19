@@ -178,6 +178,9 @@ if [ -f "$SET/backup.tar.gz.age" ]; then
     echo "restore: age identity $AGE_KEY missing or unreadable (expected 0600 root-only; override with AGE_KEY)" >&2
     exit 1
   fi
+  # 光"能读"不够：私钥被别的用户可读（0644 等）说明存放不合规，拒绝在这种前提下解密。
+  keyperm=$(stat -c '%a %u' "$AGE_KEY" 2>/dev/null) || { echo "restore: could not stat $AGE_KEY" >&2; exit 1; }
+  [ "$keyperm" = "600 0" ] || { echo "restore: age identity $AGE_KEY must be mode 0600 and owned by root (found $keyperm)" >&2; exit 1; }
   mkdir "$tmp/set" || { echo "restore: mkdir failed" >&2; exit 1; }
   age -d -i "$AGE_KEY" -o "$tmp/backup.tar.gz" "$SET/backup.tar.gz.age" ||
     { echo "restore: age decrypt failed" >&2; exit 1; }
@@ -227,7 +230,9 @@ wait_ready() {
 rollback() {
   if ! systemctl stop pve-ci.service; then
     echo "restore: ROLLBACK ABORTED: could not stop pve-ci.service; unverified state left at /var/lib/pve-ci${PREV_DIR:+; previous state at $PREV_DIR}" >&2
-    echo "  manual recovery: systemctl stop pve-ci.service; then move the old state dir back to /var/lib/pve-ci and systemctl start pve-ci.service" >&2
+    echo "  manual recovery: systemctl stop pve-ci.service; if /var/lib/pve-ci exists move it aside first" >&2
+    echo "  (mv /var/lib/pve-ci /var/lib/pve-ci.manual-$(date -u +%Y%m%dT%H%M%SZ)) — never mv onto an existing directory —" >&2
+    echo "  then ${PREV_DIR:+mv $PREV_DIR /var/lib/pve-ci && }systemctl start pve-ci.service" >&2
     return 1
   fi
   local failed kept="no new state dir was present"
@@ -235,7 +240,10 @@ rollback() {
   if [ -e /var/lib/pve-ci ]; then
     if [ -e "$failed" ] || ! mv /var/lib/pve-ci "$failed" 2>/dev/null || [ -e /var/lib/pve-ci ]; then
       echo "restore: ROLLBACK ABORTED: could not move the failed state dir aside." >&2
-      echo "  /var/lib/pve-ci 仍是未验证的新状态；旧现场在 ${PREV_DIR:-（无）}。请手工把旧现场换回 /var/lib/pve-ci 后再 systemctl start。" >&2
+      echo "  /var/lib/pve-ci 仍是未验证的新状态；旧现场在 ${PREV_DIR:-（无）}。" >&2
+      echo "  手工处置：确认服务已停；先把 /var/lib/pve-ci 挪到一边（mv /var/lib/pve-ci /var/lib/pve-ci.manual-$(date -u +%Y%m%dT%H%M%SZ)），" >&2
+      echo "  再把旧现场换回（mv ${PREV_DIR:-<旧现场>} /var/lib/pve-ci）——不能 mv 到已存在的目录，否则会嵌套成 /var/lib/pve-ci/<旧现场名>，" >&2
+      echo "  服务启动后看到的仍是未验证状态。" >&2
       return 1
     fi
     kept="failed attempt kept at $failed"
@@ -247,7 +255,9 @@ rollback() {
   fi
   if ! mv "$PREV_DIR" /var/lib/pve-ci; then
     echo "restore: ROLLBACK FAILED: could not move $PREV_DIR back to /var/lib/pve-ci ($kept)" >&2
-    echo "  manual recovery: mv $PREV_DIR /var/lib/pve-ci, then systemctl start pve-ci.service" >&2
+    echo "  manual recovery: check whether /var/lib/pve-ci still exists; if so move it aside first" >&2
+    echo "  (mv /var/lib/pve-ci /var/lib/pve-ci.manual-$(date -u +%Y%m%dT%H%M%SZ)), then mv $PREV_DIR /var/lib/pve-ci" >&2
+    echo "  and systemctl start pve-ci.service" >&2
     return 1
   fi
   if systemctl start pve-ci.service && wait_ready; then
