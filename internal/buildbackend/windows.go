@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -175,7 +176,7 @@ func (w *windowsCI) EnvFingerprint(ctx context.Context) (string, error) {
 }
 
 // classify maps a transport/process failure onto the build failure classes.
-func (w *windowsCI) classify(ctx context.Context, err error, stdout, stderr []byte) error {
+func (w *windowsCI) classify(ctx context.Context, err error, stdout, stderr []byte, nonce string) error {
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w: %w: timeout", ErrBuildInfra, ErrBuildInfraTransient)
 	}
@@ -184,13 +185,13 @@ func (w *windowsCI) classify(ctx context.Context, err error, stdout, stderr []by
 		if code == 255 {
 			return fmt.Errorf("%w: %w: ssh: %v %s", ErrBuildInfra, ErrBuildInfraTransient, err, tailText(stderr, 400))
 		}
-		if bytes.Contains(stdout, []byte("PVECI-INFRA")) {
+		if hasProtocolMarker(stdout, nonce, "INFRA") {
 			return fmt.Errorf("%w: %w: %v %s", ErrBuildInfra, ErrBuildInfraTransient, err, tailText([]byte(bothText(stdout, stderr)), 400))
 		}
 		// 只有明确的构建标记才判 build_failed（编译/守卫失败不重试）。
 		// 其余非零退出（PowerShell 崩溃、远端脚本出错、环境缺工具）无法证明是编译失败，
 		// 按 infra 处理并保留 stderr 证据。
-		if bytes.Contains(stdout, []byte("PVECI-BUILDFAIL")) || bytes.Contains(stdout, []byte("PVECI-MISSING")) {
+		if hasProtocolMarker(stdout, nonce, "BUILDFAIL") || hasProtocolMarker(stdout, nonce, "MISSING") {
 			return fmt.Errorf("%w: %v %s", ErrBuildFailed, err, tailText([]byte(bothText(stdout, stderr)), 400))
 		}
 		return fmt.Errorf("%w: unexpected remote exit %d: %v %s", ErrBuildInfra, code, err,
@@ -291,9 +292,58 @@ func products(doc *ciDoc) []string {
 }
 
 var (
-	manifestLineRE = regexp.MustCompile(`^([0-9a-f]{64})  (.+)$`)
-	winRootRE      = regexp.MustCompile(`^[A-Za-z]:\\[^\\/:*?"<>|\r\n]+(\\[^\\/:*?"<>|\r\n]+)*$`)
+	manifestLineRE  = regexp.MustCompile(`^([0-9a-f]{64})  (.+)$`)
+	winRootRE       = regexp.MustCompile(`^[A-Za-z]:\\[^\\/:*?"<>|\r\n]+(\\[^\\/:*?"<>|\r\n]+)*$`)
+	productSegRE    = regexp.MustCompile(`^[^"|<>?*\x00-\x1f\x7f\\:]+$`)
+	protocolNonceRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
+
+func newProtocolNonce() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func protocolPrefix(nonce string) string { return "PVECI-" + nonce + " " }
+
+// validProductName 接受 stage.from 的 repo 相对路径（形如 bin/hello-win.exe），
+// 与 ciproj 的 stage.from 谓词同宽：拒绝空段、"."/".." 段、绝对路径，以及会破坏
+// 远端 argv/manifest 的引号、通配符、控制字符、反斜杠与冒号（盘符/ADS）。
+func validProductName(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") {
+		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "." || seg == ".." || !productSegRE.MatchString(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func protocolMarker(stdout []byte, nonce, kind string) (string, bool) {
+	if !protocolNonceRE.MatchString(nonce) {
+		return "", false
+	}
+	prefix := protocolPrefix(nonce) + kind
+	for _, line := range strings.Split(string(stdout), "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if line == prefix {
+			return "", true
+		}
+		if strings.HasPrefix(line, prefix+" ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix+" ")), true
+		}
+	}
+	return "", false
+}
+
+func hasProtocolMarker(stdout []byte, nonce, kind string) bool {
+	_, ok := protocolMarker(stdout, nonce, kind)
+	return ok
+}
 
 func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 	if !schema.ValidRunID(req.RunID) {
@@ -319,6 +369,15 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	prod := products(&doc)
+	for _, name := range prod {
+		if !validProductName(name) {
+			return Result{}, fmt.Errorf("%w: invalid product name %q", ErrBuildFailed, name)
+		}
+	}
+	nonce, err := newProtocolNonce()
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: protocol nonce: %v", ErrBuildInfra, err)
+	}
 
 	select {
 	case w.sem <- struct{}{}:
@@ -371,34 +430,45 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stdout, stderr, err := w.exec(bctx, w.sshArgv(w.mainScript(runDir, script, prod)...), tarFile)
+	stdout, stderr, err := w.exec(bctx, w.sshArgv(w.mainScript(runDir, script, prod, nonce)...), tarFile)
 	logBytes := append(append([]byte{}, stdout...), stderr...)
 	_ = os.WriteFile(res.LogPath, logBytes, 0o600)
 	if err != nil {
 		if bctx.Err() != nil {
-			w.killRun(context.WithoutCancel(ctx), req.RunID)
+			w.killRun(context.WithoutCancel(ctx), req.RunID, nonce)
 		}
 		// 必须用构建自己的 ctx 分类：BuildTimeout 杀 ssh 得到的是 ExitError(-1)，
 		// 用父 ctx 分类会把超时误判成 build_failed（不可重试）。
-		return Result{}, w.classify(bctx, err, stdout, stderr)
+		return Result{}, w.classify(bctx, err, stdout, stderr, nonce)
 	}
-	if sha, ok := shaLine(stdout); ok {
-		want, err := fileSHA(req.SourceTar)
-		if err != nil {
-			return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
-		}
-		if sha != want {
-			return Result{}, fmt.Errorf("%w: %w: source sha mismatch remote=%s local=%s", ErrBuildInfra, ErrBuildInfraTransient, sha, want)
-		}
-	}
-	if bytes.Contains(stdout, []byte("PVECI-INFRA")) {
+	if hasProtocolMarker(stdout, nonce, "INFRA") {
 		return Result{}, fmt.Errorf("%w: %w: %s", ErrBuildInfra, ErrBuildInfraTransient, tailText(stdout, 400))
 	}
-	if bytes.Contains(stdout, []byte("PVECI-BUILDFAIL")) || bytes.Contains(stdout, []byte("PVECI-MISSING")) {
+	if hasProtocolMarker(stdout, nonce, "BUILDFAIL") || hasProtocolMarker(stdout, nonce, "MISSING") {
 		// 同上：编译诊断在 stderr，缺失的产物名也一样；没有 stderr 的话 verdict 只剩 marker。
 		return Result{}, fmt.Errorf("%w: %s", ErrBuildFailed, tailText([]byte(bothText(stdout, stderr)), 400))
 	}
-	manifestData := parseManifest(stdout)
+	sha, ok := shaLine(stdout, nonce)
+	if !ok {
+		return Result{}, fmt.Errorf("%w: missing trusted source sha marker", ErrBuildInfra)
+	}
+	want, err := fileSHA(req.SourceTar)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
+	}
+	if sha != want {
+		return Result{}, fmt.Errorf("%w: %w: source sha mismatch remote=%s local=%s", ErrBuildInfra, ErrBuildInfraTransient, sha, want)
+	}
+	if !hasProtocolMarker(stdout, nonce, "DONE") {
+		return Result{}, fmt.Errorf("%w: missing trusted completion marker", ErrBuildInfra)
+	}
+	manifestData, err := parseManifest(stdout, nonce)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(prod) > 0 && len(manifestData) == 0 {
+		return Result{}, fmt.Errorf("%w: missing trusted product manifest", ErrBuildInfra)
+	}
 	if err := os.WriteFile(res.ManifestPath, manifestData, 0o600); err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
 	}
@@ -413,7 +483,7 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 
 // mainScript builds the remote PowerShell script for one run: receive tar,
 // verify, extract, build, list products.
-func (w *windowsCI) mainScript(runDir, script string, prod []string) []string {
+func (w *windowsCI) mainScript(runDir, script string, prod []string, nonce string) []string {
 	src := runDir + `\src`
 	q := psQuote
 	var b strings.Builder
@@ -424,29 +494,29 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string) []string {
 	b.WriteString("if (Test-Path -LiteralPath $rd) { Remove-Item -LiteralPath $rd -Recurse -Force }\n")
 	b.WriteString("New-Item -ItemType Directory -Path $rd | Out-Null\n")
 	b.WriteString("New-Item -ItemType Directory -Path $src | Out-Null\n")
-	// 记下远端脚本 PID：超时杀进程树靠它，而不是在（EncodedCommand 的）命令行里找 runID。
-	b.WriteString("$PID | Set-Content -LiteralPath (Join-Path $rd 'run.pid')\n")
+	// 记下远端脚本 PID 和控制器生成的 nonce。超时处理只接受同时匹配 nonce 的记录。
+	fmt.Fprintf(&b, "('%s ' + $PID) | Set-Content -LiteralPath (Join-Path $rd 'run.pid')\n", psQuote(nonce))
 	b.WriteString("$tar = Join-Path $rd 'src.tar'\n")
 	b.WriteString("$fs = [IO.File]::Create($tar)\n")
 	b.WriteString("[Console]::OpenStandardInput().CopyTo($fs)\n")
 	b.WriteString("$fs.Close()\n")
 	b.WriteString("$sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash.ToLowerInvariant()\n")
-	b.WriteString("Write-Output \"PVECI-SHA $sha\"\n")
+	fmt.Fprintf(&b, "Write-Output \"PVECI-%s SHA $sha\"\n", nonce)
 	// PATH 前置了 Git 的 usr/bin，裸 tar.exe 会命中 GNU tar 并把 C:\ 当远端主机。
 	b.WriteString("& \"$env:SystemRoot\\System32\\tar.exe\" -xf $tar -C $src\n")
-	b.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output 'PVECI-INFRA tar extract failed'; exit 20 }\n")
+	fmt.Fprintf(&b, "if ($LASTEXITCODE -ne 0) { Write-Output 'PVECI-%s INFRA tar extract failed'; exit 20 }\n", nonce)
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
 	fmt.Fprintf(&b, "[IO.File]::WriteAllBytes((Join-Path $rd 'build.sh'), [Convert]::FromBase64String('%s'))\n", encoded)
 	b.WriteString("Set-Location $rd\n")
 	b.WriteString("& bash build.sh\n")
-	b.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output 'PVECI-BUILDFAIL build step failed'; exit 3 }\n")
+	fmt.Fprintf(&b, "if ($LASTEXITCODE -ne 0) { Write-Output 'PVECI-%s BUILDFAIL build step failed'; exit 3 }\n", nonce)
 	for _, f := range prod {
 		fmt.Fprintf(&b, "$p = Join-Path $src '%s'\n", q(f))
-		b.WriteString("if (-not (Test-Path -LiteralPath $p)) { Write-Output 'PVECI-MISSING " + q(f) + "'; exit 3 }\n")
+		fmt.Fprintf(&b, "if (-not (Test-Path -LiteralPath $p)) { Write-Output 'PVECI-%s MISSING %s'; exit 3 }\n", nonce, q(f))
 		b.WriteString("$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()\n")
-		fmt.Fprintf(&b, "Write-Output \"$h  %s\"\n", q(f))
+		fmt.Fprintf(&b, "Write-Output \"PVECI-%s MANIFEST $h  %s\"\n", nonce, q(f))
 	}
-	b.WriteString("Write-Output 'PVECI-DONE'\n")
+	fmt.Fprintf(&b, "Write-Output 'PVECI-%s DONE'\n", nonce)
 	return psCommand(b.String())
 }
 
@@ -461,22 +531,24 @@ func (w *windowsCI) downloadProducts(ctx context.Context, runDir string, manifes
 	quoted := make([]string, 0, len(names)+4)
 	quoted = append(quoted, "cmd", "/c", `%SystemRoot%\System32\tar.exe`, "-cf", "-", "-C", `"`+runDir+`\src"`, "--")
 	for _, n := range names {
-		if strings.ContainsAny(n, "\"|<>?\r\n") {
+		if !validProductName(n) {
 			return fmt.Errorf("%w: product name %q", ErrBuildFailed, n)
 		}
 		quoted = append(quoted, `"`+n+`"`)
 	}
 	stdout, stderr, err := w.exec(ctx, w.sshArgv(quoted...), nil)
 	if err != nil {
-		return w.classify(ctx, err, stdout, stderr)
+		return w.classify(ctx, err, stdout, stderr, "")
 	}
 	return extractProducts(stdout, manifestData, dir)
 }
 
-// killRun 超时后杀远端构建进程树：脚本把自身 PID 写进 run.pid，
-// 用 taskkill /T /F 连同 Git Bash/编译器子进程一起终止
-// （EncodedCommand 的命令行里不含 runID，按 CommandLine 匹配永远找不到进程）。
-func (w *windowsCI) killRun(ctx context.Context, runID string) {
+// killRun 超时后杀远端构建进程树：脚本把 nonce 和自身 PID 写进 run.pid，
+// 只有同时匹配控制器下发 nonce 的记录才允许进入 taskkill。
+func (w *windowsCI) killRun(ctx context.Context, runID, nonce string) {
+	if !protocolNonceRE.MatchString(nonce) {
+		return
+	}
 	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	pidPath := w.runDir(runID) + `\run.pid`
@@ -486,7 +558,11 @@ func (w *windowsCI) killRun(ctx context.Context, runID string) {
 	if err != nil {
 		return
 	}
-	pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) != 2 || fields[0] != nonce {
+		return
+	}
+	pid, perr := strconv.Atoi(fields[1])
 	if perr != nil || pid <= 0 {
 		return
 	}
@@ -499,27 +575,34 @@ func (w *windowsCI) cleanup(ctx context.Context, runDir, runID string) {
 	_, _, _ = w.exec(kctx, w.sshArgv(`rd /s /q "`+runDir+`"`), nil)
 }
 
-func shaLine(stdout []byte) (string, bool) {
-	for _, line := range strings.Split(string(stdout), "\n") {
-		line = strings.TrimSpace(line)
-		if s, ok := strings.CutPrefix(line, "PVECI-SHA "); ok && schema.ValidHex64(strings.TrimSpace(s)) {
-			return strings.TrimSpace(s), true
-		}
+func shaLine(stdout []byte, nonce string) (string, bool) {
+	s, ok := protocolMarker(stdout, nonce, "SHA")
+	if !ok || !schema.ValidHex64(s) {
+		return "", false
 	}
-	return "", false
+	return s, true
 }
 
-// parseManifest extracts "<sha>  <name>" product lines from build output.
-func parseManifest(stdout []byte) []byte {
+// parseManifest extracts nonce-bound "<sha>  <name>" product lines from build output.
+func parseManifest(stdout []byte, nonce string) ([]byte, error) {
 	var b strings.Builder
 	for _, line := range strings.Split(string(stdout), "\n") {
 		line = strings.TrimRight(line, "\r")
 		line = strings.TrimSpace(line)
-		if m := manifestLineRE.FindStringSubmatch(line); m != nil {
-			b.WriteString(m[1] + "  " + m[2] + "\n")
+		prefix := protocolPrefix(nonce) + "MANIFEST "
+		if !strings.HasPrefix(line, prefix) {
+			continue
 		}
+		m := manifestLineRE.FindStringSubmatch(strings.TrimPrefix(line, prefix))
+		if m == nil {
+			return nil, fmt.Errorf("%w: bad trusted manifest line %q", ErrBuildInfra, line)
+		}
+		if !validProductName(m[2]) {
+			return nil, fmt.Errorf("%w: product name %q", ErrBuildFailed, m[2])
+		}
+		b.WriteString(m[1] + "  " + m[2] + "\n")
 	}
-	return []byte(b.String())
+	return []byte(b.String()), nil
 }
 
 func manifestNames(manifest []byte) ([]string, error) {
@@ -531,6 +614,9 @@ func manifestNames(manifest []byte) ([]string, error) {
 		m := manifestLineRE.FindStringSubmatch(strings.TrimSpace(line))
 		if m == nil {
 			return nil, fmt.Errorf("%w: bad manifest line %q", ErrBuildFailed, line)
+		}
+		if !validProductName(m[2]) {
+			return nil, fmt.Errorf("%w: product name %q", ErrBuildFailed, m[2])
 		}
 		names = append(names, m[2])
 	}
@@ -548,6 +634,9 @@ func extractProducts(stream, manifestData []byte, dir string) error {
 		m := manifestLineRE.FindStringSubmatch(strings.TrimSpace(line))
 		if m == nil {
 			return fmt.Errorf("%w: bad manifest line %q", ErrBuildFailed, line)
+		}
+		if !validProductName(m[2]) {
+			return fmt.Errorf("%w: product name %q", ErrBuildFailed, m[2])
 		}
 		want[m[2]] = m[1]
 	}
