@@ -66,6 +66,18 @@
   ci.json 的 `project` 与 run 所属项目一致，不一致即 `config_invalid`（此前 A 项目的 run 能把
   自制证据写进 B 项目的归档树）；读回侧 `archiveDir` 只认归档 namespace 的叶子布局
   （`<project>/<YYYY>/<MM>/<DD>/<runID>`）且必须属于该 run 自己。
+- 租户边界补进结果缓存与 run id：`IdentityInputs` 增加 `project`（preKey/fullKey/identity 都带项目维度），
+  跨项目即使上传字节相同的 ci.json 与快照也不会互借缓存或合并 run（此前的"跨项目借用已通过
+  结论 + 泄漏他项目 run id"因此不可达）；run id 的随机后缀从 16 bit 提到 32 bit，撞号时换后缀重试
+  （此前直接返回 ErrDuplicateRun → HTTP 500，且同 run id 会让 ISO/工作目录/远端目录同名）。
+- 宿主 `sha256` 动词补 `check_iso_path`（与 iso-path/alloc/put/delete 同口径）：只算
+  `template/iso` 下的 `ci-*.iso`，控制器侧同口径先拒，避免把镜像日志/探针变成可读摘要面。
+- 备份与演练的落盘面收口：`backup.sh` 的临时目录改 `mktemp -d`（原 `.tmp-$STAMP` 秒级固定名
+  会被同秒两次备份互删），并检测备份目录与状态目录同卷（默认告警，
+  `PVE_CI_BACKUP_REQUIRE_SEPARATE_VOL=1` 时拒绝出包）；恢复演练的临时目录从 711 改 0700；
+  `.gitignore` 补 `*.key`/`*.pem`/`id_ed25519*`/`known_hosts`/`backup.env`/`client.json`；
+  `.gitleaks.toml` 恢复"按文件 + 夹具字面模式"精确豁免（CI secrets job 扫全历史，
+  假夹具曾让该 job 变红）。
 - 脱敏收口到存储与归档判定：`Store.AppendEvent`/`SetVerdict`/`RecordAttempt`/`AppendAudit`
   写入前统一过 `archive.Redact`（worker/reconcile/reap 直接调 `AppendEvent`，绕过了 journal
   层的脱敏）；归档内最终 `verdict.json`（`refreshArchiveVerdict`）同样脱敏，`errorKind` 里的

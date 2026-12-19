@@ -1,0 +1,23 @@
+# gitleaks 配置：CI secrets job 扫全历史，需要把脱敏/密钥扫描自测里的假凭据样本
+# 精确豁免。只按“文件 + 夹具字面模式”放行，不整目录/整文件跳过：同一文件里新增的
+# 真实密钥仍会被扫出。
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "synthetic secret fixtures in secret-scan / redaction tests and their history"
+paths = [
+  '''^internal/source/source\.go$''',
+  '''^internal/source/source_test\.go$''',
+  '''^internal/archive/redact_test\.go$''',
+  '''^docs/superpowers/plans/.*\.md$''',
+]
+regexes = [
+  '''-----BEGIN (OPENSSH |EC |DSA |ENCRYPTED |PGP |RSA )?PRIVATE KEY''',
+  '''AKIAABCDEFGHIJKLMNOP''',
+  '''PVE_CI_TOKEN=abcd1234efgh5678''',
+  '''abcd1234efgh5678''',
+  '''0123456789abcdef0123456789abcdef''',
+  '''"env-tok": "PVE_CI_TOKEN=''',
+]

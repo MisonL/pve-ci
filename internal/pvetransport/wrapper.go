@@ -755,6 +755,13 @@ func (t *SSHTransport) Sha256(ctx context.Context, path string) ([]byte, error) 
 	if !strings.HasPrefix(path, "/") || hasDotDotAny(path) {
 		return nil, fmt.Errorf("%w: path %q", ErrTokenInvalid, path)
 	}
+	// 宿主 sha256 动词经 check_iso_path 只放行 template/iso 下的 ci-*.iso；控制器同口径，
+	// 不把镜像日志/探针/其他 ISO 路径发给宿主（读摘要也是不该有的越界能力）。
+	base := path[strings.LastIndex(path, "/")+1:]
+	dir := strings.TrimSuffix(path, "/"+base)
+	if !strings.HasSuffix(dir, "/template/iso") || !strings.HasPrefix(base, "ci-") || !strings.HasSuffix(base, ".iso") || len(base) <= len("ci-.iso") {
+		return nil, fmt.Errorf("%w: path %q", ErrTokenInvalid, path)
+	}
 	return t.hostVerb(ctx, "Sha256", "sha256", strings.NewReader(stdinOf(path)))
 }
 

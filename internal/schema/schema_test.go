@@ -21,6 +21,8 @@ func TestIdentifierSchema(t *testing.T) {
 		"20261216T010203-demo-abcd": true, "20261216T010203-demo-ABCD": false,
 		"20261216T010203-demoapp-abcd": true, "20261216T010203-hellowin-abcd": true,
 		"20261216T010203-hello-win-abcd": false,
+		"20261216T010203-demo-abcd1234":  true, // 32 bit 随机后缀（新生成格式）
+		"20261216T010203-demo-abcd12345": false,
 	}
 	for s, ok := range run {
 		if schema.ValidRunID(s) != ok {

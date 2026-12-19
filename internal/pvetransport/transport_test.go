@@ -853,6 +853,29 @@ func TestPveshReadVmidMatchesWrapper(t *testing.T) {
 	}
 }
 
+// sha256 只能算 CI 自己的 ISO：宿主 wrapper 的 check_iso_path 只放行
+// template/iso 下的 ci-*.iso，镜像根下的日志/探针/别人的 ISO 不该被读。
+func TestSha256OnlyAcceptsHostISOPath(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: "abc  /srv/pve-data/template/iso/ci-x.iso\n"}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	for _, bad := range []string{
+		"/mnt/pve/ci-mirror/ci-log-20261219T010203-p1-abcd.jsonl",
+		"/mnt/pve/ci-mirror/template/iso/other.iso",
+		"/mnt/pve/ci-mirror/template/iso/ci-x.iso.bak",
+		"/etc/passwd",
+	} {
+		if _, err := tr.Sha256(context.Background(), bad); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("Sha256(%q) err = %v, want ErrTokenInvalid", bad, err)
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("non-ISO paths must not reach exec: %v", rec.calls)
+	}
+	if _, err := tr.Sha256(context.Background(), "/srv/pve-data/template/iso/ci-x.iso"); err != nil {
+		t.Errorf("CI ISO path rejected: %v", err)
+	}
+}
+
 // 宿主 wrapper 的 check_tail 对整条路径按 ".." 子串拒绝（不止 `..` 段）；控制器的
 // slotPath 与 Sha256/ISODelete 必须同口径，否则控制器放行、宿主中途拒绝。
 func TestHostPathRejectsDotDotSubstring(t *testing.T) {

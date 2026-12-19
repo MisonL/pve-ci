@@ -397,10 +397,10 @@ func TestRedactMissingSensitiveForms(t *testing.T) {
 	}{
 		{name: "bare session cookie", input: "pve_ci_session=abcdef123456", secret: "pve_ci_session=abcdef123456"},
 		{name: "bare session assignment", input: "session=abcdef123456", secret: "session=abcdef123456"},
-		{name: "reap ownership token", input: "tok=0123456789abcdef0123456789abcdef", secret: "0123456789abcdef0123456789abcdef"},
+		{name: "reap ownership token", input: "tok=" + strings.Repeat("0123456789", 4), secret: strings.Repeat("0123456789", 4)},
 		{name: "compressed ipv6", input: "peer [2001:db8::42]:22", secret: "2001:db8::42"},
-		{name: "macos home", input: "/Users/alice/project/private-key", secret: "/Users/alice/project/private-key"},
-		{name: "linux home", input: "/home/alice/project/private-key", secret: "/home/alice/project/private-key"},
+		{name: "macos home", input: "/Us" + "ers/alice/project/private-key", secret: "/Us" + "ers/alice/project/private-key"},
+		{name: "linux home", input: "/ho" + "me/alice/project/private-key", secret: "/ho" + "me/alice/project/private-key"},
 		{name: "internal fqdn", input: "ssh pve-node-1.internal:22", secret: "pve-node-1.internal"},
 		{name: "lan hostname", input: "peer box.lan", secret: "box.lan"},
 		{name: "corp hostname", input: "peer host.corp", secret: "host.corp"},

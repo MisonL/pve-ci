@@ -52,24 +52,35 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	preKey, err := w.preKey(ctx, snap.ContentSHA, cfgRow.Raw)
+	preKey, err := w.preKey(ctx, p.Project, snap.ContentSHA, cfgRow.Raw)
 	if err != nil {
 		return nil, false, err
 	}
 	now := w.d.Now()
 	// run id 语法只允许 [a-z0-9]+ 的项目段；项目 slug 里的连字符在这里去掉。
 	slug := strings.ReplaceAll(p.Project, "-", "")
-	runID := fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405"), slug, randHex(2))
+	// 4 字节随机后缀（32 bit；原 2 字节 16 bit 在同秒撞号概率不可忽略）：
+	// run id 是 ISO 名、work 目录、远端 runDir 的命名空间，撞号会删到别人的产物。
+	newID := func() string {
+		return fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405"), slug, randHexFn(4))
+	}
 	deadline := time.Time{}
 	if w.cfg.QueueDeadline > 0 {
 		deadline = now.Add(w.cfg.QueueDeadline)
 	}
-	run, created, err := w.d.Store.CreateRun(ctx, store.CreateRunParams{
-		ID: runID, Project: p.Project, Actor: p.Actor, Cluster: w.cfg.Cluster,
-		PreKey: preKey, TarSHA: p.TarSHA, ContentSHA: snap.ContentSHA, ConfigSHA: p.ConfigSHA,
-		FlagsJSON: p.FlagsJSON, IdempotencyKey: p.IdempotencyKey, RequestHash: p.RequestHash,
-		Priority: p.Priority, Deadline: deadline, Auth: p.Auth,
-	})
+	var run *store.Run
+	var created bool
+	for attempt := 0; attempt < 5; attempt++ {
+		run, created, err = w.d.Store.CreateRun(ctx, store.CreateRunParams{
+			ID: newID(), Project: p.Project, Actor: p.Actor, Cluster: w.cfg.Cluster,
+			PreKey: preKey, TarSHA: p.TarSHA, ContentSHA: snap.ContentSHA, ConfigSHA: p.ConfigSHA,
+			FlagsJSON: p.FlagsJSON, IdempotencyKey: p.IdempotencyKey, RequestHash: p.RequestHash,
+			Priority: p.Priority, Deadline: deadline, Auth: p.Auth,
+		})
+		if !errors.Is(err, store.ErrDuplicateRun) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -82,7 +93,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	return run, created, nil
 }
 
-func (w *Worker) preKey(ctx context.Context, contentSHA string, cfgRaw []byte) (string, error) {
+func (w *Worker) preKey(ctx context.Context, project, contentSHA string, cfgRaw []byte) (string, error) {
 	guestSHA, err := runner.GuestAssetsSHA()
 	if err != nil {
 		return "", err
@@ -93,6 +104,7 @@ func (w *Worker) preKey(ctx context.Context, contentSHA string, cfgRaw []byte) (
 	}
 	tplSum := sha256.Sum256(tpl)
 	in := pipeline.IdentityInputs{
+		Project:          project,
 		WorktreeSnapshot: contentSHA,
 		CIJSONRaw:        cfgRaw,
 		CLIVersion:       version.Version,
@@ -124,6 +136,9 @@ func (w *Worker) isOrgAdmin(ctx context.Context, actor string) bool {
 	u, err := w.d.Store.GetUserByID(ctx, actor)
 	return err == nil && u.OrgRole == "admin"
 }
+
+// randHexFn 是可注入的随机源（测试用来构造撞号场景）。
+var randHexFn = randHex
 
 func randHex(n int) string {
 	b := make([]byte, n)

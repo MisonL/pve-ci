@@ -57,6 +57,7 @@ func TestPreKeyBindsWorktreeNotHead(t *testing.T) {
 		{func(i *IdentityInputs) { i.VMConfigSHA = "x" }, false, true, true},
 		{func(i *IdentityInputs) { i.BuildEnvSHA = "x" }, false, true, true},
 		{func(i *IdentityInputs) { i.ProductsSHA = "x" }, false, true, true},
+		{func(i *IdentityInputs) { i.Project = "other-project" }, true, true, true},
 	}
 	for idx, m := range mutations {
 		c := baseInputs()

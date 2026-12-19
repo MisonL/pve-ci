@@ -682,3 +682,35 @@ func TestSelftestNewlinesUseAnsiCQuoting(t *testing.T) {
 		t.Fatalf("scanner must skip unquoted heredoc body and still catch code \\n: %v", bad)
 	}
 }
+
+// sha256 动词只算 template/iso 下的 ci-*.iso：镜像根下存在的其他文件（日志、探针）
+// 必须被 check_iso_path 拒掉，不能被算出摘要。
+func TestWrapperSha256OnlyHashesCIISO(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (sha256sum/realpath)")
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("sha256sum not installed")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "template", "iso"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(root, "ci-log-x.jsonl")
+	if err := os.WriteFile(logPath, []byte("log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	isoPath := filepath.Join(root, "template", "iso", "ci-x.iso")
+	if err := os.WriteFile(isoPath, []byte("iso\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := patchedWrapper(t, root)
+	code, out := runWrapper(t, w, "", "sha256", logPath+"\n")
+	if code != 66 || !strings.Contains(out, "not a ci iso path") {
+		t.Fatalf("non-ISO sha256: code=%d out=%q, want 66 + not a ci iso path", code, out)
+	}
+	code, out = runWrapper(t, w, "", "sha256", isoPath+"\n")
+	if code != 0 || !strings.Contains(out, "template/iso/ci-x.iso") {
+		t.Fatalf("CI ISO sha256: code=%d out=%q, want 0 + hash line", code, out)
+	}
+}

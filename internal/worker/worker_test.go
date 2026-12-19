@@ -1934,3 +1934,65 @@ func destroyIssuedData(t *testing.T, fx *workerFx, runID string, vmid int) []str
 	t.Fatalf("destroy_issued event for vmid %d missing", vmid)
 	return nil
 }
+
+// 跨项目内容相同不得合并（也不得互借结果缓存）：preKey/fullKey 带项目维度。
+// A、B 两个项目上传字节完全相同的 ci.json 与快照时，B 的提交不能 attach 到 A 的 run 上。
+func TestSameContentAcrossProjectsDoesNotAttach(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	if err := fx.st.CreateProject(ctx, "p2", "P2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: "p2", TarSHA: "tar1", ContentSHA: "content1", Actor: "u1", CreatedAt: fx.now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PutCIConfig(ctx, "p2", "cfg1", "2", []byte(`{"schemaVersion":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	a := fx.submitSameSource("k1")
+	if _, err := fx.st.TransitionRun(ctx, a.ID, "queued", "running", a.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := fx.w.Submit(ctx, SubmitParams{
+		Project: "p2", Actor: "u1", TarSHA: "tar1", ConfigSHA: "cfg1",
+		FlagsJSON: "{}", IdempotencyKey: "k2", RequestHash: "rh-k2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.AttachedTo != "" {
+		t.Fatalf("cross-project run attached to %q", b.AttachedTo)
+	}
+	if b.PreKey == a.PreKey {
+		t.Fatal("preKey must include project")
+	}
+}
+
+// 同秒同项目撞 run id 时换随机后缀重试（此前直接返回 ErrDuplicateRun → HTTP 500）。
+func TestSubmitRetriesOnRunIDCollision(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+	if _, _, err := fx.st.CreateRun(ctx, store.CreateRunParams{
+		ID: "20261216T100000-p1-aaaa", Project: "p1", Actor: "u1", Cluster: "c1", PreKey: "pk-x",
+		TarSHA: "tar1", ContentSHA: "content1", ConfigSHA: "cfg1",
+		FlagsJSON: "{}", IdempotencyKey: "other-key", RequestHash: "rh-other",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := randHexFn
+	defer func() { randHexFn = old }()
+	seq := []string{"aaaa", "bbbb"}
+	i := 0
+	randHexFn = func(n int) string {
+		if i >= len(seq) {
+			t.Fatalf("unexpected extra randHex call")
+		}
+		s := seq[i]
+		i++
+		return s
+	}
+	run := fx.submitSameSource("k1")
+	if run.ID != "20261216T100000-p1-bbbb" {
+		t.Fatalf("run id = %q, want retry suffix bbbb", run.ID)
+	}
+}

@@ -561,6 +561,9 @@ sha256)
 	read_line p; expect_eof
 	check_tail "$p"
 	rp=$(realpath_checked "$p") || exit $?
+	# sha256 是 ISO 上传三向对账的一环：只算 ci-*.iso，别把镜像日志/探针/别人的
+	# 文件也变成可读摘要面（iso-path/alloc/put/delete 都过 check_iso_path，这里同口径）。
+	check_iso_path "$rp"
 	exec sha256sum -- "$rp"
 	;;
 task-status)

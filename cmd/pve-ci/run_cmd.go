@@ -287,6 +287,7 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 	}
 	buildEnv := collectBuildEnv()
 	return pipeline.IdentityInputs{
+		Project: ci.Project,
 		GitHead: head, TrackedDiff: status, WorktreeSnapshot: wtSnap,
 		CIJSONRaw: ciRaw, CLIVersion: version.Version, GuestScriptsSHA: set,
 		TemplateDigest: hex.EncodeToString(tplSum[:]),

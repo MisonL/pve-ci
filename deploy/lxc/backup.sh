@@ -20,10 +20,22 @@ chmod 700 "$DEST" "$SETS"
 # 非 root 运行时（unprivileged LXC + 主机 bind mount）最容易踩 UID 映射：先确认可写再继续。
 [ -w "$SETS" ] || { echo "backup: $SETS not writable (check mount/uid mapping)" >&2; exit 1; }
 
-TMP="$SETS/.tmp-$STAMP"
-rm -rf -- "$TMP"
-mkdir -p "$TMP"
+# 临时目录用 mktemp -d：固定 `.tmp-$STAMP`（秒级时间戳）在同秒两次备份时会互相
+# rm -rf（手动补跑撞上 timer），且名字可预测。mktemp 的 0700 归一由 umask 077 保证。
+TMP=$(mktemp -d "$SETS/.tmp-XXXXXX")
 trap 'rm -rf -- "$TMP"' EXIT INT TERM
+
+# 备份集含 reap-hmac.key 与口令/令牌哈希：默认放 /var/backups/pve-ci 时与状态目录同卷，
+# 状态卷损坏会一起带走。至少先提示；PVE_CI_BACKUP_REQUIRE_SEPARATE_VOL=1 时直接拒绝出包。
+state_dev=$(stat -c %d "$STATE_DIR" 2>/dev/null || true)
+dest_dev=$(stat -c %d "$DEST" 2>/dev/null || true)
+if [ -n "$state_dev" ] && [ "$state_dev" = "$dest_dev" ]; then
+  echo "backup: WARNING: $DEST is on the same filesystem as $STATE_DIR; a lost state volume also loses the backups (mount an independent volume)" >&2
+  if [ "${PVE_CI_BACKUP_REQUIRE_SEPARATE_VOL:-0}" = 1 ]; then
+    echo "backup: refusing to write backup on the same volume as state (PVE_CI_BACKUP_REQUIRE_SEPARATE_VOL=1)" >&2
+    exit 1
+  fi
+fi
 
 # 1) SQLite 一致性备份 + 完整性校验（写事务进行中也可用）。
 # sqlite3 的 dot 命令自己解析参数：路径里的单引号会提前结束引号（`''` 不是它的转义），

@@ -12,3 +12,11 @@ config.local.json
 /var/
 /backups/
 scripts/audit-local.txt
+# 密钥与运行凭据：运维把文件放进仓库树时不该被误提交（真实文件本来就不该在这里）。
+*.key
+*.pem
+id_ed25519*
+known_hosts
+authorized_keys
+backup.env
+client.json

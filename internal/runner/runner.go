@@ -284,6 +284,7 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 	}
 	_ = ci
 	return pipeline.IdentityInputs{
+		Project: req.Project,
 		GitHead: "", TrackedDiff: "", WorktreeSnapshot: srcSHA,
 		CIJSONRaw: req.CIConfig, CLIVersion: version.Version, GuestScriptsSHA: guestSHA,
 		TemplateDigest: hex.EncodeToString(tplSum[:]), PVEVersion: st.PVEVersion,

@@ -11,6 +11,9 @@ import (
 )
 
 type IdentityInputs struct {
+	// Project 是租户边界：不同项目即使上传字节相同的 ci.json 与快照，也不得互借结果缓存
+	// （否则 A 的通过会让 B 跳过回归，并把自己的 run id 泄漏给 B）。
+	Project          string
 	GitHead          string
 	TrackedDiff      string
 	WorktreeSnapshot string
@@ -55,6 +58,7 @@ func EnvFingerprint(in IdentityInputs) string {
 func Compute(in IdentityInputs) (string, string, string) {
 	pre := sha256.New()
 	writeField(pre, "preKey/v1")
+	writeField(pre, in.Project)
 	writeField(pre, in.GitHead)
 	writeField(pre, in.TrackedDiff)
 	writeField(pre, in.WorktreeSnapshot)

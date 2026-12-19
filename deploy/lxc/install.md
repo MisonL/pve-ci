@@ -169,7 +169,9 @@ done
 HEALTH_URL="$HEALTH_SCHEME://$HEALTH_HOST:$HEALTH_PORT/readyz"
 PREV_DIR=""
 tmp=$(mktemp -d /var/lib/.pve-ci-restore.XXXXXX) || { echo "restore: mktemp failed" >&2; exit 1; }
-chmod 711 "$tmp"
+# 临时目录里会解开包含 reap-hmac.key 与 ci.db 的备份集：默认 0700，不让同机其他
+# 用户穿越目录读明文（mktemp 本身已是 0700，显式写在这里防止以后被"方便调试"改掉）。
+chmod 700 "$tmp"
 # 信号只清理临时目录并以非零退出：不能让被中断的脚本继续走完替换步骤。
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 130' INT
