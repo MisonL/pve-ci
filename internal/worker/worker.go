@@ -54,7 +54,10 @@ type Deps struct {
 	StateDir  string
 	Now       func() time.Time
 	Sleep     func(ctx context.Context, d time.Duration) error
-	Hooks     Hooks
+	// RandHex 生成 run id 的随机后缀（默认 crypto/rand）；测试注入固定序列构造撞号场景。
+	// 放在 Deps 而不是包级变量：包级变量被测试改写时，并发跑的其它用例会撞上。
+	RandHex func(n int) string
+	Hooks   Hooks
 	// Log 是 worker 的运行日志出口（server 模式传脱敏后的 server.log）；nil 时静默。
 	Log io.Writer
 }
@@ -93,6 +96,9 @@ func New(d Deps, cfg Config) *Worker {
 	}
 	if d.Sleep == nil {
 		d.Sleep = sleepCtx
+	}
+	if d.RandHex == nil {
+		d.RandHex = randHex
 	}
 	return &Worker{d: d, cfg: cfg}
 }

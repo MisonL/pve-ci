@@ -62,7 +62,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	// 4 字节随机后缀（32 bit；原 2 字节 16 bit 在同秒撞号概率不可忽略）：
 	// run id 是 ISO 名、work 目录、远端 runDir 的命名空间，撞号会删到别人的产物。
 	newID := func() string {
-		return fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405"), slug, randHexFn(4))
+		return fmt.Sprintf("%s-%s-%s", now.UTC().Format("20060102T150405"), slug, w.d.RandHex(4))
 	}
 	deadline := time.Time{}
 	if w.cfg.QueueDeadline > 0 {
@@ -137,9 +137,7 @@ func (w *Worker) isOrgAdmin(ctx context.Context, actor string) bool {
 	return err == nil && u.OrgRole == "admin"
 }
 
-// randHexFn 是可注入的随机源（测试用来构造撞号场景）。
-var randHexFn = randHex
-
+// randHex 是 run id 随机后缀的默认随机源；测试通过 Deps.RandHex 注入撞号场景。
 func randHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {

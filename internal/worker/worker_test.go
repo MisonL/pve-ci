@@ -1995,11 +1995,9 @@ func TestSubmitRetriesOnRunIDCollision(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	old := randHexFn
-	defer func() { randHexFn = old }()
 	seq := []string{"aaaa", "bbbb"}
 	i := 0
-	randHexFn = func(n int) string {
+	fx.w.d.RandHex = func(n int) string {
 		if i >= len(seq) {
 			t.Fatalf("unexpected extra randHex call")
 		}

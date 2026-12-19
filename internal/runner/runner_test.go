@@ -55,6 +55,12 @@ func TestRunnerRejectsProjectMismatch(t *testing.T) {
 	if res.Verdict.FailureClass == nil || *res.Verdict.FailureClass != verdict.FCConfigInvalid {
 		t.Fatalf("class = %v, want config_invalid", res.Verdict.FailureClass)
 	}
+	// 错误文本必须点名两个项目名：只判 failureClass 时，消息写错项目名也看不出来。
+	if res.Verdict.ErrorKind == nil ||
+		!strings.Contains(*res.Verdict.ErrorKind, `"other-project"`) ||
+		!strings.Contains(*res.Verdict.ErrorKind, `"demo"`) {
+		t.Fatalf("errorKind = %v, want both project names in mismatch detail", res.Verdict.ErrorKind)
+	}
 }
 
 // 一期强制 WarmSpare=0：ci.json 里写了也不生效（无 spare 池，冷启动可预测）。
