@@ -131,7 +131,8 @@ func runServer(args []string) int {
 	redLog := archive.NewRedactingWriter(logW)
 	redErr := archive.NewRedactingWriter(os.Stderr)
 	go logging.ReportRotateErrors(ctx, logW, redErr, time.Minute)
-	checkMirrorOnStartup(ctx, tr, cfg, st, redLog)
+	// 探针放后台：PVE 不可达时不能拖住 HTTP 就绪（P1-3）。
+	startMirrorProbe(ctx, tr, cfg, st, redLog)
 	r := runner.New(runner.Deps{
 		T: tr, Store: st, Cache: cache, StateDir: dir, Cfg: cfg, Backend: backend,
 		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: redLog,
@@ -283,6 +284,18 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.
 	}
 }
 
+// mirrorProbeTimeout 限制启动探针的最长占用时间（探针只是诊断，不能无限期挂着）。
+const mirrorProbeTimeout = 60 * time.Second
+
+// startMirrorProbe 在后台跑一次 mirror 探针：PVE 不可达或卡住时不能挡住 HTTP 就绪。
+func startMirrorProbe(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, st *store.Store, logW io.Writer) {
+	go func() {
+		pctx, pcancel := context.WithTimeout(ctx, mirrorProbeTimeout)
+		defer pcancel()
+		checkMirrorOnStartup(pctx, tr, cfg, st, logW)
+	}()
+}
+
 // checkMirrorOnStartup 只做一次真实 put/get/probe-delete 往返。探针失败时保留 server，
 // 但把状态写入日志和审计，避免 mirrorRoot 不一致直到 run 才以 unknown_op 静默暴露。
 func checkMirrorOnStartup(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, st *store.Store, logW io.Writer) {
@@ -300,7 +313,8 @@ func checkMirrorOnStartup(ctx context.Context, tr pvetransport.Transport, cfg *c
 	if item.Reason != "" {
 		detail["reason"] = item.Reason
 	}
-	if err := st.AppendAudit(ctx, "server", "mirror_probe", "log-mirror", result,
+	// 探针可能因超时/关停而 ctx 已取消：审计要照写（WithoutCancel），否则失败被静默吞掉。
+	if err := st.AppendAudit(context.WithoutCancel(ctx), "server", "mirror_probe", "log-mirror", result,
 		detail); err != nil {
 		fmt.Fprintf(logW, "mirror probe audit: %v\n", err)
 	}

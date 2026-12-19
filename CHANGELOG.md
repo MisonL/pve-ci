@@ -151,8 +151,9 @@
   告警模板里的 `journalctl -u %i.service` 指向真实单元名——此前 controller 失败没有任何告警出口。
 - 发布 ci.json 时按 ciproj 解析校验（不合法返回 400 `config_rejected`），此前只检查 schemaVersion，
   能发布一份永远跑不起来的配置。
-- server 启动时探一次 log mirror（put/get/探针删除），失败只告警并写审计，不再等到 run 里
-  以 unknown_op 静默暴露。
+- server 启动时在后台探一次 log mirror（put/get/探针删除，最长 60s），失败只告警并写审计
+  （审计用 WithoutCancel 落库，探针超时也不会吞掉失败记录），不再等到 run 里以 unknown_op
+  静默暴露；探针不阻塞 HTTP 就绪（PVE 不可达时 server 照常起来）。
 - `watch-alerts.sh` 有了保留策略：只清理已投递成功的告警文件（默认 200 个 / 14 天），未投递的保留
   待重试；「没有投递通道」的提示按文件只提示一次；`.delivered`/`.no-channel` 会剔除已不存在文件的记录。
 - 备份单元改用 `After=pve-ci.service`（在线 `sqlite3 .backup` 不需要 controller 运行，`Requires=`
