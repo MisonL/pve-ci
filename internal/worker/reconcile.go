@@ -96,13 +96,11 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 				}
 			}
 			raw := classVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)")
-			if serr := w.d.Store.SetVerdict(ctx, run.ID, raw); serr != nil {
+			if _, ok, serr := w.d.Store.FinalizeRun(ctx, run.ID, "unreachable", run.Epoch, raw); serr != nil {
 				return rep, serr
+			} else if ok {
+				w.copyToFollowers(ctx, run.ID, raw)
 			}
-			if _, terr := w.d.Store.TransitionRun(ctx, run.ID, "unreachable", "done", run.Epoch); terr != nil && !errors.Is(terr, store.ErrStateConflict) {
-				return rep, terr
-			}
-			w.copyToFollowers(ctx, run.ID, raw)
 			if ok {
 				_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
 			}
@@ -334,12 +332,9 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 		// 无法证明归属：绝不改动 VM。run 记 aborted 并写事件+审计（暴露给运维）后停止每轮重试；
 		// 分配保留，等人工确认 VM 归属（宁可泄漏到有人处理，也不误删别人的 VM）。
 		raw := classVerdict(verdict.FCAborted, "orphaned: VM marker mismatch (kept for manual inspection)")
-		if serr := w.d.Store.SetVerdict(ctx, run.ID, raw); serr != nil {
+		done, ok, serr := w.d.Store.FinalizeRun(ctx, run.ID, "running", run.Epoch, raw)
+		if serr != nil {
 			return run.ID, false, serr
-		}
-		done, terr := w.d.Store.TransitionRun(ctx, run.ID, "running", "done", run.Epoch)
-		if terr != nil && !errors.Is(terr, store.ErrStateConflict) {
-			return run.ID, false, terr
 		}
 		ep := run.Epoch
 		if done != nil {
@@ -349,7 +344,9 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 			Data: mustJSON(map[string]any{"vmid": alloc.VMID, "reason": "marker-mismatch", "orphaned": true})})
 		_ = w.d.Store.AppendAudit(ctx, "system", "orphaned_vm", run.ID, "warn",
 			map[string]any{"vmid": alloc.VMID, "reason": "marker mismatch"})
-		w.copyToFollowers(ctx, run.ID, raw)
+		if ok {
+			w.copyToFollowers(ctx, run.ID, raw)
+		}
 		return run.ID, false, nil
 	}
 	// 先置 unreachable，再接管 teardown（顺序保证外部观察者看到"正在收敛"）。
@@ -390,10 +387,7 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	cu := verdict.Cleanup{Destroyed: true, ISODeleted: isoOK}
 	lost := lostVerdict(verdict.FCAborted, "lost: owner died after VM existed; adopted teardown", cu)
-	if err := w.d.Store.SetVerdict(ctx, run.ID, lost); err != nil {
-		return run.ID, false, err
-	}
-	if _, err := w.d.Store.TransitionRun(ctx, run.ID, "unreachable", "done", unreach.Epoch); err != nil && !errors.Is(err, store.ErrStateConflict) {
+	if _, _, err := w.d.Store.FinalizeRun(ctx, run.ID, "unreachable", unreach.Epoch, lost); err != nil {
 		return run.ID, false, err
 	}
 	_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)

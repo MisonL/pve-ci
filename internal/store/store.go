@@ -394,6 +394,36 @@ func (s *Store) SetVerdict(ctx context.Context, id string, raw []byte) error {
 	return err
 }
 
+// FinalizeRun 原子收口：把 run 从 fromState 迁到 done 并写入 verdict（同一条 UPDATE，按 epoch CAS）。
+//
+// ok=false 表示 run 已不在 fromState 或 epoch 已变（已被 Reconcile 接管、或别处已收口）：
+// 调用方不得再写 verdict、不得把结果复制给 follower——否则陈旧 owner 会覆盖接管者写下的
+// verdict（例如把 adopted teardown 的 aborted 改成自己的 infra_failed）。
+func (s *Store) FinalizeRun(ctx context.Context, id, fromState string, epoch int, raw []byte) (*Run, bool, error) {
+	if faults.Enabled("verdict_fail") {
+		return nil, false, errors.New("store: injected verdict write failure")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET state='done', epoch=epoch+1, finished_at=?, verdict_json=?
+		 WHERE id=? AND state=? AND epoch=?`,
+		s.now().UnixNano(), archive.Redact(normalizeVerdictJSON(id, raw)), id, fromState, epoch)
+	if err != nil {
+		return nil, false, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		cur, gerr := s.GetRun(ctx, id)
+		if gerr != nil {
+			return nil, false, gerr
+		}
+		return cur, false, nil
+	}
+	cur, err := s.GetRun(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	return cur, true, nil
+}
+
 func normalizeVerdictJSON(runID string, raw []byte) []byte {
 	m := map[string]any{}
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -633,10 +663,12 @@ func (s *Store) ClaimLease(ctx context.Context, kind, resource, instanceID strin
 	return &Lease{Kind: kind, Resource: resource, InstanceID: instanceID, Epoch: epoch, ExpiresAt: expires}, nil
 }
 
+// RenewLease 续租：只对未过期的活动租约生效（expires_at>now）。过期不可再续——
+// 否则被接管的陈旧 owner 还能续上租约，watchLease 永远等不到 ErrNotFound、不会取消执行。
 func (s *Store) RenewLease(ctx context.Context, kind, resource, instanceID string, ttl time.Duration, now time.Time) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE lease SET expires_at=? WHERE kind=? AND resource=? AND instance_id=? AND active=1`,
-		now.Add(ttl).UnixNano(), kind, resource, instanceID)
+		`UPDATE lease SET expires_at=? WHERE kind=? AND resource=? AND instance_id=? AND active=1 AND expires_at>?`,
+		now.Add(ttl).UnixNano(), kind, resource, instanceID, now.UnixNano())
 	if err != nil {
 		return err
 	}

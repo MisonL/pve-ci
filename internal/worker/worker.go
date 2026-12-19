@@ -414,23 +414,25 @@ func (w *Worker) prepareSource(ctx context.Context, run *store.Run) (tarPath, di
 	return tarPath, dir, nil
 }
 
+// finalizeRunning/finalizeQueued 用 store.FinalizeRun 收口：状态迁移与 verdict 写入在同一条
+// 按 epoch CAS 的 UPDATE 里。被接管（epoch 已变）或别处已收口时拒绝写入并把真实状态返回，
+// 绝不覆盖接管者的 verdict。
 func (w *Worker) finalizeRunning(ctx context.Context, run *store.Run, raw []byte) (Outcome, error) {
-	if err := w.d.Store.SetVerdict(ctx, run.ID, raw); err != nil {
-		return Outcome{}, err
-	}
-	if _, err := w.d.Store.TransitionRun(ctx, run.ID, "running", "done", run.Epoch); err != nil && !errors.Is(err, store.ErrStateConflict) {
-		return Outcome{}, err
-	}
-	w.copyToFollowers(ctx, run.ID, raw)
-	return Outcome{RunID: run.ID, State: "done", Verdict: raw}, nil
+	return w.finalize(ctx, run, "running", raw)
 }
 
 func (w *Worker) finalizeQueued(ctx context.Context, run *store.Run, raw []byte) (Outcome, error) {
-	if err := w.d.Store.SetVerdict(ctx, run.ID, raw); err != nil {
+	return w.finalize(ctx, run, "queued", raw)
+}
+
+func (w *Worker) finalize(ctx context.Context, run *store.Run, fromState string, raw []byte) (Outcome, error) {
+	cur, ok, err := w.d.Store.FinalizeRun(ctx, run.ID, fromState, run.Epoch, raw)
+	if err != nil {
 		return Outcome{}, err
 	}
-	if _, err := w.d.Store.TransitionRun(ctx, run.ID, "queued", "done", run.Epoch); err != nil && !errors.Is(err, store.ErrStateConflict) {
-		return Outcome{}, err
+	if !ok {
+		// 已被接管或已收口：不写 verdict、不复制给 follower，把真实状态交回调用方。
+		return Outcome{RunID: run.ID, State: cur.State, Verdict: cur.VerdictJSON}, nil
 	}
 	w.copyToFollowers(ctx, run.ID, raw)
 	return Outcome{RunID: run.ID, State: "done", Verdict: raw}, nil
@@ -451,8 +453,8 @@ func (w *Worker) copyToFollowers(ctx context.Context, leaderID string, raw []byt
 			// follower 的取消必须赢过 leader 的 verdict，否则取消接口返回 200 却不生效。
 			out = classVerdict(verdict.FCCancelled, "cancel requested while attached")
 		}
-		_ = w.d.Store.SetVerdict(ctx, f.ID, out)
-		_, _ = w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch)
+		// 同样按 epoch CAS 收口：follower 若已被别处收口，绝不覆盖它的 verdict。
+		_, _, _ = w.d.Store.FinalizeRun(ctx, f.ID, "queued", f.Epoch, out)
 	}
 }
 
@@ -480,11 +482,8 @@ func (w *Worker) settleQueuedFollowers(ctx context.Context, now time.Time) error
 		default:
 			continue
 		}
-		if serr := w.d.Store.SetVerdict(ctx, f.ID, raw); serr != nil {
+		if _, _, serr := w.d.Store.FinalizeRun(ctx, f.ID, "queued", f.Epoch, raw); serr != nil {
 			return serr
-		}
-		if _, terr := w.d.Store.TransitionRun(ctx, f.ID, "queued", "done", f.Epoch); terr != nil && !errors.Is(terr, store.ErrStateConflict) {
-			return terr
 		}
 	}
 	return nil

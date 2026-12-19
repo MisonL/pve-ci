@@ -172,3 +172,11 @@
 - `.gitleaks.toml` 的夹具豁免加 `condition = "AND"`：缺省 `OR` 下 paths 一条命中就整文件跳过，
   等于对 source.go 与相关测试文件关闭扫描（gitleaks 8.30 实测：同文件另放的 AKIA… 样式密钥
   OR 报 0 条、AND 报 1 条）。
+- 收口竞态：新增 `Store.FinalizeRun`（`state→done` + 写 verdict 做成一条按 epoch CAS 的 UPDATE），
+  worker/reconcile/reap/copyToFollowers/settleQueuedFollowers 全部改走它。陈旧 owner（被接管后
+  才走到收口的旧实例）或别处已收口的 run 不再被覆盖 verdict，也不再向 follower 复制结果；
+  `TestStaleOwnerFinalizeDoesNotClobberAdoptedRun`、`TestFinalizeRunGuardsStateAndEpoch` 覆盖。
+- `RenewLease` 只续未过期的活动租约（`expires_at>now`）：此前过期租约仍能续回去，被接管的
+  陈旧 owner 的 `watchLease` 永远等不到 ErrNotFound，不会失败关闭取消执行；
+  `TestRenewLeaseRejectsExpiredLease` 覆盖。运行期心跳按 TTL/3 续租（TTL 下限 2s），
+  `TestLeaseLostCancelsRun` 改用「时间跨过 TTL」模拟真实接管条件。

@@ -35,7 +35,7 @@ func TestLeaseTTLFollowsReconcileIntervalNotRunBudget(t *testing.T) {
 
 func TestLeaseRenewedWhileRunInFlight(t *testing.T) {
 	fx := newWorkerFx(t)
-	fx.w.cfg.ReconcileInterval = 30 * time.Millisecond // TTL 60ms，续租每 20ms
+	fx.w.cfg.ReconcileInterval = 30 * time.Millisecond // TTL 钳到下限 2s，续租每 1s（上限 5s 内等到一次续租）
 	ctx := context.Background()
 	run := fx.submitSameSource("k-lease")
 
@@ -66,8 +66,9 @@ func TestLeaseRenewedWhileRunInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lease missing while run in flight: %v", err)
 	}
-	// 时间前进一小时：心跳必须把租约到期时间一起推后，否则 owner 崩溃后无人及时接管。
-	fx.advance(time.Hour)
+	// 时间前进（仍在 TTL 内）：心跳必须把租约到期时间一起推后，否则 owner 崩溃后无人及时接管。
+	// 不能跨过 TTL：过期租约不可再续（接管路径的真实条件），见 TestLeaseLostCancelsRun。
+	fx.advance(time.Second)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		l, lerr := fx.st.LeaseOf(ctx, "run", run.ID)
@@ -99,7 +100,7 @@ func TestLeaseLostCancelsRun(t *testing.T) {
 	var logBuf bytes.Buffer
 	fx.w.d.Log = &logBuf
 	ctx := context.Background()
-	run := fx.submitSameSource("k-lease-lost")
+	fx.submitSameSource("k-lease-lost")
 
 	started := make(chan struct{})
 	canceled := make(chan struct{})
@@ -121,11 +122,9 @@ func TestLeaseLostCancelsRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runner not started")
 	}
-	// 租约被外部释放/接管：续租必然失败，必须失败关闭（停止执行），
-	// 否则失联期间可能与接管者同时操作同一台 VM。
-	if err := fx.st.ReleaseLease(ctx, "run", run.ID, "inst-1"); err != nil {
-		t.Fatalf("release lease: %v", err)
-	}
+	// 模拟 owner 卡死超过租约 TTL（接管路径真正会发生的条件）：过期租约不可再续，
+	// 续租失败必须失败关闭（停止执行），否则可能与接管者同时操作同一台 VM。
+	fx.advance(3 * time.Second) // TTL = max(2*reconcileEvery, 2s) = 2s
 	select {
 	case <-canceled:
 	case <-time.After(5 * time.Second):
