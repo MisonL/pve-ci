@@ -460,6 +460,7 @@ func TestGitAttributesPinLFForVersionAndDeployFiles(t *testing.T) {
 	for _, want := range []string{
 		"VERSION text eol=lf",
 		"*.service text eol=lf",
+		"*.timer text eol=lf",
 		"*.tmpl text eol=lf",
 		"*.yml text eol=lf",
 		"*.toml text eol=lf",

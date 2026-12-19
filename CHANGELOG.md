@@ -252,7 +252,7 @@
   保留判定改用 glob + `sort`，不再用 `ls | while read`。
 - 单元与检出的契约补进测试：`TimeoutStopSec` 必须盖住 stop-grace + HTTP 关闭两段（从代码读默认值，
   不在测试里手抄）、备份单元保留 `After=pve-ci.service` 且任何单元不得用 `Requires=`/`Requisite=`/`BindsTo=`、
-  `.gitattributes` 必须把 `VERSION`/`*.service`/`*.tmpl`/`*.yml`/`*.toml` 钉成 LF
+  `.gitattributes` 必须把 `VERSION`/`*.service`/`*.timer`/`*.tmpl`/`*.yml`/`*.toml` 钉成 LF
   （Windows 检出成 CRLF 会让 Makefile 的 VERSION 校验失败、systemd 单元带 `\r`）。
 - 文档补两处：`systemctl stop` 在收尾超过 stop-grace 时以 20 退出并触发 OnFailure 告警是故意的
   （teardown 可能没做完、VM 可能留下）；告警保留上限为 0 时的行为与换行文件名的处理写清。

@@ -13,6 +13,7 @@ VERSION text eol=lf
 # 部署配置（systemd 单元、launchd 模板、CI workflow、gitleaks 配置）同样必须 LF：
 # CRLF 会让 systemd 解析时带上 \r，也会让 YAML/TOML 解析器在 CI 上行为不同。
 *.service text eol=lf
+*.timer text eol=lf
 *.tmpl text eol=lf
 *.yml text eol=lf
 *.toml text eol=lf
