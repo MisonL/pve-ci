@@ -63,20 +63,37 @@ func saveSession(s sessionFile) error {
 
 func newClient(serverFlag, caFlag, patFlag *string) (*client.Client, sessionFile, error) {
 	sess := loadSession()
-	base := sess.Server
-	if *serverFlag != "" {
-		base = *serverFlag
+	cfg, err := clientConfig(sess, *serverFlag, *caFlag, *patFlag)
+	if err != nil {
+		return nil, sess, err
 	}
-	if base == "" {
-		return nil, sess, fmt.Errorf("--server or `pve-ci login` required")
-	}
-	ca := sess.CACert
-	if *caFlag != "" {
-		ca = *caFlag
-	}
-	cfg := client.Config{BaseURL: base, CACert: ca, Token: sess.Token, CSRF: sess.CSRF, Bearer: *patFlag}
 	c, err := client.New(cfg)
 	return c, sess, err
+}
+
+// clientConfig 组装客户端配置。PAT（--token 优先，其次 PVE_CI_TOKEN）与
+// session cookie 互斥：服务端收到两者直接 400 dual_credentials，
+// 所以一旦有 PAT 就丢掉会话 token/CSRF。
+func clientConfig(sess sessionFile, server, ca, pat string) (client.Config, error) {
+	base := sess.Server
+	if server != "" {
+		base = server
+	}
+	if base == "" {
+		return client.Config{}, fmt.Errorf("--server or `pve-ci login` required")
+	}
+	if ca == "" {
+		ca = sess.CACert
+	}
+	bearer := pat
+	if bearer == "" {
+		bearer = os.Getenv("PVE_CI_TOKEN")
+	}
+	if bearer != "" {
+		sess.Token = ""
+		sess.CSRF = ""
+	}
+	return client.Config{BaseURL: base, CACert: ca, Token: sess.Token, CSRF: sess.CSRF, Bearer: bearer}, nil
 }
 
 func randomIdem() string {
@@ -563,10 +580,12 @@ func runToken(args []string) int {
 	}
 }
 
-// patFlag 注册 --token；未给时回落到 PVE_CI_TOKEN。
-// CI 里从环境注入，凭据不进命令行（ps 可见）也不进 shell 历史。
+// patFlag 注册 --token；旗标默认值必须留空。
+// Go 的 flag 包会把默认值写进 usage 文本，默认值取自环境变量的话，
+// 任何 `--help` 或旗标拼错都会把 PAT 打进终端记录与 CI 日志。
+// 环境回落（PVE_CI_TOKEN）放在 clientConfig 里做。
 func patFlag(fs *flag.FlagSet) *string {
-	return fs.String("token", os.Getenv("PVE_CI_TOKEN"), "admin PAT (default $PVE_CI_TOKEN)")
+	return fs.String("token", "", "admin PAT (default: $PVE_CI_TOKEN)")
 }
 
 // waitExitCode 把 wait 返回的 runSummary 终态映射为进程退出码；
