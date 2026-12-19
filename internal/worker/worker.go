@@ -203,7 +203,7 @@ func (w *Worker) leaseRenewEvery() time.Duration {
 
 // watchLease：运行期周期续租。租约已不属于本实例（被接管或回收）时取消执行上下文，
 // 失败关闭——否则失联期间可能与接管者同时操作同一台 VM。
-// 返回停止函数（幂等调用一次即可）。
+// 返回停止函数（可重复调用）。
 func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.CancelFunc) func() {
 	done := make(chan struct{})
 	go func() {
@@ -233,7 +233,8 @@ func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.Ca
 			}
 		}
 	}()
-	return func() { close(done) }
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
 }
 
 func (w *Worker) execute(ctx context.Context, run *store.Run) (Outcome, error) {
