@@ -9,13 +9,13 @@
 | 10 | build_failed | false | 构建机编译失败/产物缺失或 sha 不符；读 build 日志改代码或 ci.json，不占 VM，不重跑 |
 | 20 | infra_failed | true | 看 errorKind：capacity/build/reconcile/cleanup；预算内 CLI 自动重试一轮 |
 | 20 | infra_timeout | true | 同上；若带 poisoned 标记则 VM 已不可信，等自动销毁 |
-| 20 | cancelled | false | 人工中断；确认 teardown 完成（status --json） |
+| 20 | cancelled | false | 服务端记录的取消（取消请求 / 人工中断远程 run）；确认 teardown 完成（status --json） |
 | 20 | aborted | false | 终态不明（unknown_op）；先 status --reconcile 再定 |
 | 20 | build_infra_failed | true | 构建机不可达/超时/回传失败；CLI 按预算自动重试（预留 VMID 不变，未进 VM） |
 | 22 | (queue/lock) | false | 已有 leader；mode=attach 等结果或排队 |
 | 30 | (schema) | false | ci.json/参数校验失败；按 stderr 修配置，不应重试 |
 | 30 | config_invalid | false | 服务端解析/校验 ci.json 失败；不占 VM，修配置后重新提交 |
 | 40 | (preflight) | false | 按 references/preflight.md 逐项处置 |
-| 130 | cancelled | false | 收到 SIGINT；确认 teardown 完成后重跑 |
+| 130 | cancelled | false | 本地 run 进程收到 SIGINT；确认 teardown 完成后重跑 |
 | 4 | (escape) | false | 逃生舱预览；需 --execute --yes 才执行 |
 | 50 | internal | false | 流水线缺陷（证据不变量/状态机违例）；立即上报，不要重试掩盖 |

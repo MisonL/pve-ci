@@ -256,3 +256,9 @@
   （Windows 检出成 CRLF 会让 Makefile 的 VERSION 校验失败、systemd 单元带 `\r`）。
 - 文档补两处：`systemctl stop` 在收尾超过 stop-grace 时以 20 退出并触发 OnFailure 告警是故意的
   （teardown 可能没做完、VM 可能留下）；告警保留上限为 0 时的行为与换行文件名的处理写清。
+
+- `config publish` 被服务端判 400（config_rejected）时退出码从 20 改为 30：20 在码表里是
+  「基础设施问题、可按预算重试」，配置写错会被脚本反复重投；30 才是「按 stderr 修配置、不该重试」。
+- 文档修正：README 与 `skill/references/errors.md` 此前声称 `run wait` 与本地 `run` 完全同表，
+  实际 `cancelled` 一侧是 130（本地进程收到 SIGINT）、一侧是 20（服务端记录的取消请求）。
+  行为不变（两侧都有测试钉住），文档改为按入口说清。

@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -301,7 +303,13 @@ func runConfigPublish(args []string) int {
 	sha, err := c.PublishConfig(context.Background(), *project, raw)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config publish:", err)
-		return 20
+		// 服务端判定配置非法（HTTP 400 config_rejected）：这是配置问题不是基础设施问题，
+		// 必须按 30 走（errors.md：按 stderr 修配置，不应重试）。
+		var cerr *client.Error
+		if errors.As(err, &cerr) && cerr.Status == http.StatusBadRequest {
+			return cliexit.SchemaInvalid
+		}
+		return cliexit.Infra
 	}
 	sum := sha256.Sum256(raw)
 	fmt.Printf("%s (local %s)\n", sha, hex.EncodeToString(sum[:]))
@@ -540,8 +548,10 @@ func patFlag(fs *flag.FlagSet) *string {
 	return fs.String("token", os.Getenv("PVE_CI_TOKEN"), "admin PAT (default $PVE_CI_TOKEN)")
 }
 
-// waitExitCode 把 wait 返回的 runSummary 终态映射为进程退出码，
-// 与本地 run 和 skill references/errors.md 同一张表；解析失败或非 done 一律失败关闭为 infra。
+// waitExitCode 把 wait 返回的 runSummary 终态映射为进程退出码；
+// 解析失败或非 done 一律失败关闭为 infra。
+// cancelled 在这里按服务端语义返回 20（取消请求）：本地 run 收到 SIGINT 才是 130，
+// 两者差别见 skill references/errors.md。
 func waitExitCode(b []byte) int {
 	var sum struct {
 		State   string `json:"state"`
