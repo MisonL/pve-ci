@@ -14,6 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/faults"
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
@@ -387,7 +388,9 @@ func (s *Store) SetVerdict(ctx context.Context, id string, raw []byte) error {
 	if faults.Enabled("verdict_fail") {
 		return errors.New("store: injected verdict write failure")
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET verdict_json=? WHERE id=?`, normalizeVerdictJSON(id, raw), id)
+	// 存储收口处统一脱敏（与 journal 层幂等）：verdict.errorKind 可能带构建机 stderr、
+	// ssh stderr 里的内网地址/路径，不能原样落库随备份离开主机。
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET verdict_json=? WHERE id=?`, archive.Redact(normalizeVerdictJSON(id, raw)), id)
 	return err
 }
 
@@ -519,7 +522,7 @@ func (s *Store) RecordAttempt(ctx context.Context, runID, outcome, errText strin
 	n := int(maxN.Int64) + 1
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO run_attempt(run_id, n, outcome, err_text, at) VALUES(?,?,?,?,?)`,
-		runID, n, outcome, errText, s.now().UnixNano()); err != nil {
+		runID, n, outcome, string(archive.Redact([]byte(errText))), s.now().UnixNano()); err != nil {
 		return 0, err
 	}
 	return n, tx.Commit()
@@ -549,8 +552,10 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
 		return 0, err
 	}
 	seq := maxSeq.Int64 + 1
+	// worker/reconcile/reap 直接调 AppendEvent，不走 journal 层的 Redact：这里再收口一次
+	// （与 journal 的脱敏幂等），保证事件原文不落库。
 	if _, err := tx.ExecContext(ctx, `INSERT INTO event(run_id, epoch, seq, type, at, data) VALUES(?,?,?,?,?,?)`,
-		ev.RunID, ev.Epoch, seq, ev.Type, s.timeToDB(ev.At), ev.Data); err != nil {
+		ev.RunID, ev.Epoch, seq, ev.Type, s.timeToDB(ev.At), archive.Redact(ev.Data)); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return 0, ErrDuplicateEvent
 		}
@@ -1058,7 +1063,7 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result s
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO audit_log(at, actor, action, target, result, detail_json) VALUES(?,?,?,?,?,?)`,
-		s.now().UnixNano(), actor, action, target, result, string(raw))
+		s.now().UnixNano(), actor, action, target, result, string(archive.Redact(raw)))
 	return err
 }
 

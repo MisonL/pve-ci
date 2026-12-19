@@ -66,6 +66,10 @@
   ci.json 的 `project` 与 run 所属项目一致，不一致即 `config_invalid`（此前 A 项目的 run 能把
   自制证据写进 B 项目的归档树）；读回侧 `archiveDir` 只认归档 namespace 的叶子布局
   （`<project>/<YYYY>/<MM>/<DD>/<runID>`）且必须属于该 run 自己。
+- 脱敏收口到存储与归档判定：`Store.AppendEvent`/`SetVerdict`/`RecordAttempt`/`AppendAudit`
+  写入前统一过 `archive.Redact`（worker/reconcile/reap 直接调 `AppendEvent`，绕过了 journal
+  层的脱敏）；归档内最终 `verdict.json`（`refreshArchiveVerdict`）同样脱敏，`errorKind` 里的
+  构建机/ssh stderr 不再原样落盘。
 
 - 恢复演练（`deploy/lxc/install.md` 第 5 节）修掉四类会把健康恢复误判成失败的问题：回滚前先
   `systemctl stop`（`Type=simple` 下对仍 active 的单元再 `start` 是 no-op，旧版会在进程仍持有状态

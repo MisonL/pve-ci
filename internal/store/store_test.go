@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -409,5 +410,60 @@ func TestDeleteProjectRefusedWhileVMAllocationActive(t *testing.T) {
 	}
 	if _, err := s.GetRun(ctx, r.ID); err != nil {
 		t.Fatalf("run must remain after refused delete: %v", err)
+	}
+}
+
+// 事件/判定/尝试/审计里的敏感文本（内网地址、token 等）必须在写入时就脱敏：
+// worker/reconcile/reap 直接走 Store.AppendEvent，绕开了 journal 层的 Redact。
+func TestSensitiveTextRedactedAtStoreBoundary(t *testing.T) {
+	s := openTempAt(t, time.Unix(1781000000, 0))
+	ctx := context.Background()
+	if _, _, err := s.CreateRun(ctx, mkRun(runA)); err != nil {
+		t.Fatal(err)
+	}
+	const host = "192.0.2.77"
+	if _, err := s.AppendEvent(ctx, Event{RunID: runA, Epoch: 1, Type: "reap_error",
+		Data: []byte(`{"reason":"ssh: connect to host ` + host + ` port 8164 failed"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := s.Events(ctx, runA, 0)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("events=%v err=%v", evs, err)
+	}
+	if strings.Contains(string(evs[0].Data), host) {
+		t.Fatalf("event data leaked %s: %s", host, evs[0].Data)
+	}
+
+	if err := s.SetVerdict(ctx, runA, []byte(`{"status":"failed","errorKind":"dial `+host+`:8164 refused"}`)); err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.GetRun(ctx, runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(run.VerdictJSON), host) {
+		t.Fatalf("verdict leaked %s: %s", host, run.VerdictJSON)
+	}
+
+	if _, err := s.RecordAttempt(ctx, runA, "infra_failed", "timeout talking to "+host); err != nil {
+		t.Fatal(err)
+	}
+	var errText string
+	if err := s.db.QueryRowContext(ctx, `SELECT err_text FROM run_attempt WHERE run_id=?`, runA).Scan(&errText); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(errText, host) {
+		t.Fatalf("attempt err_text leaked %s: %s", host, errText)
+	}
+
+	if err := s.AppendAudit(ctx, "actor", "reap_destroy_failed", runA, "err", map[string]any{"err": "dial " + host}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.ListAudit(ctx, 10)
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("audit rows=%v err=%v", rows, err)
+	}
+	if strings.Contains(rows[0].DetailJSON, host) {
+		t.Fatalf("audit detail leaked %s: %s", host, rows[0].DetailJSON)
 	}
 }

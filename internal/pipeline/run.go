@@ -1146,7 +1146,8 @@ func refreshArchiveVerdict(d Deps, v *verdict.Verdict) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "verdict.json"), b, 0o600); err != nil {
+	// 与 steps 日志同出口口径：errorKind 可能带构建机/ssh 的 stderr，脱敏后再落盘。
+	if err := os.WriteFile(filepath.Join(dir, "verdict.json"), archive.Redact(b), 0o600); err != nil {
 		return err
 	}
 	return archive.Seal(dir)

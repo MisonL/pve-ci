@@ -1260,6 +1260,26 @@ func TestAllocVMInjectionSkipsScan(t *testing.T) {
 	}
 }
 
+// 归档里的最终判定同样要脱敏：errorKind 可能带构建机/ssh 的 stderr（含内网地址）。
+func TestRefreshArchiveVerdictRedactsErrorKind(t *testing.T) {
+	fx := newRunFx(t)
+	kind := "build: ssh: connect to host 192.0.2.88 port 8164: refused"
+	v := &verdict.Verdict{RunID: "20261213T023000-testproj-abcd", ErrorKind: &kind}
+	if err := writeRunArchive(fx.d, fx.ci, v, verdict.FCBuildFailed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshArchiveVerdict(fx.d, v); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(fx.d.StateDir, filepath.FromSlash(v.Archive), "verdict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "192.0.2.88") {
+		t.Fatalf("archive verdict leaked host: %s", b)
+	}
+}
+
 // 归档在 finalize 前写入：明确失败写 failed；尚不能确认的写 pending（绝不预写 passed），
 // 由 refreshArchiveVerdict 在 teardown 后写最终判定。
 func TestArchiveVerdictRecordsStatus(t *testing.T) {
