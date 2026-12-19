@@ -1,8 +1,9 @@
 [Unit]
 Description=pve-ci state backup
 Documentation=https://github.com/MisonL/pve-ci
-Requires=pve-ci.service
-OnFailure=pve-ci-alert@backup.service
+# 在线 sqlite3 .backup 不要求 controller 运行，避免停 controller 时被备份拉起。
+After=pve-ci.service
+OnFailure=pve-ci-alert@pve-ci-backup.service
 
 [Service]
 Type=oneshot

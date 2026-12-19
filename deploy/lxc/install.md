@@ -36,6 +36,7 @@ sudo -u pve-ci /usr/local/lib/pve-ci/tls.sh "$(hostname -f)" 825 /etc/pve-ci
 
 `addr` 默认 `127.0.0.1:8165`；对团队开放时把 `addr` 改成 `0.0.0.0:8165` 或管理地址（TLS 已在上面生成）。
 客户端首次连接需带 `--cacert /etc/pve-ci/server.crt` 或把证书装入系统信任库。
+`tls.sh` 默认把 `hostname -f` 写入证书 CN/SAN（SAN 另含 `IP:127.0.0.1`，仅本机回环可用），因此客户端应使用这个名字访问，并在 hosts 中把它解析到 LXC IP；使用其他名字会触发 TLS 主机名校验失败。`--cacert` 只解决 CA 信任，仍须使用与证书 CN/SAN 一致的名字。
 
 ### 2.1 SSH 密钥与 known_hosts
 
@@ -71,19 +72,32 @@ sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci \
 
 ## 4. 启动与客户端
 
+源码 tar 必须从被测项目仓库根目录生成，下面的 `tar -C .` 中 `.` 指该根目录。
+
 ```sh
 systemctl daemon-reload
 systemctl enable --now pve-ci.service
 systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
 
-pve-ci login --server https://pve-ci.example:8165 --cacert /etc/pve-ci/server.crt --name admin
+pve-ci login --server https://$(hostname -f):8165 --cacert /etc/pve-ci/server.crt --name admin
 pve-ci project create --id hello-win --name hello-win
-pve-ci cluster add --id c1 --node pve-node-1
+pve-ci cluster add --id c1 --node pve-node-a
 pve-ci config publish --project hello-win --file examples/hello-win/ci.json
+tar -C . -cf /tmp/src.tar examples/hello-win
 pve-ci snapshot upload --project hello-win --file /tmp/src.tar
 pve-ci run submit --project hello-win --tar-sha <sha> --config-sha <sha> --force
 pve-ci run wait --run-id <id> --timeout 15m
 ```
+
+`config.example.json` 里的 `node` 是运行期 pvetransport 实际使用的节点名，集群记录应与它保持一致。
+恢复演练中 `HEALTH_HOST` 保留证书的主机名，`curl --resolve` 只把该名字指向 `HEALTH_CONNECT_IP`，这样既能连接指定地址，又继续校验证书主机名。
+
+### 4.1 LXC 上的告警与失败可见性
+
+- `pve-ci.service` 失败会触发 `pve-ci-alert@pve-ci.service`（备份失败触发 `pve-ci-alert@pve-ci-backup.service`），该 oneshot 把失败单元名和 `journalctl -u %i.service` 排查入口写入 journal。
+- run 失败的 verdict 可用 `pve-ci run wait --run-id <id>` 查看，归档步骤日志用 `pve-ci run logs --run-id <id> --step <step-id>`，Web UI 根路径 `/` 也显示 run 状态与 verdict。
+- 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
+- LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如调用自建 webhook 的 `curl -fsS` 命令）。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。
 
 ## 5. 备份与恢复
 

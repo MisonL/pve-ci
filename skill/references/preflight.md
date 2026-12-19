@@ -11,10 +11,10 @@
 | lock-lease | mode=attach/queue：等待现有 run，不要强抢锁 |
 | vmid-free | 空闲 vmid 不足：先 reap 预览+执行，或等现有 run 结束 |
 | build-chain | 缺工具按提示安装（bash/go/python3/go-winres/shasum/hdiutil/ssh/scp） |
-| repo | ci.json 校验失败：修 project/repoDir/steps；不合法不跑 |
-| identity | preKey 计算失败：查 git 状态与模板可达性 |
+| repo | ci.json 文件读取或 JSON 语法/结构解析失败：检查文件路径与 JSON 格式；这里只做解析，不接 schema 字段校验 |
+| identity | 当前代码恒为 `skipped`，仅预留 post-build 复核，尚未接入 identity 检查 |
 | backup-window | 周日 05:00±30m 拒跑：等备份完成 |
 | backup-lock | 有 vzdump 在跑：等待收敛 |
 | host-clock | 时钟偏差 >120s：先校时 |
-| hmac-key | reap-hmac.key 缺失/尺寸错：在线跑一次 pve-ci 生成，或检查 <stateDir>/reap-hmac.key 权限 |
+| hmac-key | reap-hmac.key 缺失/尺寸错：无历史状态时可在线运行一次 pve-ci 生成；已有 ledger/cache/db 历史时会拒绝铸造新 key，应从备份恢复 <stateDir>/reap-hmac.key，并检查权限 |
 | log-mirror | 镜像根不可写/读回不符：检查 <pve-data-mount> 挂载与 hdd 存储，修好前 run 的耐久镜像缺失 |
