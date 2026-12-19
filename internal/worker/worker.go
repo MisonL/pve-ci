@@ -350,11 +350,23 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 	if fullKey == "" {
 		fullKey = run.PreKey
 	}
-	if err := w.d.Store.SealRun(context.WithoutCancel(ctx), run.ID, run.PreKey, fullKey, envFP, buildEnv); err != nil {
+	sealed, err := w.d.Store.SealRun(context.WithoutCancel(ctx), run.ID, run.Epoch, run.PreKey, fullKey, envFP, buildEnv)
+	if err != nil {
 		return Outcome{}, err
+	}
+	if !sealed {
+		// run 已终态或已被接管：身份字段不写（写了就是一次从未发生的构建），
+		// 后续收口交给接管者。
+		return Outcome{}, fmt.Errorf("seal run %s: state or epoch changed", run.ID)
 	}
 	out, err := w.finalizeRunning(context.WithoutCancel(ctx), run, outcomeRaw)
 	if err != nil {
+		// 终态写失败：VM 可能还在（保留现场 / teardown 失败）→ vmid 预留必须一起留着。
+		// 此前只有 finalize 成功才检查 vmLeftBehind，失败分支早退 → defer 把 vmid 释放了，
+		// 下一个 run 会拿到同一个号段：两边都以为独占，clone 直接撞车。
+		if vmLeftBehind(outcomeRaw) {
+			keepAllocation = true
+		}
 		return out, err
 	}
 	// VM 还在（保留现场或 teardown 失败）：vmid 预留必须一起保留，直到 Reap 真正销毁。

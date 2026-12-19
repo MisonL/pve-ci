@@ -2134,3 +2134,37 @@ func TestReconcileFinalUnreachableKeepsRunWhenDestroyedEventFails(t *testing.T) 
 		t.Fatalf("allocation must be kept while destroy proof is missing: %+v", allocs)
 	}
 }
+
+// 终态写失败（DB 抖动 / verdict_fail 故障注入）时，若 verdict 说 VM 还在
+// （保留现场或 teardown 失败），vmid 预留必须留着：提前释放会让下一个 run 拿到同一个
+// 号段，两边都以为独占，clone 直接撞车。此前只有 finalize 成功时才检查 vmLeftBehind，
+// 失败分支早退 → defer 把 vmid 释放了。
+func TestVerdictWriteFailureKeepsVMIDReserved(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("k-vmfail")
+	fx.fr.fn = func(_ context.Context, req runner.Request) (runner.Result, error) {
+		v := classVerdictResult(verdict.FCInfraFailed).Verdict
+		v.VM = verdict.VMInfo{VMID: req.VMID}
+		v.Cleanup.Destroyed = false
+		return runner.Result{Verdict: v}, nil
+	}
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "verdict_fail")
+	if _, err := fx.w.RunOnce(ctx); err == nil {
+		t.Fatal("verdict write failure must surface as an error")
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range allocs {
+		if a.RunID == run.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("vmid allocation must be kept while the VM is still alive: %+v", allocs)
+	}
+}
