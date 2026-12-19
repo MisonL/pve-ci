@@ -483,6 +483,9 @@ mirror-put)
 	# 目标要么完整追加、要么完全不动（旧实现直接 append，报错前已写入的半截/超额
 	# 字节留在目标里，重试会把同一段日志再追加一遍）。
 	tmp=$(mktemp "$MIRROR_ROOT/.ci-mirror-put.XXXXXX") || die "temp file failed" 66
+	# 任何退出路径（含 die 与信号）都清掉临时文件：被 SIGKILL 时才会残留一个隐藏文件，
+	# 它不匹配 RE_MIRROR_NAME，镜像读取与 GC 都不会碰它。
+	trap 'rm -f -- "$tmp"' EXIT
 	dd of="$tmp" bs=1M count="$len" iflag=count_bytes,fullblock status=none || { rm -f -- "$tmp"; die "write failed" 66; }
 	actual=$(stat -c %s -- "$tmp") || { rm -f -- "$tmp"; die "stat failed" 66; }
 	[ "$actual" -eq "$len" ] || { rm -f -- "$tmp"; die "short frame" 66; }
