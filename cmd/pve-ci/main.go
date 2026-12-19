@@ -200,6 +200,11 @@ func printServerModeLedgerHint(command string) {
 	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
+	// 一枚 ci.db 不足为凭：v1 状态目录里也可能留着以前跑过 server 的残留。
+	// server 一定会在自己的状态目录写 logs/server.log，两个都在才提示。
+	if _, lerr := os.Stat(filepath.Join(paths.StateDir(), "logs", "server.log")); lerr != nil {
+		return
+	}
 	fmt.Fprintf(os.Stderr, "%s: 本地 ledger 为空/不存在，当前看起来是 v3 server 模式；server 模式请用 `pve-ci run list` 或登录后看 Web UI（`/`）\n", command)
 }
 

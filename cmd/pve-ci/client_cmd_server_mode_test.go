@@ -194,12 +194,25 @@ func TestRunRemoteSubmitPassesFlags(t *testing.T) {
 	})
 }
 
-func TestServerModeLedgerHintRequiresCiDBWithoutLedger(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("PVE_CI_STATE_DIR", dir)
+// writeServerStateDir 造一个真在跑 server 的状态目录：ci.db + logs/server.log。
+// 只放 ci.db 不算（可能是 v1 目录里的残留），提示逻辑要求两个都在。
+func writeServerStateDir(t *testing.T, dir string) {
+	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "logs", "server.log"), []byte("started\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerModeLedgerHintRequiresCiDBWithoutLedger(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	writeServerStateDir(t, dir)
 
 	for _, command := range []string{"status", "audit"} {
 		t.Run(command, func(t *testing.T) {
@@ -221,9 +234,7 @@ func TestServerModeLedgerHintRequiresCiDBWithoutLedger(t *testing.T) {
 func TestRunStatusServerModeHintPreservesJSON(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PVE_CI_STATE_DIR", dir)
-	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeServerStateDir(t, dir)
 
 	var code int
 	var stdout string
@@ -246,9 +257,7 @@ func TestRunAuditServerModeHint(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PVE_CI_STATE_DIR", dir)
 	t.Setenv("HOME", home)
-	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeServerStateDir(t, dir)
 
 	var code int
 	stderr := captureStderr(t, func() { code = runAudit([]string{"--json"}) })
@@ -257,5 +266,28 @@ func TestRunAuditServerModeHint(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "当前看起来是 v3 server 模式") {
 		t.Fatalf("stderr = %q, want server mode hint", stderr)
+	}
+}
+
+// 一枚残留的 ci.db 不足以判定 server 模式：v1 状态目录里也可能留着以前跑过 server 的
+// ci.db，此时提示会把人往错方向带。必须同时看到 server 日志才提示。
+func TestServerModeLedgerHintIgnoresStrayCiDB(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	if err := os.WriteFile(filepath.Join(dir, "ci.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := captureStderr(t, func() { printServerModeLedgerHint("status") }); got != "" {
+		t.Fatalf("hint with stray ci.db = %q, want empty", got)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "logs", "server.log"), []byte("started\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := captureStderr(t, func() { printServerModeLedgerHint("status") }); !strings.Contains(got, "pve-ci run list") {
+		t.Fatalf("hint with real server state dir = %q, want server mode guidance", got)
 	}
 }
