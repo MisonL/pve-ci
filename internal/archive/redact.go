@@ -11,13 +11,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/MisonL/pve-ci/internal/credential"
 )
 
 // pemRe 跨行匹配私钥块；它在分派到 JSON/逐行/文本路径之前先整段套用，
 // 否则含 JSON 行的混合日志按行处理时跨行规则失效。
 // 匹配体不允许含引号：真 PEM 的 base64 不含引号，跨过引号的匹配是跨 JSON 字段的伪标记；
 // 正则本身排除引号，假 BEGIN 处失败后引擎会继续前进到后面的真 BEGIN。
-var pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?-----END [A-Z ]*PRIVATE KEY-----`)
+var pemRe = regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[^"]*?-----END (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----`)
 
 // redactPEM 替换真实私钥块；引号判断是双保险（pemRe 已排除含引号的匹配）。
 func redactPEM(b []byte) []byte {
@@ -39,22 +41,24 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\b(set-?cookie|cookie)\s*:\s*[^\r\n]+`), `${1}: [REDACTED]`},             // 会话 cookie 头
 	{regexp.MustCompile(`(?i)\b(pve_ci_session|session)\s*=\s*[^\s"'},;\[\]\)]+`), `${1}=[REDACTED]`}, // 裸会话 cookie 赋值
 	{regexp.MustCompile(`(?i)\btok\s*=\s*[0-9a-f]{16,}\b`), `tok=[REDACTED-TOKEN]`},                   // reap 所有权凭证
-	// 常见 token 前缀（GitHub/Slack/Anthropic/OpenAI）：前缀本身足以判定是凭据。
-	{regexp.MustCompile(`\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abp]-[A-Za-z0-9-]{8,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{8,})\b`), `[REDACTED-TOKEN]`},
+	// 常见 token 前缀（GitHub/GitLab/Slack/Stripe/DO/Google/Anthropic/JWT…）：
+	// 前缀本身足以判定是凭据。词表与上传扫描器共用（internal/credential）：
+	// 扫描器认的凭据，脱敏不能放过。
+	{regexp.MustCompile(`(?i)\b(` + credential.TokenPrefixPattern + `)\b`), `[REDACTED-TOKEN]`},
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`}, // user:pass@host
 	{regexp.MustCompile(`(?i)\b(LTAI[0-9A-Za-z]{8,}|AKIA[0-9A-Z]{12,})\b`), `[REDACTED-AK]`},
 	// 转义引号值（\"..."，文本里出现 JSON 字符串片段时）：整段替换成裸占位符。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `)(\s*[=:]\s*)\\"(?:[^"\\\n]|\\.)*\\"`), `${1}${2}[REDACTED]`},
 	// = / : 后的引号值（单引号或双引号）：整个值替换，值里的转义与标点都算值的一部分。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `)(\s*[=:]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')`), `${1}${2}[REDACTED]`},
 	// URL 查询串里百分号编码的分隔符：?token%3D<value>%26x%3D1 的 = 被编码成 %3D，
 	// 裸值规则（要求字面 = 或 :）不命中，这里整段值替换到下一个分隔符/空白为止。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))%3[Dd][^&"'\s,]+`), `${1}%3D[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `)%3[Dd][^&"'\s,]+`), `${1}%3D[REDACTED]`},
 	// 裸值：止于空白和 CSV/JSON 分隔符；] 不算分隔符，重复脱敏才幂等。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))(\s*[=:]\s*)[^\s"',}]+`), `${1}${2}[REDACTED]`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `)(\s*[=:]\s*)[^\s"',}]+`), `${1}${2}[REDACTED]`},
 	// 文本里出现的 JSON 键值形态（键带引号）：只替换值，保留引号结构；转义引号不算结束。
 	// 放在引号值规则之后：它替换出的 "..." 不会再被引号值规则当成裸引号值。
-	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api_?key))("\s*[=:]\s*)"(?:\\.|[^"\\\n])*"`), `$1$2"[REDACTED]"`},
+	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `)("\s*[=:]\s*)"(?:\\.|[^"\\\n])*"`), `$1$2"[REDACTED]"`},
 	{regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`), `[REDACTED-IP]`},
 	{regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5}\b`), `[REDACTED-MAC]`},
 	{regexp.MustCompile(`\bS-1-5-21(?:-\d+){2,4}\b`), `[REDACTED-SID]`},
@@ -67,7 +71,7 @@ var ipv6CandidateRe = regexp.MustCompile(`[0-9A-Fa-f:.]{2,}`)
 
 // sensitiveKeyRe 命中以敏感词结尾的 JSON 键名（token/password/passwd/secret，含 access_token、apiToken、client_secret），
 // 不误伤 tokens/token_count/secretary 这类非密钥字段。
-var sensitiveKeyRe = regexp.MustCompile(`(?i)(token|password|passwd|secret|api_?key)$`)
+var sensitiveKeyRe = regexp.MustCompile(`(?i)` + credential.SensitiveKeyPattern + `$`)
 
 // Redact 返回脱敏后的内容（不修改输入）。
 //   - 整份是合法 JSON（对象/数组/字符串）：结构化重写，只改字符串值/键，原始排版保留；
