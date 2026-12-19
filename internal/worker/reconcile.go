@@ -351,6 +351,11 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 	}
 	// 先置 unreachable，再接管 teardown（顺序保证外部观察者看到"正在收敛"）。
 	unreach, err := w.d.Store.TransitionRun(ctx, run.ID, "running", "unreachable", run.Epoch)
+	if errors.Is(err, store.ErrStateConflict) {
+		// CAS 未命中＝并发收口（取消请求、别处已置终态）：良性竞态，不是收敛失败。
+		// 上抛会让本轮记 reconcile_failed 并把 worker 打进降级态，还会抢在对方之后动那台 VM。
+		return "", false, nil
+	}
 	if err != nil {
 		return run.ID, false, err
 	}

@@ -493,6 +493,30 @@ func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (
 	return best, nil
 }
 
+// OverdueQueued 返回本集群里「queued、未挂靠、已设 deadline 且已过期」的 run，按 deadline 升序。
+// NextQueued 只按有效优先级返回队首，优先级低的过期 run 不会被看到；worker 降级期间
+// （宿主实况未知、不认领新 run）靠这个方法把该拒的队列截止照常收口。
+// follower 不在此列——它们的结算是 settleQueuedFollowers 的职责。
+func (s *Store) OverdueQueued(ctx context.Context, cluster string, now time.Time) ([]*Run, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+runCols+` FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to=''
+		 AND r.deadline>0 AND r.deadline<=? ORDER BY r.deadline`,
+		cluster, now.UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ActiveRunByKey(ctx context.Context, project, preKey, flagsJSON string) (*Run, error) {
 	run, err := scanRun(s.db.QueryRowContext(ctx,
 		`SELECT `+runCols+` FROM runs WHERE project=? AND pre_key=? AND flags_json=? AND attached_to='' AND state IN ('queued','running') ORDER BY created_at LIMIT 1`,

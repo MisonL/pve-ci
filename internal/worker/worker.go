@@ -122,23 +122,29 @@ func (w *Worker) Run(ctx context.Context) error {
 // 降级为「本轮跳过 + 暂停认领 + 审计/日志」，按收敛周期重试，成功后自动恢复。
 // 只有 ctx 取消（关停路径）才把错误上抛。见 P1-3。
 func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
-	now := w.d.Now()
-	if !now.Before(w.nextReconcile) {
-		if _, err := w.Reconcile(ctx); err != nil {
+	// Reconcile 可能很慢（销毁 VM、SSH 超时），所以下面每一处时间判断都重新取时钟：
+	// 用收敛开始前的旧 now 去比队列截止，会把已经过期的 run 认领下来执行（P2 复评）。
+	if !w.d.Now().Before(w.nextReconcile) {
+		_, err := w.Reconcile(ctx)
+		now := w.d.Now()
+		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return Outcome{}, cerr // 关停中：交给 Run 的 ctx 分支处理
 			}
 			w.noteReconcileFailure(ctx, err)
 			w.nextReconcile = now.Add(w.reconcileEvery())
-			return Outcome{}, nil
+			// 本轮收敛失败：仍要把只依赖存储的收口做完，别让 queue_refused 空转失效。
+			return w.settleQueueOnly(ctx, now)
 		}
 		w.noteReconcileRecovered(ctx)
 		w.nextReconcile = now.Add(w.reconcileEvery())
 	}
 	if w.degraded {
-		// 宿主实况未知（上一轮收敛失败）：不认领新 run，等下一次 Reconcile 成功。
-		return Outcome{}, nil
+		// 宿主实况未知（上一轮收敛失败）：不认领新 run，等下一次 Reconcile 成功；
+		// 队列截止与 follower 结算不需要宿主实况，照常执行。
+		return w.settleQueueOnly(ctx, w.d.Now())
 	}
+	now := w.d.Now()
 	run, err := w.d.Store.NextQueued(ctx, w.cfg.Cluster, now)
 	if errors.Is(err, store.ErrNoSlot) {
 		return Outcome{}, nil
@@ -456,6 +462,27 @@ func (w *Worker) copyToFollowers(ctx context.Context, leaderID string, raw []byt
 		// 同样按 epoch CAS 收口：follower 若已被别处收口，绝不覆盖它的 verdict。
 		_, _, _ = w.d.Store.FinalizeRun(ctx, f.ID, "queued", f.Epoch, out)
 	}
+}
+
+// settleQueueOnly 做只依赖存储、不依赖宿主实况的收口：按队列截止拒绝过期 queued run、
+// 结算 follower。降级期间（收敛失败、宿主实况未知）不认领新 run，但这些收口必须照常生效。
+func (w *Worker) settleQueueOnly(ctx context.Context, now time.Time) (Outcome, error) {
+	overdue, err := w.d.Store.OverdueQueued(ctx, w.cfg.Cluster, now)
+	if err != nil {
+		return Outcome{}, err
+	}
+	var last Outcome
+	for _, run := range overdue {
+		out, ferr := w.finalizeQueued(ctx, run, classVerdict(verdict.FCQueueRefused, "queue deadline passed before start"))
+		if ferr != nil {
+			return out, ferr
+		}
+		last = out
+	}
+	if serr := w.settleQueuedFollowers(ctx, now); serr != nil {
+		return last, serr
+	}
+	return last, nil
 }
 
 // settleQueuedFollowers 收敛挂靠遗留：attach 与 leader 终态的竞态、leader 崩溃走 reconcile

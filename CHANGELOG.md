@@ -180,3 +180,12 @@
   陈旧 owner 的 `watchLease` 永远等不到 ErrNotFound，不会失败关闭取消执行；
   `TestRenewLeaseRejectsExpiredLease` 覆盖。运行期心跳按 TTL/3 续租（TTL 下限 2s），
   `TestLeaseLostCancelsRun` 改用「时间跨过 TTL」模拟真实接管条件。
+- 收敛轮里的时间判断改用收敛结束后的时钟：`Reconcile` 可能耗时数分钟（销毁 VM、SSH 超时），
+  此前 `RunOnce` 仍拿收敛开始时的 `now` 比队列截止、取队首与起租约，会把早已 `queue_refused`
+  的 run 认领下来跑一整轮；`nextReconcile` 同样按结束时刻推。
+- 降级期间（上一轮收敛失败）只做纯存储收口：新增 `Store.OverdueQueued`，`RunOnce` 在
+  `w.degraded` 分支照常按队列截止拒绝过期 run 并结算 follower，而不是让整条队列原地等待——
+  此前 PVE 不可达时过期 run 会一直挂在 queued，直到收敛恢复。降级仍不认领新 run。
+- `adoptOrAbort` 的 `running→unreachable` CAS 冲突（并发取消、别处已收口）视为良性竞态：
+  跳过该 run 并继续收敛，不再上抛导致整轮记 `reconcile_failed`、把 worker 打进降级态，
+  也避免在对方已收口之后再去动那台 VM。
