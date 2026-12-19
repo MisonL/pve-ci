@@ -48,6 +48,12 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "too_large"})
 		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large", "snapshot exceeds limits")
 		return
+	case isMaxBytesError(err):
+		// 无 Content-Length 的分块上传超限：MaxBytesReader 的错误此前落到通用分支，
+		// 回了 400 invalid_snapshot，客户端按「快照坏了」重试同一个必然超限的文件。
+		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "too_large"})
+		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large", "snapshot exceeds limits")
+		return
 	case errors.Is(err, source.ErrPathEscape):
 		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "path_escape"})
 		writeErr(w, http.StatusBadRequest, "path_escape", err.Error())
@@ -76,4 +82,11 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"project": row.Project, "tarSha": row.TarSHA, "contentSha": row.ContentSHA, "size": row.Size,
 	})
+}
+
+// isMaxBytesError 识别 http.MaxBytesReader 的超限错误（分块上传拿不到 Content-Length 时，
+// 只有读流才知道超没超）。
+func isMaxBytesError(err error) bool {
+	var mbe *http.MaxBytesError
+	return errors.As(err, &mbe)
 }

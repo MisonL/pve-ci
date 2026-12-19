@@ -276,6 +276,12 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.
 		} else if len(gone) > 0 {
 			fmt.Fprintf(logW, "sources gc: reclaimed %d snapshots\n", len(gone))
 		}
+		// 被杀死的上传留下的 `.upload-*` 临时文件（save 的 defer 没跑到）。
+		if gone, uerr := source.PruneUploads(ctx, stateDir, source.UploadTempRetentionWindow, now); uerr != nil {
+			fmt.Fprintf(logW, "upload temp gc: removed %d files: %v\n", len(gone), uerr)
+		} else if len(gone) > 0 {
+			fmt.Fprintf(logW, "upload temp gc: reclaimed %d files\n", len(gone))
+		}
 		select {
 		case <-ctx.Done():
 			return

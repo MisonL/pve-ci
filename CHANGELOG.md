@@ -217,3 +217,10 @@
   duration/step id/path，被粘进来的 token/口令会跟着出去）；项目不存在按 404 而不是 400 报。
 - 删除项目的成功审计改在 GC 完成后的上下文里写：客户端在 GC 期间断开时，此前审计随
   request 上下文取消一起丢掉（项目已删、账本里却没有删除记录）。
+
+- 快照上传超限补上分块（无 Content-Length）这一路：此前只在有 Content-Length 时判 413，
+  分块上传可以一路灌到上限外才失败（连接被服务端掐断，客户端拿不到 413 与原因）。
+  `TestChunkedOversizeUploadReturns413` 守住。
+- 上传临时文件（`.upload-*`）有 GC 了：上传进程被杀的残留此前永久堆在状态目录里。
+  `source.PruneUploads` 按 24h 窗口回收，server 的 GC 循环每轮调用；
+  快照清理遇到「统计时还在、删除时已经没了」不再当成失败（ENOENT 视为已消失）。

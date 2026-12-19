@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -92,10 +93,13 @@ func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, windo
 		if !schema.ValidHex64(tarSHA) {
 			continue
 		}
-		info, ierr := entry.Info()
+		info, vanished, ierr := statEntry(entry)
 		if ierr != nil {
 			failures = append(failures, fmt.Errorf("source snapshots gc: stat %s: %w", name, ierr))
 			continue
+		}
+		if vanished {
+			continue // 读目录后已被并发收口删掉：不是失败
 		}
 		if !info.Mode().IsRegular() {
 			continue
@@ -115,6 +119,67 @@ func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, windo
 			continue
 		}
 		removed = append(removed, tarSHA)
+	}
+	if len(failures) > 0 {
+		return removed, errors.Join(failures...)
+	}
+	return removed, nil
+}
+
+// statEntry 取目录项元信息；文件在 ReadDir 之后被别的收口路径删掉（ENOENT）
+// 不算 GC 失败——目标状态已经达成，只是不是我们做的。其它错误（权限、IO）仍上抛。
+func statEntry(entry fs.DirEntry) (os.FileInfo, bool, error) {
+	info, err := entry.Info()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return info, false, nil
+}
+
+// UploadTempRetentionWindow 是 `save` 中断留下的 `.upload-*` 临时文件回收阈值。
+// 阈值必须远大于一次快照上传的耗时（新鲜 mtime 的正在写的文件绝不删）。
+const UploadTempRetentionWindow = 24 * time.Hour
+
+// PruneUploads 回收状态目录根下超过 window 的 `.upload-*` 临时文件。
+// save 的 defer 只在正常返回路径清理；进程被 kill/OOM 时会留下整份快照大小的垃圾。
+func PruneUploads(ctx context.Context, stateDir string, window time.Duration, now time.Time) ([]string, error) {
+	entries, err := os.ReadDir(stateDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("upload temp gc: list: %w", err)
+	}
+	var removed []string
+	var failures []error
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".upload-") || entry.IsDir() {
+			continue
+		}
+		info, vanished, ierr := statEntry(entry)
+		if ierr != nil {
+			failures = append(failures, fmt.Errorf("upload temp gc: stat %s: %w", name, ierr))
+			continue
+		}
+		if vanished {
+			continue
+		}
+		if !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= window {
+			continue
+		}
+		path := filepath.Join(stateDir, name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failures = append(failures, fmt.Errorf("upload temp gc: remove %s: %w", name, err))
+			continue
+		}
+		removed = append(removed, path)
 	}
 	if len(failures) > 0 {
 		return removed, errors.Join(failures...)
