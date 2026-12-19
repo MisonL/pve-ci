@@ -107,6 +107,10 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 					continue // 证据写不进：保留非终态与分配，下一轮再收口
 				}
 				cu.Destroyed = true
+			} else if w.hasEvent(ctx, run.ID, "destroyed") {
+				// reap 已经销毁 VM 并写下 destroyed 事件（分配也释放了）：终态必须与证据一致，
+				// 不能一边有销毁证据、一边在终态里说「没销毁」。
+				cu.Destroyed = true
 			}
 			raw := lostVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)", cu)
 			if _, ok, serr := w.d.Store.FinalizeRun(ctx, run.ID, "unreachable", run.Epoch, raw); serr != nil {
@@ -420,12 +424,18 @@ func (w *Worker) adoptOrAbort(ctx context.Context, run *store.Run, present map[i
 // 崩溃后缺席证明通过时，用它区分「我们销毁的」（补 destroyed 证据）与「从没建出来」
 // （不能声称销毁）。
 func (w *Worker) destroyIntentRecorded(ctx context.Context, runID string) bool {
+	return w.hasEvent(ctx, runID, "destroy_issued")
+}
+
+// hasEvent 报告该 run 的事件流里是否有指定类型的事件（读失败按没有处理：调用方都是
+// 保守路径，宁可少声称一次销毁，也不凭空补证据）。
+func (w *Worker) hasEvent(ctx context.Context, runID, typ string) bool {
 	evs, err := w.d.Store.Events(ctx, runID, 0)
 	if err != nil {
 		return false
 	}
 	for _, e := range evs {
-		if e.Type == "destroy_issued" {
+		if e.Type == typ {
 			return true
 		}
 	}

@@ -1377,6 +1377,44 @@ func TestReconcileSweepsLocalStagingArtifacts(t *testing.T) {
 	}
 }
 
+// 终态必须与销毁证据一致：reap 已经销毁 VM 并写下 destroyed 事件（分配也释放了），
+// reconcile 收口 unreachable run 时不能一边有销毁证据、一边在终态里说「没销毁」。
+func TestReconcileFinalUnreachableKeepsDestroyedEvidenceWithoutAllocation(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run := fx.submitSameSource("k-ev-noalloc")
+	if _, err := fx.st.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreach, err := fx.st.TransitionRun(ctx, run.ID, cur.State, "unreachable", cur.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// reap 的销毁证据：destroyed 事件已落，分配已释放。
+	if _, err := fx.st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: unreach.Epoch,
+		Type: "destroyed", Data: []byte(`{"vmid":950,"by":"reap"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "done" {
+		t.Fatalf("state=%s, want done", got.State)
+	}
+	if !strings.Contains(string(got.VerdictJSON), `"destroyed":true`) {
+		t.Fatalf("verdict must carry cleanup.destroyed=true (the destroy evidence exists): %s", got.VerdictJSON)
+	}
+}
+
 // attach 与 leader 终态竞态：follower 已挂上但 leader 先终态、copy 错过，Reconcile 必须收敛。
 func TestStuckAttachedFollowerSettlesAfterLeaderDone(t *testing.T) {
 	ctx := context.Background()
