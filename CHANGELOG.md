@@ -198,3 +198,8 @@
 - `adoptOrAbort` 的 `running→unreachable` CAS 冲突（并发取消、别处已收口）视为良性竞态：
   跳过该 run 并继续收敛，不再上抛导致整轮记 `reconcile_failed`、把 worker 打进降级态，
   也避免在对方已收口之后再去动那台 VM。
+
+- 本地 `pve-ci run` 的 stdout（verdict 帧）与 stderr（进度）统一先过脱敏：此前只有服务端出口脱敏，
+  errorKind 与构建机/ssh 的 stderr 会把内网地址、路径、token 从本地出口放出去。
+  脱敏不再吞掉 PVE UPID（`UPID:...` 整段保留，否则归档里查不到任务号），
+  且 verdict 的功能字段（status/archive/cleanup.retainUntil）脱敏后仍然可用。

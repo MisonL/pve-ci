@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -95,13 +96,43 @@ func hasJSONLine(b []byte) bool {
 	return false
 }
 
+// reUPID 与 pvetransport 的 UPID 形态同口径（节点:任务号:私有ID:起始时间:类型:PID:用户@realm）。
+// UPID 尾部的 `root@pam` 是 PVE 固定的认证 realm 写法，不是凭据；先摘出来占位，
+// 免得被 user:pass@host 规则吃掉——`taskSettled` 证明与销毁收敛都按 UPID 对账。
+var reUPID = regexp.MustCompile(`UPID:[A-Za-z0-9._@%+-]+(?::[A-Za-z0-9._@%+-]*){3,8}:?`)
+
+// upidPlaceholder 用控制字符包住序号：其余规则的字符类都不会匹配 /，
+// 占位符本身也不会被当成 IP/MAC/token 命中。
+func protectUPIDs(b []byte) ([]byte, []string) {
+	var saved []string
+	return reUPID.ReplaceAllFunc(b, func(m []byte) []byte {
+		saved = append(saved, string(m))
+		return []byte("\x01pve-ci-upid-" + strconv.Itoa(len(saved)-1) + "\x02")
+	}), saved
+}
+
+func restoreUPIDs(b []byte, saved []string) []byte {
+	if len(saved) == 0 {
+		return b
+	}
+	return regexp.MustCompile(`\x01pve-ci-upid-(\d+)\x02`).ReplaceAllFunc(b, func(m []byte) []byte {
+		digits := m[len("\x01pve-ci-upid-") : len(m)-1]
+		i, err := strconv.Atoi(string(digits))
+		if err != nil || i < 0 || i >= len(saved) {
+			return m
+		}
+		return []byte(saved[i])
+	})
+}
+
 func redactText(b []byte) []byte {
 	out := redactPEM(append([]byte{}, b...))
+	out, saved := protectUPIDs(out)
 	for _, r := range redactions {
 		out = r.re.ReplaceAll(out, []byte(r.repl))
 	}
 	out = redactIPv6(out)
-	return out
+	return restoreUPIDs(out, saved)
 }
 
 func redactIPv6(b []byte) []byte {

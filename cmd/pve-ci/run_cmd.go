@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/cliexit"
@@ -88,7 +90,7 @@ func runMain(args []string) int {
 	keyrefresh()
 	nonce := randomNonce()
 	runID := makeRunID(time.Now(), ci.Project, nonce)
-	em := verdict.NewEmitter(os.Stdout, os.Stderr)
+	em := localRunEmitter(os.Stdout, os.Stderr)
 
 	var idInputs pipeline.IdentityInputs
 	stepRunner := func(ctx context.Context, vmid int, st ciproj.StepSpec, w assert.Witness) (pipeline.StepOutcome, error) {
@@ -192,6 +194,13 @@ func slugFromProject(project string) string {
 		slug = slug[:8]
 	}
 	return slug
+}
+
+// localRunEmitter 是本地 run 的唯一输出口：stdout（verdict 帧）与 stderr（进度）都先过
+// 统一脱敏，与服务端路径同口径。errorKind/进度里会带构建机或 ssh 的 stderr
+// （内网地址、路径、token），不脱敏等于把服务端已堵的泄露面从本地出口重新打开。
+func localRunEmitter(stdout, stderr io.Writer) *verdict.Emitter {
+	return verdict.NewEmitter(archive.NewRedactingWriter(stdout), archive.NewRedactingWriter(stderr))
 }
 
 // makeRunID 生成项目无关的 runID：<ts>-<slug>-<nonce4>（spec §5.6-B 格式）。
