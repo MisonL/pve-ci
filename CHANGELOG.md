@@ -231,3 +231,9 @@
 - 启动探针的审计 result 改用统一词表（ok/denied/failed/error）：此前写的是 `fail`，
   查审计时与其它入口对不上；探针超时放宽到 120s（3 个顺序 SSH 动词，单次 ConnectTimeout 10s，
   60s 会让慢宿主上的探针必然超时）。
+
+- 排队上限与快照上限两面口径统一：config 的 `queueDeadline: "0s"` 现在表示不限（此前 0 被当作
+  「未配置」静默换回默认 30m）、负值在 config 与 `--queue-deadline` 两面都直接拒绝
+  （此前负值被 worker 当成「不限」，静默放宽了策略）；`maxSourceBytes` 上限对齐快照解包的
+  硬上限 512MiB（此前能配到 600MiB 之类，上传收得下、解包才炸成 infra）。
+  `server --queue-deadline <负值>` 走真实命令路径退出 30（`TestServerCommandRejectsNegativeQueueDeadline`）。

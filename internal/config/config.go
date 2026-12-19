@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/buildbackend"
+	"github.com/MisonL/pve-ci/internal/source"
 )
 
 type Config struct {
@@ -269,18 +270,23 @@ func Load(path string) (*Config, error) {
 	if j.TLSKey != nil {
 		cfg.TLSKey = *j.TLSKey
 	}
+	// queueDeadline 口径与 --queue-deadline 一致：0 = 不限排队上限，负值非法。
+	// （此前配置写不了 0、flag 写负值却静默变成「不限」，两个面互相打架。）
 	cfg.QueueDeadline = 30 * time.Minute
 	if j.QueueDeadline != nil {
 		d, derr := time.ParseDuration(*j.QueueDeadline)
-		if derr != nil || d <= 0 {
-			return nil, fmt.Errorf("config %s: queueDeadline %q invalid", path, *j.QueueDeadline)
+		if derr != nil || d < 0 {
+			return nil, fmt.Errorf("config %s: queueDeadline %q invalid (0 = unlimited, negative not allowed)", path, *j.QueueDeadline)
 		}
 		cfg.QueueDeadline = d
 	}
+	// maxSourceBytes 不得超过快照解包的硬上限：否则上传能收下、到 worker 端解包才炸成
+	// infra 失败，配置的承诺兑现不了。
 	cfg.MaxSourceBytes = 256 << 20
 	if j.MaxSourceBytes != nil {
-		if *j.MaxSourceBytes < 1<<20 || *j.MaxSourceBytes > 4<<30 {
-			return nil, fmt.Errorf("config %s: maxSourceBytes %d out of range", path, *j.MaxSourceBytes)
+		limit := source.DefaultLimits().MaxTotalBytes
+		if *j.MaxSourceBytes < 1<<20 || *j.MaxSourceBytes > limit {
+			return nil, fmt.Errorf("config %s: maxSourceBytes %d out of range (1MiB..%d)", path, *j.MaxSourceBytes, limit)
 		}
 		cfg.MaxSourceBytes = *j.MaxSourceBytes
 	}

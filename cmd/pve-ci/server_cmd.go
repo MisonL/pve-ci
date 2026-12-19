@@ -50,6 +50,10 @@ func runServer(args []string) int {
 	interval := fs.Duration("interval", 5*time.Second, "worker tick")
 	reconcileEvery := fs.Duration("reconcile-interval", time.Minute, "crash-recovery sweep interval")
 	fs.Parse(args)
+	if qderr := validateQueueDeadline(fs, *queueDeadline); qderr != nil {
+		fmt.Fprintln(os.Stderr, "server:", qderr)
+		return 30
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -415,6 +419,21 @@ func runServerMigrate(args []string) int {
 	fmt.Printf("schema=%d stateDir=%s hmacFingerprint=%s\n", v, dir, key.Fingerprint())
 	_ = *cfgPath
 	return 0
+}
+
+// validateQueueDeadline 拒绝负的 --queue-deadline：负值此前被 worker 当成「不限排队上限」，
+// 静默放宽了策略。0 = 不限（与 config 面同口径）。
+func validateQueueDeadline(fs *flag.FlagSet, flagVal time.Duration) error {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "queue-deadline" {
+			set = true
+		}
+	})
+	if set && flagVal < 0 {
+		return fmt.Errorf("--queue-deadline %s is invalid (0 = unlimited, negative not allowed)", flagVal)
+	}
+	return nil
 }
 
 // resolveQueueDeadline：--queue-deadline 显式给出（哪怕 0 = 不限）时用旗标值；
