@@ -350,7 +350,7 @@ func runSnapshotUpload(args []string) int {
 
 func runRemoteRun(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci run submit|wait|logs|events|artifacts|cancel|list|get")
+		fmt.Fprintf(os.Stderr, "usage: pve-ci run %s\n", strings.Join(remoteRunVerbs, "|"))
 		return 30
 	}
 	verb, rest := args[0], args[1:]
@@ -569,13 +569,18 @@ func waitExitCode(b []byte) int {
 	return cliexit.Code(verdict.Verdict{Status: sum.Verdict.Status, FailureClass: sum.Verdict.FailureClass})
 }
 
-// remoteRunVerb 是 run 子命令的远程路由白名单：main.go 只在命中时进 runRemoteRun，
-// 未命中的落到本地 run。白名单漏一个子命令（如 events）会被本地 run 当位置参数吞掉、
-// 真开跑一轮，所以增删子命令必须两边同步（run_dispatch_test.go 守住）。
+// remoteRunVerbs 是 run 的远程子命令白名单：唯一事实来源。
+// main.go 只在命中时进 runRemoteRun，未命中的落到本地 run；
+// 白名单漏一个子命令（如 events）会被本地 run 当位置参数吞掉、真开跑一轮。
+// 分发 switch（runRemoteRun 里的 switch verb）必须覆盖同一组，
+// 由 run_dispatch_test.go 扫描源码守住两边不漂移。
+var remoteRunVerbs = []string{"submit", "wait", "logs", "events", "artifacts", "cancel", "list", "get"}
+
 func remoteRunVerb(v string) bool {
-	switch v {
-	case "submit", "wait", "logs", "events", "artifacts", "cancel", "list", "get":
-		return true
+	for _, known := range remoteRunVerbs {
+		if v == known {
+			return true
+		}
 	}
 	return false
 }

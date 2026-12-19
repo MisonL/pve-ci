@@ -50,7 +50,7 @@ func runMain(args []string) int {
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "run: unexpected argument %q (remote run subcommands: submit|wait|logs|events|artifacts|cancel)\n", fs.Arg(0))
+		fmt.Fprintf(os.Stderr, "run: unexpected argument %q (remote run subcommands: %s)\n", fs.Arg(0), strings.Join(remoteRunVerbs, "|"))
 		return cliexit.SchemaInvalid
 	}
 	_ = jsonOut
