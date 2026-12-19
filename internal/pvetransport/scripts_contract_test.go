@@ -154,6 +154,9 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"guest-exec-ok", "qm-guest-exec", "950\n60\n0\n2\npowershell\n-NoProfile\n", 0, "qm guest exec 950 --synchronous 0 --timeout 60 -- powershell -NoProfile"},
 		{"guest-arg-winpath", "qm-guest-exec", "950\n60\n0\n3\npowershell\n-File\nC:\\ci\\run-step.ps1\n", 0, "qm guest exec 950 --synchronous 0 --timeout 60 -- powershell -File C:\\ci\\run-step.ps1"},
 		{"guest-pid-bad", "qm-guest-exec-status", "950\nabc\n", 65, "bad pid"},
+		// pid 形状之外还要限幅，与 controller slotPid（1..2^31）同范围。
+		{"guest-pid-zero-refused", "qm-guest-exec-status", "950\n0\n", 65, "pid out of range"},
+		{"guest-pid-too-large-refused", "qm-guest-exec-status", "950\n2147483649\n", 65, "pid out of range"},
 		{"protection-bad", "qm-set-protection", "950\n2\n", 65, "bad protection flag"},
 		{"pvesh-node-status", "pvesh-get", "/nodes/" + short + "/status\n", 0, "pvesh get /nodes/" + short + "/status"},
 		{"pvesh-extra-line", "pvesh-get", "/nodes/" + short + "/status\nextra\n", 65, "extra input line"},

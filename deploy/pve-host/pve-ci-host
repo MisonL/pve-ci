@@ -364,6 +364,9 @@ qm-guest-exec-status)
 	expect_eof
 	check_vmid "$vmid"
 	[[ $pid =~ $RE_PID ]] || die "bad pid" 65
+	# 与 controller slotPid 同范围（1..2^31）：形状对了还要限幅，否则 0 / 2147483649
+	# 这类 Go 会拒的 pid 在宿主直接被执行。
+	[ "$pid" -ge 1 ] && [ "$pid" -le 2147483648 ] || die "pid out of range" 65
 	exec qm guest exec-status "$vmid" "$pid"
 	;;
 qm-guest-cmd)
@@ -473,8 +476,9 @@ iso-put)
 	# 写完必须确认 stdin 已耗尽：多出来的字节说明帧头声明的长度与发送方意图不符
 	# （长度核对只能证明文件大小对，不能证明流已对齐）。用 head -c 1 探一个字节而不是
 	# read -N：read -N 要 bash >= 4.1，在旧 bash 上报错返回 2，会让守卫静默失效。
-	probe=$(mktemp) || die "probe buffer failed" 66
-	head -c 1 > "$probe" 2>/dev/null || true
+	probe=$(mktemp) || { rm -f -- "$rp"; die "probe buffer failed" 66; }
+	# 探测本身失败（磁盘满/读错误）不能当成"没有多余字节"放行。
+	head -c 1 > "$probe" 2>/dev/null || { rm -f -- "$probe" "$rp"; die "probe read failed" 66; }
 	if [ -s "$probe" ]; then rm -f -- "$probe" "$rp"; die "framed payload overrun" 65; fi
 	rm -f -- "$probe"
 	echo "$rp"
@@ -510,9 +514,15 @@ mirror-put)
 	# EXIT trap + 信号 trap：bash 在未处理的 TERM/HUP/INT 下不会跑 EXIT trap，所以显式
 	# 捕获后 exit（exit 会触发 EXIT trap），由 cleanup 统一删临时文件并把目标回滚到
 	# 追加前大小。SIGKILL 时才可能残留一个不匹配 RE_MIRROR_NAME 的隐藏临时文件。
+	# 追加途中的信号不会与 cleanup 抢写目标：bash 要等前台命令（这里是 cat）结束才执行
+	# trap，cleanup 的 truncate 因此发生在 cat 之后（Debian bash 5.2 实测：cat 先写
+	# PARTIAL、再 kill -TERM 父进程、睡 2 秒后写 LATE，最终目标仍是追加前的内容）。
+	# cleanup 失败必须说出来：否则"部分追加留在镜像日志里"这件事无人知晓。
 	cleanup_mirror_put() {
 		rm -f -- "$tmp"
-		rollback_mirror_append "$p" "$before" "$existed" 2>/dev/null || true
+		if ! rollback_mirror_append "$p" "$before" "$existed"; then
+			echo "mirror-put: rollback failed for $p; target may hold a partial append" >&2
+		fi
 	}
 	trap cleanup_mirror_put EXIT
 	trap 'exit 130' INT
@@ -522,7 +532,7 @@ mirror-put)
 	actual=$(stat -c %s -- "$tmp") || { die "stat failed" 66; }
 	[ "$actual" -eq "$len" ] || { die "short frame" 66; }
 	probe=$(mktemp) || die "probe buffer failed" 66
-	head -c 1 > "$probe" 2>/dev/null || true
+	head -c 1 > "$probe" 2>/dev/null || { rm -f -- "$probe"; die "probe read failed" 66; }
 	if [ -s "$probe" ]; then rm -f -- "$probe"; die "framed payload overrun" 65; fi
 	rm -f -- "$probe"
 	cat -- "$tmp" >> "$p" || { rollback_mirror_append "$p" "$before" "$existed" || die "append failed and rollback failed" 66; die "append failed" 66; }
