@@ -46,6 +46,14 @@
 
 ### Fixed
 
+- 控制器与宿主 wrapper 的参数谓词再对齐一批（同一输入两侧不再给出不同结论）：数字槽位改为
+  与 wrapper 同宽的纯数字形状（`+950`/`0950`/`+5`/`0600`/`+1` 这类 `Atoi` 能解析、宿主正则
+  会拒的写法现在在控制器就被拒）；描述锚点按 wrapper 规则拒 `..` 子串并限 512 字符；ISO volid
+  拒 `..` 子串，避免出现"建得出、`iso-delete`/`sha256` 删不掉"的残留；`qm-clone` 的描述与
+  `qm-set-description` 同规则。`expect_eof` 现在也能识别"最后一行没有换行"的多余输入；
+  framed 载荷的耗尽检查改用 `head -c 1` 探字节（`read -N` 需要 bash >= 4.1，在旧 bash 上报错
+  返回 2，会让守卫静默失效）。
+
 - 恢复演练（`deploy/lxc/install.md` 第 5 节）修掉四类会把健康恢复误判成失败的问题：回滚前先
   `systemctl stop`（`Type=simple` 下对仍 active 的单元再 `start` 是 no-op，旧版会在进程仍持有状态
   目录时挪目录）、切换前确认 `PREV_DIR` 不存在（`mv` 到已存在目录会嵌套）、就绪等待改为

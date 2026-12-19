@@ -225,6 +225,15 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"mirror-put-overlong-params-refused", "mirror-put", "/mnt/pve/ci-mirror/" + strings.Repeat("a", 5000) + ".jsonl 1\n", 65, "framed params too long"},
 		// guest argv 与 controller validGuestArg 的 8192 上限同口径。
 		{"guest-exec-arg-too-long-refused", "qm-guest-exec", "950\n60\n0\n1\n" + strings.Repeat("a", 9000) + "\n", 65, "guest arg too long"},
+		// 描述：qm-set-description 与 qm-clone 都按 ".." 子串拒绝（同一字段同一规则）。
+		{"clone-dotdot-desc-refused", "qm-clone", "950\nci-abc\na..b\n", 65, "dot-dot not allowed"},
+		// volid 名字里的 ".." 子串同样拒绝，避免建得出却被 iso-delete/sha256 拒掉的残留。
+		{"iso-path-dotdot-volid-refused", "iso-path", "hdd:iso/ci-a..b.iso\n", 65, "dot-dot not allowed"},
+		{"iso-alloc-dotdot-volid-refused", "iso-alloc", "hdd:iso/ci-a..b.iso\n100\n", 65, "dot-dot not allowed"},
+		// 行式动词的参数块上限 1MiB：超过就在解析前拒绝（在临时文件上判，不靠 bash 变量）。
+		{"param-block-too-large", "qm-config", "950\n" + strings.Repeat("a", 1048577) + "\n", 65, "param block too large"},
+		// 不以换行结尾的多余输入也必须算多余（read 在 EOF 时返回 1 但已把字节写进变量）。
+		{"config-extra-unterminated-line", "qm-config", "950\ngarbage", 65, "extra input line"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},

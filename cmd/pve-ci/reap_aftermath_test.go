@@ -80,7 +80,27 @@ func TestReapAfterExecuteRunsHooksAndKeepsErrors(t *testing.T) {
 	}
 }
 
-// --json 输出必须带上清理结果，调度器据此判断是否有残留。
+// GC 时钟必须在 ISO 扫描之后才取：reap 可能跑几分钟，提前捕获的 now 会让刚过保留窗的
+// 产物多留一整个窗口。变异测试（把 now() 挪到 orphanISOs() 之前）会让本用例变红。
+func TestReapAfterExecuteTakesClockAfterISOScan(t *testing.T) {
+	var order []string
+	a := reapAfterExecute(false, "/state", &config.Config{},
+		func() time.Time { order = append(order, "now"); return time.Unix(1700000000, 0) },
+		func() ([]string, error) { order = append(order, "iso"); return nil, nil },
+		func(string, *config.Config, time.Time) ([]string, error) {
+			order = append(order, "gc")
+			return nil, nil
+		})
+	if len(order) != 3 || order[0] != "iso" || order[1] != "now" || order[2] != "gc" {
+		t.Fatalf("cleanup order = %v, want [iso now gc]", order)
+	}
+	if a.ISOErr != nil || a.ProductErr != nil {
+		t.Fatalf("aftermath = %+v", a)
+	}
+}
+
+// --json 输出必须带上清理结果，供日志留档与人工核对（reap.sh 只把 --json 转发到 stdout，
+// 不解析字段）。
 func TestReapJSONCarriesCleanupResults(t *testing.T) {
 	plan := []pipeline.Action{{VMID: 950, Class: "orphan", Reason: "no run"}}
 	rep := pipeline.ExecReport{Destroyed: []int{950}, Errors: []string{"e"}}

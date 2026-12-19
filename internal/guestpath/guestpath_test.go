@@ -170,10 +170,51 @@ func extractBashFunc(t *testing.T, src, name string) string {
 // 路径长度必须与传输层单行上限一致（pvetransport maxPayloadLine = 4096）：
 // 否则 Go 侧放行、发送时被 readLines 截成另一类错误，wrapper 也无同口径上限。
 func TestValidateLengthCap(t *testing.T) {
-	if err := Validate(`C:\ci\` + strings.Repeat("a", 4090)); err != nil {
+	// 上限是整条路径 4096 字节（与传输层单行上限一致）：`C:\ci\` 占 5 字节。
+	atLimit := `C:\ci\` + strings.Repeat("a", 4096-len(`C:\ci\`))
+	if len(atLimit) != 4096 {
+		t.Fatalf("fixture length = %d, want 4096", len(atLimit))
+	}
+	if err := Validate(atLimit); err != nil {
 		t.Fatalf("path at the line limit rejected: %v", err)
+	}
+	overLimit := atLimit + "a"
+	if err := Validate(overLimit); err == nil {
+		t.Fatal("path one byte over the transport line cap accepted")
 	}
 	if err := Validate(`C:\ci\` + strings.Repeat("a", 5000)); err == nil {
 		t.Fatal("path longer than the transport line cap accepted")
+	}
+}
+
+// 边界必须在两侧一致：4096 放行、4097 拒绝。
+func TestBashWrapperLengthBoundary(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash unavailable")
+	}
+	src, err := os.ReadFile("../../deploy/pve-host/pve-ci-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := extractBashFunc(t, string(src), "check_guest_ci_path")
+	script := "die() { echo \"$1\" >&2; exit \"${2:-65}\"; }\n" + fn + "\ncheck_guest_ci_path \"$1\"\n"
+	run := func(p string) int {
+		cmd := exec.Command("bash", "-c", script, "_", p)
+		out, rerr := cmd.CombinedOutput()
+		if rerr == nil {
+			return 0
+		}
+		if ee, ok := rerr.(*exec.ExitError); ok && ee.ExitCode() == 65 {
+			return 65
+		}
+		t.Fatalf("bash harness for %d-byte path: %v (%s)", len(p), rerr, out)
+		return -1
+	}
+	atLimit := `C:\ci\` + strings.Repeat("a", 4096-len(`C:\ci\`))
+	if code := run(atLimit); code != 0 {
+		t.Errorf("bash rejected the 4096-byte path: exit %d", code)
+	}
+	if code := run(atLimit + "a"); code != 65 {
+		t.Errorf("bash accepted the 4097-byte path: exit %d", code)
 	}
 }

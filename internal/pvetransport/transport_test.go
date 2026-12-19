@@ -740,6 +740,71 @@ func TestFramedSizeUpperBound(t *testing.T) {
 	}
 }
 
+// 数字槽位必须与 wrapper 的数字语法对齐：wrapper 的 RE_TIMEOUT_3/4、RE_PID、RE_COUNT、
+// RE_OFFSET 是纯数字（^[0-9]{n,m}$），check_vmid 是恰好三位 9xx；Go 的 Atoi 却接受
+// +5、-0、0950 这类写法，会造成控制器放行、宿主中途拒绝。
+func TestNumericSlotsRejectNonDigitForms(t *testing.T) {
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	for _, tc := range []struct{ verb, in string }{
+		{"qm-config", "+950\n"},
+		{"qm-config", "0950\n"},
+		{"qm-status", " 950\n"},
+		{"qm-shutdown", "950\n+5\n0\n"},
+		{"qm-shutdown", "950\n0600\n0\n"}, // 4 位超过 RE_TIMEOUT_3
+		{"qm-guest-exec", "950\n+60\n0\n1\nx\n"},
+		{"qm-guest-exec", "950\n60\n0\n+1\nx\n"},
+		{"qm-guest-exec-status", "950\n+5\n"},
+	} {
+		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(tc.in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("%s %q err = %v, want ErrTokenInvalid", tc.verb, tc.in, err)
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("non-digit forms must not reach exec: %v", rec.calls)
+	}
+	// 规范形式仍然放行（含模板 VMID 的读动词）。
+	ok := &recorder{scripts: []script{{}}}
+	tr2 := newWithExec(testConfig(), ok.exec)
+	if _, err := tr2.HostVerb(context.Background(), "qm-config", strings.NewReader("899\n")); err != nil {
+		t.Errorf("template qm-config rejected: %v", err)
+	}
+}
+
+// 描述锚点：wrapper 的 qm-set-description 拒绝 ".." 子串、两个描述动词都限 512 字符；
+// Go 的 reAnchor 之前允许 ".." 且最长可到 ~800 字符。两侧统一为无 ".."、<=512。
+func TestDescriptionAnchorRejectsDotDotAndLong(t *testing.T) {
+	if err := ValidDescriptionAnchor("pve-ci run 1..2 x"); err == nil {
+		t.Error("anchor with .. accepted")
+	}
+	long := "pve-ci"
+	for i := 0; i < 6; i++ {
+		long += " " + strings.Repeat("a", 96)
+	}
+	if err := ValidDescriptionAnchor(long); err == nil {
+		t.Errorf("anchor of %d chars accepted", len(long))
+	}
+	if err := ValidDescriptionAnchor("pve-ci run 1"); err != nil {
+		t.Errorf("valid anchor rejected: %v", err)
+	}
+}
+
+// volid 名字里出现 ".." 子串时，宿主 iso-delete/sha256 的 check_tail 会拒绝：若控制器
+// 还允许创建这种 ISO，就会出现"建得出、删不掉"的残留。两侧都按子串拒绝。
+func TestVolidRejectsDotDotSubstring(t *testing.T) {
+	if err := validVolid("hdd:iso/ci-a..b.iso"); err == nil {
+		t.Error("volid with .. accepted")
+	}
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	if _, err := tr.HostVerb(context.Background(), "qm-set-scsi-iso", strings.NewReader("950\nhdd:iso/ci-a..b.iso\n")); !errors.Is(err, ErrTokenInvalid) {
+		t.Errorf("scsi volid with .. err = %v, want ErrTokenInvalid", err)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("dot-dot volids must not reach exec: %v", rec.calls)
+	}
+}
+
 // 宿主 wrapper 的 check_tail 对整条路径按 ".." 子串拒绝（不止 `..` 段）；控制器的
 // slotPath 与 Sha256/ISODelete 必须同口径，否则控制器放行、宿主中途拒绝。
 func TestHostPathRejectsDotDotSubstring(t *testing.T) {

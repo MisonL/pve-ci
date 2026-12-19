@@ -64,8 +64,10 @@ read_line() {
 
 # Reject a payload with more lines than the tuple allows.
 expect_eof() {
-	local extra
-	if IFS= read -r extra; then die "extra input line" 65; fi
+	local extra=""
+	# read 在 EOF 处返回 1，但仍会把没有换行的尾巴写进变量：只判断退出码会漏掉
+	# "最后一行没有换行"的多余输入（read 返回 1 且 extra 非空）。
+	if IFS= read -r extra || [ -n "$extra" ]; then die "extra input line" 65; fi
 }
 
 check_vmid() {
@@ -124,6 +126,9 @@ check_guest_ci_path() {
 
 check_volid() {
 	[[ $1 =~ $RE_VOLID ]] || die "bad iso volid" 65
+	# RE_VOLID 的字符类允许 '.'，必须单独拒 ".." 子串：否则 iso-alloc/iso-put 建得出
+	# 该 ISO，iso-delete/sha256 的 check_tail 又会拒掉，留下删不掉的残留。
+	case "$1" in *..*) die "dot-dot not allowed" 65 ;; esac
 }
 
 realpath_checked() {
@@ -223,6 +228,8 @@ qm-clone)
 	check_vmid "$vmid"
 	[[ $name =~ $RE_CLONE_NAME ]] || die "bad clone name" 65
 	[ ${#desc} -le 512 ] || die "description too long" 65
+	# 与 qm-set-description 同规则：同一个描述字段不能一个动词拒 ".." 另一个放行。
+	case "$desc" in *..*) die "dot-dot not allowed" 65 ;; esac
 	exec qm clone "$TEMPLATE_VMID" "$vmid" --full 0 --name "$name" --description "$desc"
 	;;
 qm-set-tags)
@@ -252,6 +259,7 @@ qm-set-scsi-iso)
 	expect_eof
 	check_vmid "$vmid"
 	[[ $volid =~ $RE_SCSI_VOLID ]] || die "bad iso volid" 65
+	case "$volid" in *..*) die "dot-dot not allowed" 65 ;; esac
 	exec qm set "$vmid" --scsi1 "$volid"
 	;;
 qm-set-protection)
@@ -463,9 +471,12 @@ iso-put)
 	actual=$(stat -c %s -- "$rp") || die "stat failed" 66
 	if [ "$actual" != "$size" ]; then rm -f -- "$rp"; die "size mismatch" 66; fi
 	# 写完必须确认 stdin 已耗尽：多出来的字节说明帧头声明的长度与发送方意图不符
-	# （bash 变量存不下 NUL，参数行里的 NUL 会被 read 截断或丢弃成另一个头；
-	# 长度核对只能证明文件大小对，不能证明流已对齐）。
-	if IFS= read -r -N 1 _extra; then rm -f -- "$rp"; die "framed payload overrun" 65; fi
+	# （长度核对只能证明文件大小对，不能证明流已对齐）。用 head -c 1 探一个字节而不是
+	# read -N：read -N 要 bash >= 4.1，在旧 bash 上报错返回 2，会让守卫静默失效。
+	probe=$(mktemp) || die "probe buffer failed" 66
+	head -c 1 > "$probe" 2>/dev/null || true
+	if [ -s "$probe" ]; then rm -f -- "$probe" "$rp"; die "framed payload overrun" 65; fi
+	rm -f -- "$probe"
 	echo "$rp"
 	exit 0
 	;;
@@ -510,7 +521,10 @@ mirror-put)
 	dd of="$tmp" bs=1M count="$len" iflag=count_bytes,fullblock status=none || { die "write failed" 66; }
 	actual=$(stat -c %s -- "$tmp") || { die "stat failed" 66; }
 	[ "$actual" -eq "$len" ] || { die "short frame" 66; }
-	if IFS= read -r -N 1 _extra; then die "framed payload overrun" 65; fi
+	probe=$(mktemp) || die "probe buffer failed" 66
+	head -c 1 > "$probe" 2>/dev/null || true
+	if [ -s "$probe" ]; then rm -f -- "$probe"; die "framed payload overrun" 65; fi
+	rm -f -- "$probe"
 	cat -- "$tmp" >> "$p" || { rollback_mirror_append "$p" "$before" "$existed" || die "append failed and rollback failed" 66; die "append failed" 66; }
 	# 成功：先摘掉 trap，否则 EXIT trap 会把刚追加的内容再截回 before。
 	trap - EXIT INT TERM HUP

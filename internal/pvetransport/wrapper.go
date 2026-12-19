@@ -112,6 +112,15 @@ var (
 	// RE_SIZE/RE_LEN 同语法。前导零必须拒掉：宿主 iso-put 用字符串比对 actual != size，
 	// mirror-put 用数值比对 -eq，同一输入（010）在两个动词上给出两种结论。
 	reSizeDigits = regexp.MustCompile(`^(0|[1-9][0-9]{0,12})$`)
+	// 数字槽位与 wrapper 的 RE_TIMEOUT_3/4、RE_ARGC、RE_PID、RE_COUNT、RE_OFFSET 同宽：
+	// 都是纯数字（无符号），vmid 是恰好三位 9xx（wrapper check_vmid）。Atoi 会把 "+5"、
+	// "0950" 也解析成数字，必须先过这里的形状。
+	reVmidDigits = regexp.MustCompile(`^9[0-9]{2}$`)
+	reDigits2    = regexp.MustCompile(`^[0-9]{1,2}$`)
+	reDigits3    = regexp.MustCompile(`^[0-9]{1,3}$`)
+	reDigits4    = regexp.MustCompile(`^[0-9]{1,4}$`)
+	reDigits10   = regexp.MustCompile(`^[0-9]{1,10}$`)
+	reDigits15   = regexp.MustCompile(`^[0-9]{1,15}$`)
 	reSince      = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
 	reIP         = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
 	reHost       = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
@@ -121,22 +130,20 @@ var (
 func (t *SSHTransport) validateSlot(k slot, line string) error {
 	switch k {
 	case slotVmid:
-		n, err := strconv.Atoi(line)
-		if err != nil {
+		if !reVmidDigits.MatchString(line) {
 			return fmt.Errorf("%w: vmid %q", ErrTokenInvalid, line)
 		}
-		if n < 900 || n > 999 || n < t.cfg.VMID.CIStart || n > t.cfg.VMID.CIEnd {
+		n, _ := strconv.Atoi(line)
+		if n < t.cfg.VMID.CIStart || n > t.cfg.VMID.CIEnd {
 			return fmt.Errorf("%w: vmid %q", ErrTokenInvalid, line)
 		}
 	case slotVmidRead:
-		n, err := strconv.Atoi(line)
-		if err != nil {
-			return fmt.Errorf("%w: vmid %q", ErrTokenInvalid, line)
-		}
-		if n == t.cfg.VMID.Template {
+		// wrapper check_vmid_read 先按字符串等于模板 VMID 放行，否则必须 9xx：
+		// 模板号写 "0899" 之类的数字变体在宿主会被拒，Go 也必须按字符串比。
+		if line == strconv.Itoa(t.cfg.VMID.Template) {
 			return nil
 		}
-		if n < 900 || n > 999 {
+		if !reVmidDigits.MatchString(line) {
 			return fmt.Errorf("%w: vmid %q", ErrTokenInvalid, line)
 		}
 	case slotName:
@@ -154,7 +161,7 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 	case slotVolid:
 		return validVolid(line)
 	case slotSCSIVolid:
-		if !reSCSIVolid.MatchString(line) {
+		if !reSCSIVolid.MatchString(line) || strings.Contains(line, "..") {
 			return fmt.Errorf("%w: scsi volid %q", ErrTokenInvalid, line)
 		}
 	case slotDrive:
@@ -168,28 +175,43 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 			return fmt.Errorf("%w: flag %q", ErrTokenInvalid, line)
 		}
 	case slotShutdownTimeout:
-		n, err := strconv.Atoi(line)
-		if err != nil || n < 1 || n > 600 {
+		if !reDigits3.MatchString(line) {
+			return fmt.Errorf("%w: timeout %q", ErrTokenInvalid, line)
+		}
+		n, _ := strconv.Atoi(line)
+		if n < 1 || n > 600 {
 			return fmt.Errorf("%w: timeout %q", ErrTokenInvalid, line)
 		}
 	case slotTimeout:
-		n, err := strconv.Atoi(line)
-		if err != nil || n < 0 || n > 7200 {
+		if !reDigits4.MatchString(line) {
+			return fmt.Errorf("%w: timeout %q", ErrTokenInvalid, line)
+		}
+		n, _ := strconv.Atoi(line)
+		if n < 0 || n > 7200 {
 			return fmt.Errorf("%w: timeout %q", ErrTokenInvalid, line)
 		}
 	case slotPid:
-		n, err := strconv.Atoi(line)
-		if err != nil || n <= 0 || n > 1<<31 {
+		if !reDigits10.MatchString(line) {
+			return fmt.Errorf("%w: pid %q", ErrTokenInvalid, line)
+		}
+		n, _ := strconv.Atoi(line)
+		if n <= 0 || n > 1<<31 {
 			return fmt.Errorf("%w: pid %q", ErrTokenInvalid, line)
 		}
 	case slotCount:
-		n, err := strconv.ParseInt(line, 10, 64)
-		if err != nil || n < 1 || n > 16<<20 {
+		if !reDigits10.MatchString(line) {
+			return fmt.Errorf("%w: count %q", ErrTokenInvalid, line)
+		}
+		n, _ := strconv.ParseInt(line, 10, 64)
+		if n < 1 || n > 16<<20 {
 			return fmt.Errorf("%w: count %q", ErrTokenInvalid, line)
 		}
 	case slotOffset:
-		n, err := strconv.ParseInt(line, 10, 64)
-		if err != nil || n < 0 {
+		if !reDigits15.MatchString(line) {
+			return fmt.Errorf("%w: offset %q", ErrTokenInvalid, line)
+		}
+		n, _ := strconv.ParseInt(line, 10, 64)
+		if n < 0 {
 			return fmt.Errorf("%w: offset %q", ErrTokenInvalid, line)
 		}
 	case slotSize, slotLength:
@@ -279,8 +301,11 @@ func (t *SSHTransport) validateGuestExec(lines []string) error {
 			return err
 		}
 	}
-	n, err := strconv.Atoi(lines[3])
-	if err != nil || n < 1 || n > 64 {
+	if !reDigits2.MatchString(lines[3]) {
+		return fmt.Errorf("%w: guest exec argc %q", ErrTokenInvalid, lines[3])
+	}
+	n, _ := strconv.Atoi(lines[3])
+	if n < 1 || n > 64 {
 		return fmt.Errorf("%w: guest exec argc %q", ErrTokenInvalid, lines[3])
 	}
 	if len(lines) != 4+n {

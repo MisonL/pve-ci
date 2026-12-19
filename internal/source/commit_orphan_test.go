@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/testutil"
@@ -100,5 +101,41 @@ func TestSaveAuthorizedKeepsFileReferencedByOtherProject(t *testing.T) {
 	}
 	if _, err := os.Stat(s.snapshotPath(tarSHA)); err != nil {
 		t.Fatalf("shared snapshot file must survive failed registration: %v", err)
+	}
+}
+
+// flock 必须真正串行化"快照落盘 + 登记行"的提交段：若 lockSourcesCommit 被删掉或
+// 改成 no-op，并发获取会重叠（flock 按打开文件描述计，同进程的多个 fd 也互斥），
+// 本用例会变红。
+func TestLockSourcesCommitSerializes(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	in, maxIn := 0, 0
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock, err := lockSourcesCommit(dir)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			in++
+			if in > maxIn {
+				maxIn = in
+			}
+			mu.Unlock()
+			time.Sleep(25 * time.Millisecond)
+			mu.Lock()
+			in--
+			mu.Unlock()
+			unlock()
+		}()
+	}
+	wg.Wait()
+	if maxIn > 1 {
+		t.Fatalf("commit lock overlapped: max concurrent holders = %d", maxIn)
 	}
 }

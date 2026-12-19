@@ -3,6 +3,7 @@ package pvetransport
 import (
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/MisonL/pve-ci/internal/guestpath"
 )
@@ -47,6 +48,11 @@ func ValidGuestPath(s string) error {
 }
 
 func ValidDescriptionAnchor(s string) error {
+	// wrapper 的 qm-set-description/qm-clone 都拒 ".." 子串并限 512 字符（${#desc}）：
+	// 控制器先按同一规则拒绝，避免 Go 放行后宿主中途报 65。
+	if len(s) > 512 || strings.Contains(s, "..") {
+		return fmt.Errorf("%w: description anchor %q", ErrTokenInvalid, s)
+	}
 	if !reAnchor.MatchString(s) {
 		return fmt.Errorf("%w: description anchor %q", ErrTokenInvalid, s)
 	}
@@ -89,7 +95,9 @@ func validSafeLine(s string) error {
 }
 
 func validVolid(s string) error {
-	if !reVolid.MatchString(s) {
+	// 名字里带 ".." 子串的 volid 在宿主能过 RE_VOLID，却会被 iso-delete/sha256 的
+	// check_tail 拒绝（建得出、删不掉）：两侧都按子串拒绝。
+	if !reVolid.MatchString(s) || strings.Contains(s, "..") {
 		return fmt.Errorf("%w: volid %q", ErrTokenInvalid, s)
 	}
 	return nil
