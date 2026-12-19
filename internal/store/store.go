@@ -618,8 +618,14 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
 	seq := maxSeq.Int64 + 1
 	// worker/reconcile/reap 直接调 AppendEvent，不走 journal 层的 Redact：这里再收口一次
 	// （与 journal 的脱敏幂等），保证事件原文不落库。
+	// 没填 At 就用当前时间：worker/reconcile/reap 直接调 AppendEvent 时不填 At，
+	// 落库就成了 year 1——运维看事件流时排序与时间全废。
+	at := ev.At
+	if at.IsZero() {
+		at = s.now()
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO event(run_id, epoch, seq, type, at, data) VALUES(?,?,?,?,?,?)`,
-		ev.RunID, ev.Epoch, seq, ev.Type, s.timeToDB(ev.At), archive.Redact(ev.Data)); err != nil {
+		ev.RunID, ev.Epoch, seq, ev.Type, s.timeToDB(at), archive.Redact(ev.Data)); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return 0, ErrDuplicateEvent
 		}
