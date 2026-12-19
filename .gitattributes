@@ -1,11 +1,15 @@
+# 换行与二进制属性。仓库里所有文本文件在索引中统一存 LF。
 * text=auto
+# 构建/嵌入脚本必须跨平台字节一致：scripts/guest/*.ps1 会被 go:embed 进二进制，
+# 其 SHA256 进身份哈希与 staging manifest；若跟着平台 checkout 成 CRLF 会漂移。
+*.ps1 text eol=lf
 *.sh text eol=lf
 deploy/pve-host/pve-ci-host text eol=lf
-*.ps1 text eol=crlf
-*.bat text eol=crlf
-*.cmd text eol=crlf
 *.go text eol=lf
 *.md text eol=lf
 *.json text eol=lf
+# Windows 批处理必须 CRLF（cmd.exe 对 LF 换行的标签/goto 不可靠）。
+*.bat text eol=crlf
+*.cmd text eol=crlf
 *.iso binary
 *.tar binary
