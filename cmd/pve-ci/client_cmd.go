@@ -375,6 +375,13 @@ func runRemoteRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "run get: 需要 --run-id <id>")
 		return 30
 	}
+	if *runID == "" {
+		switch verb {
+		case "wait", "logs", "events", "artifacts", "cancel":
+			fmt.Fprintf(os.Stderr, "run %s: 需要 --run-id <id>\n", verb)
+			return 30
+		}
+	}
 
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {

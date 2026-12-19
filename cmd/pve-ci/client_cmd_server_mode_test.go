@@ -94,6 +94,23 @@ func TestRunRemoteListRequiresProjectAndGetRequiresRunID(t *testing.T) {
 	}
 }
 
+// wait/cancel/events/artifacts/logs 都按 run id 定位：缺 --run-id 时本地就报用法错误（exit 30），
+// 不要发出 /v1/runs//wait 这类必然 404/301 的请求。
+func TestRunRemoteRunIDVerbsRequireRunID(t *testing.T) {
+	for _, args := range [][]string{
+		{"wait"}, {"cancel"}, {"events"}, {"artifacts"}, {"logs", "--step", "run-exe"},
+	} {
+		stderr := captureStderr(t, func() {
+			if code := runRemoteRun(args); code != 30 {
+				t.Errorf("run %v exit=%d, want 30", args, code)
+			}
+		})
+		if !strings.Contains(stderr, "--run-id <id>") {
+			t.Errorf("run %v stderr = %q, want --run-id <id> guidance", args, stderr)
+		}
+	}
+}
+
 func TestRemoteSubmitFlags(t *testing.T) {
 	flags := remoteSubmitFlags(true, true, true, false)
 	for key, want := range map[string]any{
