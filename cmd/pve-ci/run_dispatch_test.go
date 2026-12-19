@@ -3,10 +3,10 @@ package main
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/pve-ci/internal/cliexit"
 )
@@ -30,7 +30,7 @@ func captureStderr(t *testing.T, fn func()) string {
 // 端到端评审 P1-1：`pve-ci run events` 必须路由到远程客户端（runRemoteRun），
 // 不能落进本地 run 的 runMain —— 否则会静默忽略子命令、真开跑一轮。
 func TestRemoteRunVerbCoversAllRunSubcommands(t *testing.T) {
-	for _, v := range []string{"submit", "wait", "logs", "events", "artifacts", "cancel"} {
+	for _, v := range []string{"submit", "wait", "logs", "events", "artifacts", "cancel", "list", "get"} {
 		if !remoteRunVerb(v) {
 			t.Errorf("run %s must route to the remote client (remoteRunVerb=false)", v)
 		}
@@ -39,6 +39,12 @@ func TestRemoteRunVerbCoversAllRunSubcommands(t *testing.T) {
 		if remoteRunVerb(v) {
 			t.Errorf("remoteRunVerb(%q) must be false", v)
 		}
+	}
+}
+
+func TestDefaultWaitTimeoutIs15Minutes(t *testing.T) {
+	if defaultWaitTimeout != 15*time.Minute {
+		t.Fatalf("default wait timeout = %s, want 15m", defaultWaitTimeout)
 	}
 }
 
@@ -79,7 +85,7 @@ func TestRunWaitExitCodeFollowsVerdict(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(tc.body))
 			}))

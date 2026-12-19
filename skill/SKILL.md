@@ -52,4 +52,4 @@ skill_contract_version: 1
 
 ## 6 排错
 
-见 `references/errors.md`（failureClass→exit→retryable→动作）、`references/preflight.md`（11 项 id→动作）、`references/forbidden.md`（禁则）、`references/gotchas.md`（环境坑）。
+见 `references/errors.md`（failureClass→exit→retryable→动作）、`references/preflight.md`（16 项 id→动作）、`references/forbidden.md`（禁则）、`references/gotchas.md`（环境坑）。

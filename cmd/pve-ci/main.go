@@ -30,7 +30,7 @@ func main() {
 	applyStateDirFlag(os.Args[1:])
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
+		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
 	}
 	flag.Parse()
 
@@ -113,6 +113,7 @@ func runStatus(args []string) int {
 	runIDFilter := fs.String("run-id", "", "only this run")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	printServerModeLedgerHint("status")
 
 	var epoch ledger.EpochSource
 	var tok *lock.Token
@@ -189,6 +190,17 @@ func runStatus(args []string) int {
 		}
 	}
 	return 0
+}
+
+func printServerModeLedgerHint(command string) {
+	if _, err := os.Stat(paths.LedgerPath()); err == nil || !os.IsNotExist(err) {
+		return
+	}
+	info, err := os.Stat(filepath.Join(paths.StateDir(), "ci.db"))
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s: 本地 ledger 为空/不存在，当前看起来是 v3 server 模式；server 模式请用 `pve-ci run list` 或登录后看 Web UI（`/`）\n", command)
 }
 
 func runTemplateVerify(args []string) int {

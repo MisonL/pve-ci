@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/testutil"
@@ -24,6 +25,65 @@ func openSource(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return NewStore(t.TempDir(), st)
+}
+
+func TestPruneSnapshotsRespectsRefsAgeAndNames(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "ci.db"), store.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sourcesDir := filepath.Join(root, "sources")
+	if err := os.MkdirAll(sourcesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := testutil.Hex64("old-unreferenced")
+	referenced := testutil.Hex64("old-referenced")
+	young := testutil.Hex64("young-unreferenced")
+	write := func(name string, age time.Duration) {
+		t.Helper()
+		path := filepath.Join(sourcesDir, name+".tar")
+		if err := os.WriteFile(path, []byte("snapshot"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := now.Add(-age)
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(old, 8*24*time.Hour)
+	write(referenced, 8*24*time.Hour)
+	write(young, 2*24*time.Hour)
+	if err := os.WriteFile(filepath.Join(sourcesDir, "not-a-sha.tar"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: referenced, ContentSHA: "c", Actor: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := PruneSnapshots(ctx, root, st, SnapshotRetentionWindow, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != old {
+		t.Fatalf("removed = %v, want [%s]", removed, old)
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{old, false}, {referenced, true}, {young, true}, {"not-a-sha", true},
+	} {
+		_, statErr := os.Stat(filepath.Join(sourcesDir, tc.name+".tar"))
+		if got := statErr == nil; got != tc.want {
+			t.Fatalf("%s exists = %v, want %v (err=%v)", tc.name, got, tc.want, statErr)
+		}
+	}
 }
 
 func TestValidateMatrix(t *testing.T) {

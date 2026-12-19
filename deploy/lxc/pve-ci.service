@@ -3,6 +3,7 @@ Description=pve-ci controller
 Documentation=https://github.com/MisonL/pve-ci
 After=network-online.target
 Wants=network-online.target
+OnFailure=pve-ci-alert@pve-ci.service
 
 [Service]
 Type=simple
@@ -14,7 +15,8 @@ Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
 ExecStart=/usr/local/bin/pve-ci server --config /etc/pve-ci/default.json --cluster c1
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=600
+# TimeoutStopSec 覆盖 stop-grace + HTTP shutdown 之和的上界（默认各 300s），另留 60s 余量。
+TimeoutStopSec=660
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

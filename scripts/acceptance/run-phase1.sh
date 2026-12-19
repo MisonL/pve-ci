@@ -30,8 +30,8 @@ grep -q '"destroyed": *true' "$VERDICT" || fail "destroy not proven"
 grep -q '"isoDeleted": *true' "$VERDICT" || fail "iso delete not proven"
 
 say "事件含 clone_started"
-# 归档里的步骤 id 是 prechecks（对应 C:\ci\pre-checks.ps1），不是 pre-checks。
-$CLI run logs $COMMON --run-id "$RUN_ID" --step prechecks > "$TMPDIR_ACCEPT/prechecks.log" || fail "logs"
+# 归档里的可下载步骤日志取非 builtin 步骤 run-exe；builtin 的 pre-checks 会被跳过。
+$CLI run logs $COMMON --run-id "$RUN_ID" --step run-exe > "$TMPDIR_ACCEPT/run-exe.log" || fail "logs"
 # 与其余命令走同一套 CLI 认证（login 会话或 $PVE_CI_TOKEN），不在脚本里另发 curl 凭据。
 $CLI run events $COMMON --run-id "$RUN_ID" > "$TMPDIR_ACCEPT/events.json" || fail "events"
 grep -q 'clone_started' "$TMPDIR_ACCEPT/events.json" || fail "events missing clone_started"

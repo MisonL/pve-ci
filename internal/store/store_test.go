@@ -150,6 +150,25 @@ func TestReadOnlyDirRejectsWrites(t *testing.T) {
 	}
 }
 
+func TestSnapshotRefsCountsAcrossProjects(t *testing.T) {
+	ctx := context.Background()
+	s := openTempAt(t, time.Unix(1781000000, 0))
+	tarSHA := testutil.Hex64("shared-snapshot")
+	if err := s.PutSnapshot(ctx, SnapshotRow{Project: "p1", TarSHA: tarSHA, ContentSHA: "c1", Actor: "u1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSnapshot(ctx, SnapshotRow{Project: "p2", TarSHA: tarSHA, ContentSHA: "c2", Actor: "u2"}); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := s.SnapshotRefs(ctx, tarSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs != 2 {
+		t.Fatalf("snapshot refs = %d, want 2", refs)
+	}
+}
+
 func TestConcurrentAppendEventKeepsSeqUnique(t *testing.T) {
 	now := time.Unix(1781000000, 0)
 	s := openTempAt(t, now)

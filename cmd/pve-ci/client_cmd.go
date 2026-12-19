@@ -1,5 +1,5 @@
 // pve-ci 远程客户端命令：login/user/project/cluster/config/snapshot/token，
-// 以及 run submit|wait|logs|events|artifacts|cancel 子命令。
+// 以及 run submit|wait|logs|events|artifacts|cancel|list|get 子命令。
 package main
 
 import (
@@ -342,7 +342,7 @@ func runSnapshotUpload(args []string) int {
 
 func runRemoteRun(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci run submit|wait|logs|events|artifacts|cancel")
+		fmt.Fprintln(os.Stderr, "usage: pve-ci run submit|wait|logs|events|artifacts|cancel|list|get")
 		return 30
 	}
 	verb, rest := args[0], args[1:]
@@ -355,11 +355,26 @@ func runRemoteRun(args []string) int {
 	tarSHA := fs.String("tar-sha", "", "snapshot tar sha")
 	configSHA := fs.String("config-sha", "", "ci config sha")
 	force := fs.Bool("force", false, "bypass result cache")
+	keepOnFailure := fs.Bool("keep-on-failure", false, "保留失败虚拟机（需用户明确同意）")
+	noDestroy := fs.Bool("no-destroy", false, "保留虚拟机（需用户明确同意）")
+	coalesce := fs.Bool("coalesce", true, "合并重复 run；使用 --coalesce=false 关闭")
 	idem := fs.String("idempotency-key", "", "idempotency key (default random)")
 	step := fs.String("step", "", "step id for logs")
 	outFile := fs.String("out", "-", "artifact output path")
-	timeout := fs.Duration("timeout", 30*time.Second, "wait timeout")
+	timeout := fs.Duration("timeout", defaultWaitTimeout, "总超时：客户端在此时长内轮询 /wait，服务端单次最多等待 2 分钟")
 	fs.Parse(rest)
+	if verb == "logs" && *step == "" {
+		fmt.Fprintln(os.Stderr, "run logs: 需要 --step <id>；step id 可从 run get 的 verdict.steps 或 run events 查看")
+		return 30
+	}
+	if verb == "list" && *project == "" {
+		fmt.Fprintln(os.Stderr, "run list: 需要 --project <project>（服务端按项目列 run）")
+		return 30
+	}
+	if verb == "get" && *runID == "" {
+		fmt.Fprintln(os.Stderr, "run get: 需要 --run-id <id>")
+		return 30
+	}
 
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
@@ -373,12 +388,27 @@ func runRemoteRun(args []string) int {
 		if key == "" {
 			key = randomIdem()
 		}
-		ref, err := c.SubmitRun(ctx, *project, *tarSHA, *configSHA, map[string]any{"force": *force}, key)
+		ref, err := c.SubmitRun(ctx, *project, *tarSHA, *configSHA,
+			remoteSubmitFlags(*force, *keepOnFailure, *noDestroy, *coalesce), key)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run submit:", err)
 			return 20
 		}
 		b, _ := json.Marshal(ref)
+		return printJSON(b)
+	case "list":
+		b, err := c.ListRuns(ctx, *project)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run list:", err)
+			return 20
+		}
+		return printJSON(b)
+	case "get":
+		b, err := c.GetRun(ctx, *runID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "run get:", err)
+			return 20
+		}
 		return printJSON(b)
 	case "wait":
 		b, err := c.WaitRun(ctx, *runID, *timeout)
@@ -430,6 +460,22 @@ func runRemoteRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "unknown run subcommand", verb)
 		return 30
 	}
+}
+
+const defaultWaitTimeout = 15 * time.Minute
+
+func remoteSubmitFlags(force, keepOnFailure, noDestroy, coalesce bool) map[string]any {
+	flags := map[string]any{"force": force}
+	if keepOnFailure {
+		flags["keepOnFailure"] = true
+	}
+	if noDestroy {
+		flags["noDestroy"] = true
+	}
+	if !coalesce {
+		flags["coalesce"] = false
+	}
+	return flags
 }
 
 func runToken(args []string) int {
@@ -511,7 +557,7 @@ func waitExitCode(b []byte) int {
 // 真开跑一轮，所以增删子命令必须两边同步（run_dispatch_test.go 守住）。
 func remoteRunVerb(v string) bool {
 	switch v {
-	case "submit", "wait", "logs", "events", "artifacts", "cancel":
+	case "submit", "wait", "logs", "events", "artifacts", "cancel", "list", "get":
 		return true
 	}
 	return false
