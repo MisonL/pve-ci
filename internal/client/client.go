@@ -239,12 +239,16 @@ func (c *Client) SubmitRun(ctx context.Context, project, tarSHA, configSHA strin
 	return &out, nil
 }
 
+// runPath 把 run id 当作单个路径段转义后拼成 /v1/runs/<id>。
+// id 来自 CLI 参数与 API 输入，不转义时含 "/" 或 ".." 的值会改写路由，打到别的端点。
+func runPath(id string) string { return "/v1/runs/" + url.PathEscape(id) }
+
 func (c *Client) ListRuns(ctx context.Context, project string) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/runs?project="+url.QueryEscape(project), nil, nil)
 }
 
 func (c *Client) GetRun(ctx context.Context, id string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, "/v1/runs/"+id, nil, nil)
+	return c.json(ctx, http.MethodGet, runPath(id), nil, nil)
 }
 
 // WaitRun 轮询 /wait：服务端单次最多等 waitMax（2 分钟），返回 408 时在总超时内重试。
@@ -265,7 +269,7 @@ func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) 
 		if secs > 120 {
 			secs = 120
 		}
-		b, err := c.json(ctx, http.MethodGet, fmt.Sprintf("/v1/runs/%s/wait?timeout=%d", id, secs), nil, nil)
+		b, err := c.json(ctx, http.MethodGet, fmt.Sprintf("%s/wait?timeout=%d", runPath(id), secs), nil, nil)
 		if err == nil {
 			return b, nil
 		}
@@ -283,16 +287,16 @@ func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) 
 }
 
 func (c *Client) Events(ctx context.Context, id string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, "/v1/runs/"+id+"/events", nil, nil)
+	return c.json(ctx, http.MethodGet, runPath(id)+"/events", nil, nil)
 }
 
 func (c *Client) Logs(ctx context.Context, id, step string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, "/v1/runs/"+id+"/logs/"+url.PathEscape(step), nil, nil)
+	return c.json(ctx, http.MethodGet, runPath(id)+"/logs/"+url.PathEscape(step), nil, nil)
 }
 
 // Artifact 返回归档 tar 与原始（脱敏前）归档摘要。
 func (c *Client) Artifact(ctx context.Context, id string) ([]byte, string, error) {
-	resp, data, err := c.do(ctx, http.MethodGet, "/v1/runs/"+id+"/artifacts/1", nil, "", nil)
+	resp, data, err := c.do(ctx, http.MethodGet, runPath(id)+"/artifacts/1", nil, "", nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -300,7 +304,7 @@ func (c *Client) Artifact(ctx context.Context, id string) ([]byte, string, error
 }
 
 func (c *Client) Cancel(ctx context.Context, id string) ([]byte, error) {
-	return c.json(ctx, http.MethodPost, "/v1/runs/"+id+"/cancel", nil, nil)
+	return c.json(ctx, http.MethodPost, runPath(id)+"/cancel", nil, nil)
 }
 
 func (c *Client) CreateProject(ctx context.Context, id, name string) ([]byte, error) {

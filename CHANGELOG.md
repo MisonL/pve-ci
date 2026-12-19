@@ -127,6 +127,8 @@
   `activating (auto-restart)` 而不是 `failed`——`OnFailure=pve-ci-alert@pve-ci.service` 因此在
   最需要告警的崩溃循环场景整条静默。现在约 40s 的连续失败即判定 failed 并投递告警
   （`internal/config/deploy_test.go` 钉住窗口 > 突发×RestartSec）。
+- CLI 客户端拼 `/v1/runs/<id>` 时把 run id 按单个路径段转义（`url.PathEscape`）：此前直接用
+  字符串拼接，`--run-id` 里含 `/` 或 `..` 会改写路由打到别的端点，而不是老实返回 404。
 - 崩溃接管的 teardown 补上 ISO 删除（`iso_delete_issued`→`iso_deleted`），接管 verdict 的
   `cleanup.destroyed/isoDeleted` 写实；Reconcile 增加终态 run 的 ISO 残留巡检（保留期/活跃 run 不动）。
 - 步骤超时：`taskkill` 的 PID 改走 `/PID` 开关——裸位置参数不是合法语法（真机实测

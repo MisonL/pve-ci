@@ -189,3 +189,46 @@ func TestWaitRunPropagatesOtherErrors(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// run id 出现在 URL 路径里，必须按路径段转义：不转义时含 "/" 或 ".." 的 id 会改写路由，
+// 打到别的端点（或 301 之后再丢失查询参数），而不是老实返回 404。
+func TestRunIDIsPathEscaped(t *testing.T) {
+	id := "2026/../x"
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.EscapedPath())
+		_ = json.NewEncoder(w).Encode(map[string]string{"ok": "1"})
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, call := range []func() error{
+		func() error { _, e := c.GetRun(ctx, id); return e },
+		func() error { _, e := c.Events(ctx, id); return e },
+		func() error { _, e := c.Logs(ctx, id, "steps"); return e },
+		func() error { _, e := c.Cancel(ctx, id); return e },
+		func() error { _, e := c.WaitRun(ctx, id, 2*time.Second); return e },
+		func() error { _, _, e := c.Artifact(ctx, id); return e },
+	} {
+		if err := call(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "/v1/runs/2026%2F..%2Fx"
+	wantWait := want + "/wait"
+	wantLogs := want + "/logs/steps"
+	wantCancel := want + "/cancel"
+	wantArt := want + "/artifacts/1"
+	if len(paths) != 6 {
+		t.Fatalf("paths = %v", paths)
+	}
+	for i, p := range paths {
+		expect := []string{want, want + "/events", wantLogs, wantCancel, wantWait, wantArt}[i]
+		if p != expect {
+			t.Fatalf("call %d path = %q, want %q (run id must be escaped as one path segment)", i, p, expect)
+		}
+	}
+}
