@@ -1206,6 +1206,29 @@ func TestArchiveWrittenRedacted(t *testing.T) {
 	}
 }
 
+// 归档目录必须留在 StateDir 之内：writeRunArchive 是唯一写入口，即使调用方绕过
+// ciproj.Parse 构造出带 ../ 的 project，也不得在状态目录外建目录或写文件。
+func TestWriteRunArchiveRefusesEscapingProject(t *testing.T) {
+	fx := newRunFx(t)
+	base := t.TempDir()
+	fx.d.StateDir = filepath.Join(base, "state")
+	if err := os.MkdirAll(fx.d.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ci := *fx.ci
+	ci.Project = "../escape"
+	v := &verdict.Verdict{RunID: "20261213T023000-testproj-abcd"}
+	if err := writeRunArchive(fx.d, &ci, v, "", nil); err == nil {
+		t.Fatalf("escaping project must be refused, archive=%q", v.Archive)
+	}
+	if v.Archive != "" {
+		t.Fatalf("refused archive must leave verdict.archive empty, got %q", v.Archive)
+	}
+	if _, err := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(err) {
+		t.Fatalf("archive escaped state dir: %v", err)
+	}
+}
+
 // 镜像出口脱敏：影子账本里的 token/私钥不得以原文上传到宿主镜像。
 func TestMirrorPayloadRedacted(t *testing.T) {
 	fx := newRunFx(t)

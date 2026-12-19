@@ -96,6 +96,14 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 			ErrorKind: strp("ci.json: " + err.Error())}
 		return Result{RunID: req.RunID, Verdict: v}, nil
 	}
+	// ci.json 的 project 是归档路径的第一段：必须与 run 所属项目一致，否则 A 项目的
+	// run 能把自制证据写进 B 项目的归档树。服务端路径下 req.Project 来自鉴权后的 run，
+	// 是权威值；本地 CLI 路径若未传 Project 则不校验（单用户场景）。
+	if req.Project != "" && ci.Project != req.Project {
+		v := &verdict.Verdict{Status: verdict.StatusFailed, FailureClass: strp(verdict.FCConfigInvalid),
+			ErrorKind: strp(fmt.Sprintf("ci.json project %q does not match run project %q", ci.Project, req.Project))}
+		return Result{RunID: req.RunID, Verdict: v}, nil
+	}
 	applyPhase1Policy(ci)
 
 	now := r.d.Now

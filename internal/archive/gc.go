@@ -9,8 +9,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/MisonL/pve-ci/internal/schema"
 )
 
 // Collect 扫描 dir 下的归档目录（含 steps/ 或 .sealed），返回被删除/回收的归档名。
@@ -104,22 +102,9 @@ func isArchiveDir(p, name, root string) bool {
 	if err != nil {
 		return false
 	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) != 5 {
+	relSlash := filepath.ToSlash(rel)
+	if !ValidRelPath(relSlash) || filepath.Base(relSlash) != name {
 		return false
-	}
-	if !schema.ValidProjectSlug(parts[0]) || !schema.ValidRunID(parts[4]) || name != parts[4] {
-		return false
-	}
-	if len(parts[1]) != 4 || len(parts[2]) != 2 || len(parts[3]) != 2 {
-		return false
-	}
-	for _, seg := range parts[1:4] {
-		for _, r := range seg {
-			if r < '0' || r > '9' {
-				return false
-			}
-		}
 	}
 	if _, err := os.Stat(filepath.Join(p, "steps")); err == nil {
 		return true

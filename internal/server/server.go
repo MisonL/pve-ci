@@ -611,6 +611,11 @@ func (s *Server) archiveDir(run *store.Run) (string, bool) {
 	if err := json.Unmarshal(run.VerdictJSON, &v); err != nil || v.Archive == "" {
 		return "", false
 	}
+	// 归档路径必须符合归档 namespace 的叶子布局且属于这个 run 自己：
+	// ".." 或形状不对的 archive 一律当作没有归档（否则 artifacts 接口会按它整树打包）。
+	if !archive.ValidRelPath(v.Archive) || !strings.HasSuffix(v.Archive, "/"+run.ID) {
+		return "", false
+	}
 	dir := filepath.Join(s.cfg.StateDir, filepath.FromSlash(v.Archive))
 	if _, err := os.Stat(dir); err != nil {
 		return "", false

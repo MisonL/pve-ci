@@ -60,6 +60,12 @@
   槽位与宿主侧已无调用方的 `check_single_line`；恢复演练在动手前检查 `sqlite3`/`rsync` 是否存在；
   wrapper 的 `TEMPLATE_VMID` 与 ci.json `vmid.template` 必须一致的约束写进
   `deploy/pve-host/pve-ci-host` 头部注释与 `deploy/lxc/README.md`。
+- 归档目录命名空间收口（跨租户证据注入的口子）：ci.json 的 `project` 现在必须是合法项目
+  slug（`schema.ValidProjectSlug`），`../` 之类的值在配置期就归类 `config_invalid`；
+  `writeRunArchive` 追加"归档必须留在 StateDir 之内"的兜底检查；`runner` 在服务端路径下要求
+  ci.json 的 `project` 与 run 所属项目一致，不一致即 `config_invalid`（此前 A 项目的 run 能把
+  自制证据写进 B 项目的归档树）；读回侧 `archiveDir` 只认归档 namespace 的叶子布局
+  （`<project>/<YYYY>/<MM>/<DD>/<runID>`）且必须属于该 run 自己。
 
 - 恢复演练（`deploy/lxc/install.md` 第 5 节）修掉四类会把健康恢复误判成失败的问题：回滚前先
   `systemctl stop`（`Type=simple` 下对仍 active 的单元再 `start` 是 no-op，旧版会在进程仍持有状态

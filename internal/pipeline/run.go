@@ -1159,6 +1159,11 @@ func writeRunArchive(d Deps, ci *ciproj.Project, v *verdict.Verdict, failureClas
 	}
 	rel := archive.RelPath(ci.Project, d.now(), v.RunID)
 	dir := filepath.Join(d.StateDir, filepath.FromSlash(rel))
+	// 归档路径必须留在 StateDir 之内：ci.Project 参与路径拼接，即使调用方绕过
+	// ciproj.Parse 构造出带 ../ 的 project，也不得在状态目录外建目录或写文件。
+	if back, rerr := filepath.Rel(d.StateDir, dir); rerr != nil || back == ".." || strings.HasPrefix(back, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("archive path %q escapes state dir", rel)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "steps"), 0o700); err != nil {
 		return err
 	}

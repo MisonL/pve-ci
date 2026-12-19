@@ -30,6 +30,33 @@ func TestRunnerConfigInvalidDoesNotTouchInfra(t *testing.T) {
 	}
 }
 
+// ci.json 的 project 必须与 run 所属项目一致：不一致时归档会写进别的项目的归档树
+// （跨项目证据注入），必须在配置期就归类 config_invalid、不进任何 VM 流程。
+func TestRunnerRejectsProjectMismatch(t *testing.T) {
+	const mismatch = `{
+  "schemaVersion": 2,
+  "project": "other-project",
+  "repoDir": "/r",
+  "source": { "requireClean": false, "allowedDirty": [] },
+  "build": [], "buildGuards": [], "stage": [],
+  "vm": { "template": 899, "clone": "linked", "network": "default-dhcp", "cpu": 1, "memoryMiB": 1024,
+          "startupTimeout": "8m", "stabilityWindow": "60s", "vmAgeDeadline": "90m" },
+  "policy": { "maxParallel": 1, "keepOnFailure": false,
+              "failureRetain": { "workWindow": "08:00-22:00", "workRetain": "60m", "idleRetain": "30m" },
+              "retainHardTtl": "2h", "runDeadline": "130m", "artifactsDir": "x",
+              "reuse": { "resultCache": true, "maxCacheAgeHours": 72, "warmSpare": 1, "spareMaxAgeHours": 24 } },
+  "steps": []
+}`
+	r := New(Deps{Emit: io.Discard})
+	res, err := r.Run(context.Background(), Request{RunID: "20261216T010203-demo-abcd", Project: "demo", CIConfig: []byte(mismatch)})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if res.Verdict.FailureClass == nil || *res.Verdict.FailureClass != verdict.FCConfigInvalid {
+		t.Fatalf("class = %v, want config_invalid", res.Verdict.FailureClass)
+	}
+}
+
 // 一期强制 WarmSpare=0：ci.json 里写了也不生效（无 spare 池，冷启动可预测）。
 func TestPhase1ForcesNoWarmSpare(t *testing.T) {
 	ci := &ciproj.Project{}

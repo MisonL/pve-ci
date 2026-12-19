@@ -271,7 +271,7 @@ func (fx *serverFx) completedRunWithArchive(secret string) string {
 	if _, err := fx.st.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch); err != nil {
 		fx.t.Fatal(err)
 	}
-	rel := "archive/p1/20261216/" + run.ID
+	rel := "p1/2026/12/16/" + run.ID
 	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(rel), "steps"), 0o700); err != nil {
 		fx.t.Fatal(err)
 	}
@@ -993,6 +993,35 @@ func TestDeleteProjectWithActiveRunRefused(t *testing.T) {
 	}
 	if _, err := fx.st.GetProject(context.Background(), "p1"); err != nil {
 		t.Fatalf("project must remain: %v", err)
+	}
+}
+
+// 归档读取也要守住 namespace：verdict.archive 必须落在 StateDir 内且符合 GC 认的
+// 归档叶子布局（<project>/<YYYY>/<MM>/<DD>/<runID>）；".." 或形状不对一律视为无归档，
+// 否则 artifacts 接口会把状态目录外的树打包出去。
+func TestArchiveDirRejectsNonCanonicalArchive(t *testing.T) {
+	fx := newServerFx(t)
+	run := &store.Run{ID: "20261216T010101-p1-eeee", VerdictJSON: []byte(`{"archive":".."}`)}
+	if dir, ok := fx.s.archiveDir(run); ok {
+		t.Fatalf("archive \"..\" must be rejected, got %q", dir)
+	}
+	// 形状不对（缺日期段）的已存在目录同样不认。
+	shortRel := "p1/20261216/" + run.ID
+	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(shortRel), "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run2 := &store.Run{ID: run.ID, VerdictJSON: []byte(`{"archive":"` + shortRel + `"}`)}
+	if dir, ok := fx.s.archiveDir(run2); ok {
+		t.Fatalf("non-canonical archive must be rejected, got %q", dir)
+	}
+	// 合法布局仍要认得。
+	goodRel := "p1/2026/12/16/" + run.ID
+	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(goodRel), "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run3 := &store.Run{ID: run.ID, VerdictJSON: []byte(`{"archive":"` + goodRel + `"}`)}
+	if dir, ok := fx.s.archiveDir(run3); !ok || !strings.HasSuffix(filepath.ToSlash(dir), goodRel) {
+		t.Fatalf("canonical archive must be accepted, got %q ok=%v", dir, ok)
 	}
 }
 

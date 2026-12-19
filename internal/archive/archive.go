@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/MisonL/pve-ci/internal/schema"
 )
 
 const (
@@ -24,6 +26,34 @@ const (
 // RelPath 返回 verdict.archive 相对路径：<project>/<YYYY>/<MM>/<DD>/<runId>。
 func RelPath(project string, day time.Time, runID string) string {
 	return path.Join(project, day.UTC().Format("2006/01/02"), runID)
+}
+
+// ValidRelPath 判断 verdict.archive 是否是归档 namespace 内的合法叶子相对路径：
+// <project>/<YYYY>/<MM>/<DD>/<runID>。项目段必须是合法 slug（否则 ".." 之类的值会
+// 让归档写出状态目录），日期段必须全是数字，末段必须是合法 runID。
+// 读回路径（server.archiveDir）与写入路径（pipeline.writeRunArchive）同口径。
+func ValidRelPath(rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) != 5 {
+		return false
+	}
+	if !schema.ValidProjectSlug(parts[0]) || !schema.ValidRunID(parts[4]) {
+		return false
+	}
+	if len(parts[1]) != 4 || len(parts[2]) != 2 || len(parts[3]) != 2 {
+		return false
+	}
+	for _, seg := range parts[1:4] {
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Seal 计算全部文件的校验和清单并写 sealed 标记（先 fsync 清单，再原子落标记）。

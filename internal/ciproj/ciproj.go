@@ -14,6 +14,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/guestpath"
+	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/staging"
 )
 
@@ -220,6 +221,11 @@ func Parse(raw []byte, source string) (*Project, error) {
 	}
 	if p.Project == "" || p.RepoDir == "" {
 		return nil, fmt.Errorf("ci.json project/repoDir must be set")
+	}
+	// project 会成为归档路径的第一段（<project>/<YYYY>/<MM>/<DD>/<runID>）：必须是合法
+	// 项目 slug，否则 "../" 之类的值会让归档写出状态目录。
+	if !schema.ValidProjectSlug(p.Project) {
+		return nil, fmt.Errorf("ci.json project %q is not a valid project slug ([a-z0-9][a-z0-9-]{0,63})", p.Project)
 	}
 	for _, b := range p.Build {
 		if b.Shell != "" && b.Shell != "bash" {

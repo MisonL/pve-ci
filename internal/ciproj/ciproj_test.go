@@ -159,6 +159,23 @@ func TestBuildEnvNameRejected(t *testing.T) {
 	}
 }
 
+// project 会成为归档路径的第一段（<project>/<YYYY>/<MM>/<DD>/<runID>）：必须是合法项目
+// slug（schema.ValidProjectSlug），否则 ../ 之类的值会让归档写出状态目录。
+func TestProjectMustBeValidSlug(t *testing.T) {
+	for _, bad := range []string{"../../../../tmp/pwn", "../p1", "P1", "a b", "proj/sub", ".hidden", "-lead", "p1_", "proj..x"} {
+		raw := strings.Replace(validJSON, `"project": "demoapp-uninstaller"`, `"project": "`+bad+`"`, 1)
+		if _, err := load(t, raw); err == nil {
+			t.Errorf("project %q must be rejected", bad)
+		}
+	}
+	for _, ok := range []string{"demoapp-uninstaller", "p1", "a-b-c"} {
+		raw := strings.Replace(validJSON, `"project": "demoapp-uninstaller"`, `"project": "`+ok+`"`, 1)
+		if _, err := load(t, raw); err != nil {
+			t.Errorf("project %q should be accepted: %v", ok, err)
+		}
+	}
+}
+
 // logPath/stdoutLog 走与 guest 读路径同一谓词：Win32 别名与通配符在配置期就拒绝，并归一成规范形式。
 func TestLogPathAliasesRejectedAndNormalized(t *testing.T) {
 	for _, bad := range []string{
