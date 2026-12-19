@@ -31,9 +31,10 @@ type fakeStep struct {
 
 // fakeExec records invocations and replays canned responses in order.
 type fakeExec struct {
-	mu    sync.Mutex
-	steps []fakeStep
-	err   error // applied to every call when set
+	mu     sync.Mutex
+	steps  []fakeStep
+	err    error // applied to every call when set
+	stepFn func(index int, argv []string) fakeStep
 
 	calls         int
 	concurrent    int
@@ -50,11 +51,13 @@ func (f *fakeExec) fn(ctx context.Context, argv []string, stdin io.Reader) ([]by
 		f.maxConcurrent = f.concurrent
 	}
 	idx := f.calls - 1
-	f.sshArgvs = append(f.sshArgvs, append([]string(nil), argv...))
+	argvCopy := append([]string(nil), argv...)
+	f.sshArgvs = append(f.sshArgvs, argvCopy)
 	step := fakeStep{}
 	if idx < len(f.steps) {
 		step = f.steps[idx]
 	}
+	stepFn := f.stepFn
 	f.mu.Unlock()
 	defer func() {
 		f.mu.Lock()
@@ -73,6 +76,9 @@ func (f *fakeExec) fn(ctx context.Context, argv []string, stdin io.Reader) ([]by
 
 	if f.err != nil {
 		return nil, nil, f.err
+	}
+	if stepFn != nil {
+		step = stepFn(idx, argvCopy)
 	}
 	if step.err != nil {
 		return []byte(step.stdout), []byte(step.stderr), step.err
@@ -107,13 +113,19 @@ func okRequest(t *testing.T) Request {
 
 func TestWindowsBuildSuccessAndCleanup(t *testing.T) {
 	ctx := context.Background()
-	ex := &fakeExec{steps: []fakeStep{
-		{stdout: "go1.27.5 windows/amd64"},
-		{stdout: "built"},
-		{stdout: testutil.Hex64("p") + "  hello-win.exe\n"},
+	req := okRequest(t)
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, "")}
+		default:
+			return fakeStep{}
+		}
 	}}
 	b := newWindowsCI(okConfig(), ex.fn)
-	res, err := b.Build(ctx, okRequest(t))
+	res, err := b.Build(ctx, req)
 	if err != nil || res.EnvFingerprint == "" {
 		t.Fatalf("%v %+v", err, res)
 	}
@@ -154,14 +166,24 @@ func TestWindowsBuildClassification(t *testing.T) {
 // 必须带上 stderr 尾部，否则 build-failed run 不产生归档时，编译错误无处可查（真机实测）。
 func TestWindowsBuildFailureSurfacesStderr(t *testing.T) {
 	ctx := context.Background()
-	ex := &fakeExec{steps: []fakeStep{
-		{stdout: "go1.27.5 windows/amd64"},
-		{stdout: "PVECI-SHA abcd\nPVECI-BUILDFAIL build step failed\n",
-			stderr: "#< CLIXML\n.\\main.go:3:13: syntax error: unexpected name syntax, expected (\n<Objs Version=\"1.1.0.1\"><Obj><MS><I64 N=\"SourceId\">1</I64></MS></Obj></Objs>",
-			err:    testutil.ExitErr(3)},
+	req := okRequest(t)
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			nonce := securityNonce(decodeEncodedCommands(argv))
+			return fakeStep{
+				stdout: "PVECI-" + nonce + " BUILDFAIL build step failed\n",
+				stderr: "#< CLIXML\n.\\main.go:3:13: syntax error: unexpected name syntax, expected (\n<Objs Version=\"1.1.0.1\"><Obj><MS><I64 N=\"SourceId\">1</I64></MS></Obj></Objs>",
+				err:    testutil.ExitErr(3),
+			}
+		default:
+			return fakeStep{}
+		}
 	}}
 	b := newWindowsCI(WindowsCIConfig{Host: "h", BuildTimeout: time.Minute}, ex.fn)
-	_, err := b.Build(ctx, okRequest(t))
+	_, err := b.Build(ctx, req)
 	if !errors.Is(err, ErrBuildFailed) || errors.Is(err, ErrBuildInfra) {
 		t.Fatalf("err = %v, want ErrBuildFailed", err)
 	}
@@ -225,15 +247,22 @@ func shaOf(body string) string {
 func TestWindowsBuildProductsManifest(t *testing.T) {
 	ctx := context.Background()
 	body := "binary"
-	ex := &fakeExec{steps: []fakeStep{
-		{stdout: "go1.27.5 windows/amd64"},
-		{stdout: "built\n" + shaOf(body) + "  hello-win.exe\n"},
-		{stdout: string(productsTar(t, "hello-win.exe", body))},
-	}}
-	b := newWindowsCI(okConfig(), ex.fn)
 	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
 		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
 		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, shaOf(body)+"  hello-win.exe")}
+		case 2:
+			return fakeStep{stdout: string(productsTar(t, "hello-win.exe", body))}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
 	res, err := b.Build(ctx, req)
 	if err != nil {
 		t.Fatalf("build: %v", err)
@@ -244,17 +273,55 @@ func TestWindowsBuildProductsManifest(t *testing.T) {
 	}
 }
 
-func TestWindowsBuildProductsShaMismatch(t *testing.T) {
+// stage.from 允许 repo 相对路径（真实 ci.json 写作 bin/hello-win.exe）：产物名校验
+// 不能把含 "/" 的合法路径判成危险名字（ciproj 同口径只拒绝对路径与 .. 段）。
+func TestWindowsBuildProductsWithNestedPath(t *testing.T) {
 	ctx := context.Background()
-	ex := &fakeExec{steps: []fakeStep{
-		{stdout: "go1.27.5 windows/amd64"},
-		{stdout: shaOf("expected") + "  hello-win.exe\n"},
-		{stdout: string(productsTar(t, "hello-win.exe", "tampered"))},
+	body := "binary"
+	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
+		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
+		CIJSON:    []byte(`{"stage":[{"from":"bin/hello-win.exe","to":"hello-win.exe"}]}`)}
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, shaOf(body)+"  bin/hello-win.exe")}
+		case 2:
+			return fakeStep{stdout: string(productsTar(t, "bin/hello-win.exe", body))}
+		default:
+			return fakeStep{}
+		}
 	}}
 	b := newWindowsCI(okConfig(), ex.fn)
+	res, err := b.Build(ctx, req)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(res.ProductsDir, "bin", "hello-win.exe"))
+	if err != nil || string(got) != body {
+		t.Fatalf("product: %q %v", got, err)
+	}
+}
+
+func TestWindowsBuildProductsShaMismatch(t *testing.T) {
+	ctx := context.Background()
 	req := Request{RunID: "20261216T010203-demo-abcd",
 		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
 		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, shaOf("expected")+"  hello-win.exe")}
+		case 2:
+			return fakeStep{stdout: string(productsTar(t, "hello-win.exe", "tampered"))}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
 	if _, err := b.Build(ctx, req); !errors.Is(err, ErrBuildFailed) {
 		t.Fatalf("mismatch: %v", err)
 	}
@@ -282,16 +349,22 @@ func decodePSCommand(t *testing.T, argv []string) string {
 // PATH 必须由后端显式设置（Git Bash /usr/bin 与 core_perl），不能依赖会话 PATH；build[].env 必须生效。
 func TestWindowsBuildExplicitPathAndStepEnv(t *testing.T) {
 	ctx := context.Background()
-	ex := &fakeExec{steps: []fakeStep{
-		{stdout: "go version go1.27.5 windows/amd64\nGNU bash, version 5.3\n"},
-		{stdout: "PVECI-DONE\n"},
-	}}
 	cfg := okConfig()
 	cfg.GitBashDir = `D:\Tools\Git`
-	b := newWindowsCI(cfg, ex.fn)
 	ci := `{"build":[{"id":"build","cmd":"go build -o bin/x.exe .","cwd":".","shell":"bash","timeout":"3m","env":{"GOOS":"windows","GOARCH":"amd64","CGO_ENABLED":"0"}}]}`
 	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
 		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"), CIJSON: []byte(ci)}
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go version go1.27.5 windows/amd64\nGNU bash, version 5.3\n"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, "")}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(cfg, ex.fn)
 	if _, err := b.Build(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +482,7 @@ func TestGitBashDirNormalized(t *testing.T) {
 func TestWindowsBuildUsesSystemTar(t *testing.T) {
 	ex := &fakeExec{}
 	b := newWindowsCI(okConfig(), ex.fn).(*windowsCI)
-	script := decodePSCommand(t, b.mainScript(`C:\ci\runs\x`, "#!/bin/bash\n", []string{"bin/x.exe"}))
+	script := decodePSCommand(t, b.mainScript(`C:\ci\runs\x`, "#!/bin/bash\n", []string{"x.exe"}, "0123456789abcdef0123456789abcdef"))
 	const wantExtract = `& "$env:SystemRoot\System32\tar.exe" -xf $tar -C $src`
 	if !strings.Contains(script, wantExtract) {
 		t.Errorf("main script must use system tar (%s):\n%s", wantExtract, script)
@@ -418,7 +491,7 @@ func TestWindowsBuildUsesSystemTar(t *testing.T) {
 		t.Errorf("main script must not call bare tar.exe:\n%s", script)
 	}
 	dir := t.TempDir()
-	manifest := []byte(strings.Repeat("a", 64) + "  bin/x.exe\n")
+	manifest := []byte(strings.Repeat("a", 64) + "  x.exe\n")
 	_ = b.downloadProducts(context.Background(), `C:\ci\runs\x`, manifest, dir)
 	if len(ex.sshArgvs) != 1 {
 		t.Fatalf("download calls = %d, want 1", len(ex.sshArgvs))
@@ -430,11 +503,12 @@ func TestWindowsBuildUsesSystemTar(t *testing.T) {
 }
 
 // 构建超时：BuildTimeout 杀掉的 ssh 是 ExitError(-1)；必须按构建 ctx 判成
-// build_infra_failed(transient)，并靠 run.pid + taskkill /T 杀远端进程树。
+// build_infra_failed(transient)，并靠 nonce 绑定的 run.pid + taskkill /T 杀远端进程树。
 func TestWindowsBuildTimeoutKillsTreeByPID(t *testing.T) {
 	var mu sync.Mutex
 	var argvs [][]string
 	calls := 0
+	var runNonce string
 	fn := func(ctx context.Context, argv []string, stdin io.Reader) ([]byte, []byte, error) {
 		mu.Lock()
 		calls++
@@ -445,10 +519,11 @@ func TestWindowsBuildTimeoutKillsTreeByPID(t *testing.T) {
 		case 1:
 			return []byte("go1.27.5 windows/amd64"), nil, nil
 		case 2:
+			runNonce = securityNonce(decodeEncodedCommands(argv))
 			<-ctx.Done() // 模拟长构建被 BuildTimeout 终止
 			return nil, nil, exitError{code: -1}
 		case 3:
-			return []byte("4242\n"), nil, nil // 读 run.pid
+			return []byte(runNonce + " 4242\n"), nil, nil // 读 run.pid
 		default:
 			return nil, nil, nil // taskkill
 		}
@@ -522,13 +597,14 @@ func TestWindowsBuildFailureCleansResultDir(t *testing.T) {
 // BuildTimeout 必须覆盖产物下载阶段：主构建成功后下载卡住也要在预算内失败且归为 infra。
 func TestWindowsProductDownloadHonorsBuildTimeout(t *testing.T) {
 	var calls int
+	var req Request
 	fn := func(ctx context.Context, argv []string, stdin io.Reader) ([]byte, []byte, error) {
 		calls++
 		switch calls {
 		case 1:
 			return []byte("go1.27.5 windows/amd64"), nil, nil
 		case 2:
-			return []byte("built\n" + shaOf("binary") + "  hello-win.exe\n"), nil, nil
+			return []byte(trustedSecurityOutput(t, argv, req, true, true, shaOf("binary")+"  hello-win.exe")), nil, nil
 		default:
 			<-ctx.Done()
 			return nil, nil, exitError{code: -1}
@@ -537,7 +613,7 @@ func TestWindowsProductDownloadHonorsBuildTimeout(t *testing.T) {
 	cfg := okConfig()
 	cfg.BuildTimeout = 100 * time.Millisecond
 	b := newWindowsCI(cfg, fn)
-	req := Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
+	req = Request{RunID: "20261216T010203-demo-abcd", Project: "demo",
 		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
 		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
 	_, err := b.Build(context.Background(), req)
@@ -550,15 +626,22 @@ func TestWindowsProductDownloadHonorsBuildTimeout(t *testing.T) {
 // 只删 ProductsDir 会把整个气泡目录留在 /tmp。
 func TestWindowsBuildResultExposesRootDir(t *testing.T) {
 	body := "binary"
-	ex := &fakeExec{steps: []fakeStep{
-		{stdout: "go1.27.5 windows/amd64"},
-		{stdout: "built\n" + shaOf(body) + "  hello-win.exe\n"},
-		{stdout: string(productsTar(t, "hello-win.exe", body))},
-	}}
-	b := newWindowsCI(okConfig(), ex.fn)
 	req := Request{RunID: "20261216T010203-demo-root", Project: "demo",
 		SourceTar: testutil.MkTarBody(t, "main.go", "package main\n"),
 		CIJSON:    []byte(`{"stage":[{"from":"hello-win.exe","to":"hello-win.exe"}]}`)}
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, shaOf(body)+"  hello-win.exe")}
+		case 2:
+			return fakeStep{stdout: string(productsTar(t, "hello-win.exe", body))}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
 	res, err := b.Build(context.Background(), req)
 	if err != nil {
 		t.Fatalf("build: %v", err)

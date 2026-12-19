@@ -11,3 +11,4 @@ config.local.json
 *.db-shm
 /var/
 /backups/
+scripts/audit-local.txt

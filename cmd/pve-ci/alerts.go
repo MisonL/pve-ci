@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/supervisor"
 )
 
@@ -28,6 +29,7 @@ func writeAlertJSON(dir string, body []byte, now time.Time) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
+	body = archive.Redact(body)
 	name := filepath.Join(dir, alertFileName(now))
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {

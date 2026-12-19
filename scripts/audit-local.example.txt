@@ -1,0 +1,7 @@
+# Local-only extended regular expressions, one per line.
+# Blank lines and lines beginning with # are ignored.
+# Keep organization-specific terms in scripts/audit-local.txt, which is ignored by Git.
+# Example placeholders:
+# <公司名>
+# <内部域名>
+# <内部前缀>[A-Z_]+

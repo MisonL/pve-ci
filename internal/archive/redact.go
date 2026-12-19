@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net"
 	"regexp"
 	"strings"
 )
@@ -34,7 +35,9 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)PVEAPIToken=[^\s"'}]+`), `PVEAPIToken=[REDACTED]`}, // PVE API token 形态（止于引号/花括号，保持 JSON 完整）
 	{regexp.MustCompile(`(?i)\bbearer\s+[^\s]+`), `Bearer [REDACTED]`},          // Authorization: bearer ...
 	{regexp.MustCompile(`(?i)\bauthorization\s*:\s*basic\s+[^\s]+`), `Authorization: Basic [REDACTED]`},
-	{regexp.MustCompile(`(?i)\b(set-?cookie|cookie)\s*:\s*[^\r\n]+`), `${1}: [REDACTED]`}, // 会话 cookie 头
+	{regexp.MustCompile(`(?i)\b(set-?cookie|cookie)\s*:\s*[^\r\n]+`), `${1}: [REDACTED]`},             // 会话 cookie 头
+	{regexp.MustCompile(`(?i)\b(pve_ci_session|session)\s*=\s*[^\s"'},;\[\]\)]+`), `${1}=[REDACTED]`}, // 裸会话 cookie 赋值
+	{regexp.MustCompile(`(?i)\btok\s*=\s*[0-9a-f]{16,}\b`), `tok=[REDACTED-TOKEN]`},                   // reap 所有权凭证
 	// 常见 token 前缀（GitHub/Slack/Anthropic/OpenAI）：前缀本身足以判定是凭据。
 	{regexp.MustCompile(`\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abp]-[A-Za-z0-9-]{8,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{8,})\b`), `[REDACTED-TOKEN]`},
 	{regexp.MustCompile(`\b[A-Za-z0-9._%+-]+:[^@\s]+@`), `[REDACTED-CRED@]`}, // user:pass@host
@@ -55,7 +58,11 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5}\b`), `[REDACTED-MAC]`},
 	{regexp.MustCompile(`\bS-1-5-21(?:-\d+){2,4}\b`), `[REDACTED-SID]`},
 	{regexp.MustCompile(`(?i)\b[A-Z]:\\Users\\[^\\\s]+`), `[REDACTED-USERDIR]`},
+	{regexp.MustCompile(`(?i)/(?:Users|home)/[^\s"'},;\]\)]+`), `[REDACTED-USERDIR]`},
+	{regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:internal|local|lan|corp|home|test|intranet|private|invalid)\b`), `[REDACTED-HOST]`},
 }
+
+var ipv6CandidateRe = regexp.MustCompile(`[0-9A-Fa-f:.]{2,}`)
 
 // sensitiveKeyRe 命中以敏感词结尾的 JSON 键名（token/password/passwd/secret，含 access_token、apiToken、client_secret），
 // 不误伤 tokens/token_count/secretary 这类非密钥字段。
@@ -93,7 +100,21 @@ func redactText(b []byte) []byte {
 	for _, r := range redactions {
 		out = r.re.ReplaceAll(out, []byte(r.repl))
 	}
+	out = redactIPv6(out)
 	return out
+}
+
+func redactIPv6(b []byte) []byte {
+	return ipv6CandidateRe.ReplaceAllFunc(b, func(candidate []byte) []byte {
+		if bytes.Count(candidate, []byte(":")) < 2 {
+			return candidate
+		}
+		ip := net.ParseIP(string(candidate))
+		if ip == nil {
+			return candidate
+		}
+		return []byte(`[REDACTED-IPV6]`)
+	})
 }
 
 func isJSONSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }

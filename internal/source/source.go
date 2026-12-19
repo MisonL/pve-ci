@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"syscall"
 
 	"github.com/MisonL/pve-ci/internal/schema"
@@ -53,88 +52,87 @@ func (s *Store) Open(ctx context.Context, tarSHA string) (*os.File, error) {
 	return os.Open(p)
 }
 
-// pemMarkerPrefix 与下面各条拼接成完整的小写 PEM 标记：
-// 常量表达式在编译期折叠、运行时字符串不变；源码里不出现整段字面量，密钥扫描
-// 就不会把这份匹配字面量清单误判为真实私钥（无需任何全局豁免）。
-const pemMarkerPrefix = "-----begin "
-
-var secretPatterns = []string{
-	pemMarkerPrefix + "openssh private key-----",
-	pemMarkerPrefix + "rsa private key-----",
-	pemMarkerPrefix + "ec private key-----",
-	pemMarkerPrefix + "dsa private key-----",
-	pemMarkerPrefix + "encrypted private key-----",
-	pemMarkerPrefix + "private key-----",
-	pemMarkerPrefix + "pgp private key block-----",
-	"pveapitoken=",
-	"pve_ci_token=",
-	"github_token=",
-	"access_token=",
-	"bearer ",
+type secretPattern struct {
+	kind string
+	re   *regexp.Regexp
 }
 
-// 短前缀必须有足够长的 token 体才算凭据：4 字节子串（如 ghp_ / akia）在二进制快照里
-// 随机命中的概率不低，会把合法快照误杀成 ErrSecretDetected。
-var secretRegexps = []*regexp.Regexp{
-	regexp.MustCompile(`akia[0-9a-z]{16}`),
-	regexp.MustCompile(`ghp_[a-z0-9]{20,}`),
-	regexp.MustCompile(`github_pat_[a-z0-9_]{20,}`),
-	regexp.MustCompile(`xox[abp]-[a-z0-9-]{10,}`),
-	regexp.MustCompile(`sk-(?:ant|proj)-[a-z0-9_-]{8,}`),
+// secretPatterns 是源码快照扫描规则的唯一出处。规则只记录类型和正则，
+// 命中时不保留或回显匹配到的凭据内容。
+var secretPatterns = []secretPattern{
+	{kind: "pem-private-key", re: regexp.MustCompile(`(?i)-----begin (?:openssh |rsa |ec |dsa |encrypted )?private key-----|-----begin pgp private key block-----`)},
+	{kind: "pve-token-assignment", re: regexp.MustCompile(`(?i)\b(?:pveapitoken|pve_ci_token)\s*=`)},
+	{kind: "token-assignment", re: regexp.MustCompile(`(?i)\b(?:github_token|access_token)\s*=`)},
+	{kind: "bearer-token", re: regexp.MustCompile(`(?i)(?:\bauthorization\s*:\s*bearer\s+\S+|bearer\s+[a-z0-9._~+/=-]{6,})`)},
+	{kind: "aws-access-key-id", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:akia|asia)[a-z0-9]{16}(?:$|[^a-z0-9])`)},
+	{kind: "github-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})(?:$|[^a-z0-9_])`)},
+	{kind: "gitlab-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])glpat-[a-z0-9_-]{20,}(?:$|[^a-z0-9_-])`)},
+	{kind: "npm-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])npm_[a-z0-9]{20,}(?:$|[^a-z0-9])`)},
+	{kind: "slack-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])xox[abpr]-[a-z0-9-]{10,}(?:$|[^a-z0-9-])`)},
+	{kind: "anthropic-or-openai-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])sk-(?:ant|proj)-[a-z0-9_-]{8,}(?:$|[^a-z0-9_-])`)},
+	{kind: "stripe-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_live_[a-z0-9]{16,}(?:$|[^a-z0-9])`)},
+	{kind: "digitalocean-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])dop_v1_[a-z0-9]{20,}(?:$|[^a-z0-9])`)},
+	{kind: "google-api-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])AIza[a-z0-9_-]{35}(?:$|[^a-z0-9_-])`)},
+	{kind: "aws-secret-access-key", re: regexp.MustCompile(`(?i)\b(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?access[_-]?key)\s*[:=]\s*["']?[a-z0-9+/]{40}(?:={0,2})?(?:$|[^a-z0-9+/=])`)},
+	{kind: "jwt", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])eyj[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+(?:$|[^a-z0-9_-])`)},
+	{kind: "database-connection-string", re: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|cassandra|memcached|nats|kafka):\/\/(?:[^\/\s:@]+:[^\/\s@]*|:[^\/\s@]*)@[^\/\s?#]+`)},
 }
 
-// scanSecrets 按块扫描整个 tar 流。二进制快照可能整份没有换行，
-// 不能按行切分；块之间保留最长模式长度的重叠，避免模式跨块漏检。
-func scanSecrets(path string) (bool, error) {
+type secretMatch struct {
+	kind   string
+	offset int64
+}
+
+func (m *secretMatch) Error() string {
+	return fmt.Sprintf("%s: %s at offset %d", ErrSecretDetected, m.kind, m.offset)
+}
+
+func (m *secretMatch) Unwrap() error { return ErrSecretDetected }
+
+// findSecret 按块扫描整个 tar 流。二进制快照可能整份没有换行，
+// 不能按行切分；块之间保留固定重叠，避免规则跨块漏检。
+func findSecret(path string) (*secretMatch, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer f.Close()
-	longest := 0
-	for _, p := range secretPatterns {
-		if len(p) > longest {
-			longest = len(p)
-		}
-	}
 	const chunk = 1 << 20
+	const overlap = 1 << 16
 	buf := make([]byte, chunk)
-	lower := make([]byte, chunk+longest)
-	win := make([]byte, 0, chunk+longest)
+	win := make([]byte, 0, chunk+overlap)
+	var windowOffset int64
 	for {
 		n, rerr := f.Read(buf)
 		if n > 0 {
 			win = append(win, buf[:n]...)
-			for i, c := range win {
-				if c >= 'A' && c <= 'Z' {
-					c += 'a' - 'A'
-				}
-				lower[i] = c
-			}
-			hay := string(lower[:len(win)])
+			hay := string(win)
 			for _, p := range secretPatterns {
-				if strings.Contains(hay, p) {
-					return true, nil
+				if loc := p.re.FindStringIndex(hay); loc != nil {
+					return &secretMatch{kind: p.kind, offset: windowOffset + int64(loc[0])}, nil
 				}
 			}
-			for _, re := range secretRegexps {
-				if re.MatchString(hay) {
-					return true, nil
-				}
+			if len(win) > overlap {
+				drop := len(win) - overlap
+				windowOffset += int64(drop)
+				win = win[drop:]
 			}
-			keep := longest - 1
-			if keep > len(win) {
-				keep = len(win)
-			}
-			win = win[len(win)-keep:]
 		}
 		if errors.Is(rerr, io.EOF) {
-			return false, nil
+			return nil, nil
 		}
 		if rerr != nil {
-			return false, rerr
+			return nil, rerr
 		}
 	}
+}
+
+func scanSecrets(path string) (bool, error) {
+	match, err := findSecret(path)
+	if err != nil {
+		return false, err
+	}
+	return match != nil, nil
 }
 
 // Save validates, deduplicates and stores a tar snapshot.
@@ -194,13 +192,15 @@ func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, ma
 	if err != nil {
 		return nil, err
 	}
-	secret, err := scanSecrets(tmpPath)
+	match, err := findSecret(tmpPath)
 	if err != nil {
 		return nil, err
 	}
-	if secret {
-		_ = s.st.AppendAudit(ctx, actor, "secret_detected", project, "denied", map[string]any{"tarSha": tarSHA})
-		return nil, ErrSecretDetected
+	if match != nil {
+		_ = s.st.AppendAudit(ctx, actor, "secret_detected", project, "denied", map[string]any{
+			"tarSha": tarSHA, "kind": match.kind, "offset": match.offset,
+		})
+		return nil, match
 	}
 	contentSHA, err := ContentSHA(manifest)
 	if err != nil {
