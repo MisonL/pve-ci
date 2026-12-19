@@ -9,6 +9,9 @@
 # stdin: every qm/pvesm flag is fixed here.
 #
 # Deployment constants: edit the constants below at install time.
+# TEMPLATE_VMID must equal vmid.template in the controller's ci.json: the host
+# only lets read verbs touch the template VMID plus the 9xx CI pool, and a
+# mismatch surfaces as a template read rejected by the host (preflight fails).
 set -u
 
 TEMPLATE_VMID=899
@@ -80,12 +83,6 @@ check_vmid() {
 check_vmid_read() {
 	[ "$1" = "$TEMPLATE_VMID" ] && return 0
 	check_vmid "$1"
-}
-
-check_single_line() {
-	[ ${#1} -le "$2" ] || die "value too long" 65
-	case "$1" in *..*) die "dot-dot not allowed" 65 ;; esac
-	case "$1" in /*) die "absolute path not allowed" 65 ;; esac
 }
 
 check_tail() {

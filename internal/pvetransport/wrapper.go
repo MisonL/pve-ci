@@ -40,8 +40,6 @@ const (
 	slotShutdownTimeout
 	slotTimeout
 	slotPid
-	slotCount
-	slotOffset
 	slotSize
 	slotLength
 	slotMirrorPath
@@ -112,15 +110,15 @@ var (
 	// RE_SIZE/RE_LEN 同语法。前导零必须拒掉：宿主 iso-put 用字符串比对 actual != size，
 	// mirror-put 用数值比对 -eq，同一输入（010）在两个动词上给出两种结论。
 	reSizeDigits = regexp.MustCompile(`^(0|[1-9][0-9]{0,12})$`)
-	// 数字槽位与 wrapper 的 RE_TIMEOUT_3/4、RE_ARGC、RE_PID、RE_COUNT、RE_OFFSET 同宽：
+	// 数字槽位与 wrapper 的 RE_TIMEOUT_3/4、RE_ARGC、RE_PID 同宽：
 	// 都是纯数字（无符号），vmid 是恰好三位 9xx（wrapper check_vmid）。Atoi 会把 "+5"、
-	// "0950" 也解析成数字，必须先过这里的形状。
+	// "0950" 也解析成数字，必须先过这里的形状。file-read 的 count/offset 不走 slot
+	// （经 pvesh-get 路径传入），边界在 FileRead 里直接同 RE_COUNT/RE_OFFSET 对齐。
 	reVmidDigits = regexp.MustCompile(`^9[0-9]{2}$`)
 	reDigits2    = regexp.MustCompile(`^[0-9]{1,2}$`)
 	reDigits3    = regexp.MustCompile(`^[0-9]{1,3}$`)
 	reDigits4    = regexp.MustCompile(`^[0-9]{1,4}$`)
 	reDigits10   = regexp.MustCompile(`^[0-9]{1,10}$`)
-	reDigits15   = regexp.MustCompile(`^[0-9]{1,15}$`)
 	reSince      = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
 	reIP         = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
 	reHost       = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
@@ -197,22 +195,6 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 		n, _ := strconv.Atoi(line)
 		if n <= 0 || n > 1<<31 {
 			return fmt.Errorf("%w: pid %q", ErrTokenInvalid, line)
-		}
-	case slotCount:
-		if !reDigits10.MatchString(line) {
-			return fmt.Errorf("%w: count %q", ErrTokenInvalid, line)
-		}
-		n, _ := strconv.ParseInt(line, 10, 64)
-		if n < 1 || n > 16<<20 {
-			return fmt.Errorf("%w: count %q", ErrTokenInvalid, line)
-		}
-	case slotOffset:
-		if !reDigits15.MatchString(line) {
-			return fmt.Errorf("%w: offset %q", ErrTokenInvalid, line)
-		}
-		n, _ := strconv.ParseInt(line, 10, 64)
-		if n < 0 {
-			return fmt.Errorf("%w: offset %q", ErrTokenInvalid, line)
 		}
 	case slotSize, slotLength:
 		// 纯数字且位数与 wrapper 的 RE_SIZE/RE_LEN 一致（+10、-0 会被宿主拒掉，在控制器
@@ -703,6 +685,8 @@ const (
 	fileReadChunkMax = 1 << 20
 	// 单文件证据上限 64MiB，超出即拒绝并报错。
 	fileReadMaxBytes = 64 << 20
+	// 宿主 RE_OFFSET 只放行最多 15 位十进制；控制器同界，别让超限 offset 走到运行期。
+	fileReadMaxOffset = 999_999_999_999_999
 )
 
 func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string, offset, count int64) (FileReadResult, error) {
@@ -713,7 +697,7 @@ func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string,
 	if err != nil {
 		return FileReadResult{}, fmt.Errorf("%w: %v", ErrTokenInvalid, err)
 	}
-	if offset < 0 || count < 1 || count > fileReadChunkMax {
+	if offset < 0 || offset > fileReadMaxOffset || count < 1 || count > fileReadChunkMax {
 		return FileReadResult{}, fmt.Errorf("%w: offset %d count %d", ErrTokenInvalid, offset, count)
 	}
 	pveshPath := fmt.Sprintf("/nodes/%s/qemu/%d/agent/file-read", t.cfg.Node, vmid)
@@ -752,7 +736,7 @@ func (t *SSHTransport) FileReadAll(ctx context.Context, vmid int, guestPath stri
 // ---- 只读 host 查询 ----
 
 func (t *SSHTransport) PveshGet(ctx context.Context, p PveshPath) ([]byte, error) {
-	pathStr, err := p.render(t.cfg.Node)
+	pathStr, err := p.render(t.cfg.Node, t.cfg.VMID.Template)
 	if err != nil {
 		return nil, err
 	}

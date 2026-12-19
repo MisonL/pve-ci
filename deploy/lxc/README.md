@@ -12,7 +12,10 @@ Phase 1 runs the controller as one unprivileged LXC on the PVE host.
   `/etc/sudoers.d/pve-ci` (0440 root:root), and the controller public key to
   `~pve-ci/.ssh/authorized_keys` with `command=...,restrict,from=<LXC addr>`.
   Edit the constants at the top of the wrapper (template VMID, storage names,
-  mirror root, CI network) to match the deployment.
+  mirror root, CI network) to match the deployment. The wrapper's
+  `TEMPLATE_VMID` must equal `vmid.template` in the controller's `ci.json`:
+  the host only lets read verbs touch the template VMID plus the 9xx CI pool,
+  so a mismatch shows up as a rejected template read (preflight fails).
 - State: `/var/lib/pve-ci` on the LXC (SQLite + archives). Use the hot-backup
   helper (`deploy/lxc/backup.sh`): every run writes a self-contained set
   `sets/<stamp>/` holding `ci.db` plus the `state/` mirror (encrypted mode: one

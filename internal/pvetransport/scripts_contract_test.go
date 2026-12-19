@@ -233,6 +233,7 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		// volid 名字里的 ".." 子串同样拒绝，避免建得出却被 iso-delete/sha256 拒掉的残留。
 		{"iso-path-dotdot-volid-refused", "iso-path", "hdd:iso/ci-a..b.iso\n", 65, "dot-dot not allowed"},
 		{"iso-alloc-dotdot-volid-refused", "iso-alloc", "hdd:iso/ci-a..b.iso\n100\n", 65, "dot-dot not allowed"},
+		{"scsi-dotdot-volid-refused", "qm-set-scsi-iso", "950\nhdd:iso/ci-a..b.iso,media=cdrom\n", 65, "dot-dot not allowed"},
 		// 行式动词的参数块上限 1MiB：超过就在解析前拒绝（在临时文件上判，不靠 bash 变量）。
 		{"param-block-too-large", "qm-config", "950\n" + strings.Repeat("a", 1048577) + "\n", 65, "param block too large"},
 		// 不以换行结尾的多余输入也必须算多余（read 在 EOF 时返回 1 但已把字节写进变量）。

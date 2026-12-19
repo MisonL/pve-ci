@@ -243,7 +243,9 @@ func (b *flexBool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (p PveshPath) render(node string) (string, error) {
+// render 把枚举路径渲染成 pvesh GET 路径。template 是配置里的模板 VMID：
+// 宿主 wrapper 的 check_vmid_read 只放行"模板 VMID 或 9xx"，渲染端必须同口径。
+func (p PveshPath) render(node string, template int) (string, error) {
 	switch p.Kind {
 	case PNodeStatus:
 		return "/nodes/" + node + "/status", nil
@@ -268,7 +270,7 @@ func (p PveshPath) render(node string) (string, error) {
 		}
 		return "/nodes/" + node + "/tasks/" + p.UPID + "/" + leaf, nil
 	case PQemuPending, PQemuStatusCurrent, PQemuConfig:
-		if err := tcheckReadVmid(p.VMID); err != nil {
+		if err := tcheckReadVmid(p.VMID, template); err != nil {
 			return "", err
 		}
 		leaf := "pending"
@@ -284,9 +286,12 @@ func (p PveshPath) render(node string) (string, error) {
 	return "", fmt.Errorf("%w: pvesh kind %d", ErrTokenInvalid, p.Kind)
 }
 
-func tcheckReadVmid(vmid int) error {
-	if vmid <= 0 || vmid > 999999 {
-		return fmt.Errorf("%w: vmid %d", ErrTokenInvalid, vmid)
+// tcheckReadVmid 与宿主 check_vmid_read 同口径：模板 VMID 或 9xx（控制器不得放宽到
+// 任意正整数，否则运行期才被宿主拒）。
+func tcheckReadVmid(vmid, template int) error {
+	s := strconv.Itoa(vmid)
+	if s == strconv.Itoa(template) || reVmidDigits.MatchString(s) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: vmid %d", ErrTokenInvalid, vmid)
 }

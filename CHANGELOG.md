@@ -53,6 +53,13 @@
   `qm-set-description` 同规则。`expect_eof` 现在也能识别"最后一行没有换行"的多余输入；
   framed 载荷的耗尽检查改用 `head -c 1` 探字节（`read -N` 需要 bash >= 4.1，在旧 bash 上报错
   返回 2，会让守卫静默失效）。
+- 续上批：`pvesh-get` 读路径里的 VMID 改为与宿主 `check_vmid_read` 同口径（只放行模板 VMID 或
+  9xx，此前控制器放行 1–999999，运行期才被宿主拒）；`qm-set-scsi-iso` 的 `,media=cdrom` 形式
+  补上 `..` 子串拒绝的两侧用例；`FileRead` 的 `offset` 上限与宿主 `RE_OFFSET`（15 位）对齐；
+  写动词 `slotVmid` 的 9xx 形状校验补测试；删掉未被任何动词使用的 `slotCount`/`slotOffset`
+  槽位与宿主侧已无调用方的 `check_single_line`；恢复演练在动手前检查 `sqlite3`/`rsync` 是否存在；
+  wrapper 的 `TEMPLATE_VMID` 与 ci.json `vmid.template` 必须一致的约束写进
+  `deploy/pve-host/pve-ci-host` 头部注释与 `deploy/lxc/README.md`。
 
 - 恢复演练（`deploy/lxc/install.md` 第 5 节）修掉四类会把健康恢复误判成失败的问题：回滚前先
   `systemctl stop`（`Type=simple` 下对仍 active 的单元再 `start` 是 no-op，旧版会在进程仍持有状态

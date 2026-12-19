@@ -511,6 +511,24 @@ func TestFileReadSendsCanonicalPath(t *testing.T) {
 	}
 }
 
+// file-read 的 offset 经 pvesh-get 路径传给宿主，宿主按 RE_OFFSET（最多 15 位）拒掉；
+// 控制器必须先同口径拦住，不能放行 16 位 offset 到运行期才被宿主拒。
+func TestFileReadOffsetMatchesWrapper(t *testing.T) {
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	if _, err := tr.FileRead(context.Background(), 912, `C:\ci\logs\r1.log`, 1_000_000_000_000_000, 16); !errors.Is(err, ErrTokenInvalid) {
+		t.Errorf("16-digit offset err = %v, want ErrTokenInvalid", err)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("out-of-range offset must not reach exec: %v", rec.calls)
+	}
+	rec2 := &recorder{scripts: []script{{stdout: `{"result":{"buffer":"","truncated":false,"bytes-read":0}}`}}}
+	tr2 := newWithExec(testConfig(), rec2.exec)
+	if _, err := tr2.FileRead(context.Background(), 912, `C:\ci\logs\r1.log`, 999_999_999_999_999, 16); err != nil {
+		t.Errorf("15-digit offset must be accepted: %v", err)
+	}
+}
+
 // 镜像日志名限定为 ci-log-<id>.jsonl：通配符、空白、分隔符一律拒绝（wrapper 侧同一谓词）。
 func TestMirrorPathNameIsStrict(t *testing.T) {
 	cfg := testConfig()
@@ -755,6 +773,11 @@ func TestNumericSlotsRejectNonDigitForms(t *testing.T) {
 		{"qm-guest-exec", "950\n+60\n0\n1\nx\n"},
 		{"qm-guest-exec", "950\n60\n0\n+1\nx\n"},
 		{"qm-guest-exec-status", "950\n+5\n"},
+		// 写动词的 vmid 槽位（slotVmid）同样要按 9xx 形状校验。
+		{"qm-start", "+950\n"},
+		{"qm-shutdown", "0950\n30\n0\n"},
+		{"qm-guest-exec", "+950\n0\n0\n1\nx\n"},
+		{"qm-guest-exec-status", "+950\n5\n"},
 	} {
 		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(tc.in)); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("%s %q err = %v, want ErrTokenInvalid", tc.verb, tc.in, err)
@@ -797,11 +820,36 @@ func TestVolidRejectsDotDotSubstring(t *testing.T) {
 	}
 	rec := &recorder{}
 	tr := newWithExec(testConfig(), rec.exec)
-	if _, err := tr.HostVerb(context.Background(), "qm-set-scsi-iso", strings.NewReader("950\nhdd:iso/ci-a..b.iso\n")); !errors.Is(err, ErrTokenInvalid) {
-		t.Errorf("scsi volid with .. err = %v, want ErrTokenInvalid", err)
+	// scsi volid 必须带 ,media=cdrom 才匹配 reSCSIVolid：不带后缀的用例走不到这条分支。
+	for _, in := range []string{
+		"950\nhdd:iso/ci-a..b.iso,media=cdrom\n",
+		"950\nhdd:iso/ci-a..b.iso\n",
+	} {
+		if _, err := tr.HostVerb(context.Background(), "qm-set-scsi-iso", strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("scsi volid %q err = %v, want ErrTokenInvalid", in, err)
+		}
 	}
 	if len(rec.calls) != 0 {
 		t.Fatalf("dot-dot volids must not reach exec: %v", rec.calls)
+	}
+}
+
+// pvesh 读路径里的 VMID 必须与宿主 check_vmid_read 同界：只放行模板 VMID 或 9xx。
+// 控制器放宽成"任意正整数"时，宿主会在中途拒绝（配置类分歧不该留到运行期）。
+func TestPveshReadVmidMatchesWrapper(t *testing.T) {
+	rec := &recorder{scripts: []script{{}, {}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	if _, err := tr.PveshGet(context.Background(), PveshPath{Kind: PQemuConfig, VMID: 898}); !errors.Is(err, ErrTokenInvalid) {
+		t.Errorf("non-template non-9xx vmid err = %v, want ErrTokenInvalid", err)
+	}
+	if _, err := tr.PveshGet(context.Background(), PveshPath{Kind: PQemuConfig, VMID: 912}); err != nil {
+		t.Errorf("9xx vmid rejected: %v", err)
+	}
+	if _, err := tr.PveshGet(context.Background(), PveshPath{Kind: PQemuConfig, VMID: 899}); err != nil {
+		t.Errorf("template vmid rejected: %v", err)
+	}
+	if len(rec.calls) != 2 {
+		t.Fatalf("only 9xx/template vmid may reach exec: %v", rec.calls)
 	}
 }
 

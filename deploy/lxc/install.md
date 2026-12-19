@@ -161,6 +161,11 @@ SET=${1:?usage: restore-drill.sh <backup-set-dir>}
 [ "$READY_TIMEOUT" -gt 0 ] 2>/dev/null || { echo "restore: READY_TIMEOUT must be a positive integer" >&2; exit 1; }
 # 就绪探针依赖 curl；缺了就明说，别把"命令不存在"当成"服务不健康"而触发无谓回滚。
 command -v curl >/dev/null 2>&1 || { echo "restore: curl is required for the readiness probe (apt-get install -y curl)" >&2; exit 1; }
+# 演练还要 sqlite3（完整性校验）和 rsync（状态目录同步）：缺任一都要在动手前说清楚，
+# 别把"命令不存在"当成"校验失败/同步失败"。
+for bin in sqlite3 rsync; do
+  command -v "$bin" >/dev/null 2>&1 || { echo "restore: $bin is required by the restore drill (apt-get install -y $bin)" >&2; exit 1; }
+done
 HEALTH_URL="$HEALTH_SCHEME://$HEALTH_HOST:$HEALTH_PORT/readyz"
 PREV_DIR=""
 tmp=$(mktemp -d /var/lib/.pve-ci-restore.XXXXXX) || { echo "restore: mktemp failed" >&2; exit 1; }
