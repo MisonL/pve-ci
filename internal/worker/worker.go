@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
@@ -73,8 +74,18 @@ type Worker struct {
 	opMu sync.Mutex
 	// degraded 表示最近一轮 Reconcile 因基础设施错误失败（宿主不可达 / 存储读失败）：
 	// 期间跳过队列认领与收敛，等下一轮 Reconcile 成功再恢复；server 保持在线。
-	degraded bool
+	// 用 atomic：HTTP 出口（/healthz、/readyz）会在另一个 goroutine 读它。
+	degraded atomic.Bool
+	// reconcileFailedAudited：本次降级是否已成功写下 reconcile_failed 审计。
+	// 写失败时不置位，下一轮失败继续补写——降级事实不能因为一次 DB 抖动永久消失。
+	reconcileFailedAudited atomic.Bool
+	// reconcileRecoveryPending：恢复审计待写（写失败时留到下一轮成功收敛补写）。
+	reconcileRecoveryPending atomic.Bool
 }
+
+// Degraded 报告最近一轮收敛是否处于降级态（宿主实况未知，期间不认领新 run）。
+// 供 HTTP 出口暴露——降级此前只活在进程内，运维看不到。
+func (w *Worker) Degraded() bool { return w.degraded.Load() }
 
 func New(d Deps, cfg Config) *Worker {
 	if d.Now == nil {
@@ -139,7 +150,7 @@ func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
 		w.noteReconcileRecovered(ctx)
 		w.nextReconcile = now.Add(w.reconcileEvery())
 	}
-	if w.degraded {
+	if w.degraded.Load() {
 		// 宿主实况未知（上一轮收敛失败）：不认领新 run，等下一次 Reconcile 成功；
 		// 队列截止与 follower 结算不需要宿主实况，照常执行。
 		return w.settleQueueOnly(ctx, w.d.Now())
@@ -619,23 +630,52 @@ func (w *Worker) logf(format string, args ...any) {
 	fmt.Fprintf(w.d.Log, "worker: "+format+"\n", args...)
 }
 
-// noteReconcileFailure 进入降级态：只在「健康→降级」跳变时写审计（不随失败轮次刷屏），日志每轮都记。
+// reconcileIncidentOpen 报告审计里是否还留着一场没关闭的降级事故。
+// 判重靠审计表而不是内存标记：进程重启后内存标记没了，审计才是事实。
+func (w *Worker) reconcileIncidentOpen(ctx context.Context) bool {
+	last, ok, err := w.d.Store.LastAuditAction(ctx, w.cfg.Cluster, "reconcile_failed", "reconcile_recovered")
+	if err != nil || !ok {
+		return false
+	}
+	return last.Action == "reconcile_failed"
+}
+
+// noteReconcileFailure 进入降级态：审计只在「健康→降级」时写一条（不随失败轮次刷屏），
+// 日志每轮都记。审计写失败不吞：留待下一轮失败补写。
 func (w *Worker) noteReconcileFailure(ctx context.Context, err error) {
 	w.logf("reconcile failed (degraded, queue paused): %v", err)
-	if w.degraded {
+	w.degraded.Store(true)
+	if w.reconcileFailedAudited.Load() {
 		return
 	}
-	w.degraded = true
-	_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_failed", w.cfg.Cluster, "failed",
-		map[string]any{"error": err.Error()})
+	// 同一场降级事故只写一条：重启后内存标记没了，靠审计里的最近事件判重。
+	if w.reconcileIncidentOpen(ctx) {
+		w.reconcileFailedAudited.Store(true)
+		return
+	}
+	if aerr := w.d.Store.AppendAudit(ctx, "system", "reconcile_failed", w.cfg.Cluster, "failed",
+		map[string]any{"error": err.Error()}); aerr != nil {
+		w.logf("reconcile failure audit not written, will retry next round: %v", aerr)
+		return
+	}
+	w.reconcileFailedAudited.Store(true)
 }
 
 // noteReconcileRecovered 收敛恢复：从降级态回到健康态时写恢复审计与日志。
+// 恢复审计写失败同样留待下一轮成功收敛补写。
 func (w *Worker) noteReconcileRecovered(ctx context.Context) {
-	if !w.degraded {
+	recovered := w.degraded.Swap(false)
+	if recovered {
+		w.reconcileFailedAudited.Store(false)
+		w.logf("reconcile recovered")
+	}
+	// 需要写恢复审计的两种情况：本进程降级过；或审计里还留着一场没关的降级事故（重启后补关）。
+	if !recovered && !w.reconcileIncidentOpen(ctx) {
 		return
 	}
-	w.degraded = false
-	_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_recovered", w.cfg.Cluster, "ok", nil)
-	w.logf("reconcile recovered")
+	if aerr := w.d.Store.AppendAudit(ctx, "system", "reconcile_recovered", w.cfg.Cluster, "ok", nil); aerr != nil {
+		w.logf("reconcile recovery audit not written, will retry next round: %v", aerr)
+		return
+	}
+	w.reconcileRecoveryPending.Store(false)
 }

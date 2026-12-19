@@ -1158,6 +1158,35 @@ func (s *Store) CountAudit(ctx context.Context, action string) (int, error) {
 	return n, err
 }
 
+// LastAuditAction 返回目标（target）最近一条 action 属于 actions 的审计。
+// 用于「同一场事故只写一条」判重：进程重启后内存里的标记没了，
+// 审计表里的最近事件才是事实。
+func (s *Store) LastAuditAction(ctx context.Context, target string, actions ...string) (AuditRow, bool, error) {
+	if len(actions) == 0 {
+		return AuditRow{}, false, nil
+	}
+	ph := make([]string, len(actions))
+	args := make([]any, 0, len(actions)+1)
+	args = append(args, target)
+	for i, a := range actions {
+		ph[i] = "?"
+		args = append(args, a)
+	}
+	q := `SELECT at, actor, action, target, result, detail_json FROM audit_log ` +
+		`WHERE target=? AND action IN (` + strings.Join(ph, ",") + `) ORDER BY id DESC LIMIT 1`
+	var a AuditRow
+	var at int64
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&at, &a.Actor, &a.Action, &a.Target, &a.Result, &a.DetailJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AuditRow{}, false, nil
+	}
+	if err != nil {
+		return AuditRow{}, false, err
+	}
+	a.At = dbToTime(at)
+	return a, true, nil
+}
+
 func (s *Store) PruneIdempotency(ctx context.Context, before time.Time) (int, error) {
 	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM idempotency_key WHERE expires_at<=?`, before.UnixNano())

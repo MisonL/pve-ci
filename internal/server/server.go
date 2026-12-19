@@ -474,8 +474,12 @@ func (s *Server) audit(ctx context.Context, actor, action, target, result string
 // ---------- health ----------
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	// degraded：最近一轮收敛因基础设施错误失败（宿主不可达），worker 暂停认领新 run。
+	// server 仍在线、仍能收 run（只是排队等收敛恢复），所以就绪判定不变，
+	// 但状态必须显式可见——此前它只活在 worker 进程内，运维看不到。
+	degraded := s.cfg.Worker != nil && s.cfg.Worker.Degraded()
 	if r.URL.Path == "/healthz" {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "degraded": degraded})
 		return
 	}
 	// readyz 要求 store 可查询。
@@ -483,7 +487,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "not_ready", "store unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "degraded": degraded})
 }
 
 // ---------- login / logout ----------

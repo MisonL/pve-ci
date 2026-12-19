@@ -237,3 +237,10 @@
   （此前负值被 worker 当成「不限」，静默放宽了策略）；`maxSourceBytes` 上限对齐快照解包的
   硬上限 512MiB（此前能配到 600MiB 之类，上传收得下、解包才炸成 infra）。
   `server --queue-deadline <负值>` 走真实命令路径退出 30（`TestServerCommandRejectsNegativeQueueDeadline`）。
+
+- 降级状态不再只活在进程里：`/healthz` 与 `/readyz` 的 JSON 增加 `degraded` 字段
+  （readyz 仍返回 200，降级不是不可用），运维能直接看出「队列在等宿主实况」而不是猜。
+- 收敛审计不再被吞：`reconcile_failed`/`reconcile_recovered` 写失败时留待下一轮补写
+  （此前 `_ = AppendAudit` 一失败就永久丢事件，而 `degraded` 已置位、后续失败不再重试）；
+  同一场降级事故跨进程重启只写一条（判重看审计表里最近一条收敛事件，不看内存标记）。
+  `degraded` 改用 atomic：HTTP 出口会在另一个 goroutine 读它。

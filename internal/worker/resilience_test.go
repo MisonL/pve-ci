@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -84,5 +85,106 @@ func TestRunOnceSkipsRoundOnReconcileErrorAndRecovers(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "reconcile recovered") {
 		t.Fatalf("log must record reconcile recovery, got %q", logBuf.String())
+	}
+}
+
+// 降级审计写失败不能被吞掉：写不进去时下一轮必须补写，
+// 否则「宿主不可达」这一事实会永久消失在审计里（运维只剩日志）。
+func TestReconcileFailureAuditIsRetriedAfterWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.tr.listErr = errors.New("QmList: ssh qm-list failed: exit status 255: Connection refused")
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "audit_fail")
+
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("reconcile infra error must be skipped, not returned: %v", err)
+	}
+	if !fx.w.Degraded() {
+		t.Fatal("worker must be degraded after reconcile failure")
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 0 {
+		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 0 (write failed)", n, aerr)
+	}
+
+	// 审计写入恢复后的下一轮：补写这一条降级事件。
+	os.Unsetenv("PVE_CI_FAULT")
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("second round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 1 (retried after write failure)", n, aerr)
+	}
+
+	// 同一次降级不刷屏：再失败几轮也只留一条。
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("third round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 1 (no spam)", n, aerr)
+	}
+}
+
+// 恢复审计同样不能吞：写失败要留到下一轮补写。
+func TestReconcileRecoveryAuditIsRetriedAfterWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.tr.listErr = errors.New("QmList: ssh qm-list failed: exit status 255: Connection refused")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("first round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 1", n, aerr)
+	}
+
+	// 宿主恢复，但恢复审计写失败。
+	fx.tr.listErr = nil
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "audit_fail")
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("recovery round: %v", err)
+	}
+	if fx.w.Degraded() {
+		t.Fatal("worker must be healthy after successful reconcile")
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_recovered"); aerr != nil || n != 0 {
+		t.Fatalf("reconcile_recovered audit rows=%d err=%v, want 0 (write failed)", n, aerr)
+	}
+
+	// 下一轮收敛成功 → 补写恢复审计。
+	os.Unsetenv("PVE_CI_FAULT")
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("third round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_recovered"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_recovered audit rows=%d err=%v, want 1 (retried after write failure)", n, aerr)
+	}
+}
+
+// 重启后的降级别名不能因为内存标记丢失而重复写审计：
+// 审计表里已有这条 reconcile_failed（同一事故）时，新的 worker 不再追加。
+func TestReconcileFailureAuditNotDuplicatedAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.tr.listErr = errors.New("QmList: ssh qm-list failed: exit status 255: Connection refused")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("first round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 1", n, aerr)
+	}
+
+	// 模拟进程重启：新 Worker 实例，共享同一个 store，内存里没有降级标记。
+	restarted := New(fx.w.d, Config{Cluster: "c1", InstanceID: "inst-1", RunDeadline: time.Minute,
+		QueueDeadline: time.Hour})
+	if _, err := restarted.RunOnce(ctx); err != nil {
+		t.Fatalf("round after restart: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 1 (no duplicate after restart)", n, aerr)
 	}
 }

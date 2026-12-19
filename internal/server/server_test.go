@@ -55,6 +55,7 @@ type serverFx struct {
 	lockTok *lock.Token
 	dir     string
 	logBuf  *bytes.Buffer
+	tr      *svTransport
 }
 
 func newServerFx(t *testing.T, opts ...func(*Config)) *serverFx {
@@ -96,8 +97,9 @@ func newServerFx(t *testing.T, opts ...func(*Config)) *serverFx {
 	cfg.VMID.Template = 899
 	cfg.VMID.CIStart = 900
 	cfg.VMID.CIEnd = 999
+	tr := newSVTransport()
 	wk := worker.New(worker.Deps{
-		Store: st, Runner: stubRunner{}, Transport: newSVTransport(), Key: key, Cfg: cfg,
+		Store: st, Runner: stubRunner{}, Transport: tr, Key: key, Cfg: cfg,
 		Now: time.Now, Sleep: func(context.Context, time.Duration) error { return nil },
 	}, worker.Config{Cluster: "c1", InstanceID: "test", QueueDeadline: time.Hour, RunDeadline: time.Hour})
 
@@ -116,7 +118,7 @@ func newServerFx(t *testing.T, opts ...func(*Config)) *serverFx {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lockTok.Release() })
-	return &serverFx{t: t, s: s, st: st, auth: authr, adminID: adminID, dir: dir, lockTok: lockTok, logBuf: logBuf}
+	return &serverFx{t: t, s: s, st: st, auth: authr, adminID: adminID, dir: dir, lockTok: lockTok, logBuf: logBuf, tr: tr}
 }
 
 func (fx *serverFx) login(name, pw string) (string, string) {
