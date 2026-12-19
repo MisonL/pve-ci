@@ -1020,7 +1020,12 @@ func doTeardown(ctx context.Context, d Deps, vmid int, runID string) (verdict.Cl
 	return cu, nil
 }
 
-var reVMVolid = regexp.MustCompile(`[a-z0-9-]+:vm-[0-9]+-disk-[0-9]+`)
+// reVMVolid 匹配 qm config 里的磁盘卷：
+//   - 块存储（lvm/zfs）：<storage>:vm-<vmid>-disk-<n>
+//   - 目录型存储（dir/nfs）：<storage>:<vmid>/vm-<vmid>-disk-<n>.qcow2（raw 同理）
+//
+// 两形都要认：漏掉目录型存储的卷，残留证明会把「卷还在」判成干净，随后释放 vmid。
+var reVMVolid = regexp.MustCompile(`[a-z0-9-]+:(?:vm-[0-9]+-disk-[0-9]+|[0-9]+/vm-[0-9]+-disk-[0-9]+\.(?:qcow2|raw))`)
 
 func volidsFromConfig(cfg []byte) []string {
 	seen := map[string]bool{}

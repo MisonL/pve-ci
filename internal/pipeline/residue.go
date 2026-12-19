@@ -29,10 +29,11 @@ func parseVolIDs(content []byte) ([]string, error) {
 	return out, nil
 }
 
-// vmidVolRe 匹配 PVE 按 VM 命名的磁盘卷（vm-<vmid>-disk-<digits>）：须整段命中到末尾，
+// vmidVolRe 匹配 PVE 按 VM 命名的磁盘卷：块存储 vm-<vmid>-disk-<digits>，
+// 目录型存储 <vmid>/vm-<vmid>-disk-<digits>.qcow2（raw 同理）。须整段命中到末尾，
 // vm-912-disk-0-import 这类派生名不算，避免子串假阳性。
 func vmidVolRe(vmid int) *regexp.Regexp {
-	return regexp.MustCompile(fmt.Sprintf(`(^|:)vm-%d-disk-[0-9]+$`, vmid))
+	return regexp.MustCompile(fmt.Sprintf(`(^|:)(?:[0-9]+/)?vm-%d-disk-[0-9]+(?:\.(?:qcow2|raw))?$`, vmid))
 }
 
 // ThinResidue 在一份 storage content JSON 里查找指定 vmid 的卷残留。

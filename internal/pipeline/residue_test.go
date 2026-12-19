@@ -75,3 +75,43 @@ func TestResidueProofCleanWhenAllStoragesClear(t *testing.T) {
 		t.Fatalf("clean storages must pass: %v", err)
 	}
 }
+
+// 目录型存储（dir/nfs）的磁盘卷名是 <storage>:<vmid>/vm-<vmid>-disk-<n>.qcow2，
+// 与块存储的 <storage>:vm-<vmid>-disk-<n> 不同形：不认这种卷名就会把残留当干净，
+// 释放 vmid 后下一次复用的盘卷名撞车。
+func TestThinResidueDetectsFileStorageDisk(t *testing.T) {
+	content := []byte(`[{"volid":"local:912/vm-912-disk-0.qcow2"}]`)
+	if r := ThinResidue(content, 912, nil); r == "" {
+		t.Fatal("file-storage disk for 912 must be reported as residue")
+	}
+	if r := ThinResidue(content, 913, nil); r != "" {
+		t.Fatalf("file-storage disk for 912 must not count for 913: %q", r)
+	}
+	raw := []byte(`[{"volid":"nfs1:912/vm-912-disk-1.raw"}]`)
+	if r := ThinResidue(raw, 912, nil); r == "" {
+		t.Fatal("raw file-storage disk for 912 must be reported as residue")
+	}
+}
+
+// qm config 里的文件型磁盘卷（scsi0: local:912/vm-912-disk-0.qcow2,size=32G）
+// 必须进卷清单：清单为空时 ResidueProof 只查 thin 存储，文件型存储上的卷就漏了。
+func TestVolidsFromConfigParsesFileStorageDisks(t *testing.T) {
+	cfg := []byte("scsi0: local:912/vm-912-disk-0.qcow2,size=32G\nefi0: local-lvm:vm-912-disk-1,size=4M\n")
+	got := volidsFromConfig(cfg)
+	want := map[string]bool{"local:912/vm-912-disk-0.qcow2": true, "local-lvm:vm-912-disk-1": true}
+	if len(got) != 2 || !want[got[0]] || !want[got[1]] {
+		t.Fatalf("volids = %v, want both block and file volids", got)
+	}
+}
+
+// 显式卷清单里的文件型卷落在非 thin 存储上：必须去查那个存储并报残留。
+func TestResidueProofChecksFileStorageNamedByVolids(t *testing.T) {
+	f := &storageFake{byStorage: map[string]string{
+		"local-lvm": `[]`,
+		"local":     `[{"volid":"local:912/vm-912-disk-0.qcow2"}]`,
+	}}
+	err := ResidueProof(context.Background(), f, "local-lvm", 912, []string{"local:912/vm-912-disk-0.qcow2"})
+	if err == nil || !strings.Contains(err.Error(), "residue:local:912/vm-912-disk-0.qcow2") {
+		t.Fatalf("file-storage residue must be reported, got %v (queried %v)", err, f.calls)
+	}
+}
