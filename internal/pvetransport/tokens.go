@@ -6,11 +6,11 @@ import (
 	"strings"
 
 	"github.com/MisonL/pve-ci/internal/guestpath"
+	"github.com/MisonL/pve-ci/internal/schema"
 )
 
 // 全部正则都只接受不含 shell 元字符的字符类；任何不匹配都返回 ErrTokenInvalid。
 var (
-	reRunID     = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}-[a-z0-9]+-[a-z0-9]{4}$`)
 	reStepID    = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 	reStorage   = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 	reUPID      = regexp.MustCompile(`^UPID:[A-Za-z0-9._@%+-]+(:[A-Za-z0-9._@%+-]*){3,8}:?$`)
@@ -24,8 +24,10 @@ var (
 	reSafeLine  = regexp.MustCompile(`^[A-Za-z0-9._:/@%+=,-]{1,256}$`)
 )
 
+// ValidRunID 与 schema.ValidRunID 同口径（单一出处）：服务端 mint 8 个 hex 后缀、
+// CLI mint 4 个字符，两边都要放行；不要在这里另写一份正则。
 func ValidRunID(s string) error {
-	if !reRunID.MatchString(s) {
+	if !schema.ValidRunID(s) {
 		return fmt.Errorf("%w: run id %q", ErrTokenInvalid, s)
 	}
 	return nil

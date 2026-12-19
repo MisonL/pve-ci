@@ -207,3 +207,7 @@
 - Windows 构建产物的 manifest 行此前把产品名直接拼进 PowerShell 双引号串：名字里带
   `$`、`"`、`` ` `` 时脚本被改写、命令注入或直接语法错。产品名改为单引号字面量
   （内部 `'` 双写），`TestMainScriptQuotesProductNameAsLiteral` 守住。
+
+- run id 语法只留一处事实来源：`pvetransport.ValidRunID` 改为委托 `schema.ValidRunID`，
+  两边各自维护的正则此前会漂移（一边放宽、一边收紧时，客户端能拼出服务端拒绝的 id）。
+  `TestValidRunIDAcceptsBothMintedShapes` 钉住两种真实形态（CLI 4 字符、服务端 8 hex）。
