@@ -186,15 +186,7 @@ func runServer(args []string) int {
 	case <-ctx.Done():
 		// SIGTERM/SIGINT：先取消（worker 停新活、运行中的 run 走取消），再等 worker
 		// 完成 teardown（最多 stopGrace），不能只等 HTTP 关闭就把进程退掉。
-		select {
-		case werr := <-workerDone:
-			if werr != nil {
-				fmt.Fprintln(redErr, "server: worker:", werr)
-				exit = 20
-			}
-		case <-time.After(*stopGrace):
-			fmt.Fprintln(redErr, "server: worker did not stop within stop-grace")
-		}
+		exit = stopExitCode(workerDone, *stopGrace, redErr)
 	case werr := <-workerDone:
 		// worker 循环异常退出：必须以非 0 退出，否则 systemd Restart=on-failure 不会重启，
 		// 控制器停摆且 queued/running run 无人收敛。
@@ -213,6 +205,23 @@ func runServer(args []string) int {
 	defer shcancel()
 	_ = httpSrv.Shutdown(shutCtx)
 	return exit
+}
+
+// stopExitCode 在收到 SIGTERM 后等 worker 收尾：正常停返回 0；worker 报错或超过
+// stopGrace 仍未停（teardown 可能没做完、VM 可能留下）返回 20，让 systemd 记为失败并
+// 触发 OnFailure 告警，而不是伪装成正常停止。
+func stopExitCode(workerDone <-chan error, stopGrace time.Duration, redErr io.Writer) int {
+	select {
+	case werr := <-workerDone:
+		if werr != nil {
+			fmt.Fprintln(redErr, "server: worker:", werr)
+			return 20
+		}
+		return 0
+	case <-time.After(stopGrace):
+		fmt.Fprintln(redErr, "server: worker did not stop within stop-grace")
+		return 20
+	}
 }
 
 // gcLoop 每 6 小时跑一次：归档 GC（成功归档保留 30 天，失败/未知归档按天保留，2GiB 水位才回收非 steps）

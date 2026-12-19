@@ -157,7 +157,8 @@
   待重试；「没有投递通道」的提示按文件只提示一次；`.delivered`/`.no-channel` 会剔除已不存在文件的记录。
 - 备份单元改用 `After=pve-ci.service`（在线 `sqlite3 .backup` 不需要 controller 运行，`Requires=`
   会在停 controller 时把备份拉起来）；controller 单元 `TimeoutStopSec` 从 600 调到 660，覆盖
-  stop-grace 与 HTTP 关闭两段各 300s 的上界。
+  stop-grace 与 HTTP 关闭两段各 300s 的上界；SIGTERM 后 worker 超过 stop-grace 仍未停不再以
+  exit 0 伪装成正常停止（返回 20，systemd 记失败并触发 OnFailure 告警）。
 - 验收脚本取步骤日志改用真实存在的非 builtin 步骤 `run-exe`（builtin 的 `pre-checks` 不产生步骤日志，
   原来的 `--step prechecks` 必然 404）。
 - 文档修正：TLS 登录地址改用证书 CN（`hostname -f`）、集群节点名统一 `pve-node-a`、补源码 tar
