@@ -162,7 +162,9 @@ type workerFx struct {
 	fr  *fakeRunner
 	cfg *config.Config
 	key *secrets.Key
-	now time.Time
+	// nowMu 只在测试里并发起 worker goroutine 时保护 now（Now 钩子可能在工作 goroutine 读）。
+	nowMu sync.Mutex
+	now   time.Time
 }
 
 func newWorkerFx(t *testing.T) *workerFx {
@@ -202,14 +204,24 @@ func newWorkerFx(t *testing.T) *workerFx {
 	fx := &workerFx{t: t, st: st, tr: tr, fr: fr, cfg: cfg, key: key, now: now}
 	fx.w = New(Deps{
 		Store: st, Runner: fr, Transport: tr, Key: key, Cfg: cfg,
-		Now:   func() time.Time { return fx.now },
+		Now:   fx.nowTime,
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}, Config{Cluster: "c1", InstanceID: "inst-1", RunDeadline: time.Minute,
-		QueueDeadline: time.Hour, StopGrace: time.Minute})
+		QueueDeadline: time.Hour})
 	return fx
 }
 
-func (fx *workerFx) advance(d time.Duration) { fx.now = fx.now.Add(d) }
+func (fx *workerFx) nowTime() time.Time {
+	fx.nowMu.Lock()
+	defer fx.nowMu.Unlock()
+	return fx.now
+}
+
+func (fx *workerFx) advance(d time.Duration) {
+	fx.nowMu.Lock()
+	defer fx.nowMu.Unlock()
+	fx.now = fx.now.Add(d)
+}
 
 func (fx *workerFx) submit(tarSHA, flags, key string) *store.Run {
 	fx.t.Helper()

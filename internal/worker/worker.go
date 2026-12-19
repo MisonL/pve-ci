@@ -31,7 +31,6 @@ type Config struct {
 	ReconcileInterval time.Duration
 	RunDeadline       time.Duration
 	QueueDeadline     time.Duration
-	StopGrace         time.Duration
 }
 
 // Runner 是执行缝：生产注入 *runner.Runner，测试注入桩。
@@ -166,10 +165,14 @@ func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, err
 	}
-	return w.execute(ctx, running)
+	// 执行期由心跳续租；租约丢失 → 取消执行（defer 顺序：先停心跳，再取消，最后释放租约）。
+	rctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	stopRenew := w.watchLease(rctx, run.ID, cancelRun)
+	defer stopRenew()
+	return w.execute(rctx, running)
 }
 
-// leaseTTL：租约要覆盖整个运行预算，owner 死后 Reconcile 才能接管。
 // reconcileEvery 归一化收敛间隔（未配置时一分钟）。
 func (w *Worker) reconcileEvery() time.Duration {
 	if w.cfg.ReconcileInterval <= 0 {
@@ -178,12 +181,59 @@ func (w *Worker) reconcileEvery() time.Duration {
 	return w.cfg.ReconcileInterval
 }
 
+// leaseTTL：租约只覆盖「到下一次续租」的窗口——运行期由心跳（watchLease）续租。
+// owner 崩溃后最多一个 TTL 过期，Reconcile 在下一个收敛周期即可接管（默认约 2 分钟），
+// 而不是等满整个运行预算（默认 2 小时，P2-2）。
 func (w *Worker) leaseTTL() time.Duration {
-	ttl := w.cfg.RunDeadline + w.cfg.StopGrace
-	if ttl < 2*time.Minute {
-		ttl = 2 * time.Minute
+	ttl := 2 * w.reconcileEvery()
+	if ttl < 2*time.Second {
+		ttl = 2 * time.Second
 	}
 	return ttl
+}
+
+// leaseRenewEvery：续租间隔取 TTL 的 1/3，连续两次续租失败仍有机会续上。
+func (w *Worker) leaseRenewEvery() time.Duration {
+	every := w.leaseTTL() / 3
+	if every < time.Second {
+		every = time.Second
+	}
+	return every
+}
+
+// watchLease：运行期周期续租。租约已不属于本实例（被接管或回收）时取消执行上下文，
+// 失败关闭——否则失联期间可能与接管者同时操作同一台 VM。
+// 返回停止函数（幂等调用一次即可）。
+func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.CancelFunc) func() {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(w.leaseRenewEvery())
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-t.C:
+				err := w.d.Store.RenewLease(context.WithoutCancel(ctx), "run", runID,
+					w.cfg.InstanceID, w.leaseTTL(), w.d.Now())
+				if err == nil {
+					continue
+				}
+				if ctx.Err() != nil {
+					return // 关停中：续租失败不算异常
+				}
+				w.logf("lease renew failed for %s: %v", runID, err)
+				if errors.Is(err, store.ErrNotFound) {
+					// 租约已不属于本实例：立即停止执行，交给持有者或收敛路径。
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 func (w *Worker) execute(ctx context.Context, run *store.Run) (Outcome, error) {

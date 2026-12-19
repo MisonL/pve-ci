@@ -130,3 +130,10 @@
 - 备份单元的 `OnFailure=` 从 `[Service]` 段移回 `[Unit]` 段——systemd 忽略其他段里的
   该键（journal 警告 Unknown key），备份失败告警此前整条失效；install.md 补上
   `systemctl enable --now pve-ci-backup.timer` 步骤与 LXC 独立卷挂载配方。
+- server 的配置项 `queueDeadline` / `maxSourceBytes` 现在真正生效（此前分别被 flag 默认值 30m
+  与硬编码常量 256MiB 盖掉，改配置重启无效果）：`--queue-deadline` 未显式给出时取配置值
+  （显式 `0` 仍尊重），快照上限改由 `server.maxSourceBytes` 决定（未配置回退 256MiB）。
+- 崩溃接管窗口从「运行预算（默认约 2h05m）」降到分钟级：运行租约 TTL 改为 2× 收敛间隔
+  （默认 2 分钟），执行期由心跳按 TTL/3 周期 `RenewLease` 续租；续租发现租约已不属于本实例时
+  失败关闭——取消运行上下文，避免与接管者同时操作同一台 VM。worker 的 `StopGrace` 不再参与
+  租约时长。

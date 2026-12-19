@@ -141,7 +141,6 @@ func runServer(args []string) int {
 		Cluster: *cluster, InstanceID: inst, Interval: *interval,
 		ReconcileInterval: *reconcileEvery, RunDeadline: *runDeadline,
 		QueueDeadline: resolveQueueDeadline(fs, *queueDeadline, cfg.QueueDeadline),
-		StopGrace:     *stopGrace,
 	})
 
 	listen := cfg.Addr

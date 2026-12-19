@@ -1,0 +1,144 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/runner"
+	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/verdict"
+)
+
+// P2-2：租约 TTL 不能覆盖整个运行预算（默认 RunDeadline+StopGrace ≈ 2h05m）。
+// owner 崩溃后应在一个收敛周期左右被接管，运行期靠心跳续租维持租约。
+
+func TestLeaseTTLFollowsReconcileIntervalNotRunBudget(t *testing.T) {
+	fx := newWorkerFx(t)
+	fx.w.cfg.RunDeadline = 2 * time.Hour
+	fx.w.cfg.ReconcileInterval = 0 // 未配置 → 一分钟
+	if ttl := fx.w.leaseTTL(); ttl != 2*time.Minute {
+		t.Fatalf("leaseTTL = %v, want 2m (2x reconcile interval)", ttl)
+	}
+	fx.w.cfg.RunDeadline = 30 * time.Minute
+	if ttl := fx.w.leaseTTL(); ttl != 2*time.Minute {
+		t.Fatalf("leaseTTL must not grow with the run budget: %v", ttl)
+	}
+	fx.w.cfg.ReconcileInterval = 5 * time.Minute
+	if ttl := fx.w.leaseTTL(); ttl != 10*time.Minute {
+		t.Fatalf("leaseTTL = %v, want 10m", ttl)
+	}
+}
+
+func TestLeaseRenewedWhileRunInFlight(t *testing.T) {
+	fx := newWorkerFx(t)
+	fx.w.cfg.ReconcileInterval = 30 * time.Millisecond // TTL 60ms，续租每 20ms
+	ctx := context.Background()
+	run := fx.submitSameSource("k-lease")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fx.fr.fn = func(ctx context.Context, req runner.Request) (runner.Result, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return runner.Result{}, ctx.Err()
+		}
+		return runner.Result{RunID: req.RunID, Verdict: &verdict.Verdict{Status: verdict.StatusPassed}}, nil
+	}
+	outc := make(chan Outcome, 1)
+	errc := make(chan error, 1)
+	go func() {
+		out, err := fx.w.RunOnce(ctx)
+		outc <- out
+		errc <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner not started")
+	}
+	l0, err := fx.st.LeaseOf(ctx, "run", run.ID)
+	if err != nil {
+		t.Fatalf("lease missing while run in flight: %v", err)
+	}
+	// 时间前进一小时：心跳必须把租约到期时间一起推后，否则 owner 崩溃后无人及时接管。
+	fx.advance(time.Hour)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l, lerr := fx.st.LeaseOf(ctx, "run", run.ID)
+		if lerr == nil && l.ExpiresAt.After(l0.ExpiresAt) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lease not renewed during run: expires=%v now=%v", l0.ExpiresAt, fx.nowTime())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+	out := <-outc
+	if err := <-errc; err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if out.State != "done" || out.RunID != run.ID {
+		t.Fatalf("out = %+v, want done %s", out, run.ID)
+	}
+	// 运行结束必须释放租约。
+	if _, lerr := fx.st.LeaseOf(ctx, "run", run.ID); !errors.Is(lerr, store.ErrNotFound) {
+		t.Fatalf("lease must be released after run, err=%v", lerr)
+	}
+}
+
+func TestLeaseLostCancelsRun(t *testing.T) {
+	fx := newWorkerFx(t)
+	fx.w.cfg.ReconcileInterval = 30 * time.Millisecond
+	var logBuf bytes.Buffer
+	fx.w.d.Log = &logBuf
+	ctx := context.Background()
+	run := fx.submitSameSource("k-lease-lost")
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	fx.fr.fn = func(ctx context.Context, req runner.Request) (runner.Result, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return runner.Result{}, ctx.Err()
+	}
+	outc := make(chan Outcome, 1)
+	errc := make(chan error, 1)
+	go func() {
+		out, err := fx.w.RunOnce(ctx)
+		outc <- out
+		errc <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner not started")
+	}
+	// 租约被外部释放/接管：续租必然失败，必须失败关闭（停止执行），
+	// 否则失联期间可能与接管者同时操作同一台 VM。
+	if err := fx.st.ReleaseLease(ctx, "run", run.ID, "inst-1"); err != nil {
+		t.Fatalf("release lease: %v", err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run must be cancelled when the lease is lost")
+	}
+	out := <-outc
+	if err := <-errc; err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if out.State != "done" {
+		t.Fatalf("out = %+v, want terminal state", out)
+	}
+	if !strings.Contains(logBuf.String(), "lease renew") {
+		t.Fatalf("log must record lease renewal failure, got %q", logBuf.String())
+	}
+}
