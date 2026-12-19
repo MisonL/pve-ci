@@ -122,6 +122,11 @@
   （客户端对普通文件显式发送长度，并解码错误 code）。
 - 归档 `verdict.json` 写入真实失败状态（此前恒为空，GC 会把失败归档当成功处理）；
   准备阶段失败不再泄漏本地 staging ISO/临时目录。
+- controller 单元显式设定 `StartLimitIntervalSec=120` / `StartLimitBurst=5`：systemd 默认的
+  10s 窗口与 `RestartSec=10` 相等，连续崩溃的重启永远落在窗口之外、计数攒不满，单元会停在
+  `activating (auto-restart)` 而不是 `failed`——`OnFailure=pve-ci-alert@pve-ci.service` 因此在
+  最需要告警的崩溃循环场景整条静默。现在约 40s 的连续失败即判定 failed 并投递告警
+  （`internal/config/deploy_test.go` 钉住窗口 > 突发×RestartSec）。
 - 崩溃接管的 teardown 补上 ISO 删除（`iso_delete_issued`→`iso_deleted`），接管 verdict 的
   `cleanup.destroyed/isoDeleted` 写实；Reconcile 增加终态 run 的 ISO 残留巡检（保留期/活跃 run 不动）。
 - 步骤超时：`taskkill` 的 PID 改走 `/PID` 开关——裸位置参数不是合法语法（真机实测
@@ -159,7 +164,7 @@
 - 备份单元改用 `After=pve-ci.service`（在线 `sqlite3 .backup` 不需要 controller 运行，`Requires=`
   会在停 controller 时把备份拉起来）；controller 单元 `TimeoutStopSec` 从 600 调到 660，覆盖
   stop-grace 与 HTTP 关闭两段各 300s 的上界；SIGTERM 后 worker 超过 stop-grace 仍未停不再以
-  exit 0 伪装成正常停止（返回 20，systemd 记失败并触发 OnFailure 告警）。
+  exit 0 伪装成正常停止（返回 20，systemd 把这次停止记为失败）。
 - 验收脚本取步骤日志改用真实存在的非 builtin 步骤 `run-exe`（builtin 的 `pre-checks` 不产生步骤日志，
   原来的 `--step prechecks` 必然 404）。
 - 文档修正：TLS 登录地址改用证书 CN（`hostname -f`）、集群节点名统一 `pve-node-a`、补源码 tar

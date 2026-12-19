@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -339,4 +340,44 @@ func TestBackupScriptAgeFailsWhenTarFails(t *testing.T) {
 	if sets := backupSets(t, dest); len(sets) != 1 {
 		t.Fatalf("failed backup must not install a new set: %v", sets)
 	}
+}
+
+// 崩溃循环必须真的走到 failed，OnFailure= 才有机会触发：默认 StartLimitIntervalSec=10s 配
+// RestartSec=10 意味着每次重启都刚好落在窗口外，计数永远攒不满 5 次，单元停在
+// activating (auto-restart)，告警整条静默（reviewer C P2）。钉住显式窗口与突发数。
+func TestCrashLoopReachesFailedSoOnFailureFires(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := string(b)
+	unitIdx := strings.Index(unit, "[Unit]")
+	svcIdx := strings.Index(unit, "[Service]")
+	if unitIdx < 0 || svcIdx < 0 {
+		t.Fatalf("missing sections:\n%s", unit)
+	}
+	interval := unitValue(t, unit[unitIdx:svcIdx], "StartLimitIntervalSec")
+	burst := unitValue(t, unit[unitIdx:svcIdx], "StartLimitBurst")
+	restartSec := unitValue(t, unit[svcIdx:], "RestartSec")
+	if interval <= restartSec*burst {
+		t.Fatalf("start-limit window %ds <= burst(%d) x RestartSec(%ds): a crash loop never reaches failed, OnFailure never fires",
+			interval, burst, restartSec)
+	}
+}
+
+func unitValue(t *testing.T, section, key string) int {
+	t.Helper()
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, key+"=") {
+			v := strings.TrimPrefix(line, key+"=")
+			n, err := strconv.Atoi(strings.TrimSuffix(v, "s"))
+			if err != nil {
+				t.Fatalf("%s=%q not a plain number of seconds", key, v)
+			}
+			return n
+		}
+	}
+	t.Fatalf("%s missing from section:\n%s", key, section)
+	return 0
 }

@@ -4,6 +4,12 @@ Documentation=https://github.com/MisonL/pve-ci
 After=network-online.target
 Wants=network-online.target
 OnFailure=pve-ci-alert@pve-ci.service
+# 崩溃循环要真的进入 failed，OnFailure 才会触发。systemd 默认的
+# StartLimitIntervalSec=10s 与下面的 RestartSec=10 相等，重启永远落在窗口之外、
+# 计数攒不满，单元会一直停在 activating (auto-restart)，告警整条静默。
+# 窗口取 120s、突发 5 次：约 40s 的连续失败即判定 failed 并投递告警。
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
