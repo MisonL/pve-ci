@@ -404,6 +404,37 @@ func TestWrapperMirrorPutAppendFailureRollsBack(t *testing.T) {
 	}
 }
 
+// mirror-put 追加途中收到 SIGTERM：bash 未处理的信号不会跑 EXIT trap，所以必须显式
+// 捕获；处理后目标要回滚到追加前、临时文件要清掉、退出码要能看出是被信号打断。
+func TestWrapperMirrorPutSignalRollsBack(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	target := filepath.Join(root, "ci-log-sig.jsonl")
+	if err := os.WriteFile(target, []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	// 假 cat：写半截 -> 给父进程（wrapper shell）发 SIGTERM。
+	if err := os.WriteFile(filepath.Join(bin, "cat"), []byte("#!/bin/sh\nprintf 'PARTIAL'\nkill -TERM $PPID\nsleep 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, bin, "mirror-put", target+" 3\nxyz")
+	if code != 143 {
+		t.Fatalf("signal: code=%d out=%q, want 143", code, out)
+	}
+	got, gerr := os.ReadFile(target)
+	if gerr != nil || string(got) != "seed\n" {
+		t.Fatalf("signal must roll target back, got %q %v", got, gerr)
+	}
+	left, _ := filepath.Glob(filepath.Join(root, ".ci-mirror-put.*"))
+	if len(left) != 0 {
+		t.Fatalf("temp file leaked: %v", left)
+	}
+}
+
 // mirror-put 精确帧：成功追加且临时文件清理干净。
 func TestWrapperMirrorPutExactFrameAppends(t *testing.T) {
 	if runtime.GOOS != "linux" {

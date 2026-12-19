@@ -495,15 +495,25 @@ mirror-put)
 	# 目标要么完整追加、要么完全不动（旧实现直接 append，报错前已写入的半截/超额
 	# 字节留在目标里，重试会把同一段日志再追加一遍）。
 	tmp=$(mktemp "$MIRROR_ROOT/.ci-mirror-put.XXXXXX") || die "temp file failed" 66
-	# 任何退出路径（含 die 与信号）都清掉临时文件：被 SIGKILL 时才会残留一个隐藏文件，
-	# 它不匹配 RE_MIRROR_NAME，镜像读取与 GC 都不会碰它。
-	trap 'rm -f -- "$tmp"' EXIT
-	dd of="$tmp" bs=1M count="$len" iflag=count_bytes,fullblock status=none || { rm -f -- "$tmp"; die "write failed" 66; }
-	actual=$(stat -c %s -- "$tmp") || { rm -f -- "$tmp"; die "stat failed" 66; }
-	[ "$actual" -eq "$len" ] || { rm -f -- "$tmp"; die "short frame" 66; }
-	if IFS= read -r -N 1 _extra; then rm -f -- "$tmp"; die "framed payload overrun" 65; fi
 	if [ -e "$p" ]; then before=$(stat -c %s -- "$p") || { rm -f -- "$tmp"; die "stat failed" 66; }; existed=1; else before=0; existed=0; fi
-	cat -- "$tmp" >> "$p" || { rm -f -- "$tmp"; rollback_mirror_append "$p" "$before" "$existed" || die "append failed and rollback failed" 66; die "append failed" 66; }
+	# EXIT trap + 信号 trap：bash 在未处理的 TERM/HUP/INT 下不会跑 EXIT trap，所以显式
+	# 捕获后 exit（exit 会触发 EXIT trap），由 cleanup 统一删临时文件并把目标回滚到
+	# 追加前大小。SIGKILL 时才可能残留一个不匹配 RE_MIRROR_NAME 的隐藏临时文件。
+	cleanup_mirror_put() {
+		rm -f -- "$tmp"
+		rollback_mirror_append "$p" "$before" "$existed" 2>/dev/null || true
+	}
+	trap cleanup_mirror_put EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+	dd of="$tmp" bs=1M count="$len" iflag=count_bytes,fullblock status=none || { die "write failed" 66; }
+	actual=$(stat -c %s -- "$tmp") || { die "stat failed" 66; }
+	[ "$actual" -eq "$len" ] || { die "short frame" 66; }
+	if IFS= read -r -N 1 _extra; then die "framed payload overrun" 65; fi
+	cat -- "$tmp" >> "$p" || { rollback_mirror_append "$p" "$before" "$existed" || die "append failed and rollback failed" 66; die "append failed" 66; }
+	# 成功：先摘掉 trap，否则 EXIT trap 会把刚追加的内容再截回 before。
+	trap - EXIT INT TERM HUP
 	rm -f -- "$tmp"
 	echo OK
 	exit 0
