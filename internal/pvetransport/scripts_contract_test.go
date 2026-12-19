@@ -213,6 +213,18 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		{"iso-put-size-out-of-range", "iso-put", "hdd:iso/ci-abc.iso 1099511627777\n", 65, "size out of range"},
 		{"mirror-put-non-digit-length-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl -1\n", 65, "bad length"},
 		{"mirror-put-length-out-of-range", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1099511627777\n", 65, "length out of range"},
+		// iso-alloc 是 RE_SIZE 的第三个消费者，必须跟 iso-put 一样受 1TiB 上界约束。
+		{"iso-alloc-size-out-of-range", "iso-alloc", "hdd:iso/ci-abc.iso\n1099511627777\n", 65, "size out of range"},
+		{"iso-alloc-leading-zero-size-refused", "iso-alloc", "hdd:iso/ci-abc.iso\n010\n", 65, "bad size"},
+		// 前导零在宿主侧是歧义源头：iso-put 用字符串比对 actual != size，mirror-put 用数值
+		// 比对，同一输入两种结论，两侧谓词都只接受规范十进制。
+		{"iso-put-leading-zero-size-refused", "iso-put", "hdd:iso/ci-abc.iso 010\n", 65, "bad size"},
+		{"mirror-put-leading-zero-length-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 010\n", 65, "bad length"},
+		// framed 参数行与传输层单行上限（4096）同口径，超长在读进变量后立刻拒绝。
+		{"iso-put-overlong-params-refused", "iso-put", "hdd:iso/" + strings.Repeat("a", 5000) + ".iso 1\n", 65, "framed params too long"},
+		{"mirror-put-overlong-params-refused", "mirror-put", "/mnt/pve/ci-mirror/" + strings.Repeat("a", 5000) + ".jsonl 1\n", 65, "framed params too long"},
+		// guest argv 与 controller validGuestArg 的 8192 上限同口径。
+		{"guest-exec-arg-too-long-refused", "qm-guest-exec", "950\n60\n0\n1\n" + strings.Repeat("a", 9000) + "\n", 65, "guest arg too long"},
 		// PVE UPID 真实格式带 root@pam：正则漏 @ 会直接挡住 reconcile 的 TaskStatus。
 		{"task-status-upid-at", "task-status", "UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:\n", 0,
 			"pvesh get /nodes/" + short + "/tasks/UPID:" + short + ":0000B6B6:01234567:65A30000:qmclone:899:root@pam:/status"},
@@ -270,17 +282,13 @@ func TestWrapperDDUsesFullblock(t *testing.T) {
 	}
 }
 
-// mirror-put 短帧：参数说 len=10 但 stdin 只给 3 字节，wrapper 必须失败退出而不是打印 OK。
-// 依赖 GNU dd/stat（PVE 宿主是 Debian），macOS 默认工具不兼容时跳过。
-func TestWrapperMirrorPutShortFrameFails(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
-	}
+// patchedWrapper 把 wrapper 的 MIRROR_ROOT 指到 root（Linux-only 的 GNU coreutils 用例用）。
+func patchedWrapper(t *testing.T, root string) string {
+	t.Helper()
 	wrapper, err := filepath.Abs(wrapperScriptPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
 	src, err := os.ReadFile(wrapper)
 	if err != nil {
 		t.Fatal(err)
@@ -293,19 +301,152 @@ func TestWrapperMirrorPutShortFrameFails(t *testing.T) {
 	if err := os.WriteFile(w, []byte(patched), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(root, "ci-log-short.jsonl")
-	cmd := exec.Command("bash", "-c", `id() { echo 0; }; export PATH="$1:$PATH"; . "$2"`, "_", t.TempDir(), w)
-	cmd.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=mirror-put")
-	cmd.Stdin = strings.NewReader(target + " 10\nabc")
+	return w
+}
+
+// runWrapper 以 id=0 + 指定 PATH 前缀 source wrapper，返回退出码与合并输出。
+func runWrapper(t *testing.T, w, bin, verb, stdin string) (int, string) {
+	t.Helper()
+	cmd := exec.Command("bash", "-c", `id() { echo 0; }; export PATH="$1:$PATH"; . "$2"`, "_", bin, w)
+	cmd.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND="+verb)
+	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("short frame must fail, output=%q", out)
+		return 0, string(out)
 	}
-	if strings.Contains(string(out), "OK") {
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode(), string(out)
+	}
+	t.Fatalf("run wrapper %s: %v (%s)", verb, err, out)
+	return -1, ""
+}
+
+// 以下 framed 用例依赖 GNU dd/stat/cat（PVE 宿主与 CI 都是 Debian/Ubuntu）；
+// macOS 默认工具不兼容时跳过。
+
+// mirror-put 短帧：参数说 len=10 但 stdin 只给 3 字节，wrapper 必须失败退出、不打印 OK，
+// 且目标日志保持原样（正文先写临时文件，失败只影响临时文件，重试不会重复追加）。
+func TestWrapperMirrorPutShortFrameFails(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	target := filepath.Join(root, "ci-log-short.jsonl")
+	if err := os.WriteFile(target, []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, t.TempDir(), "mirror-put", target+" 10\nabc")
+	if code != 66 || !strings.Contains(out, "short frame") {
+		t.Fatalf("short frame: code=%d out=%q, want 66 + short frame", code, out)
+	}
+	if strings.Contains(out, "OK") {
 		t.Fatalf("short frame must not print OK: %q", out)
 	}
-	if fi, serr := os.Stat(target); serr == nil && fi.Size() == 10 {
-		t.Fatal("short frame reported full length")
+	got, gerr := os.ReadFile(target)
+	if gerr != nil || string(got) != "seed\n" {
+		t.Fatalf("short frame must leave target untouched, got %q %v", got, gerr)
+	}
+}
+
+// mirror-put 超帧：声明 3 字节却给了 8 字节，必须 65 且目标日志保持原样。
+func TestWrapperMirrorPutOverrunLeavesTargetUntouched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	target := filepath.Join(root, "ci-log-over.jsonl")
+	if err := os.WriteFile(target, []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, t.TempDir(), "mirror-put", target+" 3\nabcdefgh")
+	if code != 65 || !strings.Contains(out, "framed payload overrun") {
+		t.Fatalf("overrun: code=%d out=%q, want 65 + framed payload overrun", code, out)
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "seed\n" {
+		t.Fatalf("overrun must leave target untouched, got %q", got)
+	}
+	left, _ := filepath.Glob(filepath.Join(root, ".ci-mirror-put.*"))
+	if len(left) != 0 {
+		t.Fatalf("temp file leaked: %v", left)
+	}
+}
+
+// mirror-put 精确帧：成功追加且临时文件清理干净。
+func TestWrapperMirrorPutExactFrameAppends(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	target := filepath.Join(root, "ci-log-exact.jsonl")
+	if err := os.WriteFile(target, []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, t.TempDir(), "mirror-put", target+" 3\nxyz")
+	if code != 0 || !strings.Contains(out, "OK") {
+		t.Fatalf("exact frame: code=%d out=%q, want 0 + OK", code, out)
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "seed\nxyz" {
+		t.Fatalf("exact frame append = %q, want seed+xyz", got)
+	}
+	left, _ := filepath.Glob(filepath.Join(root, ".ci-mirror-put.*"))
+	if len(left) != 0 {
+		t.Fatalf("temp file leaked: %v", left)
+	}
+}
+
+// iso-put 超帧：声明 5 字节给了 10 字节，必须 65 且目标文件被删除。
+func TestWrapperIsoPutOverrunRollsBack(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	isoDir := filepath.Join(root, "template", "iso")
+	if err := os.MkdirAll(isoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	target := filepath.Join(isoDir, "ci-test.iso")
+	if err := os.WriteFile(filepath.Join(bin, "pvesm"), []byte("#!/bin/sh\necho "+target+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, bin, "iso-put", "hdd:iso/ci-test.iso 5\nABCDEFGHIJ")
+	if code != 65 || !strings.Contains(out, "framed payload overrun") {
+		t.Fatalf("iso-put overrun: code=%d out=%q, want 65 + framed payload overrun", code, out)
+	}
+	if _, serr := os.Stat(target); serr == nil {
+		t.Fatal("iso-put overrun must remove the target file")
+	}
+}
+
+// iso-put 精确帧：成功写出声明长度。
+func TestWrapperIsoPutExactFrameOK(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	isoDir := filepath.Join(root, "template", "iso")
+	if err := os.MkdirAll(isoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	target := filepath.Join(isoDir, "ci-test.iso")
+	if err := os.WriteFile(filepath.Join(bin, "pvesm"), []byte("#!/bin/sh\necho "+target+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, bin, "iso-put", "hdd:iso/ci-test.iso 5\nABCDE")
+	if code != 0 {
+		t.Fatalf("iso-put exact: code=%d out=%q, want 0", code, out)
+	}
+	got, gerr := os.ReadFile(target)
+	if gerr != nil || string(got) != "ABCDE" {
+		t.Fatalf("iso-put exact content = %q %v, want ABCDE", got, gerr)
 	}
 }
 

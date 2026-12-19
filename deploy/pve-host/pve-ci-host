@@ -38,8 +38,11 @@ RE_PID='^[0-9]{1,10}$'
 RE_UPID='^UPID:[A-Za-z0-9:@!._-]+$'
 RE_COUNT='^[0-9]{1,10}$'
 RE_OFFSET='^[0-9]{1,15}$'
-RE_SIZE='^[0-9]{1,13}$'  # 上限 1TiB，与 controller maxIsoBytes 同宽
-RE_LEN='^[0-9]{1,13}$'
+# 规范十进制：无符号、无前导零、最多 13 位（与 controller reSizeDigits 同语法）。
+# 前导零必须拒：iso-put 用字符串比对 actual != size，mirror-put 用数值比对 -eq，
+# 同一输入 010 在两个动词上会给出两种结论。
+RE_SIZE='^(0|[1-9][0-9]{0,12})$'
+RE_LEN='^(0|[1-9][0-9]{0,12})$'
 RE_SINCE='^[0-9A-Za-z: -]{1,64}$'
 RE_MIRROR_NAME='^ci-log-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.jsonl$'
 MAX_BYTES=1099511627776  # 1TiB，与 controller maxIsoBytes 一致
@@ -92,9 +95,11 @@ check_tail() {
 # 'ci' 大小写变体、.. 段、空段、段尾 '.'/' '、通配符/元字符、控制字符一律拒绝。
 # 每段只允许严格 ASCII 白名单 [A-Za-z0-9._+-]，显式列字符（不用区域相关的范围匹配），
 # 与 internal/guestpath 同一套（矩阵测试逐项对拍）。
-# NUL 过不了 exec/env 边界（C 字符串在 NUL 处截断），bash 变量也存不下 NUL；即便真有
-# NUL 混进来，bash 的 read 也只会把该行截断而不是拒绝——所以 NUL 只能由 Go 侧拒绝
-# （白名单对所有控制字符生效）；这里能看到的控制字符是 0x01-0x1f 与 0x7f。
+# NUL 过不了 exec/env 边界（C 字符串在 NUL 处截断），bash 变量也存不下 NUL；read 遇到
+# NUL 时不同版本行为不同（bash 3.2 在 NUL 处截断值、整行仍被消费；bash 5.2 丢弃 NUL 把
+# 前后字节拼起来），两种情况下宿主看到的都可能是另一个仍然合法的值——NUL 由 Go 侧
+# （白名单对所有控制字符生效）和参数块字节检查双重拒绝；这里能看到的控制字符是
+# 0x01-0x1f 与 0x7f。
 check_guest_ci_path() {
 	local p=$1 rest seg
 	case "$p" in [Cc]:\\ci\\*) ;; *) die "guest path outside C:\\ci" 65 ;; esac
@@ -173,14 +178,20 @@ check_ci_ip() {
 
 # qm guest exec argv whitelist: printable ASCII, no shell metacharacters.
 check_guest_arg() {
+	# 与 controller validGuestArg 的 8192 字节上限同口径（按字符数近似；RE_GUEST_ARG 只含
+	# ASCII，字符数即字节数）。
+	[ "${#1}" -le 8192 ] || die "guest arg too long" 65
 	[[ $1 =~ $RE_GUEST_ARG ]] || die "guest arg rejected" 65
 }
 
-# 行式动词的参数块先落临时文件并做字节级 NUL 检查：bash 的 read 会静默丢弃 NUL，
-# 把参数行截断成另一个仍然合法的值（宿主就会读/操作另一个路径），所以必须在进入
-# 任何 bash 变量之前拦住。framed 动词（iso-put/mirror-put）的参数行后面跟二进制正文
-# 不走这里；它们的正文有 dd 写满/大小校验兜底。读完后立刻 unlink 已打开的 fd：
-# 多数动词以 exec 结束，EXIT trap 不会运行，靠 unlink 避免临时文件残留。
+# 行式动词的参数块先落临时文件并做字节级 NUL 检查：bash 变量存不下 NUL，read 遇到
+# NUL 时 bash 3.2 在 NUL 处截断值（例如 C:\ci\a\0b 变成 C:\ci\a）、bash 5.2 丢弃 NUL
+# 继续拼接（变成 C:\ci\ab），两种情况下宿主读到的都是另一个可能仍合法的值（另一个
+# 路径），所以必须在进入任何 bash 变量之前拦住。framed 动词（iso-put/mirror-put）的
+# 参数行后面跟二进制正文，不走这里：参数行里的 NUL 由 controller 的 validateFramed
+# 字节循环拒绝；宿主侧无论哪种 read 行为，被改写后的头仍要过 RE_VOLID/RE_SIZE/路径
+# 谓词，正文长度与 stdin 耗尽也都会核对，不能借此越权写入。读完后立刻 unlink 已打开
+# 的 fd：多数动词以 exec 结束，EXIT trap 不会运行，靠 unlink 避免临时文件残留。
 case "$verb" in
 iso-put|mirror-put) ;;
 *)
@@ -409,6 +420,7 @@ iso-alloc)
 	expect_eof
 	check_volid "$volid"
 	[[ $size =~ $RE_SIZE ]] || die "bad size" 65
+	[ "$size" -le "$MAX_BYTES" ] || die "size out of range" 65
 	store=${volid%%:*}
 	[ "$store" = "$ISO_STORAGE" ] || die "bad iso storage" 65
 	rp=$(realpath_target "$(pvesm path "$volid")") || exit $?
@@ -422,6 +434,9 @@ iso-alloc)
 iso-put)
 	# framed: params line "<volid> <size>", then exactly size bytes.
 	read_line params
+	# 参数行与 controller readParamLine 的上限（maxPayloadLine=4096）同口径；read 已把行
+	# 读进变量才检查，这里限制的是协议与后续行为，不是 bash 的分配。
+	[ "${#params}" -le 4096 ] || die "framed params too long" 65
 	# 不做未引用的字段拆分/路径展开；严格单空格两字段（制表符/前导尾随/连续空格/多余字段拒绝，
 	# 与 controller 的 validateFramed 同口径：read 会折叠连续空格，必须显式拦掉）。
 	case "$params" in ' '* | *' ' | *$'\t'* | *'  '*) die "bad iso-put params" 65 ;; esac
@@ -435,8 +450,9 @@ iso-put)
 	dd of="$rp" bs=1M count="$size" iflag=count_bytes,fullblock status=none || { rm -f -- "$rp"; die "write failed" 66; }
 	actual=$(stat -c %s -- "$rp") || die "stat failed" 66
 	if [ "$actual" != "$size" ]; then rm -f -- "$rp"; die "size mismatch" 66; fi
-	# bash 变量存不下 NUL：参数行里若有 NUL，read 会把行截断、多余字节混进正文，
-	# 写出的文件长度仍可能“正确”。写完必须确认 stdin 已耗尽。
+	# 写完必须确认 stdin 已耗尽：多出来的字节说明帧头声明的长度与发送方意图不符
+	# （bash 变量存不下 NUL，参数行里的 NUL 会被 read 截断或丢弃成另一个头；
+	# 长度核对只能证明文件大小对，不能证明流已对齐）。
 	if IFS= read -r -N 1 _extra; then rm -f -- "$rp"; die "framed payload overrun" 65; fi
 	echo "$rp"
 	exit 0
@@ -453,6 +469,7 @@ iso-delete)
 	;;
 mirror-put)
 	read_line params
+	[ "${#params}" -le 4096 ] || die "framed params too long" 65
 	# 不做未引用的字段拆分/路径展开（set -- $params 会把通配符展开成既有文件名）。
 	case "$params" in ' '* | *' ' | *$'\t'* | *'  '*) die "bad mirror-put params" 65 ;; esac
 	IFS=' ' read -r p len extra <<<"$params"
@@ -461,12 +478,17 @@ mirror-put)
 	check_mirror_path "$p"
 	[[ $len =~ $RE_LEN ]] || die "bad length" 65
 	[ "$len" -le "$MAX_BYTES" ] || die "length out of range" 65
-	# 短帧（stdin 提前 EOF）时 dd 仍会以 0 退出并留下半截追加：用文件大小差值证明写满。
-	if [ -e "$p" ]; then before=$(stat -c %s -- "$p") || die "stat failed" 66; else before=0; fi
-	dd of="$p" bs=1M count="$len" iflag=count_bytes,fullblock oflag=append conv=notrunc status=none || die "append failed" 66
-	after=$(stat -c %s -- "$p") || die "stat failed" 66
-	[ $((after - before)) -eq "$len" ] || die "short append" 66
-	if IFS= read -r -N 1 _extra; then die "framed payload overrun" 65; fi
+	# 先把正文写进同目录临时文件并核对长度与 stdin 耗尽，再一次性追加到目标日志：
+	# 短帧（stdin 提前 EOF 时 dd 仍以 0 退出）、超帧或写失败都只影响临时文件，
+	# 目标要么完整追加、要么完全不动（旧实现直接 append，报错前已写入的半截/超额
+	# 字节留在目标里，重试会把同一段日志再追加一遍）。
+	tmp=$(mktemp "$MIRROR_ROOT/.ci-mirror-put.XXXXXX") || die "temp file failed" 66
+	dd of="$tmp" bs=1M count="$len" iflag=count_bytes,fullblock status=none || { rm -f -- "$tmp"; die "write failed" 66; }
+	actual=$(stat -c %s -- "$tmp") || { rm -f -- "$tmp"; die "stat failed" 66; }
+	[ "$actual" -eq "$len" ] || { rm -f -- "$tmp"; die "short frame" 66; }
+	if IFS= read -r -N 1 _extra; then rm -f -- "$tmp"; die "framed payload overrun" 65; fi
+	cat -- "$tmp" >> "$p" || { rm -f -- "$tmp"; die "append failed" 66; }
+	rm -f -- "$tmp"
 	echo OK
 	exit 0
 	;;

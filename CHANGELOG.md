@@ -46,9 +46,11 @@
 
 ### Fixed
 
-- 宿主 wrapper 参数硬化：`iso-put`/`mirror-put` 帧头只接受严格单空格两字段与纯数字
-  （上限 1TiB，与 controller 的 `maxIsoBytes` 同宽），写完核对 stdin 无多余字节；
-  行式动词在解析前拒绝含 NUL 的参数块（bash `read` 遇到 NUL 会截断行）。
+- 宿主 wrapper 参数硬化：`iso-put`/`mirror-put` 帧头只接受严格单空格两字段与规范十进制
+  （无前导零、最多 13 位，上限 1TiB，与 controller 的 `maxIsoBytes` 同宽），`iso-alloc`
+  同样受上限约束；帧头参数行 4096 字节上限、guest argv 8192 上限与控制器对齐；写完核对
+  stdin 无多余字节；`mirror-put` 先写临时文件再追加，短帧/超帧不再在目标日志留下半截；
+  行式动词在解析前拒绝含 NUL 的参数块。
 - 真机验收驱动修复：host wrapper 的引号正则、`dd` 短读截断（`fullblock`）、零参数动词空 stdin、
   ISO volid 大小写与 `,media=cdrom`、guest 参数 Windows 路径、Linux ISO 构建器优先 `genisoimage`
   （Debian 12 xorriso 无 UDF）；Windows 构建机改用 `%SystemRoot%\System32\tar.exe`，

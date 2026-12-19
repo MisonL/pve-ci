@@ -108,8 +108,10 @@ var wrapperVerbs = map[string]verbSpec{
 }
 
 var (
-	// 与 wrapper 的 RE_SIZE/RE_LEN 同宽：maxIsoBytes=1TiB 是 13 位。
-	reSizeDigits = regexp.MustCompile(`^[0-9]{1,13}$`)
+	// 规范十进制：无符号、无前导零、最多 13 位（maxIsoBytes=1TiB 是 13 位），与 wrapper 的
+	// RE_SIZE/RE_LEN 同语法。前导零必须拒掉：宿主 iso-put 用字符串比对 actual != size，
+	// mirror-put 用数值比对 -eq，同一输入（010）在两个动词上给出两种结论。
+	reSizeDigits = regexp.MustCompile(`^(0|[1-9][0-9]{0,12})$`)
 	reSince      = regexp.MustCompile(`^[0-9A-Za-z: -]{1,64}$`)
 	reIP         = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
 	reHost       = regexp.MustCompile(`^/[A-Za-z0-9._/@%+:-]{1,512}$`)
@@ -216,7 +218,7 @@ func (t *SSHTransport) validateSlot(k slot, line string) error {
 			return fmt.Errorf("%w: ip %q", ErrTokenInvalid, line)
 		}
 	case slotPath:
-		if !reHost.MatchString(line) || hasDotDot(line) {
+		if !reHost.MatchString(line) || hasDotDotAny(line) {
 			return fmt.Errorf("%w: path %q", ErrTokenInvalid, line)
 		}
 	case slotMirrorPath:
@@ -242,6 +244,13 @@ func hasDotDot(s string) bool {
 		}
 	}
 	return false
+}
+
+// hasDotDotAny 按子串拒绝 ".."：与 wrapper 的 check_tail（`*..*`，作用于整条参数）
+// 同口径。sha256/iso-delete/pvesh-get 路径在宿主先过 check_tail，控制器在这里必须
+// 同样拒绝，否则 a..b 这类文件名会被控制器放行、到宿主中途才报 65。
+func hasDotDotAny(s string) bool {
+	return strings.Contains(s, "..")
 }
 
 // genericLine 兜底：只拦控制字符、超长与 `..` 段；具体语义由 wrapper 复核。
@@ -734,7 +743,7 @@ func (t *SSHTransport) Vgs(ctx context.Context) ([]byte, error) {
 }
 
 func (t *SSHTransport) Sha256(ctx context.Context, path string) ([]byte, error) {
-	if !strings.HasPrefix(path, "/") || hasDotDot(path) {
+	if !strings.HasPrefix(path, "/") || hasDotDotAny(path) {
 		return nil, fmt.Errorf("%w: path %q", ErrTokenInvalid, path)
 	}
 	return t.hostVerb(ctx, "Sha256", "sha256", strings.NewReader(stdinOf(path)))
@@ -748,7 +757,7 @@ func (t *SSHTransport) ISOPath(ctx context.Context, volid string) ([]byte, error
 }
 
 func (t *SSHTransport) ISODelete(ctx context.Context, path string) ([]byte, error) {
-	if !strings.HasPrefix(path, "/") || hasDotDot(path) {
+	if !strings.HasPrefix(path, "/") || hasDotDotAny(path) {
 		return nil, fmt.Errorf("%w: path %q", ErrTokenInvalid, path)
 	}
 	return t.hostVerb(ctx, "ISODelete", "iso-delete", strings.NewReader(stdinOf(path)))

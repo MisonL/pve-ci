@@ -642,14 +642,17 @@ func TestHostVerbFramedParamsStrict(t *testing.T) {
 	}
 }
 
-// framed 参数行的数字必须与 wrapper 的 RE_SIZE/RE_LEN 同语法：只允许纯数字。
+// framed 参数行的数字必须与 wrapper 的 RE_SIZE/RE_LEN 同语法：只允许规范十进制
+// （无符号、无前导零、最多 13 位）。
 func TestValidateFramedRejectsSignedAndOversizedNumbers(t *testing.T) {
 	rec := &recorder{}
 	tr := newWithExec(testConfig(), rec.exec)
 	for _, in := range []string{
 		"hdd:iso/ci-abc.iso +10\n",
 		"hdd:iso/ci-abc.iso -0\n",
-		"hdd:iso/ci-abc.iso 10000000000000\n", // 14 位：超过 wrapper RE_SIZE 的 12 位
+		"hdd:iso/ci-abc.iso 010\n",            // 前导零：wrapper 用字符串比对 actual != size，会在写完 10 字节后报 size mismatch
+		"hdd:iso/ci-abc.iso 00\n",             //
+		"hdd:iso/ci-abc.iso 10000000000000\n", // 14 位：超过 wrapper RE_SIZE 的 13 位
 	} {
 		if _, err := tr.HostVerb(context.Background(), "iso-put", strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("iso-put %q err = %v, want ErrTokenInvalid", in, err)
@@ -658,11 +661,14 @@ func TestValidateFramedRejectsSignedAndOversizedNumbers(t *testing.T) {
 	if len(rec.calls) != 0 {
 		t.Fatalf("bad numbers must not reach exec: %v", rec.calls)
 	}
-	// 合法边界仍然通过（12 位、0）。
+	// 合法边界仍然通过（13 位、0）。
 	ok := &recorder{scripts: []script{{}, {}, {}}}
 	tr2 := newWithExec(testConfig(), ok.exec)
 	if _, err := tr2.HostVerb(context.Background(), "iso-put", strings.NewReader("hdd:iso/ci-abc.iso 0\n")); err != nil {
 		t.Errorf("iso-put size 0: %v", err)
+	}
+	if _, err := tr2.HostVerb(context.Background(), "iso-put", strings.NewReader("hdd:iso/ci-abc.iso 1099511627776\n")); err != nil {
+		t.Errorf("iso-put size maxIsoBytes: %v", err)
 	}
 }
 
@@ -702,8 +708,12 @@ func TestMirrorPredicatesCoverRootAndHostVerb(t *testing.T) {
 
 // framed 载荷的数值上限与行式槽位一致：HostVerb 直连也不能发出超过 ISO 上限的尺寸。
 func TestFramedSizeUpperBound(t *testing.T) {
+	graf := testConfig()
+	graf.MirrorRoot = "/mnt/pve/ci-mirror"
 	rec := &recorder{}
-	tr := newWithExec(testConfig(), rec.exec)
+	tr := newWithExec(graf, rec.exec)
+	// 先证明同形输入在边界内确实放行，再证明把数字 +1 就拒绝：否则路径谓词提前失败
+	// 会让超限断言因错误的原因变绿（mirror-put 曾因 testConfig 没设 MirrorRoot 而如此）。
 	for _, tc := range []struct{ verb, head, n string }{
 		{"iso-put", "hdd:iso/ci-abc.iso ", "1099511627777"},
 		{"mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl ", "9999999999999"},
@@ -716,10 +726,35 @@ func TestFramedSizeUpperBound(t *testing.T) {
 	if len(rec.calls) != 0 {
 		t.Fatalf("oversized framed params must not reach exec: %v", rec.calls)
 	}
-	// 边界内的仍然放行。
-	ok := &recorder{scripts: []script{{}}}
-	tr2 := newWithExec(testConfig(), ok.exec)
+	// 边界内的仍然放行（两种动词各一次，证明上面的拒绝不是路径谓词造成的）。
+	ok := &recorder{scripts: []script{{}, {}}}
+	tr2 := newWithExec(graf, ok.exec)
 	if _, err := tr2.HostVerb(context.Background(), "iso-put", strings.NewReader("hdd:iso/ci-abc.iso 1099511627776\n")); err != nil {
 		t.Errorf("max-size iso-put rejected: %v", err)
+	}
+	if _, err := tr2.HostVerb(context.Background(), "mirror-put", strings.NewReader("/mnt/pve/ci-mirror/ci-log-a.jsonl 1099511627776\n")); err != nil {
+		t.Errorf("max-size mirror-put rejected: %v", err)
+	}
+	if len(ok.calls) != 2 {
+		t.Fatalf("max-size framed verbs must reach exec: %v", ok.calls)
+	}
+}
+
+// 宿主 wrapper 的 check_tail 对整条路径按 ".." 子串拒绝（不止 `..` 段）；控制器的
+// slotPath 与 Sha256/ISODelete 必须同口径，否则控制器放行、宿主中途拒绝。
+func TestHostPathRejectsDotDotSubstring(t *testing.T) {
+	rec := &recorder{}
+	tr := newWithExec(testConfig(), rec.exec)
+	for _, tc := range []struct{ verb, line string }{
+		{"sha256", "/mnt/pve/ci-mirror/ci-log-a..b.jsonl\n"},
+		{"iso-delete", "/var/lib/vz/template/iso/ci-a..b.iso\n"},
+		{"pvesh-get", "/nodes/pve-node-1/storage/hdd/content..x\n"},
+	} {
+		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(tc.line)); !errors.Is(err, ErrTokenInvalid) {
+			t.Errorf("%s %q err = %v, want ErrTokenInvalid", tc.verb, tc.line, err)
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("dot-dot substring paths must not reach exec: %v", rec.calls)
 	}
 }
