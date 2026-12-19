@@ -165,3 +165,10 @@
 - 文档修正：TLS 登录地址改用证书 CN（`hostname -f`）、集群节点名统一 `pve-node-a`、补源码 tar
   生成命令；preflight 文档项数与 `repo`/`identity`/`hmac-key` 描述对齐代码；新增 `.gitattributes`
   固定换行与二进制属性。
+- 源码快照的密钥扫描先做字面预筛（`secretPatterns` 每条规则声明必须出现的字面串，窗口小写化后
+  命中才跑正则）并响应 ctx 取消：16 条 `(?i)` 正则此前逐条扫满整个 1MiB 窗口（实测约 1.6s/MiB，
+  256MiB 上传拖到分钟级），8MiB 干净语料从 17s 降到 0.6s 内；`TestSecretScanOnCleanCorpusIsFast`
+  守住性能回退，`TestSecretPatternsMatchSamples` 守住 16 类样本仍能检出。
+- `.gitleaks.toml` 的夹具豁免加 `condition = "AND"`：缺省 `OR` 下 paths 一条命中就整文件跳过，
+  等于对 source.go 与相关测试文件关闭扫描（gitleaks 8.30 实测：同文件另放的 AKIA… 样式密钥
+  OR 报 0 条、AND 报 1 条）。

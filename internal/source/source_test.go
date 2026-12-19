@@ -308,7 +308,7 @@ func TestShortPrefixesInBinariesAreFalsePositives(t *testing.T) {
 		"sk-ant-notlong",
 	} {
 		f := testutil.MkTarBody(t, "s", body)
-		if ok, err := scanSecrets(f); err != nil {
+		if ok, err := scanSecrets(context.Background(), f); err != nil {
 			t.Fatal(err)
 		} else if ok {
 			t.Fatalf("short prefix %q rejected as secret", body)
@@ -321,7 +321,7 @@ func TestShortPrefixesInBinariesAreFalsePositives(t *testing.T) {
 		"sk-ant-" + strings.Repeat("k", 10),
 	} {
 		f := testutil.MkTarBody(t, "s", body)
-		if ok, err := scanSecrets(f); err != nil || !ok {
+		if ok, err := scanSecrets(context.Background(), f); err != nil || !ok {
 			t.Fatalf("long token %q not detected: ok=%v err=%v", body, ok, err)
 		}
 	}

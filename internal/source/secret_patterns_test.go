@@ -13,7 +13,7 @@ import (
 func assertSecretScan(t *testing.T, body string, want bool) {
 	t.Helper()
 	path := testutil.MkTarBody(t, "fixture.txt", body)
-	ok, err := scanSecrets(path)
+	ok, err := scanSecrets(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestSecretDetectionErrorNamesTypeAndOffsetWithoutSecretValue(t *testing.T) 
 	// Save's wrapped sentinel must retain the API-facing errors.Is contract while
 	// exposing only a rule name and tar offset for server-side diagnostics.
 	path := testutil.MkTarBody(t, "fixture.txt", "STRIPE_KEY=sk_live_"+strings.Repeat("A", 24))
-	match, err := findSecret(path)
+	match, err := findSecret(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}

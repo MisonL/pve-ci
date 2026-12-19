@@ -1,20 +1,25 @@
 # gitleaks 配置：CI secrets job 扫全历史，需要把脱敏/密钥扫描自测里的假凭据样本
 # 精确豁免。只按“文件 + 夹具字面模式”放行，不整目录/整文件跳过：同一文件里新增的
 # 真实密钥仍会被扫出。
+#
+# condition = "AND" 不能省：默认（OR）下 paths 一条命中就整文件跳过，等于对这些文件关闭扫描。
+# 用 gitleaks 8.30 实测过：同一 allowlisted 文件里另放一条 AKIA… 真样式密钥，OR 报 0 条，AND 报 1 条。
 
 [extend]
 useDefault = true
 
 [[allowlists]]
 description = "synthetic secret fixtures in secret-scan / redaction tests and their history"
+condition = "AND"
 paths = [
   '''^internal/source/source\.go$''',
   '''^internal/source/source_test\.go$''',
+  '''^internal/source/secret_matrix_test\.go$''',
   '''^internal/archive/redact_test\.go$''',
   '''^docs/superpowers/plans/.*\.md$''',
 ]
 regexes = [
-  '''-----BEGIN (OPENSSH |EC |DSA |ENCRYPTED |PGP |RSA )?PRIVATE KEY''',
+  '''(?i)-----begin (openssh |rsa |ec |dsa |encrypted |pgp )?private key''',
   '''AKIAABCDEFGHIJKLMNOP''',
   '''PVE_CI_TOKEN=abcd1234efgh5678''',
   '''abcd1234efgh5678''',

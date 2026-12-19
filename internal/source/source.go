@@ -125,27 +125,48 @@ func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, windo
 type secretPattern struct {
 	kind string
 	re   *regexp.Regexp
+	// needles 是命中该规则前必须出现的字面串（全小写，任一出现才跑正则）。
+	// 16 条 (?i) 正则（且带 (?:^|[^a-z0-9_]) 守卫、没有字面前缀）逐条扫整个 1MiB 窗口
+	// 约 1.6s/MiB，256MiB 上传会把请求拖到分钟级；先用便宜的 Contains 预筛后，
+	// 干净语料只花 ToLower + 预筛的时间（见 TestSecretScanOnCleanCorpusIsFast）。
+	needles []string
 }
 
 // secretPatterns 是源码快照扫描规则的唯一出处。规则只记录类型和正则，
 // 命中时不保留或回显匹配到的凭据内容。
 var secretPatterns = []secretPattern{
-	{kind: "pem-private-key", re: regexp.MustCompile(`(?i)-----begin (?:openssh |rsa |ec |dsa |encrypted )?private key-----|-----begin pgp private key block-----`)},
-	{kind: "pve-token-assignment", re: regexp.MustCompile(`(?i)\b(?:pveapitoken|pve_ci_token)\s*=`)},
-	{kind: "token-assignment", re: regexp.MustCompile(`(?i)\b(?:github_token|access_token)\s*=`)},
-	{kind: "bearer-token", re: regexp.MustCompile(`(?i)(?:\bauthorization\s*:\s*bearer\s+\S+|bearer\s+[a-z0-9._~+/=-]{6,})`)},
-	{kind: "aws-access-key-id", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:akia|asia)[a-z0-9]{16}(?:$|[^a-z0-9])`)},
-	{kind: "github-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})(?:$|[^a-z0-9_])`)},
-	{kind: "gitlab-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])glpat-[a-z0-9_-]{20,}(?:$|[^a-z0-9_-])`)},
-	{kind: "npm-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])npm_[a-z0-9]{20,}(?:$|[^a-z0-9])`)},
-	{kind: "slack-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])xox[abpr]-[a-z0-9-]{10,}(?:$|[^a-z0-9-])`)},
-	{kind: "anthropic-or-openai-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])sk-(?:ant|proj)-[a-z0-9_-]{8,}(?:$|[^a-z0-9_-])`)},
-	{kind: "stripe-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_live_[a-z0-9]{16,}(?:$|[^a-z0-9])`)},
-	{kind: "digitalocean-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])dop_v1_[a-z0-9]{20,}(?:$|[^a-z0-9])`)},
-	{kind: "google-api-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])AIza[a-z0-9_-]{35}(?:$|[^a-z0-9_-])`)},
-	{kind: "aws-secret-access-key", re: regexp.MustCompile(`(?i)\b(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?access[_-]?key)\s*[:=]\s*["']?[a-z0-9+/]{40}(?:={0,2})?(?:$|[^a-z0-9+/=])`)},
-	{kind: "jwt", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])eyj[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+(?:$|[^a-z0-9_-])`)},
-	{kind: "database-connection-string", re: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|cassandra|memcached|nats|kafka):\/\/(?:[^\/\s:@]+:[^\/\s@]*|:[^\/\s@]*)@[^\/\s?#]+`)},
+	{kind: "pem-private-key", re: regexp.MustCompile(`(?i)-----begin (?:openssh |rsa |ec |dsa |encrypted )?private key-----|-----begin pgp private key block-----`),
+		needles: []string{"private key"}},
+	{kind: "pve-token-assignment", re: regexp.MustCompile(`(?i)\b(?:pveapitoken|pve_ci_token)\s*=`),
+		needles: []string{"pveapitoken", "pve_ci_token"}},
+	{kind: "token-assignment", re: regexp.MustCompile(`(?i)\b(?:github_token|access_token)\s*=`),
+		needles: []string{"github_token", "access_token"}},
+	{kind: "bearer-token", re: regexp.MustCompile(`(?i)(?:\bauthorization\s*:\s*bearer\s+\S+|bearer\s+[a-z0-9._~+/=-]{6,})`),
+		needles: []string{"bearer"}},
+	{kind: "aws-access-key-id", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:akia|asia)[a-z0-9]{16}(?:$|[^a-z0-9])`),
+		needles: []string{"akia", "asia"}},
+	{kind: "github-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})(?:$|[^a-z0-9_])`),
+		needles: []string{"ghp_", "github_pat_"}},
+	{kind: "gitlab-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])glpat-[a-z0-9_-]{20,}(?:$|[^a-z0-9_-])`),
+		needles: []string{"glpat-"}},
+	{kind: "npm-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])npm_[a-z0-9]{20,}(?:$|[^a-z0-9])`),
+		needles: []string{"npm_"}},
+	{kind: "slack-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])xox[abpr]-[a-z0-9-]{10,}(?:$|[^a-z0-9-])`),
+		needles: []string{"xox"}},
+	{kind: "anthropic-or-openai-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])sk-(?:ant|proj)-[a-z0-9_-]{8,}(?:$|[^a-z0-9_-])`),
+		needles: []string{"sk-ant-", "sk-proj-"}},
+	{kind: "stripe-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_live_[a-z0-9]{16,}(?:$|[^a-z0-9])`),
+		needles: []string{"sk_live_", "rk_live_"}},
+	{kind: "digitalocean-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])dop_v1_[a-z0-9]{20,}(?:$|[^a-z0-9])`),
+		needles: []string{"dop_v1_"}},
+	{kind: "google-api-key", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])AIza[a-z0-9_-]{35}(?:$|[^a-z0-9_-])`),
+		needles: []string{"aiza"}},
+	{kind: "aws-secret-access-key", re: regexp.MustCompile(`(?i)\b(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?access[_-]?key)\s*[:=]\s*["']?[a-z0-9+/]{40}(?:={0,2})?(?:$|[^a-z0-9+/=])`),
+		needles: []string{"aws_secret", "aws-secret", "awssecret", "secret_access", "secret-access", "secretaccess"}},
+	{kind: "jwt", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])eyj[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+(?:$|[^a-z0-9_-])`),
+		needles: []string{"eyj"}},
+	{kind: "database-connection-string", re: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|cassandra|memcached|nats|kafka):\/\/(?:[^\/\s:@]+:[^\/\s@]*|:[^\/\s@]*)@[^\/\s?#]+`),
+		needles: []string{"postgres://", "postgresql://", "mysql://", "mariadb://", "mongodb://", "mongodb+srv://", "redis://", "rediss://", "amqp://", "amqps://", "mssql://", "sqlserver://", "cassandra://", "memcached://", "nats://", "kafka://"}},
 }
 
 type secretMatch struct {
@@ -161,7 +182,7 @@ func (m *secretMatch) Unwrap() error { return ErrSecretDetected }
 
 // findSecret 按块扫描整个 tar 流。二进制快照可能整份没有换行，
 // 不能按行切分；块之间保留固定重叠，避免规则跨块漏检。
-func findSecret(path string) (*secretMatch, error) {
+func findSecret(ctx context.Context, path string) (*secretMatch, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -171,13 +192,21 @@ func findSecret(path string) (*secretMatch, error) {
 	const overlap = 1 << 16
 	buf := make([]byte, chunk)
 	win := make([]byte, 0, chunk+overlap)
+	lower := make([]byte, chunk+overlap)
 	var windowOffset int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
 			win = append(win, buf[:n]...)
+			hayLower := asciiLower(lower[:len(win)], win)
 			hay := string(win)
 			for _, p := range secretPatterns {
+				if !hasNeedle(hayLower, p.needles) {
+					continue
+				}
 				if loc := p.re.FindStringIndex(hay); loc != nil {
 					return &secretMatch{kind: p.kind, offset: windowOffset + int64(loc[0])}, nil
 				}
@@ -197,8 +226,33 @@ func findSecret(path string) (*secretMatch, error) {
 	}
 }
 
-func scanSecrets(path string) (bool, error) {
-	match, err := findSecret(path)
+// asciiLower 把 src 按 ASCII 小写写入 dst 并返回用到的切片（dst 长度须 >= len(src)）。
+func asciiLower(dst, src []byte) string {
+	dst = dst[:len(src)]
+	for i, c := range src {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst[i] = c
+	}
+	return string(dst)
+}
+
+// hasNeedle 判断 hay（已小写）是否含有任一 needle（小写）；needles 为空表示不预筛。
+func hasNeedle(hay string, needles []string) bool {
+	if len(needles) == 0 {
+		return true
+	}
+	for _, nd := range needles {
+		if strings.Contains(hay, nd) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanSecrets(ctx context.Context, path string) (bool, error) {
+	match, err := findSecret(ctx, path)
 	if err != nil {
 		return false, err
 	}
@@ -262,7 +316,7 @@ func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, ma
 	if err != nil {
 		return nil, err
 	}
-	match, err := findSecret(tmpPath)
+	match, err := findSecret(ctx, tmpPath)
 	if err != nil {
 		return nil, err
 	}
