@@ -60,15 +60,15 @@ scripts/acceptance/gen-log.sh /var/lib/pve-ci 60
 systemctl restart pve-ci.service
 ls /var/lib/pve-ci/logs/            # 期望 server-*.log.gz，且留存份数 ≤5
 
-# 备份/恢复演练（隔离 LXC）：备份集是 sets/<stamp>/（ci.db + state/ 同一集合），
-# 完整脚本见 deploy/lxc/install.md §5「恢复演练」（先验证后切换、失败即回滚）。
+# 备份/恢复演练（隔离 LXC）：备份集是 sets/<stamp>/（ci.db + state/ 同一集合）。
+# 完整脚本见 deploy/lxc/install.md §5「恢复演练」：解密/完整性/migrate 校验全部在临时目录
+# 通过后才 systemctl stop 并切换，失败自动回滚。
+# 已废弃顺序：不要照抄旧流程的「先 systemctl stop 再校验」（会无谓中断线上服务）；
 # 旧的顶层 /var/backups/pve-ci/ci-<stamp>.db 布局已移除，别再按它恢复。
-systemctl stop pve-ci.service
+# 下面只做只读体检，服务保持运行；停服务/切换/回滚由 install.md §5 的 restore-drill.sh 负责：
 SET=/var/backups/pve-ci/sets/<stamp>
 [ -s "$SET/ci.db" ] && [ -s "$SET/state/reap-hmac.key" ] || { echo "incomplete set" >&2; exit 1; }
 sqlite3 "$SET/ci.db" 'PRAGMA integrity_check;'              # ok
-# ……按 install.md §5 在临时目录组装新状态目录并校验，全部通过后才 mv 切换 /var/lib/pve-ci
-systemctl start pve-ci.service
 
 # 升级/回滚：替换二进制 → server migrate → 启动；回滚换回上一版二进制
 ```
@@ -206,7 +206,8 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 
 > 以下「备份/恢复」「升级/回滚」五条是 2026-12-17 当时演练的原始记录（保留原样）。
 > 该次演练用的恢复步骤早于 install.md §5 的回滚加固（`set -euo pipefail`、停服务失败中止、
-> 切换后 chown/启动失败自动回滚）；现行恢复脚本以 deploy/lxc/install.md §5 为准。
+> 切换后 chown/启动失败自动回滚）；记录里体现的「先停服务再校验」顺序已废弃，
+> 现行恢复脚本以 deploy/lxc/install.md §5 为准（先校验后停服务）。
 
 **备份/恢复**（隔离到 `/tmp/pve-ci-restore` 验证，未覆盖线上）：
 - `backup.sh /var/lib/pve-ci /var/backups/pve-ci` → `ci-20261217T071935Z.db`（303104 字节，0600）+ `state/`（0700）。

@@ -98,41 +98,88 @@ pve-ci run wait --run-id <id> --timeout 15m
   `ci.db`（`sqlite3 .backup` 一致性备份）与 `state/`（状态目录镜像，排除 work/logs/rolling db），
   **DB 与 state 永远同处一个备份集**；目录 0700、文件 0600。成功后按
   `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）清理旧备份集。
-- 加密：把 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...` 写进 `/etc/pve-ci/backup.env`（0600，属主 pve-ci），
+- 加密：备份侧只需要**公钥收件人**；把 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...` 写进 `/etc/pve-ci/backup.env`（0600，属主 pve-ci），
   `pve-ci-backup.service` 通过 `EnvironmentFile` 读取；加密模式备份集里只有 `backup.tar.gz.age`。
   收件人已配置但 `age` 未安装时备份直接失败，不会静默退回明文。
+- **age 私钥只放恢复侧**：控制器上不放私钥，只放收件人；需要解密恢复时才把私钥带到恢复机上（0600、属主 root）：
+
+  ```sh
+  install -d -m 0700 /root/keys
+  age-keygen -o /root/keys/pve-ci-backup.age   # 已有同名文件时先移走，age-keygen 不覆盖
+  chmod 0600 /root/keys/pve-ci-backup.age
+  age-keygen -y /root/keys/pve-ci-backup.age   # 输出的 age1... 就是 PVE_CI_BACKUP_AGE_RECIPIENT
+  ```
+
+  私钥不要放进备份集、也不要长期留在控制器上；丢了就只能换备份源恢复。
+  演练脚本默认读 `/root/keys/pve-ci-backup.age`（可用 `AGE_KEY=` 覆盖），文件缺失或不可读时直接中止，
+  不会拿着没解开的集合继续往下走。
 - 非 root 的 bind mount：`/var/backups/pve-ci` 由 pve-ci 账户写入（unprivileged LXC 下 UID 映射不同），
   先确认 `sudo -u pve-ci test -w /var/backups/pve-ci`，否则脚本会以 “not writable” 失败；
   必要时 `chown -R <container-root-mapped-uid>:<gid> <pve-data-mount>/<ctid>-backup`。
-- 恢复演练（在隔离 LXC 上；**只从同一个备份集取 DB 与 state**）：恢复是破坏性操作，先在隔离 LXC 演练。
-  下面这段脚本 **先验证再停服务**：解密、完整性、迁移校验都在临时目录完成，任何一步失败线上服务仍在跑、
+- 恢复演练（在隔离 LXC 上以 root 执行；**只从同一个备份集取 DB 与 state**）：恢复是破坏性操作，先在隔离 LXC 演练。
+  下面这段脚本 **先验证再停服务**：解密、完整性、迁移校验都在临时目录（`/var/lib/.pve-ci-restore.*`，
+  与 `/var/lib/pve-ci` 同文件系统，切换是原子 rename）完成，任何一步失败线上服务仍在跑、
   `/var/lib/pve-ci` 一个字节都不动；校验通过后才 `systemctl stop`（停服务失败即中止）。
-  切换前旧现场整体移到 `PREV_DIR` 保留（确认新实例健康后再手工删除，不自动删）；切换后以
-  `/readyz` 轮询确认新实例真正就绪（`systemctl start` 对 `Type=simple` 只代表进程拉起），
-  chown、启动或就绪失败自动回滚（新目录挪到 `/var/lib/pve-ci.failed-restore-*` 留证、旧现场复位并尝试拉起旧实例）。
+  切换前先确认 `PREV_DIR`（`/var/lib/pve-ci.pre-restore-<UTC时间>-<pid>`）不存在，**存在即中止且此时服务仍在跑**
+  （`mv` 到已存在目录会变成嵌套；上一轮演练遗留的 `pve-ci.pre-restore-*` / `pve-ci.failed-restore-*` /
+  `.pve-ci-restore.*` 不会被自动清理，也不会与本次重名，演练前手工确认清理）。
+  旧现场整体移到 `PREV_DIR` 保留（确认新实例健康后再手工删除，不自动删）；切换后以 `/readyz` 轮询确认新实例真正就绪
+  （`systemctl start` 对 `Type=simple` 只代表进程拉起），**总等待上限由脚本顶部 `READY_TIMEOUT` 控制（默认 60 秒）**。
+  切换后的 chown、启动或就绪失败自动回滚：**先 `systemctl stop pve-ci.service` 停掉仍在运行的新实例**
+  （stop 失败即中止回滚并保留现场，不在进程仍持有状态目录时挪目录），再把新目录挪到
+  `/var/lib/pve-ci.failed-restore-<UTC时间>-<pid>` 留证、旧现场复位、重新 `systemctl start` 并做同样的就绪探测；
+  回滚后仍不就绪会打印 ROLLBACK INCOMPLETE 与人工处置步骤并以非零退出。
   全新容器（没有 `/var/lib/pve-ci`）同样可用：直接放入新状态目录。
+  演练期间 `/var/lib` 需要同时容纳旧现场与新现场（约 2 倍状态目录空间）；空间不足会在校验阶段失败，此时服务仍在跑。
+  健康探针的协议、主机名、端口、连接地址和 CA 证书都是脚本顶部的可覆盖变量（`HEALTH_SCHEME` / `HEALTH_HOST` /
+  `HEALTH_PORT` / `HEALTH_CONNECT_IP` / `HEALTH_CACERT`），默认对应 `/etc/pve-ci/default.json` 的
+  `addr`（`127.0.0.1:8165`）、`tlsCert`（`/etc/pve-ci/server.crt`）和 `tls.sh` 生成的证书 CN（`hostname -f`）。
+  实例改了 `addr` 的端口、证书换了路径或 CN 不是 `hostname -f` 时，**必须**用对应变量覆盖后再演练，
+  否则探针目标与实际监听不一致会误判不就绪并触发回滚；不就绪时脚本会打印实际探测的 URL、连接地址与 CA 路径。
+  演练依赖 `curl`（就绪探针）、`sqlite3`（完整性校验）、`rsync`（状态目录同步），
+  加密备份集另需 `age`；最小化 Debian 模板通常自带 sqlite3/rsync，但常常没有 curl，
+  演练前先确认（`command -v curl sqlite3 rsync`），缺 curl 时执行 `apt-get install -y curl`。
 
 ```sh
 #!/bin/bash
 # 写成文件后用 bash 执行（整段粘进交互式 root shell 时 set -e/trap 会接管你的会话）。
 # 用法：bash restore-drill.sh <备份集目录>
+# 在隔离 LXC 上以 root 运行；脚本顶部的 HEALTH_* / READY_TIMEOUT / AGE_KEY 可在环境里覆盖。
 set -euo pipefail
+# 就绪探测目标：必须与 /etc/pve-ci/default.json 的 addr 和 tlsCert（及证书 CN，默认 hostname -f）
+# 一致；addr 改了端口或证书换了路径时，用对应环境变量覆盖后再跑。
+HEALTH_SCHEME=${HEALTH_SCHEME:-https}
+HEALTH_HOST=${HEALTH_HOST:-$(hostname -f 2>/dev/null || hostname)}
+HEALTH_PORT=${HEALTH_PORT:-8165}
+HEALTH_CONNECT_IP=${HEALTH_CONNECT_IP:-127.0.0.1}
+HEALTH_CACERT=${HEALTH_CACERT:-/etc/pve-ci/server.crt}
+# /readyz 总等待上限（秒）；单次探测受剩余时间约束，整体不会超过这个时限。
+READY_TIMEOUT=${READY_TIMEOUT:-60}
+# age 私钥（仅加密备份集需要；0600、root only，不随备份集存放）。
+AGE_KEY=${AGE_KEY:-/root/keys/pve-ci-backup.age}
 SET=${1:?usage: restore-drill.sh <backup-set-dir>}
-HEALTH_HOST=$(hostname -f)
-# 就绪探测地址：对应 config 的 addr(127.0.0.1:8165) 与 tls.sh 生成的证书主机名。
-HEALTH_URL="https://$HEALTH_HOST:8165/readyz"
+[ "$READY_TIMEOUT" -gt 0 ] 2>/dev/null || { echo "restore: READY_TIMEOUT must be a positive integer" >&2; exit 1; }
+# 就绪探针依赖 curl；缺了就明说，别把"命令不存在"当成"服务不健康"而触发无谓回滚。
+command -v curl >/dev/null 2>&1 || { echo "restore: curl is required for the readiness probe (apt-get install -y curl)" >&2; exit 1; }
+HEALTH_URL="$HEALTH_SCHEME://$HEALTH_HOST:$HEALTH_PORT/readyz"
 PREV_DIR=""
-tmp=$(mktemp -d) || { echo "restore: mktemp failed" >&2; exit 1; }
+tmp=$(mktemp -d /var/lib/.pve-ci-restore.XXXXXX) || { echo "restore: mktemp failed" >&2; exit 1; }
 chmod 711 "$tmp"
 # 信号只清理临时目录并以非零退出：不能让被中断的脚本继续走完替换步骤。
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+[ -d "$SET" ] || { echo "restore: backup set dir not found: $SET" >&2; exit 1; }
 if [ -f "$SET/backup.tar.gz.age" ]; then
   # 加密集：先单独解密并核对退出码，再单独解包（pipeline 只看最后一条命令的退出码，
   # `age | tar` 会把 age 失败吞成 0）。
-  mkdir "$tmp/set"
-  age -d -i /root/keys/pve-ci-backup.age -o "$tmp/backup.tar.gz" "$SET/backup.tar.gz.age" ||
+  command -v age >/dev/null 2>&1 || { echo "restore: encrypted set but age is not installed" >&2; exit 1; }
+  if [ ! -f "$AGE_KEY" ] || [ ! -r "$AGE_KEY" ]; then
+    echo "restore: age identity $AGE_KEY missing or unreadable (expected 0600 root-only; override with AGE_KEY)" >&2
+    exit 1
+  fi
+  mkdir "$tmp/set" || { echo "restore: mkdir failed" >&2; exit 1; }
+  age -d -i "$AGE_KEY" -o "$tmp/backup.tar.gz" "$SET/backup.tar.gz.age" ||
     { echo "restore: age decrypt failed" >&2; exit 1; }
   tar -xzf "$tmp/backup.tar.gz" -C "$tmp/set" || { echo "restore: unpack failed" >&2; exit 1; }
   SET="$tmp/set"
@@ -143,8 +190,9 @@ fi
 sqlite3 "$SET/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: integrity_check failed" >&2; exit 1; }
 # 2) 在临时目录组装新状态目录（DB 与 state 只来自同一个备份集）：
 #    state 镜像不得带 ci.db-*（WAL/SHM/旧 DB），避免残留 WAL 被回放到恢复后的 DB 上。
+#    --exclude 的匹配串一律加引号，防止在别的当前目录执行时被 shell 当作 glob 展开。
 mkdir "$tmp/new" || { echo "restore: mkdir failed" >&2; exit 1; }
-rsync -a "$SET/state/" "$tmp/new/" --exclude ci.db --exclude ci.db-* --exclude work/ --exclude logs/ ||
+rsync -a "$SET/state/" "$tmp/new/" --exclude 'ci.db' --exclude 'ci.db-*' --exclude 'work/' --exclude 'logs/' ||
   { echo "restore: state copy failed" >&2; exit 1; }
 install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" "$tmp/new/ci.db" ||
   { echo "restore: db install failed" >&2; exit 1; }
@@ -154,75 +202,111 @@ chown -R pve-ci:pve-ci "$tmp/new" || { echo "restore: chown failed" >&2; exit 1;
 #    以上全部只读备份集、只写临时目录；校验失败时线上服务仍在跑、/var/lib/pve-ci 未动。
 sudo -u pve-ci PVE_CI_STATE_DIR="$tmp/new" pve-ci server migrate || { echo "restore: migrate check failed" >&2; exit 1; }
 sqlite3 "$tmp/new/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: post-migrate check failed" >&2; exit 1; }
+# 就绪探测：systemctl start 对 Type=simple 只代表进程拉起，不代表服务已可用。
+# --resolve 把证书主机名指到 HEALTH_CONNECT_IP，同时仍验证证书链。
+wait_ready() {
+  local deadline left mt
+  deadline=$((SECONDS + READY_TIMEOUT))
+  while :; do
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || return 1
+    mt=$left
+    [ "$mt" -le 3 ] || mt=3
+    if curl -fsS --max-time "$mt" --cacert "$HEALTH_CACERT" \
+        --resolve "$HEALTH_HOST:$HEALTH_PORT:$HEALTH_CONNECT_IP" "$HEALTH_URL" >/dev/null 2>&1; then
+      return 0
+    fi
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || return 1
+    sleep 1
+  done
+}
+# 切换后的任何失败都回滚：先停服务（readiness 超时时新进程仍开着状态目录，不先停就挪目录
+# 会让进程继续写已移走的路径，且 systemctl start 对 active 单元是 no-op），再把新目录挪开
+# 留证、旧现场复位并拉起旧实例、同样做就绪探测。
+rollback() {
+  if ! systemctl stop pve-ci.service; then
+    echo "restore: ROLLBACK ABORTED: could not stop pve-ci.service; unverified state left at /var/lib/pve-ci${PREV_DIR:+; previous state at $PREV_DIR}" >&2
+    echo "  manual recovery: systemctl stop pve-ci.service; then move the old state dir back to /var/lib/pve-ci and systemctl start pve-ci.service" >&2
+    return 1
+  fi
+  local failed kept="no new state dir was present"
+  failed="/var/lib/pve-ci.failed-restore-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  if [ -e /var/lib/pve-ci ]; then
+    if [ -e "$failed" ] || ! mv /var/lib/pve-ci "$failed" 2>/dev/null || [ -e /var/lib/pve-ci ]; then
+      echo "restore: ROLLBACK ABORTED: could not move the failed state dir aside." >&2
+      echo "  /var/lib/pve-ci 仍是未验证的新状态；旧现场在 ${PREV_DIR:-（无）}。请手工把旧现场换回 /var/lib/pve-ci 后再 systemctl start。" >&2
+      return 1
+    fi
+    kept="failed attempt kept at $failed"
+  fi
+  if [ -z "$PREV_DIR" ]; then
+    echo "restore: rolled back ($kept); no previous state dir existed; service is stopped" >&2
+    echo "  manual recovery: confirm the failed attempt, then mv $failed /var/lib/pve-ci and systemctl start pve-ci.service" >&2
+    return 0
+  fi
+  if ! mv "$PREV_DIR" /var/lib/pve-ci; then
+    echo "restore: ROLLBACK FAILED: could not move $PREV_DIR back to /var/lib/pve-ci ($kept)" >&2
+    echo "  manual recovery: mv $PREV_DIR /var/lib/pve-ci, then systemctl start pve-ci.service" >&2
+    return 1
+  fi
+  if systemctl start pve-ci.service && wait_ready; then
+    echo "restore: rolled back to previous state ($kept)" >&2
+    return 0
+  fi
+  echo "restore: ROLLBACK INCOMPLETE: previous state restored at /var/lib/pve-ci, but pve-ci.service did not become ready at $HEALTH_URL within ${READY_TIMEOUT}s ($kept)" >&2
+  echo "  manual recovery: journalctl -u pve-ci.service; fix the cause, then systemctl start pve-ci.service and check $HEALTH_URL" >&2
+  return 1
+}
 # 4) 全部校验通过后才停服务并切换；停服务失败必须中止（服务还在写状态目录时替换会撕裂 DB 与 state）。
-systemctl stop pve-ci.service || { echo "restore: stop failed (service still running), aborting" >&2; exit 1; }
 if [ -e /var/lib/pve-ci ]; then
   PREV_DIR="/var/lib/pve-ci.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  mv /var/lib/pve-ci "$PREV_DIR" || { echo "restore: could not move aside the current state dir" >&2; exit 1; }
+  # mv 到已存在的目录会变成嵌套；先确认目标名字未被占用（此时服务仍在跑，中止不影响线上）。
+  [ ! -e "$PREV_DIR" ] || { echo "restore: $PREV_DIR already exists; move it away first (service not stopped), aborting" >&2; exit 1; }
+fi
+systemctl stop pve-ci.service || { echo "restore: stop failed (service still running), aborting" >&2; exit 1; }
+if [ -n "$PREV_DIR" ]; then
+  mv /var/lib/pve-ci "$PREV_DIR" || {
+    echo "restore: could not move aside the current state dir; restarting the untouched previous service" >&2
+    systemctl start pve-ci.service || echo "restore: also failed to restart pve-ci.service; run: systemctl start pve-ci.service" >&2
+    exit 1
+  }
   if ! mv "$tmp/new" /var/lib/pve-ci; then
-    # 切换第二步失败：立刻把旧现场挪回去，不能让 /var/lib/pve-ci 空着。
+    # 切换第二步失败：交给 rollback 挪开可能残留的半成品、复位旧现场并拉起旧实例。
     echo "restore: swap-in failed, rolling back to $PREV_DIR" >&2
-    mv "$PREV_DIR" /var/lib/pve-ci || echo "restore: ROLLBACK FAILED, state dir still at $PREV_DIR" >&2
-    systemctl start pve-ci.service || echo "restore: old service did not restart; run: systemctl start pve-ci.service" >&2
+    if ! rollback; then
+      echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
+    fi
     exit 1
   fi
 else
   # 全新容器（没有旧状态目录）：直接放入，无旧现场可回滚。
   mv "$tmp/new" /var/lib/pve-ci || { echo "restore: swap-in failed (no previous state)" >&2; exit 1; }
 fi
-# 就绪探测：systemctl start 对 Type=simple 只代表进程拉起，不代表服务已可用。
-# --resolve 把证书主机名指到 127.0.0.1，同时仍验证证书链。
-wait_ready() {
-  local i=0
-  while [ "$i" -lt 30 ]; do
-    if curl -fsS --max-time 3 --cacert /etc/pve-ci/server.crt \
-        --resolve "$HEALTH_HOST:8165:127.0.0.1" "$HEALTH_URL" >/dev/null 2>&1; then
-      return 0
-    fi
-    i=$((i + 1))
-    sleep 1
-  done
-  return 1
-}
-# 切换后的任何失败都回滚：新目录挪开留证，旧现场复位并尝试拉起旧实例。
-rollback() {
-  FAILED_DIR="/var/lib/pve-ci.failed-restore-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  if [ -e "$FAILED_DIR" ] || ! mv /var/lib/pve-ci "$FAILED_DIR" 2>/dev/null || [ -e /var/lib/pve-ci ]; then
-    echo "restore: ROLLBACK ABORTED: could not move the failed state dir aside." >&2
-    echo "  /var/lib/pve-ci 仍是未验证的新状态；旧现场在 ${PREV_DIR:-（无）}。请手工停服务、把旧现场换回 /var/lib/pve-ci 后再 systemctl start。" >&2
-    return 1
-  fi
-  if [ -z "$PREV_DIR" ]; then
-    echo "restore: rolled back (failed attempt kept at $FAILED_DIR); no previous state dir existed" >&2
-    return 0
-  fi
-  if ! mv "$PREV_DIR" /var/lib/pve-ci; then
-    echo "restore: ROLLBACK FAILED, old state dir still at $PREV_DIR" >&2
-    return 1
-  fi
-  if systemctl start pve-ci.service && wait_ready; then
-    echo "restore: rolled back to previous state (failed attempt kept at $FAILED_DIR)" >&2
-  else
-    echo "restore: old state restored at /var/lib/pve-ci but old service failed to start/ready" >&2
-  fi
-}
 if ! chown -R pve-ci:pve-ci /var/lib/pve-ci; then
   echo "restore: chown after swap failed, rolling back" >&2
-  rollback || true
+  if ! rollback; then
+    echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
+  fi
   exit 1
 fi
 if ! systemctl start pve-ci.service; then
   echo "restore: service failed to start, rolling back" >&2
-  rollback || true
+  if ! rollback; then
+    echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
+  fi
   exit 1
 fi
 if ! wait_ready; then
-  echo "restore: service did not become ready at $HEALTH_URL within 30s, rolling back" >&2
-  rollback || true
+  echo "restore: service did not become ready at $HEALTH_URL (connect $HEALTH_CONNECT_IP:$HEALTH_PORT, cacert $HEALTH_CACERT) within ${READY_TIMEOUT}s, rolling back" >&2
+  if ! rollback; then
+    echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
+  fi
   exit 1
 fi
 # 观察健康后手工清理旧现场与失败现场（PREV_DIR 为空则跳过）：
 #   rm -rf -- "$PREV_DIR" /var/lib/pve-ci.failed-restore-*
+# 被 kill -9 等异常中断时可能残留 /var/lib/.pve-ci-restore.* 暂存目录，确认无进程使用后手工删除。
 ```
 
 ## 6. 升级与回滚

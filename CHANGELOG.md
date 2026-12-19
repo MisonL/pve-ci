@@ -46,6 +46,15 @@
 
 ### Fixed
 
+- 恢复演练（`deploy/lxc/install.md` 第 5 节）修掉四类会把健康恢复误判成失败的问题：回滚前先
+  `systemctl stop`（`Type=simple` 下对仍 active 的单元再 `start` 是 no-op，旧版会在进程仍持有状态
+  目录时挪目录）、切换前确认 `PREV_DIR` 不存在（`mv` 到已存在目录会嵌套）、就绪等待改为
+  `READY_TIMEOUT` 总时限（旧文案写 30 秒、实际最坏 120 秒）、探针的协议/主机/端口/连接地址/CA 与
+  age 私钥路径提为可覆盖变量（`addr` 不用回环、证书路径不同时长得误回滚）；`rsync --exclude
+  'ci.db-*'` 补引号（未引用会被当前目录的 glob 吃掉，恢复出残留 WAL）；补上 curl/sqlite3/rsync/age
+  依赖说明与 age 私钥的生成、存放步骤；暂存目录移到 `/var/lib/.pve-ci-restore.*` 与状态目录同盘，
+  切换为原子 rename。`deploy/lxc/acceptance-phase1.md` 里"先停服务再校验"的旧顺序改成只读体检并
+  标注已废弃。
 - 宿主 wrapper 参数硬化：`iso-put`/`mirror-put` 帧头只接受严格单空格两字段与规范十进制
   （无前导零、最多 13 位，上限 1TiB，与 controller 的 `maxIsoBytes` 同宽），`iso-alloc`
   同样受上限约束；帧头参数行 4096 字节上限、guest argv 8192 上限与控制器对齐；写完核对
