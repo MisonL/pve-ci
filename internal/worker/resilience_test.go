@@ -188,3 +188,50 @@ func TestReconcileFailureAuditNotDuplicatedAfterRestart(t *testing.T) {
 		t.Fatalf("reconcile_failed audit rows=%d err=%v, want 1 (no duplicate after restart)", n, aerr)
 	}
 }
+
+// 故障审计写失败后宿主立即恢复：失败事件不能永久缺失。
+// 恢复路径必须先把未落账的 reconcile_failed 补上，且顺序是 失败→恢复。
+func TestReconcileFailureAuditSurvivesImmediateRecoveryAfterWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.tr.listErr = errors.New("QmList: ssh qm-list failed: exit status 255: Connection refused")
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "audit_fail")
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("first round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 0 {
+		t.Fatalf("reconcile_failed rows=%d err=%v, want 0 (write failed)", n, aerr)
+	}
+
+	// 宿主立即恢复，审计写入也恢复。
+	os.Unsetenv("PVE_CI_FAULT")
+	fx.tr.listErr = nil
+	fx.advance(2 * time.Minute)
+	if _, err := fx.w.RunOnce(ctx); err != nil {
+		t.Fatalf("recovery round: %v", err)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_failed"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_failed rows=%d err=%v, want 1 (failure audit must not vanish when recovery follows immediately)", n, aerr)
+	}
+	if n, aerr := fx.st.CountAudit(ctx, "reconcile_recovered"); aerr != nil || n != 1 {
+		t.Fatalf("reconcile_recovered rows=%d err=%v, want 1", n, aerr)
+	}
+	// ListAudit 是 id DESC：恢复在后，应排在前面。
+	rows, err := fx.st.ListAudit(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failIdx, recIdx := -1, -1
+	for i, r := range rows {
+		if r.Action == "reconcile_failed" {
+			failIdx = i
+		}
+		if r.Action == "reconcile_recovered" {
+			recIdx = i
+		}
+	}
+	if failIdx < 0 || recIdx < 0 || recIdx > failIdx {
+		t.Fatalf("audit order = failed@%d recovered@%d (want recovered newer, i.e. recIdx < failIdx): %+v", failIdx, recIdx, rows)
+	}
+}

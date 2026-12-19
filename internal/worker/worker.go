@@ -80,10 +80,12 @@ type Worker struct {
 	// 用 atomic：HTTP 出口（/healthz、/readyz）会在另一个 goroutine 读它。
 	degraded atomic.Bool
 	// reconcileFailedAudited：本次降级是否已成功写下 reconcile_failed 审计。
-	// 写失败时不置位，下一轮失败继续补写——降级事实不能因为一次 DB 抖动永久消失。
+	// 写失败时不置位，下一轮继续补写——降级事实不能因为一次 DB 抖动永久消失。
 	reconcileFailedAudited atomic.Bool
-	// reconcileRecoveryPending：恢复审计待写（写失败时留到下一轮成功收敛补写）。
-	reconcileRecoveryPending atomic.Bool
+	// auditMu 保护 pendingReconcileErr：故障审计写失败时把当轮错误文本留在内存里，
+	// 恢复路径先把它补写出来（故障→立即恢复时，失败事件不能只剩一条恢复）。
+	auditMu             sync.Mutex
+	pendingReconcileErr string
 }
 
 // Degraded 报告最近一轮收敛是否处于降级态（宿主实况未知，期间不认领新 run）。
@@ -647,7 +649,7 @@ func (w *Worker) reconcileIncidentOpen(ctx context.Context) bool {
 }
 
 // noteReconcileFailure 进入降级态：审计只在「健康→降级」时写一条（不随失败轮次刷屏），
-// 日志每轮都记。审计写失败不吞：留待下一轮失败补写。
+// 日志每轮都记。审计写失败不吞：留待下一轮补写（失败轮次或恢复前）。
 func (w *Worker) noteReconcileFailure(ctx context.Context, err error) {
 	w.logf("reconcile failed (degraded, queue paused): %v", err)
 	w.degraded.Store(true)
@@ -659,21 +661,43 @@ func (w *Worker) noteReconcileFailure(ctx context.Context, err error) {
 		w.reconcileFailedAudited.Store(true)
 		return
 	}
+	w.auditMu.Lock()
+	w.pendingReconcileErr = err.Error()
+	w.auditMu.Unlock()
+	w.flushPendingFailureAudit(ctx)
+}
+
+// flushPendingFailureAudit 把还没落账的 reconcile_failed 补写进审计。
+// 返回 false 表示仍有未落账的故障审计（写失败），调用方留到下一轮再补，
+// 保证审计里永远是「失败在前、恢复在后」。
+func (w *Worker) flushPendingFailureAudit(ctx context.Context) bool {
+	w.auditMu.Lock()
+	msg := w.pendingReconcileErr
+	w.auditMu.Unlock()
+	if msg == "" || w.reconcileFailedAudited.Load() {
+		return true
+	}
 	if aerr := w.d.Store.AppendAudit(ctx, "system", "reconcile_failed", w.cfg.Cluster, "failed",
-		map[string]any{"error": err.Error()}); aerr != nil {
+		map[string]any{"error": msg}); aerr != nil {
 		w.logf("reconcile failure audit not written, will retry next round: %v", aerr)
-		return
+		return false
 	}
 	w.reconcileFailedAudited.Store(true)
+	w.auditMu.Lock()
+	w.pendingReconcileErr = ""
+	w.auditMu.Unlock()
+	return true
 }
 
 // noteReconcileRecovered 收敛恢复：从降级态回到健康态时写恢复审计与日志。
-// 恢复审计写失败同样留待下一轮成功收敛补写。
+// 故障审计若还没落账，先补它再写恢复（顺序不能反）；恢复审计写失败同样留待下一轮补写。
 func (w *Worker) noteReconcileRecovered(ctx context.Context) {
 	recovered := w.degraded.Swap(false)
 	if recovered {
-		w.reconcileFailedAudited.Store(false)
 		w.logf("reconcile recovered")
+	}
+	if !w.flushPendingFailureAudit(ctx) {
+		return // 故障审计还没落账：先不写恢复，下一轮补齐（保持 失败→恢复 的顺序）
 	}
 	// 需要写恢复审计的两种情况：本进程降级过；或审计里还留着一场没关的降级事故（重启后补关）。
 	if !recovered && !w.reconcileIncidentOpen(ctx) {
@@ -683,5 +707,5 @@ func (w *Worker) noteReconcileRecovered(ctx context.Context) {
 		w.logf("reconcile recovery audit not written, will retry next round: %v", aerr)
 		return
 	}
-	w.reconcileRecoveryPending.Store(false)
+	w.reconcileFailedAudited.Store(false)
 }
