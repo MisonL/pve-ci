@@ -389,6 +389,45 @@ func TestRedactAPIKeyForms(t *testing.T) {
 	}
 }
 
+func TestRedactMissingSensitiveForms(t *testing.T) {
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{name: "bare session cookie", input: "pve_ci_session=abcdef123456", secret: "pve_ci_session=abcdef123456"},
+		{name: "bare session assignment", input: "session=abcdef123456", secret: "session=abcdef123456"},
+		{name: "reap ownership token", input: "tok=0123456789abcdef0123456789abcdef", secret: "0123456789abcdef0123456789abcdef"},
+		{name: "compressed ipv6", input: "peer [2001:db8::42]:22", secret: "2001:db8::42"},
+		{name: "macos home", input: "/Users/alice/project/private-key", secret: "/Users/alice/project/private-key"},
+		{name: "linux home", input: "/home/alice/project/private-key", secret: "/home/alice/project/private-key"},
+		{name: "internal fqdn", input: "ssh pve-node-1.internal:22", secret: "pve-node-1.internal"},
+		{name: "lan hostname", input: "peer box.lan", secret: "box.lan"},
+		{name: "corp hostname", input: "peer host.corp", secret: "host.corp"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Redact([]byte(tc.input))
+			if string(out) == tc.input {
+				t.Fatalf("Redact(%q) did not change input", tc.input)
+			}
+			if strings.Contains(string(out), tc.secret) {
+				t.Fatalf("Redact(%q) leaked %q: %q", tc.input, tc.secret, out)
+			}
+			if got := Redact(out); !bytes.Equal(got, out) {
+				t.Fatalf("redaction is not idempotent: once=%q twice=%q", out, got)
+			}
+		})
+	}
+
+	for _, public := range []string{"github.com", "example.com"} {
+		out := string(Redact([]byte("remote " + public)))
+		if !strings.Contains(out, public) {
+			t.Fatalf("public domain %q was over-redacted: %q", public, out)
+		}
+	}
+}
+
 // 查询串里的 percent-encoded 分隔符也要脱敏：token%3D<value> 不命中裸值规则（= 被编码）。
 func TestRedactPercentEncodedQueryToken(t *testing.T) {
 	out := string(Redact([]byte("GET /v1/runs?access_token%3Dsupersecretvalue%26x%3D1 HTTP/1.1")))

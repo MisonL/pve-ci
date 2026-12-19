@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/store"
@@ -421,6 +422,9 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	if rows == nil {
 		rows = []store.AuditRow{}
+	}
+	for i := range rows {
+		rows[i].DetailJSON = string(archive.Redact([]byte(rows[i].DetailJSON)))
 	}
 	writeJSON(w, http.StatusOK, rows)
 }

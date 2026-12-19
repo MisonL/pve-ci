@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/clock"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/ledger"
@@ -35,6 +36,11 @@ type Result struct {
 	Items []Item `json:"items"`
 }
 
+func redactedItem(it Item) Item {
+	it.Reason = string(archive.Redact([]byte(it.Reason)))
+	return it
+}
+
 type Options struct {
 	Phase       string // bootstrap | pre-build | pre-run
 	OfflineSafe bool
@@ -49,7 +55,7 @@ type Options struct {
 // CheckBackupWindow：配置格式 "Sun 05:00-06:00[,Sat 05:00-06:00]"；空配置表示不限制。
 func CheckBackupWindow(cfg *config.Config, now time.Time) Item {
 	if cfg == nil || strings.TrimSpace(cfg.BackupWindow) == "" {
-		return Item{ID: "backup-window", State: "ok"}
+		return redactedItem(Item{ID: "backup-window", State: "ok"})
 	}
 	mins := now.Hour()*60 + now.Minute()
 	for _, spec := range strings.Split(cfg.BackupWindow, ",") {
@@ -59,55 +65,55 @@ func CheckBackupWindow(cfg *config.Config, now time.Time) Item {
 		}
 		day, win, ok := strings.Cut(spec, " ")
 		if !ok {
-			return Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec}
+			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec})
 		}
 		if now.Weekday().String()[:3] != day {
 			continue
 		}
 		start, end, ok := strings.Cut(win, "-")
 		if !ok {
-			return Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec}
+			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec})
 		}
 		s, err1 := time.Parse("15:04", start)
 		e, err2 := time.Parse("15:04", end)
 		if err1 != nil || err2 != nil {
-			return Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec}
+			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec})
 		}
 		smin := s.Hour()*60 + s.Minute()
 		emin := e.Hour()*60 + e.Minute()
 		if mins >= smin && mins <= emin {
-			return Item{ID: "backup-window", State: "fail", Reason: "within vzdump window (" + spec + ")"}
+			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "within vzdump window (" + spec + ")"})
 		}
 	}
-	return Item{ID: "backup-window", State: "ok"}
+	return redactedItem(Item{ID: "backup-window", State: "ok"})
 }
 
 func CheckThinWater(ctx context.Context, t pvetransport.Transport, cfg *config.Config) Item {
 	out, err := t.ThinWater(ctx)
 	if err != nil {
-		return Item{ID: "thin-water", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "thin-water", State: "fail", Reason: err.Error()})
 	}
 	data, meta, perr := pvetransport.ParseThinWater(string(out))
 	if perr != nil {
-		return Item{ID: "thin-water", State: "fail", Reason: "unparsable lvs output: " + string(out)}
+		return redactedItem(Item{ID: "thin-water", State: "fail", Reason: "unparsable lvs output: " + string(out)})
 	}
 	switch {
 	case meta >= float64(cfg.Thresholds.MetaRefuse):
-		return Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("meta %.2f%% >= %d%%", meta, cfg.Thresholds.MetaRefuse)}
+		return redactedItem(Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("meta %.2f%% >= %d%%", meta, cfg.Thresholds.MetaRefuse)})
 	case data >= float64(cfg.Thresholds.ThinStop):
-		return Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("data %.2f%% >= stop %d%% (abort run)", data, cfg.Thresholds.ThinStop)}
+		return redactedItem(Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("data %.2f%% >= stop %d%% (abort run)", data, cfg.Thresholds.ThinStop)})
 	case data >= float64(cfg.Thresholds.ThinRefuse):
-		return Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("data %.2f%% >= refuse %d%% (stop new VMs)", data, cfg.Thresholds.ThinRefuse)}
+		return redactedItem(Item{ID: "thin-water", State: "fail", Reason: fmt.Sprintf("data %.2f%% >= refuse %d%% (stop new VMs)", data, cfg.Thresholds.ThinRefuse)})
 	case data >= float64(cfg.Thresholds.ThinWarn):
-		return Item{ID: "thin-water", State: "ok", Reason: fmt.Sprintf("warn: data %.2f%% >= %d%%", data, cfg.Thresholds.ThinWarn)}
+		return redactedItem(Item{ID: "thin-water", State: "ok", Reason: fmt.Sprintf("warn: data %.2f%% >= %d%%", data, cfg.Thresholds.ThinWarn)})
 	}
-	return Item{ID: "thin-water", State: "ok"}
+	return redactedItem(Item{ID: "thin-water", State: "ok"})
 }
 
 func CheckVMIDFree(ctx context.Context, t pvetransport.Transport, cfg *config.Config, view *ledger.View) Item {
 	rows, err := t.QmList(ctx)
 	if err != nil {
-		return Item{ID: "vmid-free", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "vmid-free", State: "fail", Reason: err.Error()})
 	}
 	live := map[int]bool{}
 	for _, r := range rows {
@@ -125,33 +131,33 @@ func CheckVMIDFree(ctx context.Context, t pvetransport.Transport, cfg *config.Co
 	}
 	need := 1 + cfg.Reuse.WarmSpare // maxParallel(v1)=1 + spare
 	if free < need {
-		return Item{ID: "vmid-free", State: "fail", Reason: fmt.Sprintf("free vmid %d < need %d", free, need)}
+		return redactedItem(Item{ID: "vmid-free", State: "fail", Reason: fmt.Sprintf("free vmid %d < need %d", free, need)})
 	}
-	return Item{ID: "vmid-free", State: "ok", Reason: fmt.Sprintf("free=%d", free)}
+	return redactedItem(Item{ID: "vmid-free", State: "ok", Reason: fmt.Sprintf("free=%d", free)})
 }
 
 func CheckStorageISO(ctx context.Context, t pvetransport.Transport, cfg *config.Config, offlineSafe bool, tmpDir string) Item {
 	if offlineSafe {
-		return Item{ID: "storage-iso", State: "skipped", Reason: "offline-safe"}
+		return redactedItem(Item{ID: "storage-iso", State: "skipped", Reason: "offline-safe"})
 	}
 	ts := time.Now().Unix()
 	name := fmt.Sprintf("ci-probe-%d.iso", ts)
 	local := tmpDir + "/" + name
 	if err := os.WriteFile(local, []byte("pve-ci probe"), 0o600); err != nil {
-		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "storage-iso", State: "fail", Reason: err.Error()})
 	}
 	defer os.Remove(local)
 	if err := t.IsoPut(ctx, local, cfg.Storage.ISO+":iso/"+name); err != nil {
-		return Item{ID: "storage-iso", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "storage-iso", State: "fail", Reason: err.Error()})
 	}
 	resolved, rerr := t.ISOPath(ctx, cfg.Storage.ISO+":iso/"+name)
 	if rerr != nil {
-		return Item{ID: "storage-iso", State: "fail", Reason: "probe resolve: " + rerr.Error()}
+		return redactedItem(Item{ID: "storage-iso", State: "fail", Reason: "probe resolve: " + rerr.Error()})
 	}
 	if _, err := t.ISODelete(ctx, strings.TrimSpace(string(resolved))); err != nil {
-		return Item{ID: "storage-iso", State: "fail", Reason: "probe cleanup: " + err.Error()}
+		return redactedItem(Item{ID: "storage-iso", State: "fail", Reason: "probe cleanup: " + err.Error()})
 	}
-	return Item{ID: "storage-iso", State: "ok"}
+	return redactedItem(Item{ID: "storage-iso", State: "ok"})
 }
 
 func CheckLockLease(stateDir string) Item {
@@ -159,12 +165,12 @@ func CheckLockLease(stateDir string) Item {
 	if err != nil {
 		var held *lock.ErrHeld
 		if errors.As(err, &held) {
-			return Item{ID: "lock-lease", State: "ok", Reason: "mode=attach/queue (lease held by live leader)"}
+			return redactedItem(Item{ID: "lock-lease", State: "ok", Reason: "mode=attach/queue (lease held by live leader)"})
 		}
-		return Item{ID: "lock-lease", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "lock-lease", State: "fail", Reason: err.Error()})
 	}
 	_ = tok.Release()
-	return Item{ID: "lock-lease", State: "ok"}
+	return redactedItem(Item{ID: "lock-lease", State: "ok"})
 }
 
 // CheckBuildChain：控制器侧只需 bash/ssh/go 与平台 ISO 工具（构建本身走
@@ -196,9 +202,9 @@ func CheckBuildChain(lookup func(string) (string, error), goos string) Item {
 		}
 	}
 	if len(missing) > 0 {
-		return Item{ID: "build-chain", State: "fail", Reason: "missing: " + strings.Join(missing, ", ")}
+		return redactedItem(Item{ID: "build-chain", State: "fail", Reason: "missing: " + strings.Join(missing, ", ")})
 	}
-	return Item{ID: "build-chain", State: "ok"}
+	return redactedItem(Item{ID: "build-chain", State: "ok"})
 }
 
 // CheckHMACKey：key 缺失时 offline-safe 不得静默通过（scheduler 自愈依赖它）。
@@ -206,31 +212,31 @@ func CheckHMACKey(keyFile string, offlineSafe bool) Item {
 	b, err := os.ReadFile(keyFile)
 	switch {
 	case err == nil && len(b) == 32:
-		return Item{ID: "hmac-key", State: "ok"}
+		return redactedItem(Item{ID: "hmac-key", State: "ok"})
 	case err == nil:
-		return Item{ID: "hmac-key", State: "fail", Reason: "key file has wrong size"}
+		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: "key file has wrong size"})
 	case os.IsNotExist(err) && offlineSafe:
-		return Item{ID: "hmac-key", State: "fail", Reason: "missing reap-hmac.key; run pve-ci once or re-check without --offline-safe"}
+		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: "missing reap-hmac.key; run pve-ci once or re-check without --offline-safe"})
 	case os.IsNotExist(err):
 		if _, cerr := secrets.LoadOrCreateChecked(keyFile, filepath.Dir(keyFile)); cerr != nil {
-			return Item{ID: "hmac-key", State: "fail", Reason: cerr.Error()}
+			return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: cerr.Error()})
 		}
-		return Item{ID: "hmac-key", State: "ok", Reason: "created"}
+		return redactedItem(Item{ID: "hmac-key", State: "ok", Reason: "created"})
 	default:
-		return Item{ID: "hmac-key", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: err.Error()})
 	}
 }
 
 // CheckLogMirror：镜像通道真实 put/get 往返（挂载根不符或不可写时显性失败）。
 func CheckLogMirror(ctx context.Context, t pvetransport.Transport, cfg *config.Config, offlineSafe bool) Item {
 	if offlineSafe {
-		return Item{ID: "log-mirror", State: "skipped", Reason: "offline-safe"}
+		return redactedItem(Item{ID: "log-mirror", State: "skipped", Reason: "offline-safe"})
 	}
 	root := pvetransport.MirrorRoot(cfg)
 	probe := fmt.Sprintf("%s/ci-log-probe-%d.jsonl", root, time.Now().Unix())
 	payload := []byte("pve-ci mirror probe\n")
 	if err := t.LogMirrorPut(ctx, probe, payload); err != nil {
-		return Item{ID: "log-mirror", State: "fail", Reason: err.Error()}
+		return redactedItem(Item{ID: "log-mirror", State: "fail", Reason: err.Error()})
 	}
 	cleanup := func() string {
 		if out, cerr := t.LogMirrorProbeDelete(ctx, probe); cerr != nil || strings.TrimSpace(string(out)) != "GONE" {
@@ -248,13 +254,13 @@ func CheckLogMirror(ctx context.Context, t pvetransport.Transport, cfg *config.C
 		if warn != "" {
 			reason += "; " + warn
 		}
-		return Item{ID: "log-mirror", State: "fail", Reason: reason}
+		return redactedItem(Item{ID: "log-mirror", State: "fail", Reason: reason})
 	}
 	warn := cleanup()
 	if warn != "" {
-		return Item{ID: "log-mirror", State: "ok", Reason: warn}
+		return redactedItem(Item{ID: "log-mirror", State: "ok", Reason: warn})
 	}
-	return Item{ID: "log-mirror", State: "ok"}
+	return redactedItem(Item{ID: "log-mirror", State: "ok"})
 }
 
 // Run 汇总全部检查项；Ready = 无 fail。
@@ -266,7 +272,7 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 		opts.Now = time.Now()
 	}
 	var res Result
-	add := func(it Item) { res.Items = append(res.Items, it) }
+	add := func(it Item) { res.Items = append(res.Items, redactedItem(it)) }
 
 	// 1/2/宿主时钟：节点状态一次取回
 	nodeOK := false

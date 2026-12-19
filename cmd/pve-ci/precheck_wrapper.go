@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/preflight"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
@@ -17,11 +18,20 @@ import (
 
 // wrapperOutput 是纯函数：Result → (exit code, alert JSON)。alert 逐项带 state/reason。
 func wrapperOutput(res preflight.Result) (int, []byte) {
+	res = redactPreflightResult(res)
 	if res.Ready {
 		return 0, nil
 	}
 	b, _ := json.Marshal(res)
 	return 1, b
+}
+
+func redactPreflightResult(res preflight.Result) preflight.Result {
+	res.Items = append([]preflight.Item(nil), res.Items...)
+	for i := range res.Items {
+		res.Items[i].Reason = string(archive.Redact([]byte(res.Items[i].Reason)))
+	}
+	return res
 }
 
 func runPrecheckWrapper(args []string) int {
@@ -41,8 +51,9 @@ func runPrecheckWrapper(args []string) int {
 		StateDir: paths.StateDir(), LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
 	})
 	if err != nil {
-		res = preflight.Result{Ready: false, Items: []preflight.Item{{ID: "runtime", State: "fail", Reason: err.Error()}}}
+		res = preflight.Result{Ready: false, Items: []preflight.Item{{ID: "runtime", State: "fail", Reason: string(archive.Redact([]byte(err.Error())))}}}
 	}
+	res = redactPreflightResult(res)
 	code, alert := wrapperOutput(res)
 	if alert != nil {
 		if _, werr := writeAlertJSON(paths.AlertsDir(), alert, time.Now()); werr != nil {
