@@ -314,11 +314,20 @@ func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (*Run, bool, e
 }
 
 // SealRun records post-build identity fields.
-func (s *Store) SealRun(ctx context.Context, id, preKey, fullKey, envFingerprint, buildEnv string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE runs SET pre_key=?, full_key=?, env_fingerprint=?, build_env=? WHERE id=?`,
-		preKey, fullKey, envFingerprint, buildEnv, id)
-	return err
+//
+// 只在 run 仍处于 running 且 epoch 未变时写：被接管（epoch 已变）或已终态的 run，
+// 身份字段不能被过期 owner 改写——此前只按 id 匹配，终态 run 的身份会被改写成
+// 一次从未发生的构建。返回 false 表示这次写入被拒（正常的竞态，不是错误）。
+func (s *Store) SealRun(ctx context.Context, id string, epoch int, preKey, fullKey, envFingerprint, buildEnv string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET pre_key=?, full_key=?, env_fingerprint=?, build_env=?
+		 WHERE id=? AND state='running' AND epoch=?`,
+		preKey, fullKey, envFingerprint, buildEnv, id, epoch)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // AttachRun marks follower as attached to the root leader.

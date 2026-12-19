@@ -214,8 +214,12 @@ func TestSnapshotScopeSealAttemptsAndAllocations(t *testing.T) {
 	if _, err := s.GetSnapshot(ctx, "b", testutil.Hex64("t")); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cross project snapshot: %v", err)
 	}
-	if err := s.SealRun(ctx, run.ID, "pk2", "fk2", "env2", "benv2"); err != nil {
+	running, err := s.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if ok, err := s.SealRun(ctx, run.ID, running.Epoch, "pk2", "fk2", "env2", "benv2"); err != nil || !ok {
+		t.Fatalf("seal: ok=%v err=%v", ok, err)
 	}
 	sealed, err := s.GetRun(ctx, run.ID)
 	if err != nil || sealed.FullKey != "fk2" || sealed.EnvFingerprint != "env2" || sealed.BuildEnv != "benv2" {
