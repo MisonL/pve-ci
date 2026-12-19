@@ -16,9 +16,9 @@ import (
 func TestSecretPatternsMatchSamples(t *testing.T) {
 	samples := map[string]string{
 		"pem-private-key":            pemFixture("RSA PRIVATE KEY-----", "AAA"),
-		"pve-token-assignment":       "PVEAPIToken=" + "x\n",
-		"token-assignment":           "access_token=" + "x\n",
-		"bearer-token":               "Authorization: Bearer " + "abcdef\n",
+		"pve-token-assignment":       "PVEAPIToken=" + "Ab3Cd4Ef5Gh6Ij7Kl8" + "\n",
+		"token-assignment":           "access_token=" + "Ab3Cd4Ef5Gh6Ij7Kl8" + "\n",
+		"bearer-token":               "Authorization: Bearer " + "Ab3Cd4Ef5Gh6Ij7Kl8" + "\n",
 		"aws-access-key-id":          "AKIA" + "ABCDEFGHIJKLMNOP\n",
 		"github-token":               "ghp_" + strings.Repeat("a", 20) + "\n",
 		"gitlab-token":               "glpat-" + strings.Repeat("a", 20) + "\n",

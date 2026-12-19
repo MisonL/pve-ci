@@ -50,6 +50,7 @@
 
 ### Fixed
 
+- 源码上传扫描器不再把散文与普通代码当凭据：此前 "bearer tokens for authentication"、"access_token = get_token()"、"PVEAPIToken = PVEAPIToken" 都被判成泄密，合法源码整包被 400 拒掉。赋值型规则改为「值像凭据才算」（长度、含大写或数字、非占位符）；词表抽到 `internal/credential`，上传侧与脱敏侧共用。
 - `--token` 不再把 PAT 写进 usage 文本：旗标默认值此前取自 `PVE_CI_TOKEN`，`--help` 或旗标拼错都会把管理员 PAT 打进终端记录与 CI 日志；默认值留空、环境回落移到用的时候。同时 PAT 与 session cookie 改为互斥（此前两者同发，服务端直接 400 dual_credentials，登录后想改用 PAT 必然撞上）。
 - `reap --execute` 有代码级角色门禁：此前只有 `--execute --yes` 两个旗标，任何能读状态目录的交互会话都能销毁 9xx VM。现在交互会话直接拒绝（exit 20），非交互环境还必须显式声明 `PVE_CI_SCHEDULER_ROLE=scheduler`；调度脚本（reap.sh / cron 示例 / launchd 模板）已带上声明并有契约测试钉住。- 读口令不再等 EOF：交互终端输入密码按 Enter 即完成（此前 `io.ReadAll` 读到 Ctrl-D，首装建管理员/登录直接卡在终端上）；管道输入只读一行、无换行结尾也能取到。- 崩溃恢复收口不再丢销毁证明：unreachable 的 run 在缺席证明通过时直接收口，终态说「没销毁」、审计里没有 destroyed 事件。现在按 destroy_issued 补写 destroyed + cleanup.destroyed=true；证据写不进就保留非终态与分配（未收敛 run 的分配不再被 GC 循环提前释放），下一轮再收口。- 宿主降级审计不再丢事实：审计写失败时把故障文本留在内存，恢复路径先补写故障审计再写恢复（顺序固定 失败→恢复）。此前「故障轮 → 立即恢复」时故障事件永久缺失，事后查不到宿主失联过。- 服务端 mint 的 run id 截项目 slug 到 8 字符（与 CLI 同口径）：此前不截，64 字符的项目名会让 `ci-<runID>` 超出 VM 名预算，clone 在控制器侧被自己拒、run 直接失败；同时导出 `pvetransport.ValidVMName` 供调用方复用同一套名字校验。
 - 孤儿 ISO 回收认服务端 mint 的 run id：正则此前只认 4 位后缀，服务端的 8 位 hex run id 匹配不上，ISO 永远回收不掉；改成只抠 run id，合法性交给 `schema.ValidRunID`。

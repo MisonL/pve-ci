@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/credential"
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/store"
 )
@@ -107,7 +108,9 @@ func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, windo
 		if now.Sub(info.ModTime()) <= window {
 			continue
 		}
-		refs, rerr := st.SnapshotRefs(ctx, tarSHA)
+		// 活性引用看 run，不看登记行：登记行只说明「曾上传过」，项目存活期间一直存在，
+		// 拿它当引用计数会让快照文件永远回收不掉（状态目录单调膨胀到磁盘写满）。
+		refs, rerr := st.SnapshotActiveRefs(ctx, tarSHA)
 		if rerr != nil {
 			return removed, fmt.Errorf("source snapshots gc: refs %s: %w", tarSHA, rerr)
 		}
@@ -116,6 +119,11 @@ func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, windo
 		}
 		if rerr := os.Remove(filepath.Join(sourcesDir, name)); rerr != nil {
 			failures = append(failures, fmt.Errorf("source snapshots gc: remove %s: %w", name, rerr))
+			continue
+		}
+		// 文件回收后登记行一起清：留着只会在状态库里继续增长。
+		if _, derr := st.DeleteSnapshotRows(ctx, tarSHA); derr != nil {
+			failures = append(failures, fmt.Errorf("source snapshots gc: delete rows %s: %w", tarSHA, derr))
 			continue
 		}
 		removed = append(removed, tarSHA)
@@ -195,6 +203,9 @@ type secretPattern struct {
 	// 约 1.6s/MiB，256MiB 上传会把请求拖到分钟级；先用便宜的 Contains 预筛后，
 	// 干净语料只花 ToLower + 预筛的时间（见 TestSecretScanOnCleanCorpusIsFast）。
 	needles []string
+	// verify 对命中结果做二次判定（RE2 没有前瞻/后顾，做不了「值必须像凭据」这种断言）。
+	// verify 为 nil 时只看正则命中。submatch[0] 是整段命中，submatch[1] 通常是疑似凭据的值。
+	verify func(submatch []string) bool
 }
 
 // secretPatterns 是源码快照扫描规则的唯一出处。规则只记录类型和正则，
@@ -202,12 +213,23 @@ type secretPattern struct {
 var secretPatterns = []secretPattern{
 	{kind: "pem-private-key", re: regexp.MustCompile(`(?i)-----begin (?:openssh |rsa |ec |dsa |encrypted )?private key-----|-----begin pgp private key block-----`),
 		needles: []string{"private key"}},
-	{kind: "pve-token-assignment", re: regexp.MustCompile(`(?i)\b(?:pveapitoken|pve_ci_token)\s*=`),
-		needles: []string{"pveapitoken", "pve_ci_token"}},
-	{kind: "token-assignment", re: regexp.MustCompile(`(?i)\b(?:github_token|access_token)\s*=`),
-		needles: []string{"github_token", "access_token"}},
-	{kind: "bearer-token", re: regexp.MustCompile(`(?i)(?:\bauthorization\s*:\s*bearer\s+\S+|bearer\s+[a-z0-9._~+/=-]{6,})`),
-		needles: []string{"bearer"}},
+	// 赋值型规则（token / bearer）要求「值像凭据」：散文（"bearer tokens for
+	// authentication"）与普通代码（"access_token = get_token()"）此前被判成泄密，
+	// 合法源码整包被 400 拒掉。值的判定交给 verify（RE2 无前瞻，断言写在代码里）。
+	{kind: "pve-token-assignment",
+		re:      regexp.MustCompile(`(?i)\b(?:pveapitoken|pve_ci_token)\s*[:=]\s*["']?([^\s"',;]{8,})`),
+		needles: []string{"pveapitoken", "pve_ci_token"},
+		verify:  verifyCredentialValue},
+	{kind: "token-assignment",
+		re:      regexp.MustCompile(`(?i)\b(?:github_token|access_token)\s*[:=]\s*["']?([^\s"',;]{8,})`),
+		needles: []string{"github_token", "access_token"},
+		verify:  verifyCredentialValue},
+	{kind: "bearer-token",
+		// 不在 bearer 前要求词边界：日志/源码里常见 "...xxxbearer <token>" 这类形态，
+		// 词边界会把真凭据放过。是否算凭据交给 verify（值长度 + 形态）。
+		re:      regexp.MustCompile(`(?i)(?:authorization\s*:\s*)?bearer\s+([^\s"',;]{6,})`),
+		needles: []string{"bearer"},
+		verify:  verifyCredentialValue},
 	{kind: "aws-access-key-id", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:akia|asia)[a-z0-9]{16}(?:$|[^a-z0-9])`),
 		needles: []string{"akia", "asia"}},
 	{kind: "github-token", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})(?:$|[^a-z0-9_])`),
@@ -272,7 +294,12 @@ func findSecret(ctx context.Context, path string) (*secretMatch, error) {
 				if !hasNeedle(hayLower, p.needles) {
 					continue
 				}
-				if loc := p.re.FindStringIndex(hay); loc != nil {
+				// verify 存在时要逐个候选看：同一规则可能先撞上不成立的形态
+				// （散文里的 bearer），再撞上真凭据。
+				for _, loc := range p.re.FindAllStringSubmatchIndex(hay, -1) {
+					if p.verify != nil && !p.verify(submatchOf(hay, loc)) {
+						continue
+					}
 					return &secretMatch{kind: p.kind, offset: windowOffset + int64(loc[0])}, nil
 				}
 			}
@@ -289,6 +316,38 @@ func findSecret(ctx context.Context, path string) (*secretMatch, error) {
 			return nil, rerr
 		}
 	}
+}
+
+// verifyCredentialValue 判定命中的「值」是否像真凭据：长度够、含大写或数字、
+// 且不是明显占位符。散文与普通标识符不算。
+func verifyCredentialValue(submatch []string) bool {
+	if len(submatch) < 2 {
+		return false
+	}
+	return credential.LooksLikeCredential(submatch[1])
+}
+
+// submatchOf 把 FindAllStringSubmatchIndex 的位置对还原成子串列表。
+func submatchOf(hay string, loc []int) []string {
+	out := make([]string, len(loc)/2)
+	for i := range out {
+		if loc[2*i] >= 0 {
+			out[i] = hay[loc[2*i]:loc[2*i+1]]
+		}
+	}
+	return out
+}
+
+// PrefixSamples 是扫描器认的 token 前缀与最小样本长度。
+// 脱敏词表（internal/credential）必须覆盖它们：扫描器拦下的凭据，读回侧不能放过。
+var PrefixSamples = []struct {
+	Prefix string
+	Tail   int
+}{
+	{"ghp_", 20}, {"github_pat_", 20}, {"glpat-", 20}, {"npm_", 20},
+	{"xoxa-", 10}, {"xoxb-", 10}, {"xoxp-", 10}, {"xoxr-", 10},
+	{"sk-ant-", 8}, {"sk-proj-", 8}, {"sk_live_", 16}, {"rk_live_", 16},
+	{"dop_v1_", 20}, {"AIza", 35},
 }
 
 // asciiLower 把 src 按 ASCII 小写写入 dst 并返回用到的切片（dst 长度须 >= len(src)）。

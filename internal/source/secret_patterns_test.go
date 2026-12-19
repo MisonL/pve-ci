@@ -45,7 +45,7 @@ func TestScanSecretsCoversCommonCredentialShapes(t *testing.T) {
 		"mongodb-password":        "mongodb://user:" + strings.Repeat("A", 8) + "@db.example.test/app",
 		"redis-password":          "redis://:" + strings.Repeat("A", 8) + "@cache.example.test/0",
 		"amqp-password":           "amqp://user:" + strings.Repeat("A", 8) + "@queue.example.test/vhost",
-		"access-token-assignment": "access_token=" + strings.Repeat("A", 12),
+		"access-token-assignment": "access_token=" + strings.Repeat("A", 16),
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -97,11 +97,11 @@ func TestEverySecretPatternHasPositiveAndNegativeExample(t *testing.T) {
 			"PVE_API_TOKEN_NAME=AAAA",
 		},
 		"token-assignment": {
-			"github_token=AAAA",
+			"github_token=" + strings.Repeat("A", 16),
 			"github_tokens=AAAA",
 		},
 		"bearer-token": {
-			"Authorization: Bearer leaked-token",
+			"Authorization: Bearer " + strings.Repeat("A", 16),
 			"bearer bond",
 		},
 		"aws-access-key-id": {
