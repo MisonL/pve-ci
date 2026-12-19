@@ -99,9 +99,10 @@ pve-ci run get --run-id <id>
 ### 4.1 LXC 上的告警与失败可见性
 
 - `pve-ci.service` 失败会触发 `pve-ci-alert@pve-ci.service`（备份失败触发 `pve-ci-alert@pve-ci-backup.service`），该 oneshot 把失败单元名和 `journalctl -u %i.service` 排查入口写入 journal。
+- `systemctl stop pve-ci.service` 会等正在跑的 run 收尾（`--stop-grace`，默认 5 分钟）。收尾超时后进程以退出码 20 退出，systemd 把单元记为 failed 并触发上面那条告警——这是故意的：teardown 可能没做完、VM 可能留在宿主上，需要人看一眼。正常收尾完成时退出码是 0，单元是干净的 inactive。
 - run 失败的 verdict 可用 `pve-ci run wait --run-id <id>` 查看，归档步骤日志用 `pve-ci run logs --run-id <id> --step <step-id>`，Web UI 根路径 `/` 也显示 run 状态与 verdict。
 - 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
-- LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如调用自建 webhook 的 `curl -fsS` 命令）。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。
+- LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如调用自建 webhook 的 `curl -fsS` 命令）。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
 
 ## 5. 备份与恢复
 

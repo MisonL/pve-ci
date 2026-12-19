@@ -8,6 +8,14 @@ deploy/pve-host/pve-ci-host text eol=lf
 *.go text eol=lf
 *.md text eol=lf
 *.json text eol=lf
+# 版本文件必须 LF：Makefile 校验 VERSION 的字符集，CRLF 会让校验失败。
+VERSION text eol=lf
+# 部署配置（systemd 单元、launchd 模板、CI workflow、gitleaks 配置）同样必须 LF：
+# CRLF 会让 systemd 解析时带上 \r，也会让 YAML/TOML 解析器在 CI 上行为不同。
+*.service text eol=lf
+*.tmpl text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
 # Windows 批处理必须 CRLF（cmd.exe 对 LF 换行的标签/goto 不可靠）。
 *.bat text eol=crlf
 *.cmd text eol=crlf

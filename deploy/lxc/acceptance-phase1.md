@@ -195,7 +195,8 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 **备份 timer**：`pve-ci-backup.timer` 此前只装未启（install.md 也漏了 enable 步骤）。
 启用前手工跑 `pve-ci-backup.service`（exit 0）暴露一个真缺陷：`OnFailure=` 写在
 `[Service]` 段被 systemd 忽略（journal 警告 `Unknown key 'OnFailure'`），备份失败告警
-整条失效。修复：移回 `[Unit]` 段；`TestBackupOnFailureIsInUnitSection` 按段位解析守护
+整条失效。修复：移回 `[Unit]` 段；`TestOnFailureIsInUnitSection`（internal/config/deploy_test.go）
+按段位解析守护
 （旧 `TestLXCUnitsContract` 只查子串，测不出段位错误）。修复后重新部署并
 `enable --now`：timer 生效（下次 03:30，Persistent=true），service 重跑 exit 0、journal
 无 Unknown key。备份落点本就是宿主独立卷（CT `mp0` → 宿主 `<pve-data-mount>/pve-ci-backup`，

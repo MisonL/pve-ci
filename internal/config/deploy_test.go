@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -380,4 +381,91 @@ func unitValue(t *testing.T, section, key string) int {
 	}
 	t.Fatalf("%s missing from section:\n%s", key, section)
 	return 0
+}
+
+// 关停窗口要盖住两段：等 worker 收尾（一个 stopGrace）+ HTTP 关闭（又一个 stopGrace）。
+// 少一段，systemd 会在收尾中途 SIGKILL：run 停在 running、VM 可能留着，账本只能等下一轮收敛。
+func TestControllerStopTimeoutCoversBothShutdownWindows(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := string(b)
+	svcIdx := strings.Index(unit, "[Service]")
+	if svcIdx < 0 {
+		t.Fatalf("missing [Service]:\n%s", unit)
+	}
+	grace := stopGraceDefaultSeconds(t)
+	timeoutStop := unitValue(t, unit[svcIdx:], "TimeoutStopSec")
+	if timeoutStop < 2*grace {
+		t.Fatalf("TimeoutStopSec=%ds must cover worker drain (%ds) + HTTP shutdown (%ds) = %ds",
+			timeoutStop, grace, grace, 2*grace)
+	}
+}
+
+// 备份单元排在 controller 之后，但不能 Requires= 它：
+// 在线 sqlite3 .backup 不要求 controller 在跑，硬依赖会把两者绑在一起
+// （停 controller 连带停备份，或备份起不来时把 controller 拖住）。
+func TestBackupUnitOrderingWithoutHardRequires(t *testing.T) {
+	backup, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci-backup.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(backup), "After=pve-ci.service") {
+		t.Errorf("pve-ci-backup.service missing After=pve-ci.service:\n%s", backup)
+	}
+	for _, name := range []string{"pve-ci.service", "pve-ci-backup.service", "pve-ci-alert@.service"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "Requires=") || strings.HasPrefix(line, "Requisite=") ||
+				strings.HasPrefix(line, "BindsTo=") {
+				t.Errorf("%s must not hard-require another unit (%q): After=/Wants= is enough here", name, line)
+			}
+		}
+	}
+}
+
+// stopGraceDefaultSeconds 从 server_cmd.go 读 --stop-grace 的默认值，别在测试里手抄数字。
+func stopGraceDefaultSeconds(t *testing.T) int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "cmd", "pve-ci", "server_cmd.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`fs\.Duration\("stop-grace",\s*(\d+)\*(time\.Second|time\.Minute)`).FindStringSubmatch(string(b))
+	if m == nil {
+		t.Fatal("--stop-grace default not found in server_cmd.go")
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("--stop-grace default %q: %v", m[1], err)
+	}
+	if m[2] == "time.Minute" {
+		n *= 60
+	}
+	return n
+}
+
+// .gitattributes 必须钉住这些文件的换行：Windows checkout 成 CRLF 时，
+// Makefile 的 VERSION 字符集校验会失败，systemd 单元/模板也会带 \r。
+func TestGitAttributesPinLFForVersionAndDeployFiles(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", ".gitattributes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"VERSION text eol=lf",
+		"*.service text eol=lf",
+		"*.tmpl text eol=lf",
+		"*.yml text eol=lf",
+		"*.toml text eol=lf",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf(".gitattributes missing %q", want)
+		}
+	}
 }

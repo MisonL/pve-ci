@@ -244,3 +244,15 @@
   （此前 `_ = AppendAudit` 一失败就永久丢事件，而 `degraded` 已置位、后续失败不再重试）；
   同一场降级事故跨进程重启只写一条（判重看审计表里最近一条收敛事件，不看内存标记）。
   `degraded` 改用 atomic：HTTP 出口会在另一个 goroutine 读它。
+
+- `watch-alerts.sh` 的清理与状态文件收口：`RETAIN_*` 配错时不再连 `.delivered`/`.no-channel`
+  的收缩一起跳过（此前状态文件只增不减）；`RETAIN_COUNT`/`RETAIN_DAYS` 最小按 1 处理
+  （此前 `0` 会把已投递告警一次清空）；中间态临时文件用 `mktemp` 生成并挂 EXIT trap；
+  文件名带换行的告警跳过并提示（`.delivered` 按行记录，写进去就是半截记录 + 每轮重复投递）；
+  保留判定改用 glob + `sort`，不再用 `ls | while read`。
+- 单元与检出的契约补进测试：`TimeoutStopSec` 必须盖住 stop-grace + HTTP 关闭两段（从代码读默认值，
+  不在测试里手抄）、备份单元保留 `After=pve-ci.service` 且任何单元不得用 `Requires=`/`Requisite=`/`BindsTo=`、
+  `.gitattributes` 必须把 `VERSION`/`*.service`/`*.tmpl`/`*.yml`/`*.toml` 钉成 LF
+  （Windows 检出成 CRLF 会让 Makefile 的 VERSION 校验失败、systemd 单元带 `\r`）。
+- 文档补两处：`systemctl stop` 在收尾超过 stop-grace 时以 20 退出并触发 OnFailure 告警是故意的
+  （teardown 可能没做完、VM 可能留下）；告警保留上限为 0 时的行为与换行文件名的处理写清。
