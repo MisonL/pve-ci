@@ -842,10 +842,16 @@ func (s *Store) AllocationOf(ctx context.Context, cluster string, vmid int) (*Al
 }
 
 func (s *Store) PutSnapshot(ctx context.Context, p SnapshotRow) error {
+	// CreatedAt 没填就用当前时间：登记行的 created_at 是「这份快照什么时候被登记」的
+	// 唯一依据（回收时按它判断登记是否还有效），落成 0 会让所有登记看起来都是陈旧的。
+	at := p.CreatedAt
+	if at.IsZero() {
+		at = s.now()
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO source_snapshots(project, tar_sha, content_sha, actor, size, created_at)
 		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO NOTHING`,
-		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size, s.timeToDB(p.CreatedAt))
+		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size, s.timeToDB(at))
 	return err
 }
 
@@ -881,6 +887,16 @@ func (s *Store) SnapshotActiveRefs(ctx context.Context, tarSHA string) (int, err
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM runs WHERE tar_sha=? AND state<>'done'`, tarSHA).Scan(&n)
+	return n, err
+}
+
+// SnapshotFreshRefs 返回 since 之后登记过某个 tarSHA 的行数（跨项目）。
+// 「刚登记」也是文件的引用：用户上传后可能过几天才提交 run，期间文件不能被回收。
+func (s *Store) SnapshotFreshRefs(ctx context.Context, tarSHA string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM source_snapshots WHERE tar_sha=? AND created_at>=?`,
+		tarSHA, s.timeToDB(since)).Scan(&n)
 	return n, err
 }
 

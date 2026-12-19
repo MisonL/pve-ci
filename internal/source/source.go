@@ -108,13 +108,21 @@ func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, windo
 		if now.Sub(info.ModTime()) <= window {
 			continue
 		}
-		// 活性引用看 run，不看登记行：登记行只说明「曾上传过」，项目存活期间一直存在，
+		// 引用看两处：还有非终态 run 在用它（活跃引用）；还有保留期内被登记过
+		// （用户上传后可能过几天才提交 run）。登记行本身不算——登记行只在删项目时清理，
 		// 拿它当引用计数会让快照文件永远回收不掉（状态目录单调膨胀到磁盘写满）。
 		refs, rerr := st.SnapshotActiveRefs(ctx, tarSHA)
 		if rerr != nil {
 			return removed, fmt.Errorf("source snapshots gc: refs %s: %w", tarSHA, rerr)
 		}
 		if refs != 0 {
+			continue
+		}
+		fresh, rerr := st.SnapshotFreshRefs(ctx, tarSHA, now.Add(-window))
+		if rerr != nil {
+			return removed, fmt.Errorf("source snapshots gc: fresh refs %s: %w", tarSHA, rerr)
+		}
+		if fresh != 0 {
 			continue
 		}
 		if rerr := os.Remove(filepath.Join(sourcesDir, name)); rerr != nil {

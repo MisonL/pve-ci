@@ -33,7 +33,7 @@ func TestPruneSnapshotsCountsActiveRunsNotRegistryRows(t *testing.T) {
 	}
 
 	old := time.Now().Add(-8 * 24 * time.Hour)
-	write := func(sha string) {
+	write := func(sha string, registeredAt time.Time) {
 		t.Helper()
 		p := filepath.Join(sourcesDir, sha+".tar")
 		if err := os.WriteFile(p, []byte("snapshot"), 0o600); err != nil {
@@ -42,18 +42,18 @@ func TestPruneSnapshotsCountsActiveRunsNotRegistryRows(t *testing.T) {
 		if err := os.Chtimes(p, old, old); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: sha, ContentSHA: "c", Actor: "u"}); err != nil {
+		if err := st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: sha, ContentSHA: "c", Actor: "u", CreatedAt: registeredAt}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// 只有登记行、没有 run 引用 → 该回收（含登记行一起清掉）。
+	// 登记已过期、没有 run 引用 → 该回收（含登记行一起清掉）。
 	unused := testutil.Hex64("unused-snapshot")
-	write(unused)
+	write(unused, now.Add(-8*24*time.Hour))
 
 	// 有活跃 run 引用 → 必须留下。
 	active := testutil.Hex64("active-snapshot")
-	write(active)
+	write(active, now)
 	if _, _, err := st.CreateRun(ctx, store.CreateRunParams{
 		ID: "r-active", Project: "p1", Actor: "u1", TarSHA: active, FlagsJSON: "{}",
 		IdempotencyKey: "k-active", RequestHash: "rh-active",
@@ -63,7 +63,7 @@ func TestPruneSnapshotsCountsActiveRunsNotRegistryRows(t *testing.T) {
 
 	// run 已终态（done）→ 不再需要源码，可以回收。
 	finished := testutil.Hex64("finished-snapshot")
-	write(finished)
+	write(finished, now.Add(-8*24*time.Hour))
 	if _, _, err := st.CreateRun(ctx, store.CreateRunParams{
 		ID: "r-done", Project: "p1", Actor: "u1", TarSHA: finished, FlagsJSON: "{}",
 		IdempotencyKey: "k-done", RequestHash: "rh-done",
@@ -93,5 +93,21 @@ func TestPruneSnapshotsCountsActiveRunsNotRegistryRows(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(sourcesDir, active+".tar")); err != nil {
 		t.Fatalf("snapshot referenced by an active run must be kept: %v", err)
+	}
+
+	// 刚登记、还没提交 run：文件必须留着（用户可能过几天才提交）。
+	fresh := testutil.Hex64("fresh-registered-snapshot")
+	write(fresh, now)
+	if _, err := os.Stat(filepath.Join(sourcesDir, fresh+".tar")); err != nil {
+		t.Fatalf("freshly registered snapshot must be kept: %v", err)
+	}
+	removed, err = PruneSnapshots(ctx, root, st, SnapshotRetentionWindow, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sha := range removed {
+		if sha == fresh {
+			t.Fatal("freshly registered snapshot must not be collected")
+		}
 	}
 }
