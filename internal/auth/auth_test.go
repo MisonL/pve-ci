@@ -39,6 +39,18 @@ func newAuthStore(t *testing.T) (*auth.Authenticator, *store.Store, *testClock) 
 	return a, st, clk
 }
 
+// maintainer 是项目级角色，不能当组织角色建账号：CreateUser 以前只看 RoleRank != 0，
+// 建出来的账号 org 权限全为 false，登进去什么都干不了。
+func TestCreateUserRejectsProjectOnlyRole(t *testing.T) {
+	a, _ := newAuth(t)
+	ctx := context.Background()
+	for _, role := range []string{"maintainer", "superuser", ""} {
+		if _, err := a.CreateUser(ctx, "u_"+role, "pw", role); !errors.Is(err, auth.ErrForbidden) {
+			t.Fatalf("role=%q err=%v, want ErrForbidden", role, err)
+		}
+	}
+}
+
 func TestSessionRevocationPaths(t *testing.T) {
 	a, clk := newAuth(t)
 	ctx := context.Background()

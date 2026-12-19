@@ -13,7 +13,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,7 +137,7 @@ func runLogin(args []string) int {
 	tok, csrf, err := c.Login(context.Background(), *name, pw)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "login:", err)
-		return 20
+		return serverErrorExit(err)
 	}
 	if err := saveSession(sessionFile{Server: *server, Token: tok, CSRF: csrf, CACert: *cacert}); err != nil {
 		fmt.Fprintln(os.Stderr, "login: save session:", err)
@@ -197,8 +196,17 @@ func runUser(args []string) int {
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "CA certificate")
 	fs.Parse(args[1:])
+	if rejectPositional(fs) {
+		return 30
+	}
 	if *name == "" {
 		fmt.Fprintln(os.Stderr, "user add: --name required")
+		return 30
+	}
+	// --org 只接受组织级角色。maintainer 是项目角色：Auth.CreateUser 以前只看
+	// RoleRank != 0 就放行，建出来的账号 org 权限全为 false。
+	if !auth.IsOrgRole(*role) {
+		fmt.Fprintf(os.Stderr, "user add: --org 只接受 viewer|runner|admin（收到 %q）\n", *role)
 		return 30
 	}
 	pw, err := readPassword("password: ")
@@ -240,7 +248,7 @@ func runUser(args []string) int {
 	id, err := c.AdminCreateUser(context.Background(), *name, pw, *role)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "user add:", err)
-		return 20
+		return serverErrorExit(err)
 	}
 	fmt.Println(id)
 	return 0
@@ -260,6 +268,13 @@ func runProject(args []string) int {
 		pat := patFlag(fs)
 		cacert := fs.String("cacert", "", "")
 		fs.Parse(args[1:])
+		if rejectPositional(fs) {
+			return 30
+		}
+		if *id == "" {
+			fmt.Fprintln(os.Stderr, "project create: --id required")
+			return 30
+		}
 		c, _, err := newClient(server, cacert, pat)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -268,7 +283,7 @@ func runProject(args []string) int {
 		out, err := c.CreateProject(context.Background(), *id, *name)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "project create:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		return printJSON(out)
 	case "delete":
@@ -278,6 +293,13 @@ func runProject(args []string) int {
 		pat := patFlag(fs)
 		cacert := fs.String("cacert", "", "")
 		fs.Parse(args[1:])
+		if rejectPositional(fs) {
+			return 30
+		}
+		if *id == "" {
+			fmt.Fprintln(os.Stderr, "project delete: --id required")
+			return 30
+		}
 		c, _, err := newClient(server, cacert, pat)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -285,7 +307,7 @@ func runProject(args []string) int {
 		}
 		if err := c.DeleteProject(context.Background(), *id); err != nil {
 			fmt.Fprintln(os.Stderr, "project delete:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		fmt.Println("deleted")
 		return 0
@@ -307,6 +329,13 @@ func runCluster(args []string) int {
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(args[1:])
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *id == "" || *node == "" {
+		fmt.Fprintln(os.Stderr, "cluster add: --id and --node required")
+		return 30
+	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -315,7 +344,7 @@ func runCluster(args []string) int {
 	out, err := c.AddCluster(context.Background(), *id, *node)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cluster add:", err)
-		return 20
+		return serverErrorExit(err)
 	}
 	return printJSON(out)
 }
@@ -328,6 +357,13 @@ func runConfigPublish(args []string) int {
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *project == "" {
+		fmt.Fprintln(os.Stderr, "config publish: --project required")
+		return 30
+	}
 	raw, err := os.ReadFile(*file)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config publish:", err)
@@ -341,13 +377,9 @@ func runConfigPublish(args []string) int {
 	sha, err := c.PublishConfig(context.Background(), *project, raw)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config publish:", err)
-		// 服务端判定配置非法（HTTP 400 config_rejected）：这是配置问题不是基础设施问题，
-		// 必须按 30 走（errors.md：按 stderr 修配置，不应重试）。
-		var cerr *client.Error
-		if errors.As(err, &cerr) && cerr.Status == http.StatusBadRequest {
-			return cliexit.SchemaInvalid
-		}
-		return cliexit.Infra
+		// 服务端 400 config_rejected 是配置问题，不是基础设施问题：serverErrorExit
+		// 按 4xx → 30（errors.md：按 stderr 修配置，不应重试）。
+		return serverErrorExit(err)
 	}
 	sum := sha256.Sum256(raw)
 	fmt.Printf("%s (local %s)\n", sha, hex.EncodeToString(sum[:]))
@@ -362,6 +394,13 @@ func runSnapshotUpload(args []string) int {
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *project == "" {
+		fmt.Fprintln(os.Stderr, "snapshot upload: --project required")
+		return 30
+	}
 	var r io.Reader = os.Stdin
 	if *file != "-" {
 		f, err := os.Open(*file)
@@ -380,7 +419,7 @@ func runSnapshotUpload(args []string) int {
 	tarSHA, contentSHA, err := c.UploadSnapshot(context.Background(), *project, r)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "snapshot upload:", err)
-		return 20
+		return serverErrorExit(err)
 	}
 	fmt.Printf("tarSha=%s contentSha=%s\n", tarSHA, contentSHA)
 	return 0
@@ -409,6 +448,13 @@ func runRemoteRun(args []string) int {
 	outFile := fs.String("out", "-", "artifact output path")
 	timeout := fs.Duration("timeout", defaultWaitTimeout, "总超时：客户端在此时长内轮询 /wait，服务端单次最多等待 2 分钟")
 	fs.Parse(rest)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if verb == "submit" && (*project == "" || *tarSHA == "" || *configSHA == "") {
+		fmt.Fprintln(os.Stderr, "run submit: --project, --tar-sha and --config-sha required")
+		return 30
+	}
 	if verb == "logs" && *step == "" {
 		fmt.Fprintln(os.Stderr, "run logs: 需要 --step <id>；step id 可从 run get 的 verdict.steps 或 run events 查看")
 		return 30
@@ -445,7 +491,7 @@ func runRemoteRun(args []string) int {
 			remoteSubmitFlags(*force, *keepOnFailure, *noDestroy, *coalesce), key)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run submit:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		b, _ := json.Marshal(ref)
 		return printJSON(b)
@@ -453,21 +499,21 @@ func runRemoteRun(args []string) int {
 		b, err := c.ListRuns(ctx, *project)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run list:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	case "get":
 		b, err := c.GetRun(ctx, *runID)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run get:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	case "wait":
 		b, err := c.WaitRun(ctx, *runID, *timeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run wait:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		code := waitExitCode(b)
 		printJSON(b)
@@ -476,7 +522,7 @@ func runRemoteRun(args []string) int {
 		b, err := c.Logs(ctx, *runID, *step)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run logs:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		fmt.Print(string(b))
 		return 0
@@ -484,7 +530,7 @@ func runRemoteRun(args []string) int {
 		b, err := c.Events(ctx, *runID)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run events:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		fmt.Print(string(b))
 		return 0
@@ -492,7 +538,7 @@ func runRemoteRun(args []string) int {
 		b, sha, err := c.Artifact(ctx, *runID)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run artifacts:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		if *outFile == "-" {
 			_, _ = os.Stdout.Write(b)
@@ -506,7 +552,7 @@ func runRemoteRun(args []string) int {
 		b, err := c.Cancel(ctx, *runID)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run cancel:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	default:
@@ -537,6 +583,13 @@ func runToken(args []string) int {
 		return 30
 	}
 	verb, rest := args[0], args[1:]
+	switch verb {
+	case "create", "revoke", "list":
+	default:
+		// 动词先判：否则未配 server 时报的是「--server required」，答非所问。
+		fmt.Fprintf(os.Stderr, "unknown token subcommand %q（可用: create|revoke|list）\n", verb)
+		return 30
+	}
 	fs := flag.NewFlagSet("token "+verb, flag.ExitOnError)
 	project := fs.String("project", "", "project id")
 	role := fs.String("role", "runner", "token role")
@@ -545,6 +598,21 @@ func runToken(args []string) int {
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
 	fs.Parse(rest)
+	if rejectPositional(fs) {
+		return 30
+	}
+	switch verb {
+	case "create":
+		if *project == "" {
+			fmt.Fprintln(os.Stderr, "token create: --project required")
+			return 30
+		}
+	case "revoke":
+		if *project == "" || *id == "" {
+			fmt.Fprintln(os.Stderr, "token revoke: --project and --id required")
+			return 30
+		}
+	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -556,14 +624,14 @@ func runToken(args []string) int {
 		tid, plain, err := c.CreateToken(ctx, *project, *role)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "token create:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		fmt.Printf("id=%s token=%s\n", tid, plain)
 		return 0
 	case "revoke":
 		if err := c.RevokeToken(ctx, *project, *id); err != nil {
 			fmt.Fprintln(os.Stderr, "token revoke:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		fmt.Println("revoked")
 		return 0
@@ -571,7 +639,7 @@ func runToken(args []string) int {
 		b, err := c.ListTokens(ctx, *project)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "token list:", err)
-			return 20
+			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	default:

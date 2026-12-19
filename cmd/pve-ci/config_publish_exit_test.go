@@ -20,7 +20,9 @@ func TestConfigPublishExitCodeDistinguishesRejectedConfig(t *testing.T) {
 	}{
 		{"rejected_config", http.StatusBadRequest, cliexit.SchemaInvalid},
 		{"server_error", http.StatusInternalServerError, cliexit.Infra},
-		{"unauthorized", http.StatusUnauthorized, cliexit.Infra},
+		// 401/403 是「先处理再重试」的问题（重新登录 / 找管理员授权），不是可重试的
+		// infra 故障：按 errors.md 走 30，agent 不会把它当可重试故障反复重投。
+		{"unauthorized", http.StatusUnauthorized, cliexit.SchemaInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

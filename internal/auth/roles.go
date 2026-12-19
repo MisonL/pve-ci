@@ -57,3 +57,7 @@ func Allowed(orgRole string, a Action) bool {
 func ProjectAllowed(projectRole string, a Action) bool {
 	return projectAllowed[projectRole][a]
 }
+
+// IsOrgRole 报告 role 是否是组织级角色（viewer/runner/admin）。
+// 项目级角色（maintainer）不是组织角色：用它的值建账号会得到 org 权限全为 false 的账号。
+func IsOrgRole(role string) bool { return isOrgRole(role) }

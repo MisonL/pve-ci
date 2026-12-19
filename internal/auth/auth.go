@@ -140,7 +140,9 @@ func VerifyPassword(stored, pw string) error {
 
 // CreateUser creates a local account; the id is "u_<name>".
 func (a *Authenticator) CreateUser(ctx context.Context, name, pw, orgRole string) (string, error) {
-	if RoleRank(orgRole) == 0 {
+	// 必须是组织级角色：RoleRank 认得 maintainer（项目角色），用它建出来的账号
+	// org 权限全为 false，登进去什么都干不了。
+	if !isOrgRole(orgRole) {
 		return "", ErrForbidden
 	}
 	hash, err := HashPassword(pw)
