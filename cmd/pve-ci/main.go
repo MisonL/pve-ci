@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/clock"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/ledger"
@@ -253,6 +254,15 @@ func runReap(args []string) int {
 	dryRunFlag := fs.Bool("dry-run", false, "explicit preview (default behavior; accepted for skill/scheduler compatibility)")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+
+	// 破坏性路径先过角色门禁，且必须在读配置/连 PVE 之前（拒绝路径不产生任何外部副作用）。
+	if *execute && *yes && !*dryRunFlag {
+		gate := reapExecutionGate{Interactive: reapInteractive(), Role: os.Getenv(reapSchedulerRoleEnv)}
+		if gerr := gate.check(); gerr != nil {
+			fmt.Fprintf(os.Stderr, "reap: %v\n", gerr)
+			return cliexit.Infra
+		}
+	}
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {

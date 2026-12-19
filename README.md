@@ -58,7 +58,7 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 | `run get --run-id <id>` | server（v3）模式查看单个 run |
 | `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本 |
 | `logs --run-id <id>` | 本地（v1）模式读归档日志（默认脱敏视图） |
-| `reap` | 本地（v1）模式回收泄漏的 VM/锁；`--execute` 只给调度角色用 |
+| `reap` | 本地（v1）模式回收泄漏的 VM/锁；`--execute` 有代码级门禁：交互会话直接拒绝（exit 20），非交互还需 `PVE_CI_SCHEDULER_ROLE=scheduler` |
 | `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议 |
 | `precheck-wrapper` | 调度链前置：只有退出码 0 才触发真正的 run |
 | `template verify` | 核对模板 VM 的驱动/防火墙/无人值守状态 |
