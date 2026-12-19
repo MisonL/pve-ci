@@ -374,6 +374,36 @@ func TestWrapperMirrorPutOverrunLeavesTargetUntouched(t *testing.T) {
 	}
 }
 
+// mirror-put 追加失败（ENOSPC/I/O 错误/中断）：目标必须回滚到追加前的内容。
+// 用一个只写一半就失败的假 cat 触发——真机上等价于磁盘满或写错误。
+func TestWrapperMirrorPutAppendFailureRollsBack(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")
+	}
+	root := t.TempDir()
+	w := patchedWrapper(t, root)
+	target := filepath.Join(root, "ci-log-fail.jsonl")
+	if err := os.WriteFile(target, []byte("seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "cat"), []byte("#!/bin/sh\nprintf 'PARTIAL'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runWrapper(t, w, bin, "mirror-put", target+" 3\nxyz")
+	if code != 66 || !strings.Contains(out, "append failed") {
+		t.Fatalf("append failure: code=%d out=%q, want 66 + append failed", code, out)
+	}
+	got, gerr := os.ReadFile(target)
+	if gerr != nil || string(got) != "seed\n" {
+		t.Fatalf("append failure must roll target back, got %q %v", got, gerr)
+	}
+	left, _ := filepath.Glob(filepath.Join(root, ".ci-mirror-put.*"))
+	if len(left) != 0 {
+		t.Fatalf("temp file leaked: %v", left)
+	}
+}
+
 // mirror-put 精确帧：成功追加且临时文件清理干净。
 func TestWrapperMirrorPutExactFrameAppends(t *testing.T) {
 	if runtime.GOOS != "linux" {

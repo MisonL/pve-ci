@@ -148,6 +148,18 @@ check_iso_path() {
 	case "$rp" in */template/iso/ci-*.iso) ;; *) die "not a ci iso path" 66 ;; esac
 }
 
+# mirror-put 追加失败后的回滚：把目标恢复到追加前的大小。mirror 日志只由本动词写
+# （单写者），所以 truncate 回 before 就等于恢复到追加前的内容；目标原本不存在时
+# 删掉半截文件。ENOSPC/I/O 错误或进程中断都走这条路径。
+rollback_mirror_append() {
+	local p=$1 before=$2 existed=$3
+	if [ "$existed" = 1 ]; then
+		truncate -s "$before" -- "$p" || return 1
+	else
+		rm -f -- "$p"
+	fi
+}
+
 check_mirror_path() {
 	local name
 	case "$1" in "$MIRROR_ROOT"/*) ;; *) die "bad mirror path" 66 ;; esac
@@ -490,7 +502,8 @@ mirror-put)
 	actual=$(stat -c %s -- "$tmp") || { rm -f -- "$tmp"; die "stat failed" 66; }
 	[ "$actual" -eq "$len" ] || { rm -f -- "$tmp"; die "short frame" 66; }
 	if IFS= read -r -N 1 _extra; then rm -f -- "$tmp"; die "framed payload overrun" 65; fi
-	cat -- "$tmp" >> "$p" || { rm -f -- "$tmp"; die "append failed" 66; }
+	if [ -e "$p" ]; then before=$(stat -c %s -- "$p") || { rm -f -- "$tmp"; die "stat failed" 66; }; existed=1; else before=0; existed=0; fi
+	cat -- "$tmp" >> "$p" || { rm -f -- "$tmp"; rollback_mirror_append "$p" "$before" "$existed" || die "append failed and rollback failed" 66; die "append failed" 66; }
 	rm -f -- "$tmp"
 	echo OK
 	exit 0
