@@ -50,7 +50,7 @@
 
 ### Fixed
 
-- 崩溃恢复收口不再丢销毁证明：unreachable 的 run 在缺席证明通过时直接收口，终态说「没销毁」、审计里没有 destroyed 事件。现在按 destroy_issued 补写 destroyed + cleanup.destroyed=true；证据写不进就保留非终态与分配（未收敛 run 的分配不再被 GC 循环提前释放），下一轮再收口。- 宿主降级审计不再丢事实：审计写失败时把故障文本留在内存，恢复路径先补写故障审计再写恢复（顺序固定 失败→恢复）。此前「故障轮 → 立即恢复」时故障事件永久缺失，事后查不到宿主失联过。- 服务端 mint 的 run id 截项目 slug 到 8 字符（与 CLI 同口径）：此前不截，64 字符的项目名会让 `ci-<runID>` 超出 VM 名预算，clone 在控制器侧被自己拒、run 直接失败；同时导出 `pvetransport.ValidVMName` 供调用方复用同一套名字校验。
+- 读口令不再等 EOF：交互终端输入密码按 Enter 即完成（此前 `io.ReadAll` 读到 Ctrl-D，首装建管理员/登录直接卡在终端上）；管道输入只读一行、无换行结尾也能取到。- 崩溃恢复收口不再丢销毁证明：unreachable 的 run 在缺席证明通过时直接收口，终态说「没销毁」、审计里没有 destroyed 事件。现在按 destroy_issued 补写 destroyed + cleanup.destroyed=true；证据写不进就保留非终态与分配（未收敛 run 的分配不再被 GC 循环提前释放），下一轮再收口。- 宿主降级审计不再丢事实：审计写失败时把故障文本留在内存，恢复路径先补写故障审计再写恢复（顺序固定 失败→恢复）。此前「故障轮 → 立即恢复」时故障事件永久缺失，事后查不到宿主失联过。- 服务端 mint 的 run id 截项目 slug 到 8 字符（与 CLI 同口径）：此前不截，64 字符的项目名会让 `ci-<runID>` 超出 VM 名预算，clone 在控制器侧被自己拒、run 直接失败；同时导出 `pvetransport.ValidVMName` 供调用方复用同一套名字校验。
 - 孤儿 ISO 回收认服务端 mint 的 run id：正则此前只认 4 位后缀，服务端的 8 位 hex run id 匹配不上，ISO 永远回收不掉；改成只抠 run id，合法性交给 `schema.ValidRunID`。
 - 残留检查认全 PVE 卷形：此前只认块存储（`local-lvm:vm-912-disk-0`），目录型存储的卷（`local:912/vm-912-disk-0.qcow2`/`.raw`）被判成「卷已清」，随后把仍在使用的 vmid 释放掉，残留 VM 无人回收。两处正则（`reVMVolid`、`vmidVolRe`）同步放宽。
 - 控制器与宿主 wrapper 的参数谓词再对齐一批（同一输入两侧不再给出不同结论）：数字槽位改为

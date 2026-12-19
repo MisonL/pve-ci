@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/verdict"
+	"golang.org/x/term"
 )
 
 type sessionFile struct {
@@ -129,16 +131,35 @@ func runLogin(args []string) int {
 	return 0
 }
 
-// readPassword 从 stdin 读一行口令（管道或交互终端均可）。
+// readPassword 读一行口令：
+//   - 交互终端：关掉回显，读一行（输入完按 Enter 即完成，不必等 Ctrl-D）；
+//   - 管道/文件：读一行（`printf 'pw\n' | pve-ci ...` 与无换行结尾都支持）。
+//
+// 此前读到 EOF：交互终端里输入密码按 Enter 后命令会一直等 Ctrl-D，首装建管理员/登录直接卡住。
 func readPassword(prompt string) (string, error) {
 	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 		fmt.Fprint(os.Stderr, prompt)
+		b, terr := term.ReadPassword(int(os.Stdin.Fd()))
+		if terr == nil {
+			fmt.Fprintln(os.Stderr)
+			return checkPassword(string(b))
+		}
+		// 终端不支持 termios（部分容器/伪终端）：退回按行读，至少不死等 EOF。
 	}
-	b, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
-	if err != nil {
+	return readPasswordLine(os.Stdin)
+}
+
+// readPasswordLine 读一行（换行或 EOF 结束），去掉行尾换行符。
+func readPasswordLine(r io.Reader) (string, error) {
+	br := bufio.NewReader(io.LimitReader(r, 4096))
+	line, err := br.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	s := strings.TrimRight(string(b), "\r\n")
+	return checkPassword(strings.TrimRight(line, "\r\n"))
+}
+
+func checkPassword(s string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("empty password")
 	}
