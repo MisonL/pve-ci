@@ -50,6 +50,7 @@
 
 ### Fixed
 
+- 源码快照回收改按「是否还有非终态 run 在用」判定：此前按 source_snapshots 登记行计数，而登记行只在删项目时清理，引用数恒 >0，`sources/<tarSHA>.tar` 永远回收不掉，状态目录单调膨胀到磁盘写满（每次上传上限 256MiB）。文件回收时登记行一起清。
 - 脱敏词表与上传扫描器对齐（共用 `internal/credential`）：扫描器认的 sk_live_/glpat-/npm_/dop_v1_/AIza/JWT 此前原样进归档与 API 出口；敏感键名扩到 aws_secret_access_key/private_key/encryption_key/signing_key 一类。preKey/fullKey/idempotency_key 不是凭据，保持不脱敏。
 - 源码上传扫描器不再把散文与普通代码当凭据：此前 "bearer tokens for authentication"、"access_token = get_token()"、"PVEAPIToken = PVEAPIToken" 都被判成泄密，合法源码整包被 400 拒掉。赋值型规则改为「值像凭据才算」（长度、含大写或数字、非占位符）；词表抽到 `internal/credential`，上传侧与脱敏侧共用。
 - `--token` 不再把 PAT 写进 usage 文本：旗标默认值此前取自 `PVE_CI_TOKEN`，`--help` 或旗标拼错都会把管理员 PAT 打进终端记录与 CI 日志；默认值留空、环境回落移到用的时候。同时 PAT 与 session cookie 改为互斥（此前两者同发，服务端直接 400 dual_credentials，登录后想改用 PAT 必然撞上）。

@@ -848,11 +848,33 @@ func (s *Store) GetSnapshot(ctx context.Context, project, tarSHA string) (*Snaps
 
 // SnapshotRefs 返回某个 tarSHA 在所有项目中的登记行数。
 // 快照文件按 tarSHA 跨项目共享，回收必须使用全局引用数，不能只看一个项目。
+//
+// 注意：登记行只说明「某项目曾上传过这份快照」，不是文件的活性引用——
+// 项目存活期间登记行一直在，拿它当引用计数会让快照文件永远回收不掉。
+// 文件的活性引用看 SnapshotActiveRefs。
 func (s *Store) SnapshotRefs(ctx context.Context, tarSHA string) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM source_snapshots WHERE tar_sha=?`, tarSHA).Scan(&n)
 	return n, err
+}
+
+// SnapshotActiveRefs 返回仍在引用某个 tarSHA 的非终态 run 数（跨项目）。
+// 终态 run 不再需要源码：证据在归档里，源码快照可以回收。
+func (s *Store) SnapshotActiveRefs(ctx context.Context, tarSHA string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM runs WHERE tar_sha=? AND state<>'done'`, tarSHA).Scan(&n)
+	return n, err
+}
+
+// DeleteSnapshotRows 删除某个 tarSHA 的全部登记行（快照文件被回收时一起清掉）。
+func (s *Store) DeleteSnapshotRows(ctx context.Context, tarSHA string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM source_snapshots WHERE tar_sha=?`, tarSHA)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) PutCIConfig(ctx context.Context, project, sha, schemaVersion string, raw []byte) error {
