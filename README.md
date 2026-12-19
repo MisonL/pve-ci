@@ -87,6 +87,8 @@ pve-ci run get --run-id <id>
 
 内嵌只读 Web UI 入口是 `https://<host>:8165/`，登录页是 `https://<host>:8165/login`。
 
+`run submit` 与本地 `run` 使用同一套旗标语义：`--keep-on-failure` / `--no-destroy` 保留失败现场（需用户明确同意后再用），`--force` 只绕过结果缓存，`--coalesce=false` 关闭同内容 run 合并；`--idempotency-key` 用于可安全重试的提交。
+
 ## 项目配置
 
 一个项目一份 `ci.json`，描述构建步骤、guest 步骤、VM 规格与断言。示例是 [`examples/hello-win/`](examples/hello-win)：一个只能在 Windows 上构建的十几行 Go 程序，用 `RtlGetVersion` 读真实内核版本；构建产物由 `peSubsystem` 守卫确认为 PE32+ 控制台程序，再在 guest 里跑一遍并断言输出。
