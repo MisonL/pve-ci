@@ -102,6 +102,18 @@
   （Debian 12 xorriso 无 UDF）；Windows 构建机改用 `%SystemRoot%\System32\tar.exe`，
   Git Bash 的 GNU tar 会把 `C:\` 当远端主机。
 - `run wait` 改为在总超时内轮询（服务端单次等待上限 2 分钟）。
+- 远程 run 子命令的路由与退出码收口：`run events` 之前不在远程白名单里，会掉进本地 `run`
+  并被位置参数静默忽略、真开跑一轮；现在 `events` 与 `submit|wait|logs|artifacts|cancel`
+  一起路由到远程客户端（`remoteRunVerb` 与 `runRemoteRun` 同表，有测试守住）。
+  本地 `run` 现在拒绝任何位置参数并报用法错误（exit 30），不再"吞掉未知子命令继续跑"。
+- `run wait` 的退出码按终态 verdict 映射（此前一律 0）：失败/被取消的 run 会返回
+  `cliexit` 表里的 10/20/22/30/50，与本地 `run` 和 `skill references/errors.md` 同一张表；
+  响应解析不出终态时失败关闭为 20（infra），不报假绿。
+- `pve-ci server` 不再因 PVE 不可达或一次 SSH 抖动退出（此前 worker 的 Reconcile 报错直接让
+  `worker.Run` 返回、进程 exit 20，systemd 每 10s 重启一次、期间 HTTP API 全挂）：收敛的基础设施
+  错误现在降级为「本轮跳过 + 暂停认领排队 run + 审计（`reconcile_failed`，只在进入降级态时记一次）
+  + 写 server.log」，按收敛周期重试，宿主恢复后记 `reconcile_recovered` 并恢复认领；
+  只有 ctx 取消才退出循环。
 - 快照越界统一返回 400 `path_escape`；超限上传按 `Content-Length` 判 413 `snapshot_too_large`
   （客户端对普通文件显式发送长度，并解码错误 code）。
 - 归档 `verdict.json` 写入真实失败状态（此前恒为空，GC 会把失败归档当成功处理）；

@@ -1,5 +1,5 @@
 // pve-ci 远程客户端命令：login/user/project/cluster/config/snapshot/token，
-// 以及 run submit|wait|logs|artifacts|cancel 子命令。
+// 以及 run submit|wait|logs|events|artifacts|cancel 子命令。
 package main
 
 import (
@@ -18,9 +18,11 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/client"
+	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/lock"
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
 type sessionFile struct {
@@ -384,7 +386,9 @@ func runRemoteRun(args []string) int {
 			fmt.Fprintln(os.Stderr, "run wait:", err)
 			return 20
 		}
-		return printJSON(b)
+		code := waitExitCode(b)
+		printJSON(b)
+		return code
 	case "logs":
 		b, err := c.Logs(ctx, *runID, *step)
 		if err != nil {
@@ -483,9 +487,31 @@ func patFlag(fs *flag.FlagSet) *string {
 	return fs.String("token", os.Getenv("PVE_CI_TOKEN"), "admin PAT (default $PVE_CI_TOKEN)")
 }
 
+// waitExitCode 把 wait 返回的 runSummary 终态映射为进程退出码，
+// 与本地 run 和 skill references/errors.md 同一张表；解析失败或非 done 一律失败关闭为 infra。
+func waitExitCode(b []byte) int {
+	var sum struct {
+		State   string `json:"state"`
+		Verdict *struct {
+			Status       string  `json:"status"`
+			FailureClass *string `json:"failureClass"`
+		} `json:"verdict"`
+	}
+	if err := json.Unmarshal(b, &sum); err != nil {
+		return cliexit.Infra
+	}
+	if sum.State != "done" || sum.Verdict == nil {
+		return cliexit.Infra
+	}
+	return cliexit.Code(verdict.Verdict{Status: sum.Verdict.Status, FailureClass: sum.Verdict.FailureClass})
+}
+
+// remoteRunVerb 是 run 子命令的远程路由白名单：main.go 只在命中时进 runRemoteRun，
+// 未命中的落到本地 run。白名单漏一个子命令（如 events）会被本地 run 当位置参数吞掉、
+// 真开跑一轮，所以增删子命令必须两边同步（run_dispatch_test.go 守住）。
 func remoteRunVerb(v string) bool {
 	switch v {
-	case "submit", "wait", "logs", "artifacts", "cancel":
+	case "submit", "wait", "logs", "events", "artifacts", "cancel":
 		return true
 	}
 	return false

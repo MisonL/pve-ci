@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -54,6 +55,8 @@ type Deps struct {
 	Now       func() time.Time
 	Sleep     func(ctx context.Context, d time.Duration) error
 	Hooks     Hooks
+	// Log 是 worker 的运行日志出口（server 模式传脱敏后的 server.log）；nil 时静默。
+	Log io.Writer
 }
 
 type Outcome struct {
@@ -69,6 +72,9 @@ type Worker struct {
 	nextReconcile time.Time
 	// opMu 串行化 Reconcile 与 Reap（含管理员手动 Reap），避免并发销毁同一 VM。
 	opMu sync.Mutex
+	// degraded 表示最近一轮 Reconcile 因基础设施错误失败（宿主不可达 / 存储读失败）：
+	// 期间跳过队列认领与收敛，等下一轮 Reconcile 成功再恢复；server 保持在线。
+	degraded bool
 }
 
 func New(d Deps, cfg Config) *Worker {
@@ -112,13 +118,27 @@ func (w *Worker) Run(ctx context.Context) error {
 }
 
 // RunOnce 处理一个排队 run（含每次 tick 的收敛）。没有可跑的 run 时返回空 Outcome。
+//
+// 收敛的基础设施错误（QmList 失败、存储读失败）不得终止 worker/server：
+// 降级为「本轮跳过 + 暂停认领 + 审计/日志」，按收敛周期重试，成功后自动恢复。
+// 只有 ctx 取消（关停路径）才把错误上抛。见 P1-3。
 func (w *Worker) RunOnce(ctx context.Context) (Outcome, error) {
 	now := w.d.Now()
 	if !now.Before(w.nextReconcile) {
 		if _, err := w.Reconcile(ctx); err != nil {
-			return Outcome{}, err
+			if cerr := ctx.Err(); cerr != nil {
+				return Outcome{}, cerr // 关停中：交给 Run 的 ctx 分支处理
+			}
+			w.noteReconcileFailure(ctx, err)
+			w.nextReconcile = now.Add(w.reconcileEvery())
+			return Outcome{}, nil
 		}
+		w.noteReconcileRecovered(ctx)
 		w.nextReconcile = now.Add(w.reconcileEvery())
+	}
+	if w.degraded {
+		// 宿主实况未知（上一轮收敛失败）：不认领新 run，等下一次 Reconcile 成功。
+		return Outcome{}, nil
 	}
 	run, err := w.d.Store.NextQueued(ctx, w.cfg.Cluster, now)
 	if errors.Is(err, store.ErrNoSlot) {
@@ -513,3 +533,32 @@ func coalesceWanted(raw string) bool {
 
 // ErrSnapshotForbidden：提交者既不是快照所有者也不是组织管理员。
 var ErrSnapshotForbidden = errors.New("worker: snapshot owned by another actor")
+
+// logf 写 worker 运行日志（Deps.Log 未配置时静默）。
+func (w *Worker) logf(format string, args ...any) {
+	if w.d.Log == nil {
+		return
+	}
+	fmt.Fprintf(w.d.Log, "worker: "+format+"\n", args...)
+}
+
+// noteReconcileFailure 进入降级态：只在「健康→降级」跳变时写审计（不随失败轮次刷屏），日志每轮都记。
+func (w *Worker) noteReconcileFailure(ctx context.Context, err error) {
+	w.logf("reconcile failed (degraded, queue paused): %v", err)
+	if w.degraded {
+		return
+	}
+	w.degraded = true
+	_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_failed", w.cfg.Cluster, "failed",
+		map[string]any{"error": err.Error()})
+}
+
+// noteReconcileRecovered 收敛恢复：从降级态回到健康态时写恢复审计与日志。
+func (w *Worker) noteReconcileRecovered(ctx context.Context) {
+	if !w.degraded {
+		return
+	}
+	w.degraded = false
+	_ = w.d.Store.AppendAudit(ctx, "system", "reconcile_recovered", w.cfg.Cluster, "ok", nil)
+	w.logf("reconcile recovered")
+}

@@ -49,6 +49,8 @@ type Config struct {
 	Source    *source.Store
 	Now       func() time.Time
 	RateLimit int
+	// MaxSourceBytes 是快照上传上限（config.maxSourceBytes）；<=0 时回落默认 256MiB。
+	MaxSourceBytes int64
 	// Log 是服务端日志出口（生产为轮转后的 server.log）；nil 时回落 os.Stderr。
 	Log io.Writer
 }
@@ -77,6 +79,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Log == nil {
 		cfg.Log = os.Stderr
+	}
+	if cfg.MaxSourceBytes <= 0 {
+		cfg.MaxSourceBytes = maxSnapshot
 	}
 	s := &Server{cfg: cfg, now: cfg.Now, mux: http.NewServeMux(), rates: map[string][]time.Time{},
 		log: log.New(cfg.Log, "pve-ci server: ", log.LstdFlags)}

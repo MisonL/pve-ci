@@ -3,6 +3,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/MisonL/pve-ci/internal/auth"
@@ -34,12 +35,14 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "not_ready", "snapshot store unavailable")
 		return
 	}
-	if r.ContentLength > maxSnapshot {
-		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large", "snapshot exceeds 256MiB")
+	limit := s.cfg.MaxSourceBytes
+	if r.ContentLength > limit {
+		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large",
+			fmt.Sprintf("snapshot exceeds %d bytes", limit))
 		return
 	}
 	actor := store.ProjectActor{ProjectID: project, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
-	row, err := s.cfg.Source.SaveAuthorized(r.Context(), actor, http.MaxBytesReader(w, r.Body, maxSnapshot), maxSnapshot)
+	row, err := s.cfg.Source.SaveAuthorized(r.Context(), actor, http.MaxBytesReader(w, r.Body, limit), limit)
 	switch {
 	case errors.Is(err, source.ErrArchiveTooLarge):
 		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "too_large"})

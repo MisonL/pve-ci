@@ -44,7 +44,7 @@ func runServer(args []string) int {
 	cluster := fs.String("cluster", "default", "cluster id served by this instance")
 	instanceID := fs.String("instance-id", "", "instance id (default: hostname)")
 	runDeadline := fs.Duration("run-deadline", 2*time.Hour, "per-run budget")
-	queueDeadline := fs.Duration("queue-deadline", 30*time.Minute, "max queue wait")
+	queueDeadline := fs.Duration("queue-deadline", 0, "max queue wait (default: config queueDeadline)")
 	stopGrace := fs.Duration("stop-grace", 5*time.Minute, "SIGTERM grace before forced shutdown")
 	interval := fs.Duration("interval", 5*time.Second, "worker tick")
 	reconcileEvery := fs.Duration("reconcile-interval", time.Minute, "crash-recovery sweep interval")
@@ -136,11 +136,12 @@ func runServer(args []string) int {
 	})
 	wk := worker.New(worker.Deps{
 		Store: st, Source: src, Runner: r, Transport: tr, Key: key, Cfg: cfg,
-		StateDir: dir, Now: time.Now,
+		StateDir: dir, Now: time.Now, Log: redLog,
 	}, worker.Config{
 		Cluster: *cluster, InstanceID: inst, Interval: *interval,
 		ReconcileInterval: *reconcileEvery, RunDeadline: *runDeadline,
-		QueueDeadline: *queueDeadline, StopGrace: *stopGrace,
+		QueueDeadline: resolveQueueDeadline(fs, *queueDeadline, cfg.QueueDeadline),
+		StopGrace:     *stopGrace,
 	})
 
 	listen := cfg.Addr
@@ -160,6 +161,7 @@ func runServer(args []string) int {
 	srv, err := server.New(server.Config{
 		Addr: listen, TLSCert: cert, TLSKey: kpath, StateDir: dir,
 		Store: st, Auth: authr, Worker: wk, Source: src, Log: logW,
+		MaxSourceBytes: cfg.MaxSourceBytes,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "server:", err)
@@ -351,4 +353,19 @@ func runServerMigrate(args []string) int {
 	fmt.Printf("schema=%d stateDir=%s hmacFingerprint=%s\n", v, dir, key.Fingerprint())
 	_ = *cfgPath
 	return 0
+}
+
+// resolveQueueDeadline：--queue-deadline 显式给出（哪怕 0 = 不限）时用旗标值；
+// 否则回落 config.queueDeadline（config.Load 已给默认 30m）。
+func resolveQueueDeadline(fs *flag.FlagSet, flagVal, cfgVal time.Duration) time.Duration {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "queue-deadline" {
+			set = true
+		}
+	})
+	if set {
+		return flagVal
+	}
+	return cfgVal
 }

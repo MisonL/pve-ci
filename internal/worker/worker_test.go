@@ -43,6 +43,7 @@ type fastTransport struct {
 	listCalls               int
 	configCalls             int
 	configErrAfter          int
+	listErr                 error  // 非 nil 时 QmList 失败（模拟宿主不可达/SSH 抖动）
 	thinContent             string // PStorageContent(thin) 返回的 JSON；空 = []
 }
 
@@ -54,6 +55,9 @@ func (f *fastTransport) QmList(context.Context) ([]pvetransport.VMRow, error) {
 	f.listCalls++
 	if f.listHook != nil {
 		f.listHook()
+	}
+	if f.listErr != nil {
+		return nil, f.listErr
 	}
 	return f.vms, nil
 }

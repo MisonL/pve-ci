@@ -57,7 +57,7 @@ type serverFx struct {
 	logBuf  *bytes.Buffer
 }
 
-func newServerFx(t *testing.T) *serverFx {
+func newServerFx(t *testing.T, opts ...func(*Config)) *serverFx {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -102,8 +102,12 @@ func newServerFx(t *testing.T) *serverFx {
 	}, worker.Config{Cluster: "c1", InstanceID: "test", QueueDeadline: time.Hour, RunDeadline: time.Hour})
 
 	logBuf := &bytes.Buffer{}
-	s, err := New(Config{Addr: "127.0.0.1:0", StateDir: dir, Store: st, Auth: authr,
-		Worker: wk, Source: source.NewStore(dir, st), Now: time.Now, Log: logBuf})
+	scfg := Config{Addr: "127.0.0.1:0", StateDir: dir, Store: st, Auth: authr,
+		Worker: wk, Source: source.NewStore(dir, st), Now: time.Now, Log: logBuf}
+	for _, o := range opts {
+		o(&scfg)
+	}
+	s, err := New(scfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1362,5 +1366,22 @@ func TestInternalErrLoggedRedactedToConfiguredWriter(t *testing.T) {
 	}
 	if strings.Contains(line, "root@pam!leak") {
 		t.Fatalf("secret not redacted in log: %q", line)
+	}
+}
+
+// P2-1：maxSourceBytes 来自配置（此前写死 256MiB 常量，config 里改了不生效）。
+func TestSnapshotLimitFromConfig(t *testing.T) {
+	const limit = int64(1 << 20)
+	fx := newServerFx(t, func(c *Config) { c.MaxSourceBytes = limit })
+	tok, csrf := fx.login("admin", "pw-admin-1")
+	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader([]byte("x")))
+	req.Header.Set("X-Project", "p1")
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
+	req.ContentLength = limit + 1
+	rec := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("upload %d bytes with limit %d: %d %s, want 413", req.ContentLength, limit, rec.Code, rec.Body.String())
 	}
 }

@@ -47,6 +47,10 @@ func runMain(args []string) int {
 	wait := fs.Duration("wait", 0, "queue wait limit")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "run: unexpected argument %q (remote run subcommands: submit|wait|logs|events|artifacts|cancel)\n", fs.Arg(0))
+		return cliexit.SchemaInvalid
+	}
 	_ = jsonOut
 
 	cfg, err := config.Load(*cfgPath)
