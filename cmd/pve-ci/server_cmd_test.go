@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/config"
+	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/store"
 )
 
@@ -147,5 +151,32 @@ func TestLocalProductsGCAppliesWindowFloor(t *testing.T) {
 	}
 	if len(removed) != 1 || removed[0] != "old" {
 		t.Fatalf("removed = %v, want [old]", removed)
+	}
+}
+
+func TestMirrorStartupProbeFailureIsLoggedAndAudited(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fake := pvetransport.NewFake().On("LogMirrorPut", nil, errors.New("mirror root mismatch"))
+	cfg := &config.Config{MirrorRoot: "/srv/pve-data"}
+	var log bytes.Buffer
+	checkMirrorOnStartup(ctx, fake, cfg, st, &log)
+	if !strings.Contains(log.String(), "state=fail") {
+		t.Fatalf("probe failure must be logged, got %q", log.String())
+	}
+	rows, err := st.ListAudit(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Action != "mirror_probe" || rows[0].Result != "fail" {
+		t.Fatalf("probe failure audit = %+v", rows)
 	}
 }

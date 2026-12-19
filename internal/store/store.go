@@ -790,6 +790,15 @@ func (s *Store) GetSnapshot(ctx context.Context, project, tarSHA string) (*Snaps
 	return &r, err
 }
 
+// SnapshotRefs 返回某个 tarSHA 在所有项目中的登记行数。
+// 快照文件按 tarSHA 跨项目共享，回收必须使用全局引用数，不能只看一个项目。
+func (s *Store) SnapshotRefs(ctx context.Context, tarSHA string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM source_snapshots WHERE tar_sha=?`, tarSHA).Scan(&n)
+	return n, err
+}
+
 func (s *Store) PutCIConfig(ctx context.Context, project, sha, schemaVersion string, raw []byte) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO ci_configs(project, sha, schema_version, raw, created_at) VALUES(?,?,?,?,?)

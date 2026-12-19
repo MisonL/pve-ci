@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/auth"
+	"github.com/MisonL/pve-ci/internal/ciproj"
 	"github.com/MisonL/pve-ci/internal/schema"
+	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
 )
 
@@ -91,6 +94,24 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 			s.internalErr(w, r, "delete_project", err)
 		}
 		return
+	}
+	// DeleteProject 只操作数据库。文件系统清理由 handler 在事务成功后执行，
+	// 避免 store 层反向依赖状态目录；失败只记录日志和审计，不能回滚已完成的项目删除。
+	cleanupCtx := context.WithoutCancel(r.Context())
+	if s.cfg.Source != nil || s.cfg.StateDir != "" {
+		var removed []string
+		var gcErr error
+		if s.cfg.Source != nil {
+			removed, gcErr = s.cfg.Source.PruneSnapshots(cleanupCtx, source.SnapshotRetentionWindow, s.now())
+		} else {
+			removed, gcErr = source.PruneSnapshots(cleanupCtx, s.cfg.StateDir, s.cfg.Store,
+				source.SnapshotRetentionWindow, s.now())
+		}
+		if gcErr != nil {
+			s.logf("delete_project %s: source snapshot cleanup removed=%d: %v", id, len(removed), gcErr)
+			s.audit(cleanupCtx, sub.ID, "source_snapshot_gc", id, "error",
+				map[string]any{"removed": len(removed), "error": gcErr.Error()})
+		}
 	}
 	s.audit(r.Context(), sub.ID, "delete_project", id, "ok", nil)
 	w.WriteHeader(http.StatusNoContent)
@@ -213,6 +234,10 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 	if probe.SchemaVersion != 2 {
 		writeErr(w, http.StatusBadRequest, "config_rejected",
 			fmt.Sprintf("unsupported schemaVersion %d (want 2)", probe.SchemaVersion))
+		return
+	}
+	if _, err := ciproj.Parse(raw, "publish"); err != nil {
+		writeErr(w, http.StatusBadRequest, "config_rejected", "invalid ci.json: "+err.Error())
 		return
 	}
 	actor := store.ProjectActor{ProjectID: id, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}

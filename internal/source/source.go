@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/store"
@@ -22,9 +24,18 @@ type Store struct {
 	st   *store.Store
 }
 
+// SnapshotRetentionWindow 是源码快照的最短保留期。它与产物 GC 的 7 天下限一致，
+// 让刚上传但尚未被登记或刚删项目的文件有足够时间完成排障和引用收口。
+const SnapshotRetentionWindow = 7 * 24 * time.Hour
+
 // NewStore builds a snapshot store rooted at root.
 func NewStore(root string, st *store.Store) *Store {
 	return &Store{root: root, st: st}
+}
+
+// PruneSnapshots 使用该 Store 的状态根和数据库回收源码快照。
+func (s *Store) PruneSnapshots(ctx context.Context, window time.Duration, now time.Time) ([]string, error) {
+	return PruneSnapshots(ctx, s.root, s.st, window, now)
 }
 
 func (s *Store) snapshotPath(tarSHA string) string {
@@ -50,6 +61,65 @@ func (s *Store) Open(ctx context.Context, tarSHA string) (*os.File, error) {
 		return nil, err
 	}
 	return os.Open(p)
+}
+
+// PruneSnapshots 删除 sources 目录中没有数据库引用且已超过保留期的快照文件。
+// 调用方传入 stateDir 而非 sources 目录，和 Store.snapshotPath 的布局保持一致。
+// 文件提交与回收共用 .commit.lock，避免 GC 在上传的“落盘 + 登记”之间删除文件。
+func PruneSnapshots(ctx context.Context, stateDir string, st *store.Store, window time.Duration, now time.Time) ([]string, error) {
+	sourcesDir := filepath.Join(stateDir, "sources")
+	entries, err := os.ReadDir(sourcesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("source snapshots gc: list: %w", err)
+	}
+	unlock, err := lockSourcesCommit(sourcesDir)
+	if err != nil {
+		return nil, fmt.Errorf("source snapshots gc: lock: %w", err)
+	}
+	defer unlock()
+
+	var removed []string
+	var failures []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".tar") {
+			continue
+		}
+		tarSHA := strings.TrimSuffix(name, ".tar")
+		if !schema.ValidHex64(tarSHA) {
+			continue
+		}
+		info, ierr := entry.Info()
+		if ierr != nil {
+			failures = append(failures, fmt.Errorf("source snapshots gc: stat %s: %w", name, ierr))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) <= window {
+			continue
+		}
+		refs, rerr := st.SnapshotRefs(ctx, tarSHA)
+		if rerr != nil {
+			return removed, fmt.Errorf("source snapshots gc: refs %s: %w", tarSHA, rerr)
+		}
+		if refs != 0 {
+			continue
+		}
+		if rerr := os.Remove(filepath.Join(sourcesDir, name)); rerr != nil {
+			failures = append(failures, fmt.Errorf("source snapshots gc: remove %s: %w", name, rerr))
+			continue
+		}
+		removed = append(removed, tarSHA)
+	}
+	if len(failures) > 0 {
+		return removed, errors.Join(failures...)
+	}
+	return removed, nil
 }
 
 type secretPattern struct {

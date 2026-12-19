@@ -714,11 +714,78 @@ func TestPublishConfigValidates(t *testing.T) {
 	if rec := post("p1", `not json`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid json must 400, got %d", rec.Code)
 	}
-	if rec := post("nope", `{"schemaVersion":2}`); rec.Code != http.StatusNotFound {
+	if rec := post("nope", validPublishCIConfig()); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown project must 404, got %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := post("p1", `{"schemaVersion":2}`); rec.Code != http.StatusCreated {
+	if rec := post("p1", validPublishCIConfig()); rec.Code != http.StatusCreated {
 		t.Fatalf("valid config: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPublishConfigRejectsUnrunnableCiJSON(t *testing.T) {
+	fx := newServerFx(t)
+	rec := fx.do("POST", "/v1/projects/p1/ci-configs", "", fx.projectAdminPAT("p1"), "", `{"schemaVersion":2,"project":"p1"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("incomplete ci.json must 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "project/repoDir") || !strings.Contains(rec.Body.String(), `"code":"config_rejected"`) {
+		t.Fatalf("response must identify the invalid config field: %s", rec.Body.String())
+	}
+}
+
+func validPublishCIConfig() string {
+	return `{"schemaVersion":2,"project":"p1","repoDir":".","source":{"requireClean":false,"allowedDirty":[]},"build":[],"buildGuards":[],"stage":[],"vm":{"template":899,"clone":"linked","network":"default-dhcp","cpu":2,"memoryMiB":4096,"startupTimeout":"8m","stabilityWindow":"60s","vmAgeDeadline":"90m"},"policy":{"maxParallel":1,"keepOnFailure":false,"failureRetain":{"workWindow":"08:00-22:00","workRetain":"60m","idleRetain":"30m"},"retainHardTtl":"2h","runDeadline":"90m","artifactsDir":".","reuse":{"resultCache":true,"maxCacheAgeHours":72,"warmSpare":1,"spareMaxAgeHours":24}},"steps":[]}`
+}
+
+func TestDeleteProjectPrunesExpiredUnreferencedSnapshots(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	sourcesDir := filepath.Join(fx.dir, "sources")
+	if err := os.MkdirAll(sourcesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldUnique := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	youngUnique := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	shared := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	for _, tc := range []struct {
+		sha string
+		age time.Duration
+	}{
+		{oldUnique, 8 * 24 * time.Hour}, {youngUnique, 2 * 24 * time.Hour}, {shared, 8 * 24 * time.Hour},
+	} {
+		path := filepath.Join(sourcesDir, tc.sha+".tar")
+		if err := os.WriteFile(path, []byte("snapshot"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := now.Add(-tc.age)
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []store.SnapshotRow{
+		{Project: "p1", TarSHA: oldUnique, ContentSHA: "c1", Actor: fx.adminID},
+		{Project: "p1", TarSHA: youngUnique, ContentSHA: "c2", Actor: fx.adminID},
+		{Project: "p1", TarSHA: shared, ContentSHA: "c3", Actor: fx.adminID},
+		{Project: "p2", TarSHA: shared, ContentSHA: "c3", Actor: fx.adminID},
+	} {
+		if err := fx.st.PutSnapshot(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := fx.do("DELETE", "/v1/projects/p1", "", fx.adminPAT(), "", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete project: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		sha  string
+		want bool
+	}{
+		{oldUnique, false}, {youngUnique, true}, {shared, true},
+	} {
+		_, err := os.Stat(filepath.Join(sourcesDir, tc.sha+".tar"))
+		if (err == nil) != tc.want {
+			t.Fatalf("snapshot %s exists=%v, want %v (err=%v)", tc.sha, err == nil, tc.want, err)
+		}
 	}
 }
 

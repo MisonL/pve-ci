@@ -22,6 +22,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/logging"
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/pipeline"
+	"github.com/MisonL/pve-ci/internal/preflight"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/runner"
 	"github.com/MisonL/pve-ci/internal/secrets"
@@ -130,6 +131,7 @@ func runServer(args []string) int {
 	redLog := archive.NewRedactingWriter(logW)
 	redErr := archive.NewRedactingWriter(os.Stderr)
 	go logging.ReportRotateErrors(ctx, logW, redErr, time.Minute)
+	checkMirrorOnStartup(ctx, tr, cfg, st, redLog)
 	r := runner.New(runner.Deps{
 		T: tr, Store: st, Cache: cache, StateDir: dir, Cfg: cfg, Backend: backend,
 		HMACKey: key, ProductsRoot: dir, Now: time.Now, Loc: time.Local, Emit: redLog,
@@ -260,11 +262,39 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.
 		} else if len(pruned) > 0 {
 			fmt.Fprintf(logW, "products gc: pruned %d products\n", len(pruned))
 		}
+		if gone, serr := source.PruneSnapshots(ctx, stateDir, st, source.SnapshotRetentionWindow, now); serr != nil {
+			fmt.Fprintf(logW, "sources gc: removed %d snapshots: %v\n", len(gone), serr)
+		} else if len(gone) > 0 {
+			fmt.Fprintf(logW, "sources gc: reclaimed %d snapshots\n", len(gone))
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
+	}
+}
+
+// checkMirrorOnStartup 只做一次真实 put/get/probe-delete 往返。探针失败时保留 server，
+// 但把状态写入日志和审计，避免 mirrorRoot 不一致直到 run 才以 unknown_op 静默暴露。
+func checkMirrorOnStartup(ctx context.Context, tr pvetransport.Transport, cfg *config.Config, st *store.Store, logW io.Writer) {
+	item := preflight.CheckLogMirror(ctx, tr, cfg, false)
+	if item.Reason == "" {
+		fmt.Fprintf(logW, "mirror probe: state=%s\n", item.State)
+	} else {
+		fmt.Fprintf(logW, "mirror probe: state=%s reason=%s\n", item.State, item.Reason)
+	}
+	result := item.State
+	if result == "" {
+		result = "fail"
+	}
+	detail := map[string]any{"state": item.State}
+	if item.Reason != "" {
+		detail["reason"] = item.Reason
+	}
+	if err := st.AppendAudit(ctx, "server", "mirror_probe", "log-mirror", result,
+		detail); err != nil {
+		fmt.Fprintf(logW, "mirror probe audit: %v\n", err)
 	}
 }
 
