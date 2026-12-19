@@ -203,3 +203,7 @@
   errorKind 与构建机/ssh 的 stderr 会把内网地址、路径、token 从本地出口放出去。
   脱敏不再吞掉 PVE UPID（`UPID:...` 整段保留，否则归档里查不到任务号），
   且 verdict 的功能字段（status/archive/cleanup.retainUntil）脱敏后仍然可用。
+
+- Windows 构建产物的 manifest 行此前把产品名直接拼进 PowerShell 双引号串：名字里带
+  `$`、`"`、`` ` `` 时脚本被改写、命令注入或直接语法错。产品名改为单引号字面量
+  （内部 `'` 双写），`TestMainScriptQuotesProductNameAsLiteral` 守住。

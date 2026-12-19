@@ -514,7 +514,9 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string, nonce strin
 		fmt.Fprintf(&b, "$p = Join-Path $src '%s'\n", q(f))
 		fmt.Fprintf(&b, "if (-not (Test-Path -LiteralPath $p)) { Write-Output 'PVECI-%s MISSING %s'; exit 3 }\n", nonce, q(f))
 		b.WriteString("$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()\n")
-		fmt.Fprintf(&b, "Write-Output \"PVECI-%s MANIFEST $h  %s\"\n", nonce, q(f))
+		// 产品名可能含 $ 与反引号（validProductName 允许），必须放在单引号字面量里：
+		// 双引号字符串会让构建机把 `bin/$(x).exe` 当子表达式执行。
+		fmt.Fprintf(&b, "Write-Output ('PVECI-%s MANIFEST ' + $h + '  %s')\n", nonce, q(f))
 	}
 	fmt.Fprintf(&b, "Write-Output 'PVECI-%s DONE'\n", nonce)
 	return psCommand(b.String())
