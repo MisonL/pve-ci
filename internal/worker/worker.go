@@ -536,7 +536,15 @@ func (w *Worker) settleQueuedFollowers(ctx context.Context, now time.Time) error
 		case leader.State == "done" && len(leader.VerdictJSON) > 0:
 			raw = leader.VerdictJSON
 		case !f.Deadline.IsZero() && !now.Before(f.Deadline):
-			raw = classVerdict(verdict.FCQueueRefused, "attach wait deadline passed")
+			// attach 等待上限（spec §13.3）：leader 还在推进就继续等——它的运行截止、
+			// 取消与收敛会把它收口，结论再由 copyToFollowers 带给 follower。
+			// 此前 follower 拿自己提交时算的队列截止卡自己：leader 明明在正常跑，
+			// follower 先被判 queue_refused（同一份构建在进行，follower 却报失败）。
+			if leader.State == "queued" || leader.State == "unreachable" || w.leaseAlive(ctx, leader.ID, now) {
+				continue
+			}
+			// 超时：结论里带 leader id，agent 可自行轮询（spec §13.3）。
+			raw = classVerdict(verdict.FCQueueRefused, "attach wait deadline passed; leader "+leader.ID)
 		default:
 			continue
 		}
