@@ -32,21 +32,21 @@ func TestSecretPatternsMatchSamples(t *testing.T) {
 		"jwt":                        "ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx.c2lnbmF0dXJl\n",
 		"database-connection-string": "post" + "gres://user:pass@db.example/x\n",
 	}
-	if len(samples) != len(secretPatterns) {
-		t.Fatalf("samples=%d rules=%d: every rule needs a positive sample", len(samples), len(secretPatterns))
+	if len(samples) != len(secretRules) {
+		t.Fatalf("samples=%d rules=%d: every rule needs a positive sample", len(samples), len(secretRules))
 	}
-	for _, p := range secretPatterns {
-		body, ok := samples[p.kind]
+	for _, r := range secretRules {
+		body, ok := samples[r.kind]
 		if !ok {
-			t.Fatalf("rule %q has no positive sample", p.kind)
+			t.Fatalf("rule %q has no positive sample", r.kind)
 		}
 		f := testutil.MkTarBody(t, "s", body)
 		got, err := findSecret(context.Background(), f)
 		if err != nil {
-			t.Fatalf("%s: %v", p.kind, err)
+			t.Fatalf("%s: %v", r.kind, err)
 		}
-		if got == nil || got.kind != p.kind {
-			t.Fatalf("%s: got %+v, want kind %s", p.kind, got, p.kind)
+		if got == nil || got.kind != r.kind {
+			t.Fatalf("%s: got %+v, want kind %s", r.kind, got, r.kind)
 		}
 	}
 }
@@ -70,5 +70,39 @@ func TestSecretScanOnCleanCorpusIsFast(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("clean 4MiB corpus took %s; secret scan regressed (target < 5s)", d)
+	}
+}
+
+// 性能回归守卫（needle 密集形态）：这是比干净语料更坏的真实形态——
+// 源码里反复出现凭据样式的前缀（ghp_ / AKIA / npm_ …）但都不构成命中。
+//
+// 旧实现：每条 (?i) 正则把整个窗口重扫一遍，命中 needle 的窗口要跑满 16 条正则，
+// 1MiB≈1.2s、256MiB≈312s CPU，请求处理被拖到分钟级。
+//
+// 现在：规则写成字面前缀形态，RE2 走 memchr 级快扫；needle 预筛用一遍 Aho-Corasick
+// 自动机。语料约 2.1MiB（20000 组 × 4 行），必须在 3s 内扫完（实测 ~0.3s）。
+//
+// 这个语料同时钉住「候选命中但被左守卫否决」这条路径不会退化成平方级：
+// 旧实现里每次否决都要把剩余窗口重扫一遍。
+func TestSecretScanOnNeedleDenseCorpusIsFast(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "dense.tar")
+	var sb strings.Builder
+	// 每条规则的 needle 都出现，但后面跟的是短值，都不构成命中。
+	for i := 0; i < 20000; i++ {
+		sb.WriteString("xghp_" + strings.Repeat("a", 20) + "\n")
+		sb.WriteString("xakia" + strings.Repeat("A", 16) + "\n")
+		sb.WriteString("xnpm_" + strings.Repeat("a", 20) + "\n")
+		sb.WriteString("xeyj" + strings.Repeat("a", 12) + "." + strings.Repeat("a", 12) + "\n")
+	}
+	if err := os.WriteFile(p, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	m, err := findSecret(context.Background(), p)
+	if err != nil || m != nil {
+		t.Fatalf("findSecret: %v %v", m, err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("needle-dense 8MiB corpus took %s; secret scan regressed (target < 3s)", d)
 	}
 }

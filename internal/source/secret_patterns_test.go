@@ -153,21 +153,42 @@ func TestEverySecretPatternHasPositiveAndNegativeExample(t *testing.T) {
 			"https://user:pass@example.test/path",
 		},
 	}
-	if len(examples) != len(secretPatterns) {
-		t.Fatalf("examples cover %d rules, table has %d", len(examples), len(secretPatterns))
+	if len(examples) != len(secretRules) {
+		t.Fatalf("examples cover %d rules, table has %d", len(examples), len(secretRules))
 	}
-	for _, pattern := range secretPatterns {
-		pair, ok := examples[pattern.kind]
+	for _, rule := range secretRules {
+		pair, ok := examples[rule.kind]
 		if !ok {
-			t.Fatalf("missing examples for %q", pattern.kind)
+			t.Fatalf("missing examples for %q", rule.kind)
 		}
-		if !pattern.re.MatchString(pair[0]) {
-			t.Errorf("%s does not match its positive example", pattern.kind)
+		if !ruleMatches(rule, pair[0]) {
+			t.Errorf("%s does not match its positive example", rule.kind)
 		}
-		if pattern.re.MatchString(pair[1]) {
-			t.Errorf("%s matches its negative example %q", pattern.kind, pair[1])
+		if ruleMatches(rule, pair[1]) {
+			t.Errorf("%s matches its negative example %q", rule.kind, pair[1])
 		}
 	}
+}
+
+// prefixCountsFor 给出 canon 视图上各变体字面前缀的出现次数。
+// 扫描器用它给「匹配尝试」计费，单规则判定路径也需要同样的输入。
+func prefixCountsFor(canon string) []int32 {
+	return secretPrefixMatcher.countMatches(canon)
+}
+
+// ruleMatches 报告单条规则是否在 body 上命中。
+// 走的是扫描器自身的判定路径（needle 预筛 + 规范化窗口 + 左守卫 + verify），
+// 不是单看某条正则——左守卫已从正则里挪到 Go 侧，只看正则会漏掉守卫的影响。
+func ruleMatches(rule secretRule, body string) bool {
+	canon, lower, shifts := normalizeWindow(nil, nil, []byte(body))
+	if !hasNeedle(lower, rule.needles) {
+		return false
+	}
+	_, ok, err := findRuleMatch(compileRule(rule), canon, body, shifts, prefixCountsFor(canon), nil)
+	if err != nil {
+		panic(err)
+	}
+	return ok
 }
 
 func TestSecretDetectionErrorNamesTypeAndOffsetWithoutSecretValue(t *testing.T) {

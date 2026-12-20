@@ -65,6 +65,13 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		// spec §1291：命中固定模式密钥返回 400 secret_detected（审计已由 source.Save 写入）。
 		writeErr(w, http.StatusBadRequest, "secret_detected", "snapshot contains secrets")
 		return
+	case errors.Is(err, source.ErrScanBudgetExceeded):
+		// 密钥扫描超出估算 CPU 预算：失败关闭（快照不落盘、不登记），且不能报
+		// invalid_snapshot——那会让客户端以为归档坏了，原样重试同一个必然超限的文件。
+		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "scan_budget"})
+		writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_scan_budget_exceeded",
+			"snapshot exceeds the secret-scan work budget")
+		return
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
