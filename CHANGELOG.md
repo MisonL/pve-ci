@@ -312,3 +312,13 @@
   action/target 的查询与 lease 的 epoch 查询此前全是全表扫，run 历史增长后 worker 每轮轮询
   线性变慢。补齐索引（`CREATE INDEX IF NOT EXISTS`，已有库在下次 Migrate 时自动生效），并加
   EXPLAIN QUERY PLAN 测试钉住这些查询不得退化为不带索引的 SCAN。
+
+- 状态库 schema 有了版本化升级路径：此前 `Migrate` 只执行 schema.sql（全部
+  `CREATE ... IF NOT EXISTS`）并在空表时写死 `version=1`，已有库无从升级、版本号永不前进。
+  现在 `schema_version` 记录已应用到哪一版，`Migrate` 只执行落后版本号的步骤
+  （每条步骤与版本号同事务提交、失败整条回滚），库版本比本二进制新时拒绝（fail closed）；
+  启动门禁按 `store.SchemaTargetVersion` 比较，落后提示跑 `server migrate`、超前提示换二进制。
+  新增两条迁移：v2 热路径索引（上一提交的索引改为迁移步骤，已有 v1 库经 `server migrate`
+  补上），v3 回填旧版 `source_snapshots.created_at=0` 存量行（按最早引用该快照的 run 时间，
+  只延长保留窗口）。`deploy/lxc/install.md` 升级/回滚一节按新口径改写（迁移后再回滚必须用
+  升级前快照恢复数据库）。

@@ -181,3 +181,19 @@ func TestMirrorStartupProbeFailureIsLoggedAndAudited(t *testing.T) {
 		t.Fatalf("probe failure audit = %+v", rows)
 	}
 }
+
+// 启动 schema 门禁：落后提示跑 migrate、超前提示换二进制、相等放行（spec §13：只校验不迁移）。
+func TestServerSchemaGate(t *testing.T) {
+	if msg, code := serverSchemaGate(store.SchemaTargetVersion); msg != "" || code != 0 {
+		t.Fatalf("matching version must pass the gate: msg=%q code=%d", msg, code)
+	}
+	if msg, code := serverSchemaGate(store.SchemaTargetVersion - 1); code != 30 || !strings.Contains(msg, "server migrate") {
+		t.Fatalf("behind version must ask for server migrate: msg=%q code=%d", msg, code)
+	}
+	if msg, code := serverSchemaGate(store.SchemaTargetVersion + 1); code != 30 || !strings.Contains(msg, "newer") {
+		t.Fatalf("newer database must be refused with a binary-too-old hint: msg=%q code=%d", msg, code)
+	}
+	if msg, code := serverSchemaGate(0); code != 30 || !strings.Contains(msg, "server migrate") {
+		t.Fatalf("unmigrated database must ask for server migrate: msg=%q code=%d", msg, code)
+	}
+}

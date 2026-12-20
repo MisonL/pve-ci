@@ -268,8 +268,8 @@ func TestMigrateIdempotentAndVersion(t *testing.T) {
 			t.Fatalf("migrate %d: %v", i, err)
 		}
 	}
-	if v, err := st.SchemaVersion(ctx); err != nil || v != 1 {
-		t.Fatalf("version = %d, %v", v, err)
+	if v, err := st.SchemaVersion(ctx); err != nil || v != SchemaTargetVersion {
+		t.Fatalf("version = %d, %v (want %d)", v, err, SchemaTargetVersion)
 	}
 }
 

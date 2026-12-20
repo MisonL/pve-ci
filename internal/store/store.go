@@ -19,7 +19,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
-//go:embed schema.sql
+//go:embed schema.sql migration_v2.sql
 var schemaFS embed.FS
 
 var (
@@ -179,25 +179,89 @@ func Open(path string, opts Options) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-// Migrate applies the schema. It is idempotent.
+// migration 是一条版本化 schema 迁移：把库从 version-1 升到 version。
+// 每条只执行一次（进度记在库里的 schema_version 表），效果与版本号在同一事务提交。
+type migration struct {
+	version int
+	apply   func(ctx context.Context, tx *sql.Tx) error
+}
+
+func sqlMigration(version int, file string) migration {
+	return migration{version: version, apply: func(ctx context.Context, tx *sql.Tx) error {
+		raw, err := schemaFS.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, string(raw))
+		return err
+	}}
+}
+
+// SchemaTargetVersion 是本二进制认识的最新 schema 版本。
+// 加 schema 变更的做法：在 schemaMigrations 末尾追加一条（版本 = 上一条 + 1），
+// 并把这里 +1；已发布的迁移文件不再改动（v1 = schema.sql 基线，v2 = 热路径索引）。
+const SchemaTargetVersion = 3
+
+var schemaMigrations = []migration{
+	sqlMigration(1, "schema.sql"),
+	sqlMigration(2, "migration_v2.sql"),
+	{version: 3, apply: backfillLegacySnapshotCreatedAt},
+}
+
+// backfillLegacySnapshotCreatedAt：旧版本 PutSnapshot 不填 created_at，存量登记行落成 0，
+// 「登记还新鲜」的保留窗口对它们永远不成立。以最早引用该 tar_sha 的 run 的创建时间回填——
+// 它不早于真实登记时刻，方向是延长保留窗口（宁可多留，不提前回收）；没有任何 run 引用的
+// 登记行保持 0（无事实可依，不编造）。
+func backfillLegacySnapshotCreatedAt(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE source_snapshots
+		   SET created_at = COALESCE((
+		       SELECT MIN(r.created_at) FROM runs r
+		        WHERE r.tar_sha = source_snapshots.tar_sha AND r.created_at > 0), created_at)
+		 WHERE created_at = 0`)
+	return err
+}
+
+// Migrate 把库升到本二进制的最新 schema 版本（幂等）。
+// schema_version 记录已应用到的版本；每次只执行版本号更大的迁移，每条迁移与版本号
+// 在同一事务里提交（失败整条回滚，不留半截结构）。库版本比本二进制新时拒绝
+// （fail closed：旧二进制不得在更新的库上继续跑）。
 func (s *Store) Migrate(ctx context.Context) error {
-	raw, err := schemaFS.ReadFile("schema.sql")
+	cur, err := s.SchemaVersion(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, string(raw)); err != nil {
-		return fmt.Errorf("store: migrate: %w", err)
+	if cur > SchemaTargetVersion {
+		return fmt.Errorf("store: database schema version %d is newer than this binary supports (%d)", cur, SchemaTargetVersion)
 	}
-	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM schema_version").Scan(&n); err != nil {
-		return err
-	}
-	if n == 0 {
-		if _, err := s.db.ExecContext(ctx, "INSERT INTO schema_version(version) VALUES(1)"); err != nil {
+	for _, m := range schemaMigrations {
+		if m.version <= cur {
+			continue
+		}
+		if err := s.applyMigration(ctx, m); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) applyMigration(ctx context.Context, m migration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := m.apply(ctx, tx); err != nil {
+		return fmt.Errorf("store: migrate to schema v%d: %w", m.version, err)
+	}
+	// schema_version 只保留一行（当前版本）；DELETE+INSERT 兼容旧库可能留下的多行。
+	if _, err := tx.ExecContext(ctx, `DELETE FROM schema_version`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_version(version) VALUES(?)`, m.version); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SchemaVersion 返回当前库的 schema 版本（0 表示尚未 migrate）。

@@ -103,9 +103,9 @@ func runServer(args []string) int {
 	if v, verr := st.SchemaVersion(ctx); verr != nil {
 		fmt.Fprintln(os.Stderr, "server: schema:", verr)
 		return 20
-	} else if v != 1 {
-		fmt.Fprintln(os.Stderr, "server: schema version", v, "unsupported; run `pve-ci server migrate` first")
-		return 30
+	} else if msg, code := serverSchemaGate(v); msg != "" {
+		fmt.Fprintln(os.Stderr, msg)
+		return code
 	}
 	authr := auth.NewLocal(st, nil)
 	src := source.NewStore(dir, st)
@@ -376,6 +376,18 @@ func diskFree(dir string) (int64, error) {
 		return 0, err
 	}
 	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// serverSchemaGate 把「启动只校验 schema_version，不匹配就拒绝启动」（spec §13）集中一处：
+// 落后 → 提示显式跑 server migrate；超前 → 提示二进制太旧（绝不让旧二进制按更新的库结构跑）。
+func serverSchemaGate(v int) (msg string, code int) {
+	switch {
+	case v < store.SchemaTargetVersion:
+		return fmt.Sprintf("server: schema version %d is behind this binary (%d); run `pve-ci server migrate` first", v, store.SchemaTargetVersion), 30
+	case v > store.SchemaTargetVersion:
+		return fmt.Sprintf("server: schema version %d is newer than this binary supports (%d); upgrade pve-ci", v, store.SchemaTargetVersion), 30
+	}
+	return "", 0
 }
 
 // runServerMigrate 显式建库/迁移（幂等），打印版本与密钥指纹供备份对账。
