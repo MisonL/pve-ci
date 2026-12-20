@@ -1377,6 +1377,61 @@ func TestReconcileSweepsLocalStagingArtifacts(t *testing.T) {
 	}
 }
 
+// unreachable 的 run 没有活着的执行者（租约已过期才会进入该状态），work/<runID>、
+// staging-<runID>-*、ci-<runID>.iso 都是它私有的临时物。要等它收敛到 done 才清，
+// 会让长期收不了口的现场（VM 还在场、缺席证明失败、destroyed 证据写不进）把状态目录越积越大。
+func TestReconcileSweepsUnreachableLocalArtifacts(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	fx.cfg.Storage.ISO = "hdd"
+	stateDir := t.TempDir()
+	fx.w.d.StateDir = stateDir
+
+	id := "20261216T010101-p1-bbbb"
+	fx.seedRunning(t, id)
+	cur, err := fx.st.GetRun(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.TransitionRun(ctx, id, "running", "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	// 分配仍在、VM 仍在场（无标记，reapListed 不动它）：run 本轮收不了口，保持 unreachable。
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", id, 900, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.vms = []pvetransport.VMRow{{VMID: vmid, Name: "ci-" + id, Status: "running"}}
+
+	work := filepath.Join(stateDir, "work", id)
+	staging := filepath.Join(stateDir, "staging-"+id+"-777")
+	iso := filepath.Join(stateDir, "ci-"+id+".iso")
+	for _, p := range []string{work, staging} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(iso, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx.tr.On("PveshGet", []byte("[]"), nil)
+	if _, err := fx.w.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.st.GetRun(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "unreachable" {
+		t.Fatalf("state = %s, want unreachable (VM still present)", got.State)
+	}
+	for _, p := range []string{work, staging, iso} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("unreachable run local leftover survived: %s", p)
+		}
+	}
+}
+
 // 终态必须与销毁证据一致：reap 已经销毁 VM 并写下 destroyed 事件（分配也释放了），
 // reconcile 收口 unreachable run 时不能一边有销毁证据、一边在终态里说「没销毁」。
 func TestReconcileFinalUnreachableKeepsDestroyedEvidenceWithoutAllocation(t *testing.T) {

@@ -178,7 +178,9 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 
 // sweepLocalArtifacts 清理终态 run 留在状态目录里的 staging 产物。
 // 同一 run 的本地产物没有远端那么强的一致性证明，但都是本 run 私有临时物；
-// 只有「run 行终态 + 保留期已过」才删，活动 run、保留现场、认不出归属的一律保留。
+// 只有「run 行终态或 unreachable + 保留期已过」才删，活动 run、保留现场、认不出归属的一律保留。
+// unreachable 的 run 没有活着的执行者（租约过期才会进入该状态），本地产物同样可清：
+// 等它收敛到 done 才清，会让长期收不了口的现场（VM 还在场/缺席证明失败）把状态目录越积越多。
 func (w *Worker) sweepLocalArtifacts(ctx context.Context) {
 	stateDir := w.d.StateDir
 	if stateDir == "" {
@@ -189,7 +191,7 @@ func (w *Worker) sweepLocalArtifacts(ctx context.Context) {
 		if err != nil {
 			return false
 		}
-		if run.State != "done" {
+		if run.State != "done" && run.State != "unreachable" {
 			return false
 		}
 		if until, keep := retainedUntil(run.VerdictJSON); keep && until.After(w.d.Now()) {
