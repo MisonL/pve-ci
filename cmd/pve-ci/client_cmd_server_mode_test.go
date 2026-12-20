@@ -291,3 +291,33 @@ func TestServerModeLedgerHintIgnoresStrayCiDB(t *testing.T) {
 		t.Fatalf("hint with real server state dir = %q, want server mode guidance", got)
 	}
 }
+
+// 下载校验失败/中断不得破坏已存在的 --out 文件：先写同目录临时文件、校验通过再 rename。
+func TestRunArtifactsKeepsExistingFileOnShaMismatch(t *testing.T) {
+	srv := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Archive-SHA256", strings.Repeat("0", 64))
+		_, _ = w.Write([]byte("tar-bytes"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	out := filepath.Join(dir, "archive.tar")
+	if err := os.WriteFile(out, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	stderr := captureStderr(t, func() {
+		code = runRemoteRun([]string{"artifacts", "--run-id", "20261216T010101-p1-abcd",
+			"--server", srv.URL, "--token", "pat", "--out", out})
+	})
+	if code != 20 {
+		t.Fatalf("sha mismatch exit = %d, want 20 (stderr %s)", code, stderr)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil || string(b) != "precious" {
+		t.Fatalf("existing output must stay untouched, got %q err=%v", b, err)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("temp part file left behind: %v %v", ents, err)
+	}
+}

@@ -558,15 +558,18 @@ func runRemoteRun(args []string) int {
 		defer rc.Close()
 		h := sha256.New()
 		var f *os.File
+		tmpPath := ""
 		var dst io.Writer = h
 		if *outFile == "-" {
 			dst = io.MultiWriter(os.Stdout, h)
 		} else {
-			f, err = os.OpenFile(*outFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			// 先写同目录临时文件、校验通过再 rename：失败不破坏已存在的 --out 目标文件。
+			f, err = os.CreateTemp(filepath.Dir(*outFile), filepath.Base(*outFile)+".part-*")
 			if err != nil {
 				eprintln("run artifacts:", err)
 				return 30
 			}
+			tmpPath = f.Name()
 			dst = io.MultiWriter(f, h)
 		}
 		_, cerr := io.Copy(dst, rc)
@@ -574,11 +577,11 @@ func runRemoteRun(args []string) int {
 			if ferr := f.Close(); cerr == nil {
 				cerr = ferr
 			}
-			if cerr != nil {
-				_ = os.Remove(*outFile) // 半份归档不是证据：删掉，别留下看起来可用的 tar
-			}
 		}
 		if cerr != nil {
+			if tmpPath != "" {
+				_ = os.Remove(tmpPath)
+			}
 			eprintln("run artifacts: stream:", cerr)
 			return 20
 		}
@@ -586,10 +589,22 @@ func runRemoteRun(args []string) int {
 		if sha != "" {
 			got := hex.EncodeToString(h.Sum(nil))
 			if got != sha {
-				if f != nil {
-					_ = os.Remove(*outFile)
+				if tmpPath != "" {
+					_ = os.Remove(tmpPath)
 				}
 				eprintf("run artifacts: sha mismatch (got %s, want %s)\n", got, sha)
+				return 20
+			}
+		}
+		if tmpPath != "" {
+			if cerr := os.Chmod(tmpPath, 0o600); cerr != nil {
+				_ = os.Remove(tmpPath)
+				eprintln("run artifacts:", cerr)
+				return 20
+			}
+			if cerr := os.Rename(tmpPath, *outFile); cerr != nil {
+				_ = os.Remove(tmpPath)
+				eprintln("run artifacts:", cerr)
 				return 20
 			}
 		}
