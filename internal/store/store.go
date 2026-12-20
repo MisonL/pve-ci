@@ -1303,6 +1303,12 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result s
 // reserved=false 表示该 key 已被用过，调用方不得再铸新令牌。
 func (s *Store) ReserveTokenIssue(ctx context.Context, actor, project, key, placeholder string) (existing string, reserved bool, err error) {
 	now := s.now()
+	// 顺手清 30 天前的签发记录（表随令牌数量线性增长；令牌本身 90 天 TTL，
+	// 重放保护只需覆盖"客户端还没拿到响应就重投"的窗口）。
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM token_issue WHERE created_at<?`, now.Add(-30*24*time.Hour).UnixNano()); err != nil {
+		return "", false, err
+	}
 	if _, err := s.db.ExecContext(ctx,
 		`DELETE FROM token_issue WHERE actor=? AND project_id=? AND key=? AND created_at<?`,
 		actor, project, key, now.Add(-time.Hour).UnixNano()); err != nil {

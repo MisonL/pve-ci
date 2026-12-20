@@ -270,3 +270,40 @@ func TestProjectIDIsPathEscaped(t *testing.T) {
 		}
 	}
 }
+
+// 事件流分页：客户端必须跟到最后一页；只取第一页会让长 run 的事件"缺后半段"。
+func TestEventsFollowsPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		after := r.URL.Query().Get("after")
+		var out []map[string]any
+		switch after {
+		case "":
+			out = []map[string]any{{"seq": 1}, {"seq": 2}}
+			w.Header().Set("X-Next-After", "2")
+		case "2":
+			out = []map[string]any{{"seq": 3}, {"seq": 4}}
+			w.Header().Set("X-Next-After", "4")
+		default:
+			out = []map[string]any{{"seq": 5}}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Events(context.Background(), "20261216T010101-p1-abcd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evs []struct {
+		Seq int `json:"seq"`
+	}
+	if err := json.Unmarshal(b, &evs); err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 5 || evs[4].Seq != 5 {
+		t.Fatalf("events = %+v, want 5 aggregated", evs)
+	}
+}

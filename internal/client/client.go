@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -291,8 +292,36 @@ func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) 
 	}
 }
 
+// Events 拉取 run 的完整事件流：服务端按页返回（limit 默认 1000，X-Next-After 给续读游标），
+// 客户端必须跟到最后一页再合并——只取第一页会让长 run 的事件流"缺后半段"而无人察觉。
 func (c *Client) Events(ctx context.Context, id string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, runPath(id)+"/events", nil, nil)
+	var all []json.RawMessage
+	after := int64(0)
+	for {
+		p := runPath(id) + "/events?limit=1000"
+		if after > 0 {
+			p += "&after=" + strconv.FormatInt(after, 10)
+		}
+		resp, data, err := c.do(ctx, http.MethodGet, p, nil, "", nil)
+		if err != nil {
+			return nil, err
+		}
+		var page []json.RawMessage
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, fmt.Errorf("events page: %w", err)
+		}
+		all = append(all, page...)
+		next := resp.Header.Get("X-Next-After")
+		if next == "" {
+			break
+		}
+		n, perr := strconv.ParseInt(next, 10, 64)
+		if perr != nil || n <= after || len(page) == 0 {
+			return nil, fmt.Errorf("events pagination did not advance (next=%q)", next)
+		}
+		after = n
+	}
+	return json.Marshal(all)
 }
 
 func (c *Client) Logs(ctx context.Context, id, step string) ([]byte, error) {
