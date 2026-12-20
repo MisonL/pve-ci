@@ -12,7 +12,8 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/faults"
@@ -33,6 +34,20 @@ var (
 	ErrNotMember           = errors.New("store: not a project member")
 	ErrDuplicateEvent      = errors.New("store: duplicate event")
 )
+
+// isUniqueErr 按 sqlite 错误码判定唯一约束冲突（唯一索引或主键），不匹配错误文本：
+// 子串匹配会把碰巧含 "UNIQUE" 的其他错误误判成重复。
+func isUniqueErr(err error) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code() {
+	case sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+		return true
+	}
+	return false
+}
 
 // Store is the SQLite-backed state database.
 type Store struct {
@@ -356,7 +371,7 @@ func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (*Run, bool, e
 		p.ID, p.Project, p.Actor, "queued", p.Cluster, "", p.Priority, p.PreKey, "", "", "",
 		p.TarSHA, p.ContentSHA, p.ConfigSHA, p.FlagsJSON, p.IdempotencyKey, p.RequestHash, 0,
 		now.UnixNano(), 0, 0, s.timeToDB(p.Deadline), 0, []byte(nil)); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
+		if isUniqueErr(err) {
 			return nil, false, ErrDuplicateRun
 		}
 		return nil, false, err
@@ -690,7 +705,7 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) (int64, error) {
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO event(run_id, epoch, seq, type, at, data) VALUES(?,?,?,?,?,?)`,
 		ev.RunID, ev.Epoch, seq, ev.Type, s.timeToDB(at), archive.Redact(ev.Data)); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
+		if isUniqueErr(err) {
 			return 0, ErrDuplicateEvent
 		}
 		return 0, err
@@ -857,7 +872,7 @@ func (s *Store) AllocateVMID(ctx context.Context, cluster, runID string, from, t
 		_, err := s.db.ExecContext(ctx,
 			`INSERT INTO vm_allocation(cluster, vmid, run_id, state) VALUES(?,?,?,'allocated')`, cluster, v, runID)
 		if err != nil {
-			if strings.Contains(err.Error(), "UNIQUE") {
+			if isUniqueErr(err) {
 				continue
 			}
 			return 0, err
