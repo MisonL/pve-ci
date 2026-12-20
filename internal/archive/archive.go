@@ -117,13 +117,19 @@ func writeChecksums(dir string) error {
 	return os.Rename(tmp, csPath)
 }
 
+// sha256File 流式计算文件摘要：证据单个文件可达 500MiB，整份读进内存会在
+// Seal/Verify 时把并发请求打成 OOM。
 func sha256File(p string) (string, error) {
-	b, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Sealed 判断目录是否已封存。
@@ -164,17 +170,11 @@ func Verify(dir string) error {
 	if !Sealed(dir) {
 		return fmt.Errorf("archive %s not sealed", dir)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, checksumsName))
+	listed, err := readChecksums(dir)
 	if err != nil {
 		return err
 	}
-	listed := map[string]bool{}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.SplitN(line, "  ", 2)
-		if len(f) == 2 {
-			listed[f[1]] = true
-		}
-	}
+	// 清单只解析一次：ReadSealed 每次调用都会重读清单，逐文件调用在大归档上是 O(n²)。
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -191,12 +191,35 @@ func Verify(dir string) error {
 		case checksumsName, sealedName, ".pinned":
 			return nil
 		}
-		if !listed[rel] {
+		want, ok := listed[rel]
+		if !ok {
 			return fmt.Errorf("%w: %s not in checksums", ErrIntegrity, rel)
 		}
-		_, verr := ReadSealed(dir, rel)
-		return verr
+		got, herr := sha256File(p)
+		if herr != nil {
+			return herr
+		}
+		if got != want {
+			return fmt.Errorf("%w: %s (checksum mismatch)", ErrIntegrity, rel)
+		}
+		return nil
 	})
+}
+
+// readChecksums 解析 checksums.sha256 为 path→摘要。
+func readChecksums(dir string) (map[string]string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, checksumsName))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.SplitN(line, "  ", 2)
+		if len(f) == 2 {
+			out[f[1]] = f[0]
+		}
+	}
+	return out, nil
 }
 
 func checksumOf(dir, rel string) (string, error) {
