@@ -43,7 +43,7 @@ func runMain(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json (any path; typically the target repo or an examples/ file)")
 	keep := fs.Bool("keep-on-failure", false, "retain the failed VM")
-	noDestroy := fs.Bool("no-destroy", false, "equal to keep-on-failure with retainUntil=2h")
+	noDestroy := fs.Bool("no-destroy", false, "same as --keep-on-failure: retain the failed VM for the configured retain window")
 	force := fs.Bool("force", false, "bypass result cache")
 	jsonOut := fs.Bool("json", false, "output JSON verdict on stdout (always the case; flag accepted for scheduler/skill compatibility)")
 	wait := fs.Duration("wait", 0, "queue wait limit")

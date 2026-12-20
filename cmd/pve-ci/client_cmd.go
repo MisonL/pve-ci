@@ -473,6 +473,11 @@ func runRemoteRun(args []string) int {
 		eprintln("run get: 需要 --run-id <id>")
 		return 30
 	}
+	if verb == "wait" && *timeout <= 0 {
+		// 此前 <=0 被静默改成 30s：写 --timeout 0（以为不限时）实际只等半分钟。
+		eprintln("run wait: --timeout 必须大于 0")
+		return 30
+	}
 	if *runID == "" {
 		switch verb {
 		case "wait", "logs", "events", "artifacts", "cancel":
@@ -616,6 +621,11 @@ func runToken(args []string) int {
 	case "revoke":
 		if *project == "" || *id == "" {
 			eprintln("token revoke: --project and --id required")
+			return 30
+		}
+	case "list":
+		if *project == "" {
+			eprintln("token list: --project required")
 			return 30
 		}
 	}

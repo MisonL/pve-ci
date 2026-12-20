@@ -66,6 +66,15 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 | `supervisor tick\|install\|uninstall` | 定时清理与告警的看护进程 |
 | `audit` | 账本与归档的一致性核对 |
 | `skill install\|where\|check` | 安装随仓库分发的 agent skill |
+| `snapshot upload --project <p>` | 上传源码快照（server 模式，stdin 或 `--file`） |
+| `config publish --project <p>` | 发布 ci.json（server 模式，服务端校验并返回 sha） |
+| `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式） |
+| `project create\|delete` | 项目创建/删除（server 模式，需相应角色） |
+| `user add` | 新建本地账号（server 模式，需 org 管理员） |
+| `cluster add` | 注册集群（server 模式，需 org 管理员） |
+| `login` | 登录 server（会话 cookie；也可用 `--token`/`PVE_CI_TOKEN` 走 PAT） |
+| `server` | 启动 server（`migrate` 子命令做版本化结构迁移） |
+| `vm destroy --vmid <9xx>` | 逃生舱：单台 9xx VM 的销毁预览（`--execute --yes` 才执行，exit 4 预览） |
 
 ### server 模式（v3）
 
@@ -83,7 +92,7 @@ pve-ci run list --project <project>
 pve-ci run get --run-id <id>
 ```
 
-`run wait` 的退出码与 verdict 的 `failureClass` 使用同一张 failureClass 语义表，但 `cancelled` 有入口差异：本地 `run` 进程收到 SIGINT 返回 130，服务端记录的取消（`run wait` / `run cancel`）返回 20。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
+`run wait` 的退出码与 verdict 的 `failureClass` 使用同一张 failureClass 语义表，但 `cancelled` 有入口差异：本地 `run` 进程收到 SIGINT 返回 130，服务端记录的取消（`run wait` 的 `cancelled` 结论）返回 20；`run cancel` 本身只发出取消请求，成功返回 0，取消结果由之后的 `run wait` / `run get` 反映。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
 
 内嵌只读 Web UI 入口是 `https://<host>:8165/`，登录页是 `https://<host>:8165/login`。
 

@@ -28,7 +28,7 @@ skill_contract_version: 1
 - 不得绕过 CLI 直接 ssh/qm/pvesh；不得手改 ledger/ci.json 让红变绿。
 - `test_failed` 永不重跑；infra 类重试由 CLI 自行按预算决定。
 - `--no-destroy` / `--keep-on-failure` 需用户明确同意。
-- `--force` 只绕过结果缓存（verdict 里 `flags.force=true`、`action=""`、`cachedFromRunId=null`），不是绕断言；只有用户当次明确要求“看真实执行”时才用。任何让红变绿的做法（改断言、改账本、跳步、伪造证据）一律禁止。
+- `--force` 只绕过结果缓存（verdict 里 `flags.force=true`、`action` 仍是 `done`、`cachedFromRunId=null`），不是绕断言；只有用户当次明确要求“看真实执行”时才用。任何让红变绿的做法（改断言、改账本、跳步、伪造证据）一律禁止。
 - 交互 agent 的 `pve-ci reap` 只允许 `--dry-run`；`--execute` 有代码级门禁：交互会话直接拒绝（exit 20），非交互也必须带 `PVE_CI_SCHEDULER_ROLE=scheduler`（scheduler 脚本已自带，不要手工绕过）。
 - run 中出现 exit 4 视为流水线缺陷，立即上报。
 - 不读 0600 的 secret 文件；不把归档原文贴进公开渠道（默认 `logs` 输出已脱敏）。

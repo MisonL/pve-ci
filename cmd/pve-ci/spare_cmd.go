@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/ciproj"
@@ -47,10 +48,11 @@ func runSpareStatus(args []string) int {
 			}
 		}
 	}
-	var ids []int
+	ids := []int{}
 	for v := range ready {
 		ids = append(ids, v)
 	}
+	sort.Ints(ids)
 	if *jsonOut {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"readySpares": ids})
 	} else {

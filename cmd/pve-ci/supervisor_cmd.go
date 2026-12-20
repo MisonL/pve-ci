@@ -27,7 +27,10 @@ func runSupervisor(args []string) int {
 	}
 	switch args[0] {
 	case "tick":
-		cfg, err := loadConfig(filepath.Join(paths.ConfigDir(), "default.json"))
+		fs := flag.NewFlagSet("supervisor tick", flag.ExitOnError)
+		cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+		_ = fs.Parse(args[1:])
+		cfg, err := loadConfig(*cfgPath)
 		if err != nil {
 			eprintln("supervisor tick:", err)
 			return 40
@@ -113,10 +116,11 @@ func runAudit(args []string) int {
 	fs := flag.NewFlagSet("audit", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	since := fs.String("since", "7 days ago", "journalctl --since")
+	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
 	printServerModeLedgerHint("audit")
 
-	cfg, err := loadConfig(filepath.Join(paths.ConfigDir(), "default.json"))
+	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintln("audit:", err)
 		return 40

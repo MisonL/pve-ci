@@ -393,7 +393,6 @@ func serverSchemaGate(v int) (msg string, code int) {
 // runServerMigrate 显式建库/迁移（幂等），打印版本与密钥指纹供备份对账。
 func runServerMigrate(args []string) int {
 	fs := flag.NewFlagSet("server migrate", flag.ExitOnError)
-	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	stateDir := fs.String("state-dir", "", "state directory")
 	fs.Parse(args)
 	dir := *stateDir
@@ -429,7 +428,6 @@ func runServerMigrate(args []string) int {
 		return 20
 	}
 	fmt.Printf("schema=%d stateDir=%s hmacFingerprint=%s\n", v, dir, key.Fingerprint())
-	_ = *cfgPath
 	return 0
 }
 

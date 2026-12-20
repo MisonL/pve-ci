@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/clock"
 	"github.com/MisonL/pve-ci/internal/config"
@@ -245,6 +246,10 @@ func runTemplateVerify(args []string) int {
 		eprintf("template verify: %v\n", err)
 		return 40
 	}
+	// Detail 会带出 PVE 侧原文（节点地址、版本行等）：出口前与别处同口径脱敏。
+	for i := range res.Checks {
+		res.Checks[i].Detail = string(archive.Redact([]byte(res.Checks[i].Detail)))
+	}
 	if *jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -431,6 +436,11 @@ func runVMDestroy(args []string) int {
 	yes := fs.Bool("yes", false, "confirm destroy")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if *vmid == 0 {
+		// 没给 --vmid 时打 usage：只说 "vmid 0 outside 900-999" 让人不知道缺哪个旗标。
+		fs.Usage()
+		return 30
+	}
 	if *vmid < 900 || *vmid > 999 {
 		eprintf("vm destroy: vmid %d outside 900-999\n", *vmid)
 		return 30
@@ -519,6 +529,13 @@ func runPreflight(args []string) int {
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json path")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	switch *phase {
+	case "bootstrap", "pre-build", "pre-run":
+	default:
+		// 取值闭集：未知 phase 会落到默认分支，检查项按错误的阶段跑，结论不可信。
+		eprintf("preflight: unknown --phase %q (want bootstrap|pre-build|pre-run)\n", *phase)
+		return 30
+	}
 
 	// preflight 首步：把 key 装回 ssh-agent（存在时才调，失败不阻塞——随后 ssh 项会给出真相）
 	if p, err := exec.LookPath("pve-ci-keyrefresh"); err == nil {
