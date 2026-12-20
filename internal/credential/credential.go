@@ -22,7 +22,7 @@ const TokenPrefixPattern = `(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}
 // （aws_secret_access_key、private_key、encryption_key、signing_key…）。
 // 不含 preKey/fullKey/idempotency_key：它们是身份键，不是凭据。
 const SensitiveKeyPattern = `(?:token|password|passwd|secret|api_?key|secret_?key|private_?key|access_?key` +
-	`|encryption_?key|signing_?key|master_?key|stripe_?key)`
+	`|encryption_?key|signing_?key|master_?key|stripe_?key|passphrase|credentials?|pwd|auth|session_?key)`
 
 // placeholderMarkers 是明显的占位符片段：命中即认为不是真凭据。
 var placeholderMarkers = []string{

@@ -102,7 +102,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, conte
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	data, err := readCapped(resp.Body, 64<<20)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -186,7 +186,7 @@ func (c *Client) UploadSnapshot(ctx context.Context, project string, r io.Reader
 		return "", "", err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, _ := readCapped(resp.Body, 1<<20)
 	if resp.StatusCode >= 400 {
 		ce := &Error{Status: resp.StatusCode, Code: "snapshot_upload"}
 		var e struct {
@@ -388,4 +388,17 @@ func (c *Client) Audit(ctx context.Context) ([]byte, error) {
 
 func (c *Client) Clusters(ctx context.Context) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/clusters", nil, nil)
+}
+
+// readCapped 读取至多 max 字节；超出时返回明确错误，而不是把截断的前缀当完整响应。
+// 截断的 JSON 会以 "unexpected end of JSON" 报出去，误导排障。
+func readCapped(r io.Reader, max int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("response exceeds %d bytes", max)
+	}
+	return b, nil
 }

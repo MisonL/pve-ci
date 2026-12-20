@@ -253,3 +253,21 @@ func TestProjectPATIssuanceCappedByTokenRole(t *testing.T) {
 		t.Fatalf("org PAT below admin must not issue tokens: %v", err)
 	}
 }
+
+// 锁定必须按（用户名, IP）计：只按用户名时，任何人失败 5 次就能把真实用户锁在门外。
+func TestLockoutIsPerNameAndIP(t *testing.T) {
+	a, _ := newAuth(t)
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		if _, _, err := a.Login(ctx, "admin", "wrong", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrBadCredentials) {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+	}
+	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrLocked) {
+		t.Fatalf("same IP must stay locked, got %v", err)
+	}
+	// 另一个 IP 的正确登录不受影响。
+	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.10"); err != nil {
+		t.Fatalf("other IP must not inherit the lockout: %v", err)
+	}
+}

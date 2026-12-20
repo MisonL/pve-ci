@@ -215,9 +215,14 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
+		return
+	}
+	if len(raw) > 1<<20 {
+		// 超限不能静默截断：截断的 ci.json 会被当成"格式坏了"，客户端修错方向。
+		writeErr(w, http.StatusRequestEntityTooLarge, "config_too_large", "ci.json exceeds 1 MiB")
 		return
 	}
 	if len(raw) == 0 {

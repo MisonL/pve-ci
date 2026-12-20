@@ -1525,3 +1525,24 @@ func TestSnapshotLimitFromConfig(t *testing.T) {
 		t.Fatalf("upload %d bytes with limit %d: %d %s, want 413", req.ContentLength, limit, rec.Code, rec.Body.String())
 	}
 }
+
+// 超限请求体必须 413（不是静默截断后报 "invalid JSON"）：截断的 ci.json/请求体
+// 会被当成格式错误，客户端修错方向。
+func TestOversizedBodiesAre413(t *testing.T) {
+	fx := newServerFx(t)
+	admin := fx.adminPAT()
+	big := strings.Repeat("x", (1<<20)+10)
+	rec := fx.do("POST", "/v1/projects/p1/ci-configs", "", fx.projectAdminPAT("p1"), "", big)
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "config_too_large") {
+		t.Fatalf("oversized ci.json: %d %s", rec.Code, rec.Body.String())
+	}
+	bigRun := strings.Repeat("x", (4<<20)+10)
+	rec = fx.do("POST", "/v1/runs", "", admin, "k-big", bigRun)
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "body_too_large") {
+		t.Fatalf("oversized submit body: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = fx.do("POST", "/v1/admin/users", "", admin, "", `{"name":"`+strings.Repeat("x", (4<<20)+10))
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "body_too_large") {
+		t.Fatalf("oversized JSON body: %d %s", rec.Code, rec.Body.String())
+	}
+}

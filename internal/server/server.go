@@ -453,9 +453,15 @@ func (s *Server) logf(format string, args ...any) {
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	// MaxBytesReader 在超限时报 MaxBytesError：此前 LimitReader 静默截断，
+	// 一个超限请求会以 "invalid JSON" 收场，客户端以为体是坏的。
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		if isMaxBytesError(err) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
+			return false
+		}
 		// 固定文案：解码器错误会带偏移/原始片段，属于实现细节，只走日志脱敏不失真的出口。
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return false

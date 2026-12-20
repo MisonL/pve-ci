@@ -37,6 +37,11 @@ func TestRedactCredentialShapedKeyNames(t *testing.T) {
 		{"ENCRYPTION_KEY=" + secret + "\n", secret},
 		{"STRIPE_KEY=" + secret + "\n", secret},
 		{"SIGNING_KEY=" + secret + "\n", secret},
+		{"PASSPHRASE=" + secret + "\n", secret},
+		{"credentials=" + secret + "\n", secret},
+		{"PWD=" + secret + "\n", secret},
+		{"basic_auth=" + secret + "\n", secret},
+		{"SESSION_KEY=" + secret + "\n", secret},
 	}
 	for _, c := range cases {
 		out := string(Redact([]byte(c.in)))

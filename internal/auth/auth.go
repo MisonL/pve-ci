@@ -39,6 +39,10 @@ const (
 	pbkdf2KeyLen  = 32
 )
 
+// decoyHash 是未知用户名登录时"验证"的固定哈希：不存在的账号也走一遍同样的
+// PBKDF2 计算，响应时间不暴露账号是否存在（时序侧信道）。口令是编造的，不是凭据。
+const decoyHash = "pbkdf2$sha256$600000$0ae07b3ce3c45659ac90c11866081661$ef746389f98dfbb7a3b258ef68775fa36c655f2c3b6c04c28264185cdb7d1b5d"
+
 // Subject is an authenticated principal.
 type Subject struct {
 	ID, Name, OrgRole string
@@ -51,6 +55,8 @@ type Subject struct {
 type Authenticator struct {
 	st  *store.Store
 	now func() time.Time
+	// verify 校验口令哈希（默认 VerifyPassword）；测试注入慢速实现验证锁外计算。
+	verify func(passwordHash, password string) error
 
 	mu       sync.Mutex
 	fails    map[string]failRec
@@ -64,7 +70,8 @@ func NewLocal(st *store.Store, now func() time.Time) *Authenticator {
 	if now == nil {
 		now = time.Now
 	}
-	return &Authenticator{st: st, now: now, fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{}}
+	return &Authenticator{st: st, now: now, verify: VerifyPassword,
+		fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{}}
 }
 
 func randomHex(n int) (string, error) {
@@ -227,36 +234,54 @@ func (a *Authenticator) rateOK(ip string) bool {
 }
 
 // Login verifies credentials and creates a cookie session.
+//
+// PBKDF2（600k 轮）在全局锁外执行：此前整个 Login 持 a.mu，一次慢哈希把所有
+// 登录串行化。锁只覆盖内存表的检查与更新。
+// 锁定按（用户名, IP）计：按用户名全局锁会被用来对任意账号做拒绝服务。
 func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (token, csrf string, err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	now := a.now()
-	if until, ok := a.lockedAt[name]; ok {
+	key := failKey(name, ip)
+	a.mu.Lock()
+	if until, ok := a.lockedAt[key]; ok {
 		if now.Before(until) {
+			a.mu.Unlock()
 			return "", "", ErrLocked
 		}
-		delete(a.lockedAt, name) // 过期锁顺手清掉
+		delete(a.lockedAt, key) // 过期锁顺手清掉
 	}
-	if !a.rateOK(ip) {
+	rateOK := a.rateOK(ip)
+	a.mu.Unlock()
+	if !rateOK {
+		a.mu.Lock()
 		a.auditLogin(ctx, ip, name, "login_rate_limited")
+		a.mu.Unlock()
 		return "", "", ErrLocked
 	}
 	u, err := a.st.GetUserByName(ctx, name)
 	if err != nil || u.Status != "active" {
+		// 未知/停用账号：用固定诱饵哈希走一遍同样代价的计算，避免时序泄露。
+		_ = a.verify(decoyHash, pw)
+		a.mu.Lock()
 		a.recordFailure(ctx, name, ip)
+		a.mu.Unlock()
 		return "", "", ErrBadCredentials
 	}
-	if err := VerifyPassword(u.PasswordHash, pw); err != nil {
+	if err := a.verify(u.PasswordHash, pw); err != nil {
+		a.mu.Lock()
 		a.recordFailure(ctx, name, ip)
+		a.mu.Unlock()
 		return "", "", ErrBadCredentials
 	}
-	delete(a.fails, name)
-	delete(a.lockedAt, name)
+	a.mu.Lock()
+	delete(a.fails, key)
+	delete(a.lockedAt, key)
 	token, err = randomHex(32)
 	if err != nil {
+		a.mu.Unlock()
 		return "", "", err
 	}
 	csrf, err = randomHex(32)
+	a.mu.Unlock()
 	if err != nil {
 		return "", "", err
 	}
@@ -279,7 +304,11 @@ func mustRandom(n int) string {
 	return s
 }
 
-// failRec 是一个用户名的连续失败计数与最近失败时间（超过 lockWindow 视为过期）。
+// failKey 是失败计数/锁定的键：用户名 + 来源 IP。只用用户名时，攻击者反复
+// 失败可以锁死任意账号（受害者连正确口令都进不来）。
+func failKey(name, ip string) string { return name + "|" + ip }
+
+// failRec 是一个（用户名, IP）的连续失败计数与最近失败时间（超过 lockWindow 视为过期）。
 type failRec struct {
 	n  int
 	at time.Time
@@ -287,32 +316,33 @@ type failRec struct {
 
 func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 	now := a.now()
+	key := failKey(name, ip)
 	// 失败计数/锁定表按攻击者可控用户名增长：超限先清过期项，
 	// 再按最早到期/最旧淘汰，绝不清空整表（否则真实账户的失败计数被洗掉、锁定被绕过）。
-	if _, exists := a.fails[name]; !exists {
+	if _, exists := a.fails[key]; !exists {
 		if len(a.fails)+len(a.lockedAt) >= 4096 {
 			a.pruneAuthState(now)
 			// 只淘汰最旧的失败计数，绝不驱逐未过期的锁定（否则刷量能解掉真实账户的锁）。
 			for len(a.fails)+len(a.lockedAt) >= 4096 && a.evictOldestFail() {
 			}
 		}
-		if _, locked := a.lockedAt[name]; !locked && len(a.fails)+len(a.lockedAt) >= 4096 {
+		if _, locked := a.lockedAt[key]; !locked && len(a.fails)+len(a.lockedAt) >= 4096 {
 			// 表满且全是未过期锁定：本窗口不再为新用户名记计数（等锁定过期自然腾出）。
 			a.auditLogin(ctx, ip, name, "login_failed")
 			return
 		}
 	}
-	rec := a.fails[name]
+	rec := a.fails[key]
 	if rec.n == 0 || now.Sub(rec.at) > lockWindow {
 		rec = failRec{}
 	}
 	rec.n++
 	rec.at = now
 	if rec.n >= maxFailures {
-		a.lockedAt[name] = now.Add(lockWindow)
-		delete(a.fails, name)
+		a.lockedAt[key] = now.Add(lockWindow)
+		delete(a.fails, key)
 	} else {
-		a.fails[name] = rec
+		a.fails[key] = rec
 	}
 	a.auditLogin(ctx, ip, name, "login_failed")
 }

@@ -2,7 +2,10 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,14 +61,14 @@ func TestAuthLockoutNotBypassedByFlood(t *testing.T) {
 	for j := 0; j < maxFailures; j++ {
 		a.recordFailure(ctx, "admin", "192.0.2.9")
 	}
-	if _, locked := a.lockedAt["admin"]; !locked {
+	if _, locked := a.lockedAt[failKey("admin", "192.0.2.9")]; !locked {
 		t.Fatal("admin must lock after maxFailures")
 	}
 	for i := 0; i < 5000; i++ {
 		a.recordFailure(ctx, fmt.Sprintf("junk%d", i), "192.0.2.9")
 	}
 	a.mu.Unlock()
-	if _, locked := a.lockedAt["admin"]; !locked {
+	if _, locked := a.lockedAt[failKey("admin", "192.0.2.9")]; !locked {
 		t.Fatalf("flood evicted admin's lock: fails=%d locked=%d", len(a.fails), len(a.lockedAt))
 	}
 	if n := len(a.fails) + len(a.lockedAt); n > 4096 {
@@ -98,10 +101,10 @@ func TestAuthLockTableFullSkipsNewNames(t *testing.T) {
 		t.Fatalf("setup: locked=%d fails=%d", len(a.lockedAt), len(a.fails))
 	}
 	a.recordFailure(ctx, "newbie", "192.0.2.9")
-	if _, ok := a.fails["newbie"]; ok {
+	if _, ok := a.fails[failKey("newbie", "192.0.2.9")]; ok {
 		t.Fatal("new name must not be counted while lock table is full")
 	}
-	if _, ok := a.lockedAt["newbie"]; ok {
+	if _, ok := a.lockedAt[failKey("newbie", "192.0.2.9")]; ok {
 		t.Fatal("new name must not lock while table is full")
 	}
 	if n := len(a.fails) + len(a.lockedAt); n != 4096 {
@@ -133,21 +136,87 @@ func TestAuthFailEvictionKeepsOldestPolicy(t *testing.T) {
 		t.Fatalf("setup: fails=%d", len(a.fails))
 	}
 	a.recordFailure(ctx, "f100", "192.0.2.9")
-	if a.fails["f100"].n != 2 {
-		t.Fatalf("existing fail record must still increment when full: %+v", a.fails["f100"])
+	if a.fails[failKey("f100", "192.0.2.9")].n != 2 {
+		t.Fatalf("existing fail record must still increment when full: %+v", a.fails[failKey("f100", "192.0.2.9")])
 	}
 	if len(a.fails) != 4096 {
 		t.Fatalf("fails=%d after increment", len(a.fails))
 	}
 	cur = base.Add(4096 * time.Nanosecond)
 	a.recordFailure(ctx, "f4096", "192.0.2.9")
-	if _, ok := a.fails["f4096"]; !ok {
+	if _, ok := a.fails[failKey("f4096", "192.0.2.9")]; !ok {
 		t.Fatal("new name must be recorded when table is full of fail records")
 	}
-	if _, ok := a.fails["f0"]; ok {
+	if _, ok := a.fails[failKey("f0", "192.0.2.9")]; ok {
 		t.Fatal("oldest fail record must be evicted")
 	}
 	if len(a.fails) != 4096 {
 		t.Fatalf("fails=%d after eviction", len(a.fails))
 	}
+}
+
+// 登录的 PBKDF2 在全局锁外执行：此前整个 Login 持 a.mu，一次 600k 轮的计算
+// 把其它所有登录/认证串行化，并发登录从 O(1) 变成排队。
+func TestLoginVerifiesOutsideLock(t *testing.T) {
+	a, _ := newAuthInternal(t)
+	var entered, maxSeen atomic.Int64
+	a.verify = func(hash, pw string) error {
+		n := entered.Add(1)
+		for {
+			m := maxSeen.Load()
+			if n <= m || maxSeen.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+		entered.Add(-1)
+		return errors.New("bad password")
+	}
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _, _ = a.Login(ctx, fmt.Sprintf("user%d", i), "wrong", "ua", "192.0.2.5")
+		}(i)
+	}
+	wg.Wait()
+	if maxSeen.Load() < 2 {
+		t.Fatalf("password checks serialized (max concurrent = %d): PBKDF2 must run outside a.mu", maxSeen.Load())
+	}
+}
+
+// 未知用户名也要跑一遍 PBKDF2（固定诱饵哈希）：否则响应时间暴露账号是否存在。
+func TestLoginRunsDummyVerifyForUnknownUser(t *testing.T) {
+	a, _ := newAuthInternal(t)
+	var calls atomic.Int64
+	a.verify = func(hash, pw string) error {
+		calls.Add(1)
+		return errors.New("bad password")
+	}
+	if _, _, err := a.Login(context.Background(), "no-such-user", "pw", "ua", "192.0.2.9"); !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("want bad credentials, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("unknown user must still run a password hash (calls=%d)", calls.Load())
+	}
+}
+
+func newAuthInternal(t *testing.T) (*Authenticator, *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir()+"/state.db", store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a := NewLocal(st, nil)
+	if _, err := a.CreateUser(ctx, "admin", "pw", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	return a, st
 }

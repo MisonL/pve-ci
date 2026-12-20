@@ -35,9 +35,13 @@ type submitBody struct {
 func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	key := r.Header.Get("Idempotency-Key")
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, (4<<20)+1))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
+		return
+	}
+	if len(raw) > 4<<20 {
+		writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
 		return
 	}
 	var body submitBody
