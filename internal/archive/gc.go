@@ -4,6 +4,7 @@ package archive
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -81,7 +82,12 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 			verifyMu.Unlock()
 			if rerr != nil {
 				if errors.Is(rerr, fs.ErrNotExist) {
-					continue // 归档已被外部删掉：不是错误
+					// 单个归档被外部删掉可跳过；但连父目录都没了说明状态目录被卸挂/清空，
+					// 这一轮 GC 实际在空转，必须报出来。
+					if _, perr := os.Stat(filepath.Dir(e.path)); perr == nil {
+						continue
+					}
+					return gone, fmt.Errorf("archive root disappeared during gc: %w", rerr)
 				}
 				return gone, rerr
 			}

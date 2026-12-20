@@ -260,7 +260,8 @@ func gcLoop(ctx context.Context, stateDir string, cfg *config.Config, st *store.
 			fmt.Fprintf(logW, "archive gc: refs: %v (skipped)\n", rerr)
 		} else if gone, err := archive.Collect(stateDir, 30*24*time.Hour, now, refs,
 			func() (int64, error) { return diskFree(stateDir) }, 2<<30); err != nil {
-			fmt.Fprintf(logW, "archive gc: %v\n", err)
+			// 出错前已经 rename 走的归档也算回收：别让错误分支把它一起吞掉。
+			fmt.Fprintf(logW, "archive gc: %v (reclaimed %d before error)\n", err, len(gone))
 		} else if len(gone) > 0 {
 			fmt.Fprintf(logW, "archive gc: reclaimed %d archives\n", len(gone))
 		}

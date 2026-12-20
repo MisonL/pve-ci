@@ -176,9 +176,9 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 	}
 	events := make([]ledger.Event, 0, len(runs)*2)
 	for _, r := range runs {
-		events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
-			TS: r.CreatedAt, MonoNS: r.CreatedAt.UnixNano()})
 		if r.State == "running" {
+			events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
+				TS: r.CreatedAt, MonoNS: r.CreatedAt.UnixNano()})
 			continue
 		}
 		// 除 running 外都要闭窗：unreachable 等收不了口的 run 若保持 open，之后所有
@@ -192,8 +192,16 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 			}
 		}
 		if end.IsZero() {
+			if r.State == "queued" {
+				// 排队中且还没有任何事件（CreateRun 先落 run 行，事件随后才写）：
+				// 不造 [CreatedAt, CreatedAt] 的零宽窗口——这段时间确实没有 run 在跑，
+				// 会话按未记账处理（保守方向），也不会静默冒充"已覆盖"。
+				continue
+			}
 			end = r.CreatedAt
 		}
+		events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
+			TS: r.CreatedAt, MonoNS: r.CreatedAt.UnixNano()})
 		events = append(events, ledger.Event{Type: ledger.TypeVerdictFinal, RunID: r.ID,
 			TS: end, MonoNS: end.UnixNano()})
 	}

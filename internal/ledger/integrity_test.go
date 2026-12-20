@@ -3,6 +3,7 @@ package ledger
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -264,7 +265,14 @@ func TestHeadAnchorAheadWithConcurrentAppendAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	seamBeforeHeadCheck = func(p string) {
-		line := []byte(`{"seq":2,"prev":"x","type":"run_created","runId":"r1"}`)
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return
+		}
+		lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+		prevSum := sha256.Sum256([]byte(lines[len(lines)-1]))
+		line := []byte(fmt.Sprintf(`{"seq":2,"prev":"%s","type":"run_created","runId":"r1"}`,
+			hex.EncodeToString(prevSum[:])))
 		f, ferr := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
 		if ferr != nil {
 			return
@@ -275,7 +283,17 @@ func TestHeadAnchorAheadWithConcurrentAppendAccepted(t *testing.T) {
 		_ = os.WriteFile(p+".head", []byte("2 "+hex.EncodeToString(sum[:])+"\n"), 0o600)
 	}
 	t.Cleanup(func() { seamBeforeHeadCheck = nil })
-	if _, err := Open(path, nil, clock.System()); err != nil {
+	l2, err := Open(path, nil, clock.System())
+	if err != nil {
 		t.Fatalf("concurrent append window must be accepted: %v", err)
+	}
+	defer l2.Close()
+	// 自愈必须同步 lastSeq：否则这里 Append 会复用并发写者的 seq=2。
+	if err := l2.Append(Event{Type: TypeBuildStarted, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := l2.Events()
+	if err != nil || len(evs) != 3 || evs[len(evs)-1].Seq != 3 {
+		t.Fatalf("append after healing must continue at seq 3: %v %d", err, len(evs))
 	}
 }

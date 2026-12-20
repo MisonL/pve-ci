@@ -135,3 +135,37 @@ func TestAuditEventsFallBackWhenStoreUnmigrated(t *testing.T) {
 		t.Fatalf("unmigrated store must fall back to the ledger, got %v", err)
 	}
 }
+
+// 排队中且还没有事件的 run（CreateRun 先落行、事件稍后写）不造零宽窗口：
+// 那段区间确实没有 run 在执行，会话该按未记账处理。
+func TestAuditEventsQueuedRunHasNoWindow(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCluster(ctx, "c1", "node"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateRun(ctx, store.CreateRunParams{
+		ID: "20261216T010101-p1-queu", Project: "p1", Actor: "a", Cluster: "c1", PreKey: "pk",
+		TarSHA: "t", ContentSHA: "c", ConfigSHA: "g", FlagsJSON: "{}",
+		IdempotencyKey: "k-queu", RequestHash: "rh", Priority: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	events, err := auditEvents(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.RunID == "20261216T010101-p1-queu" {
+			t.Fatalf("queued run without events must not produce a window: %+v", ev)
+		}
+	}
+}
