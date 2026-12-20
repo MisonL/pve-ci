@@ -151,3 +151,53 @@ func TestTornTailDoesNotBreakChain(t *testing.T) {
 		t.Fatalf("events = %d, %v (want 2)", len(evs), err)
 	}
 }
+
+// 链尾锚点：最后一条事件被改写或截掉都要能被发现（纯哈希链只能保证中间行）。
+func TestHeadAnchorDetectsTailTamperAndTruncation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := l.Append(Event{Type: TypeRunCreated, RunID: "r1", Data: map[string]any{"n": "x"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path + ".head"); err != nil {
+		t.Fatalf("head anchor missing: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	orig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 改写最后一条事件（内容与锚点摘要不符）。
+	lines := strings.Split(strings.TrimRight(string(orig), "\n"), "\n")
+	lines[len(lines)-1] = strings.Replace(lines[len(lines)-1], `"n":"x"`, `"n":"y"`, 1)
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("tampered tail must be detected via the head anchor")
+	}
+
+	// 截掉最后一条事件。
+	if err := os.WriteFile(path, []byte(lines[0]+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("truncated tail must be detected via the head anchor")
+	}
+
+	// 没有锚点（旧文件/降级）仍可读。
+	if err := os.Remove(path + ".head"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err != nil {
+		t.Fatalf("without anchor the ledger must stay readable: %v", err)
+	}
+}

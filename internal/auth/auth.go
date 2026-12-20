@@ -67,6 +67,9 @@ type Authenticator struct {
 	lockedAt map[string]time.Time
 	rates    map[string][]time.Time
 	auditAt  map[string]time.Time // 登录失败/限流审计按 IP 节流
+	// inflight 记录正在校验中的尝试数（按 failKey）：锁检查与失败记录之间的并发窗口
+	// 会把锁定阈值放大到"maxFailures + 并发数"，这里把在途尝试计入阈值。
+	inflight map[string]int
 	// globalFails 按用户名统计跨 IP 的失败次数：锁定按（用户名, IP）计后，分布式
 	// 猜口令不再被锁挡住，这里用递增延迟（不锁定）把单账号的尝试速率压下来。
 	globalFails map[string]failRec
@@ -81,7 +84,7 @@ func NewLocal(st *store.Store, now func() time.Time) *Authenticator {
 	}
 	return &Authenticator{st: st, now: now, verify: VerifyPassword, sleep: time.Sleep,
 		fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{},
-		globalFails: map[string]failRec{}}
+		globalFails: map[string]failRec{}, inflight: map[string]int{}}
 }
 
 func randomHex(n int) (string, error) {
@@ -263,6 +266,14 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 		delete(a.lockedAt, key) // 过期锁顺手清掉
 	}
 	rateOK := a.rateOK(ip)
+	if rateOK && a.fails[key].n+a.inflight[key] >= maxFailures {
+		// 在途尝试也计入阈值：否则同一窗口内的并发请求都能通过锁检查。
+		a.mu.Unlock()
+		return "", "", ErrLocked
+	}
+	if rateOK {
+		a.inflight[key]++
+	}
 	// 跨 IP 的连续失败：对同一用户名的校验加递增延迟（250ms×步长，上限 2s），
 	// 不锁定（避免被用来锁死任意账号），但把分布式猜口令的速率压到可检测范围。
 	delay := time.Duration(0)
@@ -280,6 +291,16 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 		a.mu.Unlock()
 		return "", "", ErrLocked
 	}
+	defer func() {
+		a.mu.Lock()
+		if a.inflight[key] > 0 {
+			a.inflight[key]--
+		}
+		if a.inflight[key] == 0 {
+			delete(a.inflight, key)
+		}
+		a.mu.Unlock()
+	}()
 	if delay > 0 && a.sleep != nil {
 		a.sleep(delay)
 	}

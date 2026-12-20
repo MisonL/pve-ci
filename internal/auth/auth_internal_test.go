@@ -266,3 +266,40 @@ func TestLoginRejectsOverlongUserName(t *testing.T) {
 		t.Fatalf("overlong name must not enter failure tables: fails=%d global=%d", len(a.fails), len(a.globalFails))
 	}
 }
+
+// 并发的在途尝试也计入锁定阈值：否则同一窗口内的请求都能通过锁检查，阈值被放大。
+func TestInflightAttemptsCountTowardLockout(t *testing.T) {
+	a, _ := newAuthInternal(t)
+	ctx := context.Background()
+	release := make(chan struct{})
+	var entered atomic.Int64
+	a.verify = func(hash, pw string) error {
+		entered.Add(1)
+		<-release
+		return errors.New("bad password")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _ = a.Login(ctx, "admin", "wrong", "ua", "198.51.100.50")
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for entered.Load() < 5 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d verifications entered", entered.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 第 6 个请求：失败计数 0 + 在途 5 >= maxFailures，必须在进入校验前被拒。
+	if _, _, err := a.Login(ctx, "admin", "wrong", "ua", "198.51.100.50"); !errors.Is(err, ErrLocked) {
+		t.Fatalf("6th concurrent attempt must be locked out, got %v", err)
+	}
+	if got := entered.Load(); got != 5 {
+		t.Fatalf("locked attempt must not reach password verification (entered=%d)", got)
+	}
+	close(release)
+	wg.Wait()
+}

@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -169,7 +171,26 @@ func (l *Ledger) Append(ev Event) error {
 	if ev.Prev != "" {
 		l.chained = true
 	}
+	// 链尾锚点：把最后一条事件的 seq+摘要单独记在 <ledger>.head，读路径据此发现
+	// 「最后一行被改写或截掉」——纯哈希链只能保证中间行可验。锚点写失败时删掉它、
+	// 降级为无锚点模式（不能因为辅助事实写不进去就把已落盘的事件报成失败）。
+	if err := writeHead(l.path, ev.Seq, l.lastHash); err != nil {
+		_ = os.Remove(headPath(l.path))
+	}
 	return nil
+}
+
+// headPath 是账本链尾锚点文件。
+func headPath(ledgerPath string) string { return ledgerPath + ".head" }
+
+// writeHead 原子更新链尾锚点（tmp + rename）。
+func writeHead(ledgerPath string, seq uint64, hash string) error {
+	p := headPath(ledgerPath)
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %s\n", seq, hash)), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
 }
 
 // scan 流式解析全部能解析的行（不把整个文件读进内存）；坏行（含结尾半行）跳过并计数。
@@ -236,6 +257,19 @@ func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 	if err := sc.Err(); err != nil {
 		// 超长行/读错误：不能当成「文件到此为止」静默截断。
 		return bad, fmt.Errorf("ledger: scan: %w", err)
+	}
+	// 有锚点时校验链尾：最后一条事件被改写（摘要不符）或被截掉（seq 回退）都会报错。
+	if b, err := os.ReadFile(headPath(l.path)); err == nil {
+		fields := strings.Fields(string(b))
+		if len(fields) != 2 {
+			return bad, fmt.Errorf("ledger: malformed head anchor %s", headPath(l.path))
+		}
+		wantSeq, serr := strconv.ParseUint(fields[0], 10, 64)
+		if serr != nil || wantSeq != lastSeq || fields[1] != lastHash {
+			return bad, fmt.Errorf("ledger: head anchor mismatch (last event modified or truncated: anchor seq %s, file seq %d)", fields[0], lastSeq)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return bad, fmt.Errorf("ledger: read head anchor: %w", err)
 	}
 	// 链尾同步回账本对象：Open 之后的下一次 Append 要接在这条链上。
 	l.lastHash, l.chained = lastHash, chained
