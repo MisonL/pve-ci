@@ -185,7 +185,7 @@ func runStatus(args []string) int {
 		Terminal    bool       `json:"terminal"`
 		RetainUntil *time.Time `json:"retainUntil,omitempty"`
 	}
-	var runs []runOut
+	runs := []runOut{}
 	for id, rs := range v.Runs {
 		if *runIDFilter != "" && id != *runIDFilter {
 			continue
