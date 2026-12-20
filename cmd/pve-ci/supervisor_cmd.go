@@ -170,6 +170,8 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 	// 非 done 的 run 用最后事件时间闭窗：一次 GROUP BY 取全量，避免逐 run 查询。
 	lastEvent, lerr := st.LastEventTimes(ctx)
 	if lerr != nil {
+		// 退回创建时刻会把未收口 run 的窗口塌成零宽、误报其间的合法会话：必须让人看见。
+		eprintf("audit: last-event lookup failed (%v); unfinished windows fall back to creation time\n", lerr)
 		lastEvent = map[string]time.Time{}
 	}
 	events := make([]ledger.Event, 0, len(runs)*2)

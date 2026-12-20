@@ -427,3 +427,34 @@ func TestGCDeletionLeavesNoAsideDirs(t *testing.T) {
 		}
 	}
 }
+
+// rename-aside 的核心行为：删除前归档已从原路径消失、内容在 .deleting-* 里，
+// 且 RemoveAll 在锁外（由 seam 观察点证明）。
+func TestGCDeletesViaRenameAside(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	dirPassed := mkArchive(t, dir, "passed-rename", old, false)
+	if err := os.Chtimes(filepath.Dir(dirPassed), old, old); err != nil {
+		t.Fatal(err)
+	}
+	var seenOriginalGone, seenAsideExists bool
+	seamGCAfterRename = func(aside string) {
+		if _, err := os.Stat(dirPassed); os.IsNotExist(err) {
+			seenOriginalGone = true
+		}
+		if _, err := os.Stat(aside); err == nil {
+			seenAsideExists = true
+		}
+	}
+	t.Cleanup(func() { seamGCAfterRename = nil })
+	if _, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 1 << 40, nil }, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !seenOriginalGone || !seenAsideExists {
+		t.Fatalf("deletion must rename before removing (originalGone=%v asideExists=%v)", seenOriginalGone, seenAsideExists)
+	}
+	if _, err := os.Stat(dirPassed); !os.IsNotExist(err) {
+		t.Fatalf("archive must be gone: %v", err)
+	}
+}

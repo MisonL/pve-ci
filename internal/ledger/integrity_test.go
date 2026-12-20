@@ -1,6 +1,8 @@
 package ledger
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,6 +223,9 @@ func TestHeadAnchorLagIsBenignAndRecovers(t *testing.T) {
 	if err := l.Append(Event{Type: TypeBuildStarted, RunID: "r1"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path+".head", first, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +246,36 @@ func TestHeadAnchorLagIsBenignAndRecovers(t *testing.T) {
 	}
 	if _, err := Open(path, nil, clock.System()); err != nil {
 		t.Fatalf("healed ledger must reopen: %v", err)
+	}
+}
+
+// 「锚点领先」分支：读到文件与读到锚点之间写者又落了一条事件时，重读后必须接受
+// （而不是把正常并发窗口当作篡改）。
+func TestHeadAnchorAheadWithConcurrentAppendAccepted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Event{Type: TypeRunCreated, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seamBeforeHeadCheck = func(p string) {
+		line := []byte(`{"seq":2,"prev":"x","type":"run_created","runId":"r1"}`)
+		f, ferr := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+		if ferr != nil {
+			return
+		}
+		_, _ = f.Write(append(line, '\n'))
+		_ = f.Close()
+		sum := sha256.Sum256(line)
+		_ = os.WriteFile(p+".head", []byte("2 "+hex.EncodeToString(sum[:])+"\n"), 0o600)
+	}
+	t.Cleanup(func() { seamBeforeHeadCheck = nil })
+	if _, err := Open(path, nil, clock.System()); err != nil {
+		t.Fatalf("concurrent append window must be accepted: %v", err)
 	}
 }

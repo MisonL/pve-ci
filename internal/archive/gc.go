@@ -3,6 +3,7 @@ package archive
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +15,9 @@ import (
 
 // Collect 扫描 dir 下的归档目录（含 steps/ 或 .sealed），返回被删除/回收的归档名。
 // referenced 键为归档目录名；命中的归档不动（仍被产物引用）。
+// seamGCAfterRename 是测试缝：rename-aside 之后、RemoveAll 之前调用（生产为 nil）。
+var seamGCAfterRename func(aside string)
+
 func Collect(dir string, retain time.Duration, now time.Time, referenced map[string]bool, diskFree func() (int64, error), minFree int64) ([]string, error) {
 	var gone []string
 	type entry struct {
@@ -76,12 +80,21 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 			rerr := os.Rename(e.path, aside)
 			verifyMu.Unlock()
 			if rerr != nil {
+				if errors.Is(rerr, fs.ErrNotExist) {
+					continue // 归档已被外部删掉：不是错误
+				}
 				return gone, rerr
+			}
+			// rename 成功时归档已经从原路径消失：先记回收，再删 aside。
+			// RemoveAll 失败也不能把它从 gone 里丢掉（否则调用方看不到回收项，
+			// 残留的 .deleting-* 也要等下一轮才清）。
+			gone = append(gone, e.name)
+			if seamGCAfterRename != nil {
+				seamGCAfterRename(aside)
 			}
 			if rerr := os.RemoveAll(aside); rerr != nil {
 				return gone, rerr
 			}
-			gone = append(gone, e.name)
 			// 水位压力下按需回收：回收一份就重新看水位，够了就停。
 			// 此前 pressure 只在循环前算一次 → 可用空间只差 0.1GiB 也会把保留期内的
 			// 成功归档一次性全删光，证据不可恢复。

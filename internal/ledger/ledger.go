@@ -72,6 +72,10 @@ const (
 
 type EpochSource interface{ Epoch() uint64 }
 
+// seamBeforeHeadCheck 是测试缝：scan 读完事件文件、读锚点之前调用（生产为 nil）。
+// 用于构造「两次读取之间写者又追加了一条事件」的并发窗口。
+var seamBeforeHeadCheck func(path string)
+
 var ErrFenced = lock.ErrFenced
 
 type Event struct {
@@ -288,6 +292,9 @@ func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 		return bad, fmt.Errorf("ledger: scan: %w", err)
 	}
 	// 有锚点时校验链尾：最后一条事件被改写（摘要不符）或被截掉（seq 回退）都会报错。
+	if seamBeforeHeadCheck != nil {
+		seamBeforeHeadCheck(l.path)
+	}
 	if b, err := os.ReadFile(headPath(l.path)); err == nil {
 		fields := strings.Fields(string(b))
 		if len(fields) != 2 {
@@ -300,10 +307,16 @@ func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 		case wantSeq > lastSeq:
 			// 读到文件与读到锚点之间可能有别的进程刚 Append：重读一次文件再判定，
 			// 否则并发写者的正常窗口会被误报成篡改。
-			if seq2, hash2, ok := lastEventOf(l.path); ok && seq2 >= wantSeq && (seq2 != wantSeq || hash2 == fields[1]) {
+			seq2, hash2, ok2 := lastEventOf(l.path)
+			switch {
+			case ok2 && seq2 > wantSeq:
 				lastSeq, lastHash = seq2, hash2
 				_ = writeHead(l.path, seq2, hash2)
-			} else {
+			case ok2 && seq2 == wantSeq && hash2 == fields[1]:
+				lastSeq, lastHash = seq2, hash2
+			case ok2 && seq2 >= wantSeq:
+				return bad, fmt.Errorf("ledger: head anchor mismatch (last event modified: anchor seq %d, file seq %d)", wantSeq, seq2)
+			default:
 				return bad, fmt.Errorf("ledger: head anchor is ahead of the file (anchor seq %d, file seq %d)", wantSeq, lastSeq)
 			}
 		case wantSeq == lastSeq && fields[1] != lastHash:
@@ -317,7 +330,8 @@ func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 		return bad, fmt.Errorf("ledger: read head anchor: %w", err)
 	}
 	// 链尾同步回账本对象：Open 之后的下一次 Append 要接在这条链上。
-	l.lastHash, l.chained = lastHash, chained
+	// lastSeq 一并同步（自愈/重读可能已把链尾前移），否则 Append 会撞 seq。
+	l.lastSeq, l.lastHash, l.chained = lastSeq, lastHash, chained
 	return bad, nil
 }
 

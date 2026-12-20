@@ -20,7 +20,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
-//go:embed schema.sql migration_v2.sql migration_v4.sql
+//go:embed schema.sql migration_v2.sql migration_v4.sql migration_v5.sql
 var schemaFS embed.FS
 
 var (
@@ -215,13 +215,14 @@ func sqlMigration(version int, file string) migration {
 // SchemaTargetVersion 是本二进制认识的最新 schema 版本。
 // 加 schema 变更的做法：在 schemaMigrations 末尾追加一条（版本 = 上一条 + 1），
 // 并把这里 +1；已发布的迁移文件不再改动（v1 = schema.sql 基线，v2 = 热路径索引）。
-const SchemaTargetVersion = 4
+const SchemaTargetVersion = 5
 
 var schemaMigrations = []migration{
 	sqlMigration(1, "schema.sql"),
 	sqlMigration(2, "migration_v2.sql"),
 	{version: 3, apply: backfillLegacySnapshotCreatedAt},
 	sqlMigration(4, "migration_v4.sql"),
+	sqlMigration(5, "migration_v5.sql"),
 }
 
 // backfillLegacySnapshotCreatedAt：旧版本 PutSnapshot 不填 created_at，存量登记行落成 0，
@@ -740,8 +741,6 @@ func (s *Store) EventsAfter(ctx context.Context, runID string, afterEpoch, after
 		runID, afterEpoch, afterEpoch, afterSeq)
 }
 
-// LastEventAt 返回该 run 最新事件的时间（没有事件时 ok=false）：审计窗口用它给
-// 非 done 终态（如 unreachable，终态前不写 finished_at）收口，避免用创建时刻塌成零宽。
 // LastEventTimes 返回所有 run 的最后事件时间（一次 GROUP BY）：审计给非 done 的 run
 // 闭窗用它，避免逐 run 查询（上千个未收口 run 时是 N 次扫表）。
 func (s *Store) LastEventTimes(ctx context.Context) (map[string]time.Time, error) {
@@ -760,17 +759,6 @@ func (s *Store) LastEventTimes(ctx context.Context) (map[string]time.Time, error
 		out[id] = dbToTime(at)
 	}
 	return out, rows.Err()
-}
-
-func (s *Store) LastEventAt(ctx context.Context, runID string) (time.Time, bool, error) {
-	var at sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT max(at) FROM event WHERE run_id=?`, runID).Scan(&at); err != nil {
-		return time.Time{}, false, err
-	}
-	if !at.Valid {
-		return time.Time{}, false, nil
-	}
-	return dbToTime(at.Int64), true, nil
 }
 
 // EventsPage / EventsAfterPage 是带 LIMIT 的读法（HTTP 出口用）：event 表按 run 增长，
