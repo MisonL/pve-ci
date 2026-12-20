@@ -234,6 +234,10 @@ func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.Ca
 	go func() {
 		t := time.NewTicker(w.leaseRenewEvery())
 		defer t.Stop()
+		// lastRenewed 是最近一次续租成功的时间（起点是刚 ClaimLease 的时刻）。
+		// 租约的到期时间就是 lastRenewed+TTL：超过它还没续上，租约在库里已经过期，
+		// Reconcile 可以接管并 teardown 同一台 VM——必须失败关闭。
+		lastRenewed := w.d.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -241,9 +245,11 @@ func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.Ca
 			case <-done:
 				return
 			case <-t.C:
+				now := w.d.Now()
 				err := w.d.Store.RenewLease(context.WithoutCancel(ctx), "run", runID,
-					w.cfg.InstanceID, w.leaseTTL(), w.d.Now())
+					w.cfg.InstanceID, w.leaseTTL(), now)
 				if err == nil {
+					lastRenewed = now
 					continue
 				}
 				if ctx.Err() != nil {
@@ -252,6 +258,13 @@ func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.Ca
 				w.logf("lease renew failed for %s: %v", runID, err)
 				if errors.Is(err, store.ErrNotFound) {
 					// 租约已不属于本实例：立即停止执行，交给持有者或收敛路径。
+					cancel()
+					return
+				}
+				// 非 ErrNotFound 的错误（DB 抖动等）可以再试，但不能无限重试：
+				// 距上次成功续租满一个 TTL，租约已过期、可被接管，取消执行。
+				if now.Sub(lastRenewed) >= w.leaseTTL() {
+					w.logf("lease for %s expired after sustained renew failures; cancelling run", runID)
 					cancel()
 					return
 				}

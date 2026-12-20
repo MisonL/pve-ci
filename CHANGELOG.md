@@ -297,3 +297,7 @@
   `Emit.Final` 失败时，verdict 已降级为 `internal` 却仍退 20（infra，可重试），且 stdout
   一帧 verdict 都没有，违背 README 的「stdout 只有一帧最终 verdict JSON」。现在按
   `cliexit` 码表退 50，并在失败分支把降级后的终帧发出去。
+
+- 租约续租持续失败（非 `ErrNotFound`，如 DB 抖动）不再无限重试：`watchLease` 只在续租
+  成功时记住时刻，距上次成功续租满一个 TTL（租约已在库里过期、可被另一实例接管）
+  就取消执行，避免两个实例同时操作同一台 VM。新增故障注入名 `lease_renew_fail`。

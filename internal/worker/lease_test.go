@@ -141,3 +141,62 @@ func TestLeaseLostCancelsRun(t *testing.T) {
 		t.Fatalf("log must record lease renewal failure, got %q", logBuf.String())
 	}
 }
+
+// 续租失败不全是 ErrNotFound：DB 抖动之类的瞬时错误此前只打日志然后继续重试，
+// 两次失败之间租约在库里悄悄过期，另一实例的 Reconcile 会接管并 teardown
+// 同一台 VM，而这边还以为自己持有租约继续跑。距上次成功续租满一个 TTL
+// （租约已过期、可被接管）就必须失败关闭：取消执行。
+func TestLeaseRenewTransientFailureCancelsOnceExpired(t *testing.T) {
+	fx := newWorkerFx(t)
+	fx.w.cfg.ReconcileInterval = 30 * time.Millisecond // TTL 钳到下限 2s，续租每 1s
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "lease_renew_fail")
+	ctx := context.Background()
+	var logBuf bytes.Buffer
+	fx.w.d.Log = &logBuf
+	fx.submitSameSource("k-lease-transient")
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	fx.fr.fn = func(ctx context.Context, req runner.Request) (runner.Result, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return runner.Result{}, ctx.Err()
+	}
+	outc := make(chan Outcome, 1)
+	errc := make(chan error, 1)
+	go func() {
+		out, err := fx.w.RunOnce(ctx)
+		outc <- out
+		errc <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner not started")
+	}
+	// 未满 TTL（1.5s < 2s）：一次续租失败只重试，不能取消。
+	fx.advance(1500 * time.Millisecond)
+	select {
+	case <-canceled:
+		t.Fatal("must not cancel before the lease TTL has elapsed")
+	case <-time.After(1200 * time.Millisecond):
+	}
+	// 满 TTL：租约已过期，必须失败关闭。
+	fx.advance(1 * time.Second)
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run must be cancelled once the lease expired after sustained renew failures")
+	}
+	if err := <-errc; err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if out := <-outc; out.State != "done" {
+		t.Fatalf("out = %+v, want terminal state", out)
+	}
+	if !strings.Contains(logBuf.String(), "lease renew failed") {
+		t.Fatalf("log must record lease renewal failure, got %q", logBuf.String())
+	}
+}

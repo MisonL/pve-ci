@@ -706,6 +706,10 @@ func (s *Store) ClaimLease(ctx context.Context, kind, resource, instanceID strin
 // RenewLease 续租：只对未过期的活动租约生效（expires_at>now）。过期不可再续——
 // 否则被接管的陈旧 owner 还能续上租约，watchLease 永远等不到 ErrNotFound、不会取消执行。
 func (s *Store) RenewLease(ctx context.Context, kind, resource, instanceID string, ttl time.Duration, now time.Time) error {
+	if faults.Enabled("lease_renew_fail") {
+		// 故障注入：模拟 DB 抖动这类瞬时错误（不是 ErrNotFound）。
+		return errors.New("store: lease renew failed (injected)")
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE lease SET expires_at=? WHERE kind=? AND resource=? AND instance_id=? AND active=1 AND expires_at>?`,
 		now.Add(ttl).UnixNano(), kind, resource, instanceID, now.UnixNano())
