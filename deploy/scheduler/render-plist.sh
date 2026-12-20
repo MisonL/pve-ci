@@ -13,7 +13,8 @@ src=${1:?usage: render-plist.sh <template>}
 [ -r "$src" ] || { echo "render-plist: cannot read $src" >&2; exit 1; }
 body=$(cat "$src")
 for name in $(grep -o '__[A-Z][A-Z0-9_]*__' "$src" | sort -u); do
-  var=${name#__}; var=${var%__}
+  # 环境变量名就是占位符原文（含双下划线）：`__CI_FILE__=/x ./render-plist.sh ...`。
+  var=$name
   eval "value=\${$var:-}"
   if [ -z "$value" ]; then
     echo "render-plist: missing env $var (template needs $name)" >&2

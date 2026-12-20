@@ -18,8 +18,10 @@
 两个模板都用 `__NAME__` 占位符，由 `render-plist.sh` 渲染：
 
 - nightly：`__NIGHTLY_SH__`、`__PVE_CI_BIN__`、`__CI_FILE__`、`__PROJECT_DIR__`、`__PATH__`、`__HOME__`、
-  `__SSH_KEY__`、`__PVE_CI_SSH_PASSPHRASE_FILE__`
-- reap：`__REAP_SH__`、`__PVE_CI_BIN__`、`__PATH__`、`__SSH_KEY__`、`__PVE_CI_SSH_PASSPHRASE_FILE__`、`__HOME__`
+  `__SSH_KEY__`、`__SSH_PASSPHRASE_FILE__`
+- reap：`__REAP_SH__`、`__PVE_CI_BIN__`、`__PATH__`、`__SSH_KEY__`、`__SSH_PASSPHRASE_FILE__`、`__HOME__`
+
+环境变量名与占位符一字不差（含双下划线），例如 `__CI_FILE__=/path/ci.json`。
 
 `PATH` 要含 preflight 依赖（go、go-winres 等），请用登录 shell 的 `$PATH` 渲染。launchd 不会替
 `StandardOutPath` 建目录，安装前先：
@@ -38,7 +40,7 @@ __PROJECT_DIR__="$HOME/project" \
 __PATH__="$PATH" \
 __HOME__="$HOME" \
 __SSH_KEY__="$HOME/.ssh/id_ed25519" \
-__PVE_CI_SSH_PASSPHRASE_FILE__="$HOME/.config/pve-ci/ssh-pass" \
+__SSH_PASSPHRASE_FILE__="$HOME/.config/pve-ci/ssh-pass" \
   deploy/scheduler/render-plist.sh deploy/scheduler/dev.pve-ci-nightly.plist.tmpl \
   > ~/Library/LaunchAgents/dev.pve-ci.nightly.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.pve-ci.nightly.plist

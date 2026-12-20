@@ -4,7 +4,7 @@
 30 2 * * 0-4  cd /path/to/project && CI_FILE=ci.json PVE_CI_BIN=/path/to/pve-ci /path/to/pve-ci/deploy/scheduler/nightly.sh
 # hourly reap（scheduler 角色）：走 reap.sh 而不是直调 CLI——reap.sh 负责 ssh-agent
 # 引导与重试；直调 CLI 在 cron 无 tty、密钥带口令时会直接失败。日志目录由脚本自己建。
-17 * * * *    PVE_CI_SCHEDULER_ROLE=scheduler PVE_CI_BIN=/path/to/pve-ci PVE_CI_STATE_DIR="$HOME/.local/state/pve-ci" /path/to/pve-ci/deploy/scheduler/reap.sh >> "$HOME/.local/state/pve-ci/reap.log" 2>&1
+17 * * * *    sh -c 'B="$HOME/.local/state/pve-ci"; mkdir -p "$B" && PVE_CI_SCHEDULER_ROLE=scheduler PVE_CI_BIN=/path/to/pve-ci PVE_CI_STATE_DIR="$B" /path/to/pve-ci/deploy/scheduler/reap.sh >> "$B/reap.log" 2>&1'  # 先建目录再做重定向：重定向在脚本执行前完成，脚本内的 mkdir 来不及
 # watchdog 告警投递：每 15 分钟扫一次 alert 文件
 */15 * * * *  /path/to/pve-ci/deploy/scheduler/watch-alerts.sh
 # 注意：cron 无 missed-run 补跑语义；需要补跑请用 launchd（StartCalendarInterval 自动补跑一次）或适配器。

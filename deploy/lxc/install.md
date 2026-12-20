@@ -7,8 +7,9 @@
 
 宿主侧（PVE）先按 `deploy/pve-host/` 装 wrapper、sudoers 与 `authorized_keys`，并确认
 `MIRROR_ROOT` 与 `config.example.json` 的 `mirrorRoot` **逐字一致**（同一绝对路径）。
-两份文档只给示例值 `/mnt/pve/ci-mirror`；装错一侧时 worker 每条 run 的证据镜像都会被宿主 wrapper
-拒绝，run 以 infra 失败收场（错误里带 "bad mirror path"）。
+两份文档只给示例值 `/mnt/pve/ci-mirror`。装错一侧时宿主 wrapper 会拒绝镜像写入：run 本身
+不会因此失败（`mirrorEvidence` 只追加 `log_mirror` 事件），但证据镜像会静默缺失——启动探针会在
+`server.log` 与审计里报出一次镜像不可用，日常要靠 `pve-ci run events` 里的 `log_mirror` 发现。
 
 LXC 内需要的命令（最小化 Debian 模板不全有）：
 
@@ -20,6 +21,7 @@ LXC 内需要的命令（最小化 Debian 模板不全有）：
 | `age` | 仅加密备份集需要（`PVE_CI_BACKUP_AGE_RECIPIENT`） | `apt-get install -y age` |
 | `openssh-client` | 备份/恢复的远端复制、宿主 wrapper 的 ssh | `apt-get install -y openssh-client` |
 | `ca-certificates` | 系统证书链（访问外部服务时） | 模板通常自带 |
+| `sudo` | 部署/恢复演练里的 `sudo -u pve-ci` | `apt-get install -y sudo`（最小模板不一定带） |
 
 `pve-ci` 二进制用 `make build` 产出，见 §2。
 
@@ -259,6 +261,19 @@ rsync -a "$SET/state/" "$tmp/new/" --exclude 'ci.db' --exclude 'ci.db-*' --exclu
 install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" "$tmp/new/ci.db" ||
   { echo "restore: db install failed" >&2; exit 1; }
 chown -R pve-ci:pve-ci "$tmp/new" || { echo "restore: chown failed" >&2; exit 1; }
+# 备份集里带了 /etc/pve-ci（配置、TLS 证书/私钥、backup.env）时一并复位：全新容器的
+# ExecStart 读 /etc/pve-ci/default.json，缺了它服务起不来。known_hosts 若在集里也放回配置路径。
+if [ -d "$tmp/new/etc-pve-ci" ]; then
+  install -d -o pve-ci -g pve-ci -m 0700 /etc/pve-ci
+  rsync -a "$tmp/new/etc-pve-ci/" /etc/pve-ci/ || { echo "restore: /etc/pve-ci restore failed" >&2; exit 1; }
+  chown -R pve-ci:pve-ci /etc/pve-ci
+  rm -rf "$tmp/new/etc-pve-ci"
+fi
+if [ -f "$tmp/new/known_hosts" ]; then
+  install -d -o pve-ci -g pve-ci -m 0700 /etc/pve-ci
+  install -o pve-ci -g pve-ci -m 0600 "$tmp/new/known_hosts" /etc/pve-ci/known_hosts || true
+  rm -f "$tmp/new/known_hosts"
+fi
 # 3) 在临时副本上跑 migrate 验证：校验 schema 与 key 可读，并打印 key 指纹。
 #    与备份时记录的 hmacFingerprint 人工核对（密钥必须来自同一个备份集）。
 #    以上全部只读备份集、只写临时目录；校验失败时线上服务仍在跑、/var/lib/pve-ci 未动。
@@ -409,8 +424,10 @@ rm -rf /usr/local/lib/pve-ci
 rm -f /usr/local/bin/pve-ci
 ```
 
-- 状态目录 `/var/lib/pve-ci`（含 `ci.db`、归档、`reap-hmac.key`）与备份集**都不是卸载的一部分**：
-  确认不再需要后手工删除，或先按 §5 留一份备份归档。
+- 状态目录 `/var/lib/pve-ci`（含 `ci.db`、归档、`reap-hmac.key`）、`/etc/pve-ci`（配置、TLS 私钥/证书、
+  `known_hosts`、`backup.env`）与备份集**都不是卸载的一部分**：确认不再需要后手工删除，
+  或先按 §5 留一份备份归档。删除 `/etc/pve-ci` 前确认里面没有别的东西。
+- `pve-ci` 系统账户：`userdel pve-ci`（先确认没有残留进程/定时任务）；它的 home 就是状态目录。
 - 凭据去留：PVE 侧的 pve-ci API token（`deploy/pve-host/`）、宿主 sudoers 条目、宿主
   `authorized_keys` 里的 pve-ci 公钥、构建机 SSH key、`/etc/pve-ci/backup.env` 的 age 收件人、
   age 私钥——按各自文档撤销/删除；age 私钥只影响旧备份能否解密，若备份集还留着就先别删。

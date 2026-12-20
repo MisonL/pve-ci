@@ -18,9 +18,17 @@ go test ./...
 - 密钥扫描的豁免口径（`.gitleaks.toml`）：CI 的 gitleaks-action 扫 git 历史。测试夹具里的
   "假密钥"优先写成运行时拼接（例如 `"-----BEGIN " + "PRIVATE KEY-----"`）；确需字面量的，
   只能把 **文件路径 + 夹具字面量** 同时加进 `.gitleaks.toml` 的 allowlist（`condition = "AND"`），
-  同一文件里新增的真实密钥仍会被扫出。按文件整体放行、按行 `audit:allow` 都不是 gitleaks 的豁免手段。
-  提交本文件或夹具改动时用 `gitleaks dir` 验证当前树（本地 `.superpowers/` scratch 不进版本控制，
-  CI 不扫它）。
+  非 PEM 字面量（云 AK、token 形态）在同一文件里新增的真实密钥仍会被扫出；PEM 私钥的
+allowlist 是按标记类放行的（历史夹具无法改写），所以**不要**在列出的夹具文件里粘贴真实私钥。
+按文件整体放行、按行 `audit:allow` 都不是 gitleaks 的豁免手段。
+  提交夹具或本文件后验证：`gitleaks dir` 会扫工作区（包括 `.superpowers/` 等 git-ignored
+  scratch），要在 `git archive` 导出的树副本上跑；要覆盖历史提交用
+  `gitleaks git --log-opts "--no-merges --first-parent main..HEAD"`：
+
+  ```sh
+  tmp=$(mktemp -d) && git archive HEAD | tar -x -C "$tmp" && gitleaks dir "$tmp" && rm -rf "$tmp"
+  gitleaks git --log-opts "--no-merges --first-parent main..HEAD"
+  ```
 
 ## 约定
 

@@ -7,8 +7,8 @@ PVE_CI_BIN="${PVE_CI_BIN:-pve-ci}"
 PVE_CI_SCHEDULER_ROLE="${PVE_CI_SCHEDULER_ROLE:-scheduler}"
 export PVE_CI_SCHEDULER_ROLE
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-# cron 示例把输出重定向到 $HOME/.local/state/pve-ci/reap.log：目录不存在时重定向本身
-# 会让整条 cron 命令失败。这里先确保日志目录存在（state 目录的默认位置）。
+# 直接调用时确保 state/日志目录存在；cron 场景的重定向发生在脚本执行之前，
+# 目录要在 crontab 行里先建（见 crontab.example）。
 mkdir -p "${PVE_CI_STATE_DIR:-$HOME/.local/state/pve-ci}" 2>/dev/null || true
 
 # shellcheck source=ssh-agent.sh

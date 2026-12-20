@@ -66,18 +66,19 @@ rsync -a \
   --exclude 'work/' --exclude 'logs/' --exclude 'runner-*.jsonl' \
   "$STATE_DIR/" "$TMP/state/"
 # 配置、TLS 私钥/证书与 known_hosts 不在状态目录里，但恢复时缺了它们就跑不起来：
-# 放在 /etc/pve-ci（服务账户可读时）与 ~/.ssh/known_hosts（SSH 主机键，避免恢复后
-# 第一次连 PVE 因陌生主机键失败）。读不到只告警，不阻断备份。
-if [ -d /etc/pve-ci ] && [ -r /etc/pve-ci ]; then
-  mkdir -p "$TMP/state/etc-pve-ci"
-  if rsync -a /etc/pve-ci/ "$TMP/state/etc-pve-ci/"; then
-    echo "backup: included /etc/pve-ci" >&2
+# 它们在 /etc/pve-ci（服务实际的 knownHosts 也是这里的 known_hosts，见 config.example.json）。
+# 读不到要显式告警（不能静默跳过）；部分文件不可读时 rsync 返回 23，备份集里是残缺副本。
+if [ -d /etc/pve-ci ]; then
+  if [ ! -r /etc/pve-ci ]; then
+    echo "backup: WARNING: /etc/pve-ci is not readable; config/TLS/known_hosts omitted from this set" >&2
   else
-    echo "backup: WARNING: could not mirror /etc/pve-ci" >&2
+    mkdir -p "$TMP/state/etc-pve-ci"
+    if rsync -a /etc/pve-ci/ "$TMP/state/etc-pve-ci/"; then
+      echo "backup: included /etc/pve-ci" >&2
+    else
+      echo "backup: WARNING: /etc/pve-ci partially mirrored (some files unreadable); this set may not restore as-is" >&2
+    fi
   fi
-fi
-if [ -f "${HOME:-/nonexistent}/.ssh/known_hosts" ] && [ -r "${HOME}/.ssh/known_hosts" ]; then
-  cp -- "$HOME/.ssh/known_hosts" "$TMP/state/known_hosts" && chmod 600 "$TMP/state/known_hosts"
 fi
 chmod -R go-rwx "$TMP/state"
 

@@ -2,7 +2,8 @@
 #
 # 规则形状：condition = "AND" + paths 列表 + regexes 列表。默认（OR）下 paths 一条命中
 # 就整文件跳过，等于对这些文件关闭扫描；AND 要求同一命中既在清单文件内、又匹配夹具
-# 字面模式，同一文件里新增的真实密钥仍会被扫出（gitleaks 8.30 实测）。
+# 字面模式。非 PEM 字面量：同一文件里新增的真实密钥仍会被扫出（gitleaks 8.30 实测）。
+# PEM 私钥按标记类放行（历史夹具的写法无法改写），因此列出的夹具文件里不要再放真实私钥。
 #
 # 维护约定：新增夹具时优先在运行时拼接假凭据（见 CONTRIBUTING）；确需字面量的，把
 # 文件加进 paths、把该字面量加进 regexes，并在同一个提交里验证 `gitleaks dir`。
@@ -13,10 +14,12 @@ useDefault = true
 description = "synthetic credential fixtures in secret-scan / redaction / token tests"
 condition = "AND"
 paths = [
+  '''^internal/source/source\.go$''',
   '''^internal/source/secretscan_diff_test\.go$''',
   '''^internal/source/source_test\.go$''',
   '''^internal/source/secret_matrix_test\.go$''',
   '''^internal/archive/redact_test\.go$''',
+  '''^internal/archive/stream_equiv_test\.go$''',
   '''^internal/archive/upid_redact_test\.go$''',
   '''^cmd/pve-ci/client_token_test\.go$''',
 ]
