@@ -21,13 +21,23 @@ type IdentityInputs struct {
 	CIJSONRaw        []byte
 	CLIVersion       string
 	GuestScriptsSHA  string
-	TemplateDigest   string
-	PVEVersion       string
-	MachineType      string
-	CPUModel         string
-	VMConfigSHA      string
-	BuildEnvSHA      string
-	ProductsSHA      string
+	// TemplateSelect 是模板的逻辑选择（spec §13.1）：一期按 VMID 选模板，形如 "vmid:899"。
+	// preKey 只绑它，不绑解析后的 TemplateDigest，这样构建缓存按 preKey 可跨集群复用，
+	// 而结果缓存仍随模板内容（摘要进 envFingerprint）变化失效。
+	TemplateSelect string
+	// TemplateDigest 是模板 qm 配置的内容摘要（执行期经 QmConfig 解析得到），只进 envFingerprint。
+	TemplateDigest string
+	PVEVersion     string
+	MachineType    string
+	CPUModel       string
+	VMConfigSHA    string
+	BuildEnvSHA    string
+	ProductsSHA    string
+}
+
+// TemplateSelect 渲染一期（按 VMID 选择）的模板逻辑选择串。
+func TemplateSelect(vmid int) string {
+	return fmt.Sprintf("vmid:%d", vmid)
 }
 
 func writeField(h hash.Hash, s string) {
@@ -65,7 +75,7 @@ func Compute(in IdentityInputs) (string, string, string) {
 	writeFieldB(pre, in.CIJSONRaw)
 	writeField(pre, in.CLIVersion)
 	writeField(pre, in.GuestScriptsSHA)
-	writeField(pre, in.TemplateDigest)
+	writeField(pre, in.TemplateSelect)
 	preKey := hex.EncodeToString(pre.Sum(nil))
 
 	envFP := EnvFingerprint(in)

@@ -4,7 +4,6 @@ package worker
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -33,7 +32,8 @@ type SubmitParams struct {
 }
 
 // Submit 入队一次 run；返回 (run, created)。
-// pre_key 在服务端算（快照内容 + 配置字节 + guest 资产 + 模板摘要），一期 buildEnv 不参与。
+// pre_key 在服务端算（快照内容 + 配置字节 + guest 资产 + 模板逻辑选择），一期 buildEnv 不参与；
+// 不读宿主实况（不调 QmConfig）——宿主不可达/降级期间提交仍必须能入队。
 func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, error) {
 	if !schema.ValidProjectSlug(p.Project) {
 		return nil, false, fmt.Errorf("worker: bad project %q", p.Project)
@@ -52,7 +52,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	preKey, err := w.preKey(ctx, p.Project, snap.ContentSHA, cfgRow.Raw)
+	preKey, err := w.preKey(p.Project, snap.ContentSHA, cfgRow.Raw)
 	if err != nil {
 		return nil, false, err
 	}
@@ -95,23 +95,20 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	return run, created, nil
 }
 
-func (w *Worker) preKey(ctx context.Context, project, contentSHA string, cfgRaw []byte) (string, error) {
+// preKey 只含模板的逻辑选择（spec §13.1），不读宿主：解析后的模板摘要由 runner 在
+// envFingerprint/fullKey 里绑定。
+func (w *Worker) preKey(project, contentSHA string, cfgRaw []byte) (string, error) {
 	guestSHA, err := runner.GuestAssetsSHA()
 	if err != nil {
 		return "", err
 	}
-	tpl, err := w.d.Transport.QmConfig(ctx, w.d.Cfg.VMID.Template)
-	if err != nil {
-		return "", fmt.Errorf("template config: %w", err)
-	}
-	tplSum := sha256.Sum256(tpl)
 	in := pipeline.IdentityInputs{
 		Project:          project,
 		WorktreeSnapshot: contentSHA,
 		CIJSONRaw:        cfgRaw,
 		CLIVersion:       version.Version,
 		GuestScriptsSHA:  guestSHA,
-		TemplateDigest:   hex.EncodeToString(tplSum[:]),
+		TemplateSelect:   pipeline.TemplateSelect(w.d.Cfg.VMID.Template),
 		MachineType:      "q35",
 	}
 	pre, _, _ := pipeline.Compute(in)

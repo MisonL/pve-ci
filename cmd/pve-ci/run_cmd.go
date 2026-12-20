@@ -303,6 +303,7 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 		Project: ci.Project,
 		GitHead: head, TrackedDiff: status, WorktreeSnapshot: wtSnap,
 		CIJSONRaw: ciRaw, CLIVersion: version.Version, GuestScriptsSHA: set,
+		TemplateSelect: pipeline.TemplateSelect(cfg.VMID.Template),
 		TemplateDigest: hex.EncodeToString(tplSum[:]),
 		PVEVersion:     pveVer, MachineType: "q35",
 		BuildEnvSHA: buildEnv,

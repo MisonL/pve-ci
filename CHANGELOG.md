@@ -301,3 +301,8 @@
 - 租约续租持续失败（非 `ErrNotFound`，如 DB 抖动）不再无限重试：`watchLease` 只在续租
   成功时记住时刻，距上次成功续租满一个 TTL（租约已在库里过期、可被另一实例接管）
   就取消执行，避免两个实例同时操作同一台 VM。新增故障注入名 `lease_renew_fail`。
+
+- `Submit` 计算 pre_key 不再访问宿主：此前每次提交都经 SSH 跑一次 `qm config <template>` 取模板
+  摘要，宿主不可达/降级期间提交直接 500，违背「降级时服务仍在线、仍能收 run 排队等收敛」的承诺；
+  且与 spec §13.1 不符——preKey 只含模板逻辑选择（一期为 `vmid:<n>`），解析后的模板摘要只进
+  envFingerprint/fullKey/identity（runner 与 CLI 已同口径）。

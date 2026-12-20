@@ -287,6 +287,7 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 		Project: req.Project,
 		GitHead: "", TrackedDiff: "", WorktreeSnapshot: srcSHA,
 		CIJSONRaw: req.CIConfig, CLIVersion: version.Version, GuestScriptsSHA: guestSHA,
+		TemplateSelect: pipeline.TemplateSelect(r.d.Cfg.VMID.Template),
 		TemplateDigest: hex.EncodeToString(tplSum[:]), PVEVersion: st.PVEVersion,
 		MachineType: "q35", CPUModel: st.CPUInfo.Model, VMConfigSHA: hex.EncodeToString(vmSum[:]),
 		BuildEnvSHA: buildEnv,
