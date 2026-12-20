@@ -336,16 +336,18 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			}
 		}
 		if jerr := ev(ledger.TypeVerdictFinal, map[string]any{"status": string(v.Status)}); jerr != nil {
-			// 终态事实没写进去就不能回报成功（exit 4/infra 之外的内部失败）：让调用方失败并走恢复。
-			// 必须同步把 verdict 本身降级为失败：v3 worker 只看 verdict（不读退出码），
-			// 留着 status=passed 会把没落账的 run 记为通过。
+			// 终态事实没写进去就不能回报成功：这是流水线内部缺陷（internal → 退出码 50），
+			// 不是可重试的 infra（20）。必须同步把 verdict 本身降级为失败：
+			// v3 worker 只看 verdict（不读退出码），留着 status=passed 会把没落账的 run 记为通过。
 			v.Status = verdict.StatusFailed
 			v.FailureClass = strp(verdict.FCInternal)
 			v.Retryable = false
 			if v.ErrorKind == nil {
 				v.ErrorKind = strp("journal:verdict_final")
 			}
-			return &v, cliexit.Infra
+			// stdout 契约是「永远一帧最终 verdict」：这里也要把降级后的 verdict 发出去。
+			_ = d.Emit.Final(&v)
+			return &v, cliexit.Code(v)
 		}
 		_ = ev(ledger.TypeLedgerCommitted, map[string]any{"unlocked": true})
 		if d.Cache != nil && fullKeyUsed != "" && v.Status != verdict.StatusNoChange {
@@ -360,14 +362,16 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			}
 		}
 		if err := d.Emit.Final(&v); err != nil {
-			// 终帧没发出去同样不能回报成功：降级 verdict 后返回 infra。
+			// 终帧没发出去同样不能回报成功：降级 verdict 后按 internal 退出（50），
+			// 并再补发一次终帧（第一次可能只是瞬时写失败）。
 			v.Status = verdict.StatusFailed
 			v.FailureClass = strp(verdict.FCInternal)
 			v.Retryable = false
 			if v.ErrorKind == nil {
 				v.ErrorKind = strp("emit:final")
 			}
-			return &v, cliexit.Infra
+			_ = d.Emit.Final(&v)
+			return &v, cliexit.Code(v)
 		}
 		code := cliexit.Code(v)
 		if v.FailureClass != nil && *v.FailureClass == verdict.FCCancelled {

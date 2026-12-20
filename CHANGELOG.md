@@ -292,3 +292,8 @@
   从 ~312s CPU 降到秒级）；扫描按估算 CPU 纳秒计费（每上传字节 300ns、10s 绝对上限、100ms
   下限），超限失败关闭：不落盘、不登记，返回 413 `snapshot_scan_budget_exceeded` 并写 denied
   审计（reason=scan_budget），不再落进 `invalid_snapshot` 让客户端原样重试。
+
+- 本地 `run` 的流水线内部失败统一退 50 并补发终帧：终态事件（`verdict_final`）写账本失败或
+  `Emit.Final` 失败时，verdict 已降级为 `internal` 却仍退 20（infra，可重试），且 stdout
+  一帧 verdict 都没有，违背 README 的「stdout 只有一帧最终 verdict JSON」。现在按
+  `cliexit` 码表退 50，并在失败分支把降级后的终帧发出去。

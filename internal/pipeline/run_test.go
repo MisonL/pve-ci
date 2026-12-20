@@ -1348,6 +1348,47 @@ func TestLocalArtifactsCleanedWhenPrepareFails(t *testing.T) {
 	}
 }
 
+// failingWriter 模拟 stdout 写失败（管道断开、磁盘满）。
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout closed") }
+
+// 终态落账失败、终帧发送失败都是流水线内部缺陷（failureClass=internal）：
+// 退出码必须是 50（cliexit 码表里 internal 的唯一归属，远端 run wait 同表），
+// 且 journal 失败时 stdout 仍要发出一帧降级后的 final verdict——不能一帧都没有。
+func TestInternalFailureUsesExit50AndEmitsFinalFrame(t *testing.T) {
+	t.Run("journal", func(t *testing.T) {
+		fx := newRunFx(t)
+		fx.d.J = failingJournal{typ: "verdict_final"}
+		v, code := fx.run(t, RunOptions{})
+		if code != 50 {
+			t.Fatalf("internal failure must exit 50 (cliexit), got %d", code)
+		}
+		if v == nil || v.FailureClass == nil || *v.FailureClass != verdict.FCInternal {
+			t.Fatalf("verdict must be downgraded to internal: %+v", v)
+		}
+		frame := strings.TrimSpace(fx.out.String())
+		if frame == "" || strings.Contains(frame, "\n") {
+			t.Fatalf("stdout must carry exactly one final verdict frame, got %q", fx.out.String())
+		}
+		var back verdict.Verdict
+		if err := json.Unmarshal([]byte(frame), &back); err != nil {
+			t.Fatalf("final frame is not valid JSON: %v (%q)", err, frame)
+		}
+		if back.Status != verdict.StatusFailed || back.FailureClass == nil || *back.FailureClass != verdict.FCInternal {
+			t.Fatalf("final frame must carry the downgraded verdict: %+v", back)
+		}
+	})
+	t.Run("emit", func(t *testing.T) {
+		fx := newRunFx(t)
+		fx.d.Emit = verdict.NewEmitter(failingWriter{}, &fx.errw)
+		_, code := fx.run(t, RunOptions{})
+		if code != 50 {
+			t.Fatalf("final-frame send failure must exit 50 (internal), got %d", code)
+		}
+	})
+}
+
 // verdict_final 写不进账本/存储就不能回报成功：终端事实缺失会让 run 永远停在非终态。
 func TestVerdictFinalJournalFailureIsNotSwallowed(t *testing.T) {
 	fx := newRunFx(t)
