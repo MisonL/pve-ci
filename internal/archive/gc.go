@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,6 +28,11 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 		}
 		if !d.IsDir() {
 			return nil
+		}
+		// 上次删除中途崩溃留下的 .deleting-* 目录：直接清掉（不是归档叶子，不会被收集）。
+		if strings.Contains(d.Name(), ".deleting-") {
+			_ = os.RemoveAll(p)
+			return fs.SkipDir
 		}
 		if !isArchiveDir(p, d.Name(), dir) {
 			return nil
@@ -63,12 +69,17 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 		}
 		state := classifyArchive(e.path)
 		if state == archivePassed && (now.Sub(e.mod) > retain || pressure) {
-			// 整份删除与读路径（Verify/打包）互斥：否则读端可能看到半棵目录。
+			// 写锁内只做原子 rename，删除在锁外：几 GiB 归档的 RemoveAll 不再阻塞
+			// Verify/打包读（已在读的文件句柄不受 unlink 影响）。
+			aside := e.path + ".deleting-" + strconv.FormatInt(now.UnixNano(), 36)
 			verifyMu.Lock()
-			rerr := os.RemoveAll(e.path)
+			rerr := os.Rename(e.path, aside)
 			verifyMu.Unlock()
-			if err := rerr; err != nil {
-				return gone, err
+			if rerr != nil {
+				return gone, rerr
+			}
+			if rerr := os.RemoveAll(aside); rerr != nil {
+				return gone, rerr
 			}
 			gone = append(gone, e.name)
 			// 水位压力下按需回收：回收一份就重新看水位，够了就停。

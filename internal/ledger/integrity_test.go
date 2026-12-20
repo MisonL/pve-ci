@@ -231,8 +231,15 @@ func TestHeadAnchorLagIsBenignAndRecovers(t *testing.T) {
 	if err := l2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// 读取时顺手修复：再开一次应当链尾一致。
+	// 读取时顺手修复：锚点内容必须被改写到当前链尾（seq=2），而不是仅"能打开"。
+	head, err := os.ReadFile(path + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(head), "2 ") {
+		t.Fatalf("anchor was not healed to the file tail: %q", head)
+	}
 	if _, err := Open(path, nil, clock.System()); err != nil {
-		t.Fatalf("anchor was not healed: %v", err)
+		t.Fatalf("healed ledger must reopen: %v", err)
 	}
 }

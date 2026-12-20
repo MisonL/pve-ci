@@ -666,7 +666,11 @@ func redactSplitValue(line []byte) ([]byte, bool) {
 			}
 		}
 		if end < 0 {
-			return line, true
+			// 引号未闭合（日志被截断）：从行首引号到行尾整体替换，别把残值原样透出。
+			out := make([]byte, 0, lead+len(`"[REDACTED]"`))
+			out = append(out, line[:lead]...)
+			out = append(out, []byte(`"[REDACTED]"`)...)
+			return out, true
 		}
 		out := make([]byte, 0, len(line))
 		out = append(out, line[:lead]...)

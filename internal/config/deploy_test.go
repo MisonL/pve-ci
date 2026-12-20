@@ -42,7 +42,9 @@ func TestLXCUnitsContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range []string{"umask 077", ".backup", "integrity_check", "rsync -a", "age -r",
-		"PVE_CI_BACKUP_RETAIN_DAYS", "sets/", "-mtime"} {
+		"PVE_CI_BACKUP_RETAIN_DAYS", "sets/", "-mtime",
+		// 链尾锚点与账本不是同一时点读取：备份必须排除它，否则恢复后账本判定锚点超前。
+		"--exclude 'ledger.jsonl.head'"} {
 		if !strings.Contains(string(backup), n) {
 			t.Errorf("backup.sh missing %q", n)
 		}

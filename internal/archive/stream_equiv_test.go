@@ -105,3 +105,15 @@ func TestStreamRedactSplitKeyEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+// 日志被截断（敏感值引号未闭合）时不能把残值原样透出。
+func TestStreamRedactTruncatedSensitiveValue(t *testing.T) {
+	in := "{\n  \"password\":\n  \"hunter2\n"
+	var out bytes.Buffer
+	if err := StreamRedact(&out, strings.NewReader(in)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "hunter2") {
+		t.Fatalf("truncated value leaked: %q", out.String())
+	}
+}

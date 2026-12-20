@@ -505,3 +505,23 @@ func TestTickConfigGoneWithResidueBlocksLost(t *testing.T) {
 		t.Fatalf("run/alloc must stay")
 	}
 }
+
+// 时钟偏移造出的倒序窗口（end < start）归一到 start：否则窗口永远覆盖不到任何会话，
+// 该 run 期间的合法 root 会话全被误报。
+func TestAuditReverseWindowNormalized(t *testing.T) {
+	start := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	events := []ledger.Event{
+		{Type: ledger.TypeRunCreated, RunID: "r1", TS: start},
+		{Type: ledger.TypeVerdictFinal, RunID: "r1", TS: start.Add(-10 * time.Minute)},
+	}
+	sessions := []Session{
+		{Begin: start.Add(30 * time.Second), End: start.Add(90 * time.Second), Who: "root"},
+	}
+	findings, err := RunAudit(sessions, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("session inside the run window must not be reported: %+v", findings)
+	}
+}

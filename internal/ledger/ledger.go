@@ -187,11 +187,19 @@ func headPath(ledgerPath string) string { return ledgerPath + ".head" }
 // 不 fsync 的话掉电后锚点可能停在旧事件上；读路径把"锚点落后"当良性，见 scan。
 func writeHead(ledgerPath string, seq uint64, hash string) error {
 	p := headPath(ledgerPath)
-	tmp := p + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// 唯一临时名：两个进程同时写锚点（Append 与 scan 自愈）时，固定 .tmp 会互相
+	// O_TRUNC，极端情况下 rename 发布一个空锚点。
+	f, err := os.CreateTemp(filepath.Dir(p), ".head-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, werr := fmt.Fprintf(f, "%d %s\n", seq, hash); werr != nil {
 		f.Close()
 		return werr
@@ -206,6 +214,7 @@ func writeHead(ledgerPath string, seq uint64, hash string) error {
 	if rerr := os.Rename(tmp, p); rerr != nil {
 		return rerr
 	}
+	cleanup = false
 	if d, derr := os.Open(filepath.Dir(p)); derr == nil {
 		_ = d.Sync()
 		_ = d.Close()
@@ -289,7 +298,14 @@ func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 		case serr != nil:
 			return bad, fmt.Errorf("ledger: malformed head anchor seq %q", fields[0])
 		case wantSeq > lastSeq:
-			return bad, fmt.Errorf("ledger: head anchor is ahead of the file (anchor seq %d, file seq %d)", wantSeq, lastSeq)
+			// 读到文件与读到锚点之间可能有别的进程刚 Append：重读一次文件再判定，
+			// 否则并发写者的正常窗口会被误报成篡改。
+			if seq2, hash2, ok := lastEventOf(l.path); ok && seq2 >= wantSeq && (seq2 != wantSeq || hash2 == fields[1]) {
+				lastSeq, lastHash = seq2, hash2
+				_ = writeHead(l.path, seq2, hash2)
+			} else {
+				return bad, fmt.Errorf("ledger: head anchor is ahead of the file (anchor seq %d, file seq %d)", wantSeq, lastSeq)
+			}
 		case wantSeq == lastSeq && fields[1] != lastHash:
 			return bad, fmt.Errorf("ledger: head anchor mismatch (last event modified: anchor seq %d)", wantSeq)
 		case wantSeq < lastSeq:
@@ -489,4 +505,36 @@ func (l *Ledger) DeadlineMonoNS(runID string, dur time.Duration) (int64, error) 
 // Exceeded 只按单调时钟比较 deadline。
 func (l *Ledger) Exceeded(deadlineMonoNS int64) bool {
 	return l.clock.MonoNS() > deadlineMonoNS
+}
+
+// lastEventOf 重新流式读取文件，返回最后一条可解析事件的 seq 与行摘要。
+// 只用于「锚点领先文件」时的复核：并发写者可能在两次读取之间落了一条事件。
+func lastEventOf(path string) (uint64, string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", false
+	}
+	defer f.Close()
+	var (
+		seq  uint64
+		hash string
+		ok   bool
+	)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var ev Event
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		if err := dec.Decode(&ev); err != nil || ev.Type == "" {
+			continue
+		}
+		sum := sha256.Sum256(line)
+		seq, hash, ok = ev.Seq, hex.EncodeToString(sum[:]), true
+	}
+	return seq, hash, ok
 }

@@ -54,6 +54,10 @@ func RunAudit(sessions []Session, events []ledger.Event) ([]Finding, error) {
 		}
 		if ev.Type == ledger.TypeVerdictFinal || ev.Type == ledger.TypeLost {
 			w.end = ev.TS
+			if w.end.Before(w.start) {
+				// 时钟偏移造出的倒序窗口永远覆盖不到任何会话：归一到零宽（+margin 仍覆盖）。
+				w.end = w.start
+			}
 			w.open = false
 		}
 	}

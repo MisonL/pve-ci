@@ -390,3 +390,40 @@ func TestGCOnlyTouchesArchiveNamespace(t *testing.T) {
 		}
 	}
 }
+
+// 删除改为 rename-aside 后：成功路径不残留 .deleting-*，上次崩溃留下的也会被清掉。
+func TestGCDeletionLeavesNoAsideDirs(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	dirPassed := mkArchive(t, dir, "passed-aside", old, false)
+	if err := os.Chtimes(filepath.Dir(dirPassed), old, old); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟上次删除中途崩溃：rename 成功、RemoveAll 没跑完。
+	stale := dirPassed + ".deleting-stale"
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "leftover"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 1 << 40, nil }, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dirPassed); !os.IsNotExist(err) {
+		t.Fatalf("passed archive must be reclaimed: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale .deleting-* dir must be cleaned: %v", err)
+	}
+	ents, err := os.ReadDir(filepath.Dir(dirPassed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.Contains(e.Name(), ".deleting-") {
+			t.Fatalf("aside dir left behind: %s", e.Name())
+		}
+	}
+}

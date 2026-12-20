@@ -586,6 +586,9 @@ func runRemoteRun(args []string) int {
 			return 20
 		}
 		// 下载内容必须与响应头的 X-Archive-SHA256 一致：中断/代理改写都要在这里现形。
+		if sha == "" {
+			eprintln("run artifacts: server did not provide X-Archive-SHA256; skipping integrity check")
+		}
 		if sha != "" {
 			got := hex.EncodeToString(h.Sum(nil))
 			if got != sha {

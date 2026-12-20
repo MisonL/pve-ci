@@ -742,6 +742,26 @@ func (s *Store) EventsAfter(ctx context.Context, runID string, afterEpoch, after
 
 // LastEventAt 返回该 run 最新事件的时间（没有事件时 ok=false）：审计窗口用它给
 // 非 done 终态（如 unreachable，终态前不写 finished_at）收口，避免用创建时刻塌成零宽。
+// LastEventTimes 返回所有 run 的最后事件时间（一次 GROUP BY）：审计给非 done 的 run
+// 闭窗用它，避免逐 run 查询（上千个未收口 run 时是 N 次扫表）。
+func (s *Store) LastEventTimes(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT run_id, max(at) FROM event GROUP BY run_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id string
+		var at int64
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = dbToTime(at)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) LastEventAt(ctx context.Context, runID string) (time.Time, bool, error) {
 	var at sql.NullInt64
 	if err := s.db.QueryRowContext(ctx, `SELECT max(at) FROM event WHERE run_id=?`, runID).Scan(&at); err != nil {

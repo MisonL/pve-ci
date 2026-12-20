@@ -147,6 +147,10 @@ pve-ci run get --run-id <id>
   `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）清理旧备份集。
 - 时点语义：先取 DB、再镜像文件，两次操作之间不是原子的。DB 是权威视图，文件镜像只会比 DB 新
   （多出的归档/账本记录是无引用残留，GC 会收）；因此恢复后的 DB 不会引用"文件镜像里不存在"的归档。
+- v1 账本的链尾锚点 `<stateDir>/ledger.jsonl.head` 不进备份集（与账本不是同一时点读取，
+  恢复后会得到"锚点超前"而打不开账本）；恢复后锚点缺失是良性的，下次写入自动重建。
+  若旧备份集已经带进了锚点、恢复后账本报 `head anchor is ahead of the file`：删除
+  `<stateDir>/ledger.jsonl.head` 即可（等价于无锚点模式，下次写入重建）。
 - 备份集除状态目录外还收录（存在且可读时）`/etc/pve-ci/`（配置、TLS 证书/私钥、backup.env、
   `known_hosts`）：恢复时缺这些会起不来或首次连 PVE 因陌生主机键失败。它们与备份同样敏感
   （含私钥），备份集的访问控制按最高密级处理。恢复演练只在 `/etc/pve-ci` 不存在（全新容器）
@@ -273,7 +277,12 @@ sqlite3 "$tmp/new/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "rest
 # 需要的文件在备份集 `state/etc-pve-ci/` 里，人工比对后自行安装。
 if [ ! -d /etc/pve-ci ] && [ -d "$tmp/new/etc-pve-ci" ]; then
   install -d -o pve-ci -g pve-ci -m 0700 /etc/pve-ci
-  rsync -a "$tmp/new/etc-pve-ci/" /etc/pve-ci/ || { echo "restore: /etc/pve-ci restore failed" >&2; exit 1; }
+  if ! rsync -a "$tmp/new/etc-pve-ci/" /etc/pve-ci/; then
+    # 刚创建的目标目录在失败时删掉：否则下次演练会因"已存在"跳过复位，留下半份配置。
+    rm -rf /etc/pve-ci
+    echo "restore: /etc/pve-ci restore failed" >&2
+    exit 1
+  fi
   chown -R pve-ci:pve-ci /etc/pve-ci
 fi
 rm -rf "$tmp/new/etc-pve-ci" "$tmp/new/known_hosts" 2>/dev/null || true

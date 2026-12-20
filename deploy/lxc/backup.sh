@@ -61,9 +61,13 @@ chmod 600 "$TMP/ci.db"
 
 # 2) 文件镜像：不含数据库（已单独一致性备份）、不含运行中工作区与滚动日志。
 mkdir -p "$TMP/state"
+# ledger.jsonl.head 是账本的链尾锚点：它和 ledger.jsonl 是两次独立读取，运行中备份
+# 会得到「账本 seq=N、锚点 seq=N+1」，恢复后账本判定锚点超前（fail-closed）。锚点缺失
+# 本来就是良性（旧文件/降级模式），所以备份时直接排除它，让恢复端从账本重建。
 rsync -a \
   --exclude 'ci.db' --exclude 'ci.db-*' \
   --exclude 'work/' --exclude 'logs/' --exclude 'runner-*.jsonl' \
+  --exclude 'ledger.jsonl.head' \
   "$STATE_DIR/" "$TMP/state/"
 # 配置、TLS 私钥/证书与 known_hosts 不在状态目录里，但恢复时缺了它们就跑不起来：
 # 它们在 /etc/pve-ci（服务实际的 knownHosts 也是这里的 known_hosts，见 config.example.json）。

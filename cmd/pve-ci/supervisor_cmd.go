@@ -139,7 +139,7 @@ func auditEvents(ctx context.Context, stateDir string) ([]ledger.Event, error) {
 		}
 		// 有 ci.db 却用不了（未迁移/版本更新/打不开）：退回账本，但必须让人看见，
 		// 否则输出只剩"unledgered=全部"，没人知道窗口来源变了。
-		eprintf("audit: %s is unusable (not migrated or newer schema); falling back to the local ledger\n", dbPath)
+		eprintf("audit: %s is unusable (not migrated, newer schema, busy or corrupt); falling back to the local ledger\n", dbPath)
 	}
 	// 没有可读的 v3 库（未建/未迁移/打不开）时退回本地账本，别让 audit 在过渡期直接失败。
 	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
@@ -167,6 +167,11 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 	if len(runs) == auditRunWindowLimit {
 		eprintf("audit: only the newest %d runs are used as windows; older root sessions in this window may be reported as unledgered (narrow --since)\n", auditRunWindowLimit)
 	}
+	// 非 done 的 run 用最后事件时间闭窗：一次 GROUP BY 取全量，避免逐 run 查询。
+	lastEvent, lerr := st.LastEventTimes(ctx)
+	if lerr != nil {
+		lastEvent = map[string]time.Time{}
+	}
 	events := make([]ledger.Event, 0, len(runs)*2)
 	for _, r := range runs {
 		events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
@@ -180,7 +185,7 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 		// 终态前不写 finished_at，用创建时刻会把窗口塌成零宽，把该 run 期间的合法会话全误报。
 		end := r.FinishedAt
 		if end.IsZero() {
-			if t, ok, lerr := st.LastEventAt(ctx, r.ID); lerr == nil && ok {
+			if t, ok := lastEvent[r.ID]; ok {
 				end = t
 			}
 		}
