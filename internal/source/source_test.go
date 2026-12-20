@@ -350,3 +350,19 @@ func TestShortPrefixesInBinariesAreFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+// 上限要给解包前缀留余量：4096 是 PATH_MAX，但落盘路径是 <StateDir>/work/<runID>/<rel>，
+// 4090 字节的相对路径会通过校验、在 os.OpenFile 处变成 ENAMETOOLONG（infra 失败）。
+func TestCleanPathReservesUnpackPrefix(t *testing.T) {
+	long := strings.Repeat(strings.Repeat("a", 199)+"/", 20) // 4000 字节
+	if len(long) != 4000 {
+		t.Fatalf("fixture length %d", len(long))
+	}
+	if _, err := CleanPath(long); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("path longer than reserved limit must be rejected, got %v", err)
+	}
+	ok := strings.Repeat(strings.Repeat("b", 199)+"/", 15) // 3000 字节
+	if _, err := CleanPath(ok); err != nil {
+		t.Fatalf("ordinary path rejected: %v", err)
+	}
+}

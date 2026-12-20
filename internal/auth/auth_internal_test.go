@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -219,4 +220,49 @@ func newAuthInternal(t *testing.T) (*Authenticator, *store.Store) {
 		t.Fatal(err)
 	}
 	return a, st
+}
+
+// 锁定按（用户名, IP）后，跨 IP 的连续失败用递增延迟补偿（不锁定，避免被用来锁死账号）。
+func TestGlobalFailuresSlowLogin(t *testing.T) {
+	a, _ := newAuthInternal(t)
+	var slept time.Duration
+	a.sleep = func(d time.Duration) { slept += d }
+	ctx := context.Background()
+	for i := 0; i < globalSlowThreshold; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i+1)
+		if _, _, err := a.Login(ctx, "admin", "wrong", "ua", ip); !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+	}
+	if slept != 0 {
+		t.Fatalf("below threshold must not delay, slept=%v", slept)
+	}
+	slept = 0
+	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "198.51.100.99"); err != nil {
+		t.Fatalf("correct login after distributed failures: %v", err)
+	}
+	if slept < 250*time.Millisecond {
+		t.Fatalf("distributed failures must add a delay, slept=%v", slept)
+	}
+	// 成功登录清零计数：下一次不再延迟。
+	slept = 0
+	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "198.51.100.98"); err != nil {
+		t.Fatal(err)
+	}
+	if slept != 0 {
+		t.Fatalf("success must reset global failure counter, slept=%v", slept)
+	}
+}
+
+// 超长用户名来自请求体：不查库、不进内存表，直接按坏凭据处理。
+func TestLoginRejectsOverlongUserName(t *testing.T) {
+	a, _ := newAuthInternal(t)
+	if _, _, err := a.Login(context.Background(), strings.Repeat("a", 300), "pw", "ua", "198.51.100.7"); !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("err = %v", err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.fails)+len(a.globalFails) != 0 {
+		t.Fatalf("overlong name must not enter failure tables: fails=%d global=%d", len(a.fails), len(a.globalFails))
+	}
 }

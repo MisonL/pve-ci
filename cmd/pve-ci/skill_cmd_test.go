@@ -131,3 +131,19 @@ func TestSkillInstallRefusesToWipeForeignDir(t *testing.T) {
 		t.Fatalf("install must create symlink: %v %v", fi, err)
 	}
 }
+
+// --target-dir 指向仓库 skill 源目录会把源删掉再链到不存在的自身：必须拒绝。
+func TestSkillInstallRefusesSourceDirTarget(t *testing.T) {
+	src, err := filepath.Abs(skillSourceDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStderr(t, func() { code = runSkill([]string{"install", "--target-dir", src}) })
+	if code != 30 {
+		t.Fatalf("exit = %d, want 30 (stderr %s)", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(src, "SKILL.md")); err != nil {
+		t.Fatalf("skill source must stay intact: %v", err)
+	}
+}

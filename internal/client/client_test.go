@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -213,10 +214,22 @@ func TestRunIDIsPathEscaped(t *testing.T) {
 	for _, call := range []func() error{
 		func() error { _, e := c.GetRun(ctx, id); return e },
 		func() error { _, e := c.Events(ctx, id); return e },
-		func() error { _, e := c.Logs(ctx, id, "steps"); return e },
+		func() error {
+			rc, e := c.StreamLogs(ctx, id, "steps")
+			if rc != nil {
+				_ = rc.Close()
+			}
+			return e
+		},
 		func() error { _, e := c.Cancel(ctx, id); return e },
 		func() error { _, e := c.WaitRun(ctx, id, 2*time.Second); return e },
-		func() error { _, _, e := c.Artifact(ctx, id); return e },
+		func() error {
+			rc, _, e := c.StreamArtifact(ctx, id)
+			if rc != nil {
+				_ = rc.Close()
+			}
+			return e
+		},
 	} {
 		if err := call(); err != nil {
 			t.Fatal(err)
@@ -310,5 +323,53 @@ func TestEventsFollowsPagination(t *testing.T) {
 	}
 	if len(evs) != 5 || evs[4].Seq != 5 {
 		t.Fatalf("events = %+v, want 5 aggregated", evs)
+	}
+}
+
+// 流式日志不受 64MiB 内存上限约束：服务端证据最大 500MiB，整份读会 OOM/被拒。
+func TestStreamLogsBeyondMemoryCap(t *testing.T) {
+	const total = 65 << 20 // 65MiB
+	chunk := bytes.Repeat([]byte("x"), 1<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < total/len(chunk); i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := c.StreamLogs(context.Background(), "20261216T010101-p1-abcd", "steps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	n, err := io.Copy(io.Discard, rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != total {
+		t.Fatalf("streamed %d bytes, want %d", n, total)
+	}
+}
+
+// 流式端点出错时仍返回结构化 *Error（code 来自响应体），CLI 才能按 4xx→30 映射。
+func TestStreamErrorCarriesCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "integrity_broken", "message": "bad"})
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.StreamLogs(context.Background(), "20261216T010101-p1-abcd", "steps")
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "integrity_broken" {
+		t.Fatalf("err = %v", err)
 	}
 }

@@ -33,10 +33,14 @@ const (
 	defaultPATTTL = 90 * 24 * time.Hour
 	lockWindow    = 5 * time.Minute
 	maxFailures   = 5
-	rateWindow    = time.Minute
-	rateMax       = 10
-	pbkdf2Iter    = 600000
-	pbkdf2KeyLen  = 32
+	// globalSlowThreshold：同一用户名跨 IP 的失败次数达到它后开始递增延迟。
+	globalSlowThreshold = 10
+	// maxUserNameLen：账号名长度上限（与建号侧一致，防超长键撑爆内存表）。
+	maxUserNameLen = 256
+	rateWindow     = time.Minute
+	rateMax        = 10
+	pbkdf2Iter     = 600000
+	pbkdf2KeyLen   = 32
 )
 
 // decoyHash 是未知用户名登录时"验证"的固定哈希：不存在的账号也走一遍同样的
@@ -63,6 +67,11 @@ type Authenticator struct {
 	lockedAt map[string]time.Time
 	rates    map[string][]time.Time
 	auditAt  map[string]time.Time // 登录失败/限流审计按 IP 节流
+	// globalFails 按用户名统计跨 IP 的失败次数：锁定按（用户名, IP）计后，分布式
+	// 猜口令不再被锁挡住，这里用递增延迟（不锁定）把单账号的尝试速率压下来。
+	globalFails map[string]failRec
+	// sleep 是延迟实现（默认 time.Sleep）；测试注入以记录时长。
+	sleep func(time.Duration)
 }
 
 // NewLocal builds an Authenticator over st.
@@ -70,8 +79,9 @@ func NewLocal(st *store.Store, now func() time.Time) *Authenticator {
 	if now == nil {
 		now = time.Now
 	}
-	return &Authenticator{st: st, now: now, verify: VerifyPassword,
-		fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{}}
+	return &Authenticator{st: st, now: now, verify: VerifyPassword, sleep: time.Sleep,
+		fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{},
+		globalFails: map[string]failRec{}}
 }
 
 func randomHex(n int) (string, error) {
@@ -241,6 +251,9 @@ func (a *Authenticator) rateOK(ip string) bool {
 func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (token, csrf string, err error) {
 	now := a.now()
 	key := failKey(name, ip)
+	// 锁检查与失败记录不再处于同一临界区（PBKDF2 移出锁的代价）：并发请求可能同时
+	// 通过这里的检查，锁定实际在 maxFailures 附近被放大约一个并发窗口。每 IP 每分钟
+	// rateMax 次的上限与跨 IP 的递增延迟把这个窗口压得很小。
 	a.mu.Lock()
 	if until, ok := a.lockedAt[key]; ok {
 		if now.Before(until) {
@@ -250,12 +263,30 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 		delete(a.lockedAt, key) // 过期锁顺手清掉
 	}
 	rateOK := a.rateOK(ip)
+	// 跨 IP 的连续失败：对同一用户名的校验加递增延迟（250ms×步长，上限 2s），
+	// 不锁定（避免被用来锁死任意账号），但把分布式猜口令的速率压到可检测范围。
+	delay := time.Duration(0)
+	if rec, ok := a.globalFails[name]; ok && rec.n >= globalSlowThreshold {
+		steps := rec.n - globalSlowThreshold + 1
+		if steps > 8 {
+			steps = 8
+		}
+		delay = time.Duration(steps) * 250 * time.Millisecond
+	}
 	a.mu.Unlock()
 	if !rateOK {
 		a.mu.Lock()
 		a.auditLogin(ctx, ip, name, "login_rate_limited")
 		a.mu.Unlock()
 		return "", "", ErrLocked
+	}
+	if delay > 0 && a.sleep != nil {
+		a.sleep(delay)
+	}
+	// 用户名来自请求体（最大 4MiB）：超长名字不查库、不进内存表，按坏凭据处理。
+	if len(name) > maxUserNameLen {
+		_ = a.verify(decoyHash, pw)
+		return "", "", ErrBadCredentials
 	}
 	u, err := a.st.GetUserByName(ctx, name)
 	if err != nil || u.Status != "active" {
@@ -275,6 +306,7 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 	a.mu.Lock()
 	delete(a.fails, key)
 	delete(a.lockedAt, key)
+	delete(a.globalFails, name)
 	token, err = randomHex(32)
 	if err != nil {
 		a.mu.Unlock()
@@ -332,6 +364,22 @@ func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 			return
 		}
 	}
+	// 跨 IP 的用户名级计数：容量上限与 fails 同口径，超限先清过期项。
+	if _, exists := a.globalFails[name]; !exists && len(a.globalFails) >= 4096 {
+		a.pruneGlobalFails(now)
+		for len(a.globalFails) >= 4096 {
+			if !a.evictOldestGlobalFail() {
+				break
+			}
+		}
+	}
+	grec := a.globalFails[name]
+	if grec.n == 0 || now.Sub(grec.at) > lockWindow {
+		grec = failRec{}
+	}
+	grec.n++
+	grec.at = now
+	a.globalFails[name] = grec
 	rec := a.fails[key]
 	if rec.n == 0 || now.Sub(rec.at) > lockWindow {
 		rec = failRec{}
@@ -345,6 +393,29 @@ func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 		a.fails[key] = rec
 	}
 	a.auditLogin(ctx, ip, name, "login_failed")
+}
+
+func (a *Authenticator) pruneGlobalFails(now time.Time) {
+	for k, rec := range a.globalFails {
+		if now.Sub(rec.at) > lockWindow {
+			delete(a.globalFails, k)
+		}
+	}
+}
+
+func (a *Authenticator) evictOldestGlobalFail() bool {
+	key := ""
+	var oldest time.Time
+	for k, rec := range a.globalFails {
+		if key == "" || rec.at.Before(oldest) {
+			key, oldest = k, rec.at
+		}
+	}
+	if key == "" {
+		return false
+	}
+	delete(a.globalFails, key)
+	return true
 }
 
 func (a *Authenticator) pruneAuthState(now time.Time) {

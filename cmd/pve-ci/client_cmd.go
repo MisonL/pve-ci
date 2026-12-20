@@ -190,14 +190,13 @@ func checkPassword(s string) (string, error) {
 
 func runUser(args []string) int {
 	if len(args) == 0 || args[0] != "add" {
-		eprintln("usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline --state-dir <dir> | --server <url>]")
+		eprintln("usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline | --server <url>]（状态目录用 --state-dir 或 PVE_CI_STATE_DIR）")
 		return 30
 	}
 	fs := flag.NewFlagSet("user add", flag.ExitOnError)
 	name := fs.String("name", "", "account name")
 	role := fs.String("org", "runner", "org role")
 	offline := fs.Bool("offline", false, "write directly to the local state DB (server must be stopped)")
-	stateDir := fs.String("state-dir", "", "state directory for --offline")
 	server := fs.String("server", "", "server base URL")
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "CA certificate")
@@ -221,17 +220,16 @@ func runUser(args []string) int {
 		return 30
 	}
 	if *offline {
-		if *stateDir == "" {
-			eprintln("user add --offline: --state-dir required")
-			return 30
-		}
-		tok, lerr := lock.Acquire(*stateDir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
+		// 状态目录由全局 --state-dir 收口（stripStateDirFlag 设 PVE_CI_STATE_DIR 后摘除参数），
+		// 子命令不再自己注册同名旗标：注册了也永远拿不到值，离线建号会直接报"缺 --state-dir"。
+		stateDir := paths.StateDir()
+		tok, lerr := lock.Acquire(stateDir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
 		if lerr != nil {
 			eprintln("user add --offline: server or another writer holds the lock:", lerr)
 			return 22
 		}
 		defer func() { _ = tok.Release() }()
-		st, err := store.Open(filepath.Join(*stateDir, "ci.db"), store.Options{})
+		st, err := store.Open(filepath.Join(stateDir, "ci.db"), store.Options{})
 		if err != nil {
 			eprintln(err)
 			return 20
@@ -530,12 +528,17 @@ func runRemoteRun(args []string) int {
 		printJSON(b)
 		return code
 	case "logs":
-		b, err := c.Logs(ctx, *runID, *step)
+		// 流式输出：单份步骤日志可达 500MiB，整份读进内存会 OOM 且被 64MiB 上限拒绝。
+		rc, err := c.StreamLogs(ctx, *runID, *step)
 		if err != nil {
 			eprintln("run logs:", err)
 			return serverErrorExit(err)
 		}
-		fmt.Print(string(b))
+		defer rc.Close()
+		if _, cerr := io.Copy(os.Stdout, rc); cerr != nil {
+			eprintln("run logs: stream:", cerr)
+			return 20
+		}
 		return 0
 	case "events":
 		b, err := c.Events(ctx, *runID)
@@ -546,16 +549,33 @@ func runRemoteRun(args []string) int {
 		fmt.Print(string(b))
 		return 0
 	case "artifacts":
-		b, sha, err := c.Artifact(ctx, *runID)
+		// 流式落盘：与大日志同理，归档 tar 可能远大于内存上限。
+		rc, sha, err := c.StreamArtifact(ctx, *runID)
 		if err != nil {
 			eprintln("run artifacts:", err)
 			return serverErrorExit(err)
 		}
+		defer rc.Close()
 		if *outFile == "-" {
-			_, _ = os.Stdout.Write(b)
-		} else if err := os.WriteFile(*outFile, b, 0o600); err != nil {
-			eprintln("run artifacts:", err)
-			return 30
+			if _, cerr := io.Copy(os.Stdout, rc); cerr != nil {
+				eprintln("run artifacts: stream:", cerr)
+				return 20
+			}
+		} else {
+			f, ferr := os.OpenFile(*outFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			if ferr != nil {
+				eprintln("run artifacts:", ferr)
+				return 30
+			}
+			if _, cerr := io.Copy(f, rc); cerr != nil {
+				_ = f.Close()
+				eprintln("run artifacts: stream:", cerr)
+				return 20
+			}
+			if cerr := f.Close(); cerr != nil {
+				eprintln("run artifacts:", cerr)
+				return 20
+			}
 		}
 		eprintf("archive %s (sha %s)\n", *outFile, sha)
 		return 0

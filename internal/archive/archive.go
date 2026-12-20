@@ -174,8 +174,9 @@ func Verify(dir string) error {
 	if err != nil {
 		return err
 	}
+	seen := map[string]bool{}
 	// 清单只解析一次：ReadSealed 每次调用都会重读清单，逐文件调用在大归档上是 O(n²)。
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -195,6 +196,7 @@ func Verify(dir string) error {
 		if !ok {
 			return fmt.Errorf("%w: %s not in checksums", ErrIntegrity, rel)
 		}
+		seen[rel] = true
 		got, herr := sha256File(p)
 		if herr != nil {
 			return herr
@@ -204,6 +206,16 @@ func Verify(dir string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// 反方向也要查：清单里列出、磁盘上已不存在 = 缺件（删掉不利证据正是清单要防的篡改形态）。
+	for rel := range listed {
+		if !seen[rel] {
+			return fmt.Errorf("%w: %s listed but missing", ErrIntegrity, rel)
+		}
+	}
+	return nil
 }
 
 // readChecksums 解析 checksums.sha256 为 path→摘要。
@@ -242,11 +254,7 @@ func TruncateNonAssert(dir string, assertPaths []string, cap int64) error {
 	for _, a := range assertPaths {
 		assertSet[filepath.ToSlash(a)] = true
 	}
-	type fileInfo struct {
-		rel  string
-		size int64
-	}
-	var files []fileInfo
+	var files []truncFile
 	var total int64
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -261,7 +269,7 @@ func TruncateNonAssert(dir string, assertPaths []string, cap int64) error {
 		if err != nil {
 			return err
 		}
-		files = append(files, fileInfo{rel, info.Size()})
+		files = append(files, truncFile{rel, info.Size()})
 		total += info.Size()
 		return nil
 	})
@@ -271,30 +279,55 @@ func TruncateNonAssert(dir string, assertPaths []string, cap int64) error {
 	if total <= cap {
 		return nil
 	}
-	for _, f := range files {
+	// 第一轮保留前 1/4；仍超 cap 说明非断言证据特别大，再压到至多 4KiB 头。
+	// 只有「断言证据 + 截断标记本身」就超过 cap 才算 evidence_overflow——一轮不够就
+	// 判失败会把本可通过的 run 误判成 infra 失败。
+	if err := truncatePass(dir, files, assertSet, 0, &total); err != nil {
+		return err
+	}
+	if total > cap {
+		if err := truncatePass(dir, files, assertSet, 4096, &total); err != nil {
+			return err
+		}
+	}
+	if total > cap {
+		return fmt.Errorf("evidence_overflow: assert evidence plus truncation markers exceeds cap (%d > %d)", total, cap)
+	}
+	return nil
+}
+
+// truncatePass 截断非断言证据并同步更新 total（按截断后的实际大小核算）。
+type truncFile struct {
+	rel  string
+	size int64
+}
+
+func truncatePass(dir string, files []truncFile, assertSet map[string]bool, minKeep int64, total *int64) error {
+	for i := range files {
+		f := &files[i]
 		if assertSet[f.rel] {
 			continue
 		}
 		p := filepath.Join(dir, filepath.FromSlash(f.rel))
-		if err := truncateFile(p); err != nil {
+		if err := truncateFileTo(p, minKeep); err != nil {
 			return err
 		}
-		// 按截断后的实际大小核算：truncateFile 只保留前 1/4，按原大小扣减会让 cap 形同虚设。
 		info, err := os.Stat(p)
 		if err != nil {
 			return err
 		}
-		total += info.Size() - f.size
-	}
-	if total > cap {
-		return fmt.Errorf("evidence_overflow: assert evidence alone exceeds cap (%d > %d)", total, cap)
+		*total += info.Size() - f.size
+		f.size = info.Size()
 	}
 	return nil
 }
 
 // truncateFile 保留前 1/4 内容并追加 [truncated] 标记（非断言证据才允许走这里）。
-// 只读需要保留的前缀，不把整份文件读进内存。
-func truncateFile(p string) error {
+func truncateFile(p string) error { return truncateFileTo(p, 0) }
+
+// truncateFileTo 保留前 size/4 字节（maxKeep>0 时再压到至多 maxKeep）并追加 [truncated] 标记。
+// 只读需要保留的前缀，不把整份文件读进内存；已很短的文件不再截断。
+func truncateFileTo(p string, maxKeep int64) error {
 	fi, err := os.Stat(p)
 	if err != nil {
 		return err
@@ -303,6 +336,9 @@ func truncateFile(p string) error {
 		return nil
 	}
 	keepLen := fi.Size() / 4
+	if maxKeep > 0 && keepLen > maxKeep {
+		keepLen = maxKeep
+	}
 	f, err := os.OpenFile(p, os.O_RDWR, 0)
 	if err != nil {
 		return err

@@ -72,14 +72,14 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string, extra map[string]string) (*http.Response, []byte, error) {
+func (c *Client) newReq(ctx context.Context, method, path string, body []byte, contentType string, extra map[string]string) (*http.Request, error) {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if body != nil && contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -99,6 +99,14 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, conte
 	}
 	for k, v := range extra {
 		req.Header.Set(k, v)
+	}
+	return req, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string, extra map[string]string) (*http.Response, []byte, error) {
+	req, err := c.newReq(ctx, method, path, body, contentType, extra)
+	if err != nil {
+		return nil, nil, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
@@ -295,7 +303,7 @@ func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) 
 // Events 拉取 run 的完整事件流：服务端按页返回（limit 默认 1000，X-Next-After 给续读游标），
 // 客户端必须跟到最后一页再合并——只取第一页会让长 run 的事件流"缺后半段"而无人察觉。
 func (c *Client) Events(ctx context.Context, id string) ([]byte, error) {
-	var all []json.RawMessage
+	all := []json.RawMessage{}
 	after := int64(0)
 	for {
 		p := runPath(id) + "/events?limit=1000"
@@ -322,19 +330,6 @@ func (c *Client) Events(ctx context.Context, id string) ([]byte, error) {
 		after = n
 	}
 	return json.Marshal(all)
-}
-
-func (c *Client) Logs(ctx context.Context, id, step string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, runPath(id)+"/logs/"+url.PathEscape(step), nil, nil)
-}
-
-// Artifact 返回归档 tar 与原始（脱敏前）归档摘要。
-func (c *Client) Artifact(ctx context.Context, id string) ([]byte, string, error) {
-	resp, data, err := c.do(ctx, http.MethodGet, runPath(id)+"/artifacts/1", nil, "", nil)
-	if err != nil {
-		return nil, "", err
-	}
-	return data, resp.Header.Get("X-Archive-SHA256"), nil
 }
 
 func (c *Client) Cancel(ctx context.Context, id string) ([]byte, error) {
@@ -436,4 +431,62 @@ func readCapped(r io.Reader, max int64) ([]byte, error) {
 		return nil, fmt.Errorf("response exceeds %d bytes", max)
 	}
 	return b, nil
+}
+
+// StreamLogs 流式读取步骤日志（服务端已脱敏、已校验 checksum）：大日志（最大 500MiB）
+// 不经过客户端的内存/上限缓冲。调用方负责 Close。
+func (c *Client) StreamLogs(ctx context.Context, id, step string) (io.ReadCloser, error) {
+	return c.streamGet(ctx, runPath(id)+"/logs/"+url.PathEscape(step))
+}
+
+// StreamArtifact 流式读取归档 tar；第二个返回值是脱敏后 tar 流的摘要（响应头）。
+func (c *Client) StreamArtifact(ctx context.Context, id string) (io.ReadCloser, string, error) {
+	req, err := c.newReq(ctx, http.MethodGet, runPath(id)+"/artifacts/1", nil, "", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		body, _ := readCapped(resp.Body, 64<<10)
+		ce := &Error{Status: resp.StatusCode, Code: "http_error", Message: strings.TrimSpace(string(body))}
+		var e struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(body, &e) == nil && e.Code != "" {
+			ce.Code, ce.Message = e.Code, e.Message
+		}
+		return nil, "", ce
+	}
+	return resp.Body, resp.Header.Get("X-Archive-SHA256"), nil
+}
+
+// streamGet 是流式 GET：4xx/5xx 读有限错误体并返回 *Error，成功时把响应体交给调用方。
+func (c *Client) streamGet(ctx context.Context, path string) (io.ReadCloser, error) {
+	req, err := c.newReq(ctx, http.MethodGet, path, nil, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 400 {
+		return resp.Body, nil
+	}
+	defer resp.Body.Close()
+	body, _ := readCapped(resp.Body, 64<<10)
+	ce := &Error{Status: resp.StatusCode, Code: "http_error", Message: strings.TrimSpace(string(body))}
+	var e struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Code != "" {
+		ce.Code, ce.Message = e.Code, e.Message
+	}
+	return nil, ce
 }

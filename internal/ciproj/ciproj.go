@@ -344,6 +344,10 @@ func Parse(raw []byte, source string) (*Project, error) {
 		if filepath.IsAbs(se.From) || hasDotDotSegment(se.From) {
 			return nil, fmt.Errorf("stage.from %q must be a repo-relative path (no absolute/..)", se.From)
 		}
+		// stage.to 与 ISO 组装用同一套规则：C:\ci\ 之外的目标在配置期就拒绝。
+		if err := staging.ValidStageTarget(se.To); err != nil {
+			return nil, fmt.Errorf("stage.to: %v", err)
+		}
 	}
 	for _, g := range p.BuildGuards {
 		switch g.Root {

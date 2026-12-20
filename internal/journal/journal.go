@@ -3,6 +3,7 @@
 package journal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -72,8 +73,12 @@ func (v *ledgerView) Append(_ context.Context, typ string, data any) error {
 		if err != nil {
 			return err
 		}
+		// UseNumber：默认 Unmarshal 会把数字转成 float64，>2^53 的整数（例如纳秒时间戳）
+		// 往返会被静默改值；json.Number 保真并在落盘时按原文写回。
+		dec := json.NewDecoder(bytes.NewReader(archive.Redact(raw)))
+		dec.UseNumber()
 		var redacted map[string]any
-		if err := json.Unmarshal(archive.Redact(raw), &redacted); err != nil {
+		if err := dec.Decode(&redacted); err != nil {
 			return err
 		}
 		m = redacted

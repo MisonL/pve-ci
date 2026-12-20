@@ -23,6 +23,13 @@ import (
 // 正则本身排除引号，假 BEGIN 处失败后引擎会继续前进到后面的真 BEGIN。
 var pemRe = regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[^"]*?-----END (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----`)
 
+// splitKeyRe 匹配「敏感键的冒号在行尾、值在下一行」的 JSON 排版（pretty-print）。
+var splitKeyRe = regexp.MustCompile(`(?i)"[A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `"\s*:\s*$`)
+
+// pemBeginRe 只认私钥块的 BEGIN 行：CERTIFICATE 之类不是凭据，不能触发跨行缓冲
+// （否则该行及其后续内容会绕过文本脱敏）。
+var pemBeginRe = regexp.MustCompile(`-----BEGIN (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----`)
+
 // redactPEM 替换真实私钥块；引号判断是双保险（pemRe 已排除含引号的匹配）。
 func redactPEM(b []byte) []byte {
 	return pemRe.ReplaceAllFunc(b, func(m []byte) []byte {
@@ -538,6 +545,7 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	var pend []byte // 未闭合的 PEM 块缓冲
 	inPEM := false
+	pendingSensitiveValue := false // 上一行是「敏感键 + 冒号」，本行的字符串值要整段替换
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
@@ -546,13 +554,15 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 			if hasNL {
 				body = line[:len(line)-1]
 			}
-			if inPEM || bytes.Contains(body, []byte("-----BEGIN ")) {
+			if inPEM || pemBeginRe.Match(body) {
 				pend = append(pend, body...)
 				if hasNL {
 					pend = append(pend, '\n')
 				}
 				if bytes.Contains(pend, []byte("-----END ")) || len(pend) > pemBlockCap {
-					if _, werr := w.Write(redactPEM(pend)); werr != nil {
+					// 走完整文本规则（PEM 替换 + IP/token/键值等）：未闭合的 BEGIN
+					// 不能把它后面的内容一起豁免掉。
+					if _, werr := w.Write(redactText(pend)); werr != nil {
 						return werr
 					}
 					pend = pend[:0]
@@ -561,7 +571,17 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 					inPEM = true
 				}
 			} else {
-				if _, werr := w.Write(redactLine(body)); werr != nil {
+				out := redactLine(body)
+				if pendingSensitiveValue {
+					// 结构化 Redact 会替换这里的值；逐行路径没有 JSON 结构，靠上一行的
+					// 「敏感键:」提示把下一行的字符串值整段替换。
+					out = redactSplitValue(out)
+					pendingSensitiveValue = false
+				}
+				if splitKeyRe.Match(bytes.TrimRight(out, " \t\r")) {
+					pendingSensitiveValue = true
+				}
+				if _, werr := w.Write(out); werr != nil {
 					return werr
 				}
 				if hasNL {
@@ -579,9 +599,26 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 		}
 	}
 	if len(pend) > 0 {
-		if _, werr := w.Write(redactPEM(pend)); werr != nil {
+		if _, werr := w.Write(redactText(pend)); werr != nil {
 			return werr
 		}
 	}
 	return nil
+}
+
+// redactSplitValue 把一行里的第一个字符串字面量替换成 "[REDACTED]"（保留缩进与行尾逗号）。
+func redactSplitValue(line []byte) []byte {
+	start := bytes.IndexByte(line, '"')
+	if start < 0 {
+		return line
+	}
+	end := bytes.LastIndexByte(line, '"')
+	if end <= start {
+		return line
+	}
+	out := make([]byte, 0, len(line))
+	out = append(out, line[:start]...)
+	out = append(out, []byte(`"[REDACTED]"`)...)
+	out = append(out, line[end+1:]...)
+	return out
 }

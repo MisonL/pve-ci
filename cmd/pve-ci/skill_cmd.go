@@ -100,7 +100,7 @@ func runSkill(args []string) int {
 			}
 		}
 		src := skillSourceDir()
-		if err := skillInstallReplaceable(dir); err != nil {
+		if err := skillInstallReplaceable(dir, src); err != nil {
 			eprintln("skill install:", err)
 			return 30
 		}
@@ -123,12 +123,20 @@ func runSkill(args []string) int {
 // skillInstallReplaceable 判断 --target-dir 能否被替换：只允许不存在、空目录、
 // 符号链接，或已经装着 pve-ci skill 的目录。此前无条件 RemoveAll：目标指到
 // ~/.claude 或用户自己的任意目录会整目录删掉。
-func skillInstallReplaceable(dir string) error {
+func skillInstallReplaceable(dir, source string) error {
 	if dir == "" || dir == string(filepath.Separator) {
 		return fmt.Errorf("refusing to install into %q", dir)
 	}
 	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(dir) == filepath.Clean(home) {
 		return fmt.Errorf("refusing to install into the home directory (%s)", dir)
+	}
+	// 目标就是（或包住/位于）仓库里的 skill 源目录时，RemoveAll 会把源删掉再链到不存在的自身。
+	// 两侧都用绝对路径比较：源目录通常是相对路径（skill / ../../skill），直接比较会漏判。
+	src := filepath.Clean(absPath(source))
+	tgt := filepath.Clean(absPath(dir))
+	if tgt == src || strings.HasPrefix(tgt+string(filepath.Separator), src+string(filepath.Separator)) ||
+		strings.HasPrefix(src+string(filepath.Separator), tgt+string(filepath.Separator)) {
+		return fmt.Errorf("refusing to replace %s: it is (or contains) the skill source directory %s", dir, source)
 	}
 	fi, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {

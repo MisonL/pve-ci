@@ -38,7 +38,6 @@ func runServer(args []string) int {
 	}
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
-	stateDir := fs.String("state-dir", "", "state directory (default: pve-ci state dir)")
 	addr := fs.String("addr", "", "listen address override")
 	tlsCert := fs.String("tls-cert", "", "TLS certificate (PEM)")
 	tlsKey := fs.String("tls-key", "", "TLS key (PEM)")
@@ -70,10 +69,7 @@ func runServer(args []string) int {
 		eprintln("server: mirrorRoot is required (see deploy/lxc/config.example.json)")
 		return 30
 	}
-	dir := *stateDir
-	if dir == "" {
-		dir = paths.StateDir()
-	}
+	dir := paths.StateDir()
 	inst := *instanceID
 	if inst == "" {
 		inst, _ = os.Hostname()
@@ -393,12 +389,9 @@ func serverSchemaGate(v int) (msg string, code int) {
 // runServerMigrate 显式建库/迁移（幂等），打印版本与密钥指纹供备份对账。
 func runServerMigrate(args []string) int {
 	fs := flag.NewFlagSet("server migrate", flag.ExitOnError)
-	stateDir := fs.String("state-dir", "", "state directory")
-	fs.Parse(args)
-	dir := *stateDir
-	if dir == "" {
-		dir = paths.StateDir()
-	}
+	_ = fs.Parse(args)
+	// 状态目录统一走全局 --state-dir / PVE_CI_STATE_DIR（stripStateDirFlag 已设环境变量）。
+	dir := paths.StateDir()
 	tok, err := lock.Acquire(dir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
 	if err != nil {
 		eprintln("server migrate: writer lock:", err)

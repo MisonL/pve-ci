@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,16 +79,30 @@ func TestTruncateOnlyNonAssertEvidence(t *testing.T) {
 	}
 }
 
-// cap 必须按截断后的实际大小核算：此前按原大小扣减（截断只留 1/4 的文件记成 0），
-// 实际总大小仍超 cap 也放行，evidence_overflow 永远不触发。
+// cap 必须按截断后的实际大小核算：此前按原大小扣减，实际总大小仍超 cap 也放行。
+// 一轮 1/4 不够时继续把非断言证据压小；只有断言证据本身超限才报 evidence_overflow。
 func TestTruncateNonAssertCountsActualPostTruncateSize(t *testing.T) {
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "steps", "selftest.log"), strings.Repeat("A", 2000)) // 断言证据
-	write(t, filepath.Join(dir, "detail.log"), strings.Repeat("B", 3000))            // 非断言证据
-	// 截断后实际约 2000 + 750 + 标记 > 2500 → 必须报 overflow。
-	err := TruncateNonAssert(dir, []string{"steps/selftest.log"}, 2500)
-	if err == nil || !strings.Contains(err.Error(), "evidence_overflow") {
-		t.Fatalf("post-truncation size still over cap must error evidence_overflow, got %v", err)
+	assertFile := filepath.Join(dir, "steps", "selftest.log")
+	write(t, assertFile, strings.Repeat("A", 2000))                       // 断言证据
+	write(t, filepath.Join(dir, "detail.log"), strings.Repeat("B", 3000)) // 非断言证据
+	if err := TruncateNonAssert(dir, []string{"steps/selftest.log"}, 2500); err != nil {
+		t.Fatalf("cap reachable by truncating non-assert evidence, got %v", err)
+	}
+	var total int64
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	if total > 2500 {
+		t.Fatalf("evidence still %d bytes, cap 2500", total)
+	}
+	if b, _ := os.ReadFile(assertFile); len(b) != 2000 {
+		t.Fatalf("assert evidence truncated: %d", len(b))
 	}
 }
 
@@ -158,5 +173,25 @@ func TestSealAndReadSealedRoundTrip(t *testing.T) {
 	}
 	if _, err := ReadSealed(dir, "a.txt"); err == nil {
 		t.Fatal("tampered archive must fail checksum verification")
+	}
+}
+
+// 清单列出、磁盘已删的文件必须被 Verify 判成 integrity broken：
+// 删掉不利证据正是 checksums 清单要防的篡改形态，此前只查了反方向。
+func TestVerifyDetectsMissingListedFile(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "steps", "a.log"), "keep")
+	write(t, filepath.Join(dir, "steps", "b.log"), "delete me")
+	if err := Seal(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(dir); err != nil {
+		t.Fatalf("intact archive: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "steps", "b.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(dir); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("missing listed file must be integrity error, got %v", err)
 	}
 }

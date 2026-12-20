@@ -178,6 +178,8 @@ func (l *Ledger) Append(ev Event) error {
 //     静默接受时 View 里后一条会覆盖前一条；
 //   - 哈希链：新写的事件带 prev（上一行的 sha256）；出现带链事件之后，每条都必须接链。
 //     旧文件（全部不带 prev）保持可读，从下一次追加开始接链。
+//     局限：链尾（最后一条事件）自身没有后续事件锚定，单独改写/截断它无法被链发现；
+//     这属于无签名哈希链的固有边界，防的是「改历史中间行」，不是「改最后一行」。
 func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 	f, err := os.Open(l.path)
 	if errors.Is(err, os.ErrNotExist) {

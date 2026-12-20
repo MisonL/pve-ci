@@ -154,10 +154,11 @@ func TestTokenUnknownVerbFailsBeforeClientSetup(t *testing.T) {
 // --org 只接受 orgAllowed 里的角色：maintainer 是项目角色，建出来的账号 org 权限全为 false；
 // 拼错的角色此前落服务端 4xx 再被折成 20。都要在本地就拒（30）。
 func TestUserAddRejectsInvalidOrgRole(t *testing.T) {
+	t.Setenv("PVE_CI_STATE_DIR", t.TempDir())
 	for _, role := range []string{"maintainer", "superuser", "Admin"} {
 		var code int
 		out := captureStderr(t, func() {
-			code = runUser([]string{"add", "--name", "u", "--org", role, "--offline", "--state-dir", t.TempDir()})
+			code = runUser([]string{"add", "--name", "u", "--org", role, "--offline"})
 		})
 		if code != cliexit.SchemaInvalid {
 			t.Fatalf("role=%q exit=%d, want %d (stderr=%s)", role, code, cliexit.SchemaInvalid, out)

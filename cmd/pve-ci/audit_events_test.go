@@ -64,3 +64,65 @@ func TestAuditEventsPreferServerStore(t *testing.T) {
 		t.Fatalf("windows must come from ci.db runs: created=%v final=%v events=%d", created, final, len(events))
 	}
 }
+
+// unreachable 的 run 也要闭窗：保持 open 会让之后所有 root 会话都被判 covered，审计静默失效。
+func TestAuditEventsCloseUnreachableRun(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCluster(ctx, "c1", "node"); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := st.CreateRun(ctx, store.CreateRunParams{
+		ID: "20261216T010101-p1-unre", Project: "p1", Actor: "a", Cluster: "c1", PreKey: "pk",
+		TarSHA: "t", ContentSHA: "c", ConfigSHA: "g", FlagsJSON: "{}",
+		IdempotencyKey: "k-unre", RequestHash: "rh", Priority: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRun(ctx, run.ID, "running", "unreachable", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	events, err := auditEvents(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var closed bool
+	for _, ev := range events {
+		if ev.Type == "verdict_final" && ev.RunID == run.ID {
+			closed = true
+		}
+	}
+	if !closed {
+		t.Fatal("unreachable run must close its audit window")
+	}
+}
+
+// ci.db 存在但没迁移（server 起过、还没 migrate）：退回账本，而不是报 no such table。
+func TestAuditEventsFallBackWhenStoreUnmigrated(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close() // 留一个空库，不建表
+	if _, err := auditEvents(context.Background(), dir); err != nil {
+		t.Fatalf("unmigrated store must fall back to the ledger, got %v", err)
+	}
+}

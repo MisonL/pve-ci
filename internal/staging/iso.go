@@ -163,6 +163,14 @@ func guestRelLayout(to string) (string, error) {
 	return "", fmt.Errorf("stage target %q must be under C:\\ci\\", to)
 }
 
+// ValidStageTarget 是配置期校验入口：规则与 guestRelLayout 完全一致（单一事实来源）。
+// 让 ci.json 在加载/发布时就拒掉 C:\ci\ 之外的暂存目标，而不是等到组装 ISO 时以
+// 可重试的 infra_failed 收场（那会被 CLI 按预算反复重试一个确定性的配置错误）。
+func ValidStageTarget(to string) error {
+	_, err := guestRelLayout(to)
+	return err
+}
+
 func sha256File(p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {

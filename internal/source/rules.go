@@ -40,8 +40,10 @@ type Manifest struct {
 	TotalBytes int64
 }
 
-// maxPathBytes 是规范化后的整条相对路径长度上限（Linux PATH_MAX）。
-const maxPathBytes = 4096
+// maxPathBytes 是规范化后的整条相对路径长度上限。Linux PATH_MAX 是 4096，但要给
+// 解包前缀（<StateDir>/work/<runID>/，约 30-60 字节，见 worker.prepareSource）留余量，
+// 否则 4090 字节的合法成员会在 os.OpenFile 处变成 ENAMETOOLONG（infra 失败）。
+const maxPathBytes = 4096 - 256
 
 var reservedNames = map[string]bool{
 	"CON": true, "PRN": true, "AUX": true, "NUL": true,

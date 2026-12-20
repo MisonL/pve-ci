@@ -611,7 +611,10 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		_ = s.cfg.Auth.Logout(r.Context(), c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: true})
+	// Secure 与登录同口径：明文回环部署下浏览器会丢弃带 Secure 的删除 cookie，
+	// 会话虽已服务端吊销，但客户端状态不即时清。
+	logoutSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: logoutSecure})
 	w.WriteHeader(http.StatusNoContent)
 }
 

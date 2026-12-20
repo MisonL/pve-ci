@@ -2,6 +2,7 @@ package journal
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -116,5 +117,35 @@ func TestFaultJournalFail(t *testing.T) {
 	defer l.Close()
 	if err := NewLedger(l).Append(context.Background(), ledger.TypeRunCreated, nil); err == nil {
 		t.Fatal("journal_fail must fail the write")
+	}
+}
+
+// 脱敏往返不能改数值：float64 会静默改写 >2^53 的整数（例如纳秒时间戳）。
+func TestLedgerAdapterPreservesLargeInts(t *testing.T) {
+	path := t.TempDir() + "/ledger.jsonl"
+	l, err := ledger.Open(path, epochOne{}, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	v := NewLedger(l)
+	const big = int64(9007199254740993)
+	if err := v.Append(context.Background(), ledger.TypeEvidence, map[string]any{"n": big, "note": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "9007199254740993") {
+		t.Fatalf("large int altered on disk: %s", raw)
+	}
+	evs, err := v.Events()
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("events: %v %d", err, len(evs))
+	}
+	n, ok := evs[0].Data["n"].(json.Number)
+	if !ok || n.String() != "9007199254740993" {
+		t.Fatalf("value = %#v, want exact json.Number", evs[0].Data["n"])
 	}
 }

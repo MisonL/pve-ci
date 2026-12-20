@@ -66,7 +66,11 @@ func runSupervisor(args []string) int {
 		if err != nil {
 			return 20
 		}
-		home, _ := os.UserHomeDir()
+		home, herr := os.UserHomeDir()
+		if herr != nil || home == "" {
+			eprintln("supervisor install: HOME is unset; launchd agents need a home directory")
+			return 20
+		}
 		tmpl, err := os.ReadFile(findDeployFile("launchd/dev.pve-ci-supervisor.plist.tmpl"))
 		if err != nil {
 			eprintln("supervisor install:", err)
@@ -125,33 +129,55 @@ func findDeployFile(rel string) string {
 // auditEvents 给出审计窗口的来源：v3 server 模式把 run 生命周期放在 ci.db，
 // 没有 JSONL 账本；此前 audit 只读本地账本，server 模式下永远得到"0 条窗口"，
 // 所有 root 会话都会被报成 unledgered。v1 本地模式仍读账本。
+const auditRunWindowLimit = 10000
+
 func auditEvents(ctx context.Context, stateDir string) ([]ledger.Event, error) {
-	if _, err := os.Stat(filepath.Join(stateDir, "ci.db")); err == nil {
-		st, err := store.Open(filepath.Join(stateDir, "ci.db"), store.Options{})
-		if err != nil {
-			return nil, err
-		}
-		defer st.Close()
-		runs, err := st.ListRuns(ctx, "", 10000)
-		if err != nil {
-			return nil, err
-		}
-		events := make([]ledger.Event, 0, len(runs)*2)
-		for _, r := range runs {
-			events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
-				TS: r.CreatedAt, MonoNS: r.CreatedAt.UnixNano()})
-			if r.State == "done" && !r.FinishedAt.IsZero() {
-				events = append(events, ledger.Event{Type: ledger.TypeVerdictFinal, RunID: r.ID,
-					TS: r.FinishedAt, MonoNS: r.FinishedAt.UnixNano()})
-			}
-		}
+	if events, ok := auditEventsFromStore(ctx, filepath.Join(stateDir, "ci.db")); ok {
 		return events, nil
 	}
+	// 没有可读的 v3 库（未建/未迁移/打不开）时退回本地账本，别让 audit 在过渡期直接失败。
 	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
 	if err != nil {
 		return nil, err
 	}
 	return l.Events()
+}
+
+// auditEventsFromStore 用 ci.db 里的 run 生命周期构造审计窗口。返回 ok=false 表示
+// 这个库不可用（不存在、未迁移、schema 落后），调用方退回账本。
+func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, bool) {
+	st, err := store.Open(dbPath, store.Options{})
+	if err != nil {
+		return nil, false
+	}
+	defer st.Close()
+	if v, verr := st.SchemaVersion(ctx); verr != nil || v < store.SchemaTargetVersion {
+		return nil, false
+	}
+	runs, err := st.ListRuns(ctx, "", auditRunWindowLimit)
+	if err != nil {
+		return nil, false
+	}
+	if len(runs) == auditRunWindowLimit {
+		eprintf("audit: only the newest %d runs are used as windows; older root sessions in this window may be reported as unledgered (narrow --since)\n", auditRunWindowLimit)
+	}
+	events := make([]ledger.Event, 0, len(runs)*2)
+	for _, r := range runs {
+		events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
+			TS: r.CreatedAt, MonoNS: r.CreatedAt.UnixNano()})
+		if r.State == "running" {
+			continue
+		}
+		// 除 running 外都要闭窗：unreachable 等收不了口的 run 若保持 open，之后所有
+		// root 会话都会被算成"已覆盖"，audit 从此静默失效。没有 finished_at 的用创建时刻。
+		end := r.FinishedAt
+		if end.IsZero() {
+			end = r.CreatedAt
+		}
+		events = append(events, ledger.Event{Type: ledger.TypeVerdictFinal, RunID: r.ID,
+			TS: end, MonoNS: end.UnixNano()})
+	}
+	return events, true
 }
 
 // runAudit：拉 SSH 会话时间线 vs 账本窗口。

@@ -256,3 +256,17 @@ func TestAssertGuestPathsValidatedAtParse(t *testing.T) {
 		t.Errorf("powershell.script = %q", a.Powershell.Script)
 	}
 }
+
+// 暂存目标必须在 C:\ci\ 下：C:\ 根目标（可覆盖系统盘根目录文件）在配置期就拒绝，
+// 不要等到组装 ISO 时以可重试的 infra_failed 收场。
+func TestStageTargetMustBeUnderCICi(t *testing.T) {
+	bad := replaceOnce(t, validJSON, `"from": "bin/a.exe", "to": "C:\\ci\\a.exe"`, `"from": "bin/a.exe", "to": "C:\\fx64.reg"`)
+	if _, err := load(t, bad); err == nil || !strings.Contains(err.Error(), "stage.to") {
+		t.Fatalf("drive-root stage target must be rejected at config time, err = %v", err)
+	}
+	// 嵌套目录同样非法（单一事实来源在 guestRelLayout），这里一并钉住。
+	nested := replaceOnce(t, validJSON, `"from": "bin/a.exe", "to": "C:\\ci\\a.exe"`, `"from": "bin/a.exe", "to": "C:\\ci\\sub\\a.exe"`)
+	if _, err := load(t, nested); err == nil {
+		t.Fatal("nested stage target must be rejected by the same rule")
+	}
+}

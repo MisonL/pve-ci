@@ -309,8 +309,23 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, r, "listConfigs", err)
 		return
 	}
+	offset := 0
+	if ostr := r.URL.Query().Get("offset"); ostr != "" {
+		n, perr := strconv.Atoi(ostr)
+		if perr != nil || n < 0 {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "offset must be a non-negative integer")
+			return
+		}
+		offset = n
+	}
+	if offset > len(cfgs) {
+		cfgs = nil
+	} else {
+		cfgs = cfgs[offset:]
+	}
 	if len(cfgs) > limit {
 		cfgs = cfgs[:limit]
+		w.Header().Set("X-Configs-Truncated", "true")
 	}
 	out := make([]map[string]any, 0, len(cfgs))
 	for _, c := range cfgs {
@@ -353,7 +368,7 @@ func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !reserved {
-		msg := "a token was already issued for this idempotency key"
+		msg := "a token was already issued for this idempotency key; if this request's response was lost, run `pve-ci token list` and revoke the orphan token"
 		if existing == "pending" {
 			msg = "token issuance for this idempotency key is still in progress"
 		}
