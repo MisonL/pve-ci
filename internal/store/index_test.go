@@ -61,3 +61,31 @@ func TestHotPathQueriesUseIndexes(t *testing.T) {
 		}
 	}
 }
+
+// v5 的审计索引必须真的建出来（漏进 embed 或迁移列表时其余测试不会红）。
+func TestAuditEventIndexExists(t *testing.T) {
+	s := openTempAt(t, time.Unix(1781000000, 0))
+	rows, err := s.db.Query(`PRAGMA index_list(event)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var seq int
+		var name, origin string
+		var unique, partial int
+		if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			t.Fatal(err)
+		}
+		if name == "event_run_at" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("event_run_at index missing after migration")
+	}
+}
