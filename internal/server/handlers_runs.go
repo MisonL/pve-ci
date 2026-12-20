@@ -37,44 +37,44 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	raw, err := io.ReadAll(io.LimitReader(r.Body, (4<<20)+1))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
 		return
 	}
 	if len(raw) > 4<<20 {
-		writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
+		s.writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
 		return
 	}
 	var body submitBody
 	if err := json.Unmarshal(raw, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
 	if key == "" {
-		writeErr(w, http.StatusUnprocessableEntity, "idempotency_required", "Idempotency-Key header is required")
+		s.writeErr(w, http.StatusUnprocessableEntity, "idempotency_required", "Idempotency-Key header is required")
 		return
 	}
 	if !schema.ValidProjectSlug(body.Project) {
-		writeErr(w, http.StatusUnprocessableEntity, "bad_project", "invalid project id")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_project", "invalid project id")
 		return
 	}
 	if body.TarSHA == "" || body.ConfigSHA == "" {
-		writeErr(w, http.StatusUnprocessableEntity, "bad_request", "tarSha and configSha are required")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_request", "tarSha and configSha are required")
 		return
 	}
 	if !s.can(r.Context(), sub, body.Project, auth.ActionSubmitRun) {
 		s.auditDenied(r, sub.ID, "submit_run", body.Project)
-		writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), body.Project); errors.Is(gerr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "unknown_project", "project not found")
+		s.writeErr(w, http.StatusNotFound, "unknown_project", "project not found")
 		return
 	} else if gerr != nil {
 		s.internalErr(w, r, "submitRun", gerr)
 		return
 	}
 	if s.cfg.Worker == nil {
-		writeErr(w, http.StatusServiceUnavailable, "not_ready", "worker unavailable")
+		s.writeErr(w, http.StatusServiceUnavailable, "not_ready", "worker unavailable")
 		return
 	}
 	flags := "{}"
@@ -88,24 +88,24 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case errors.Is(err, store.ErrIdempotencyConflict):
-		writeErr(w, http.StatusConflict, "idempotency_conflict", "same key with a different request body")
+		s.writeErr(w, http.StatusConflict, "idempotency_conflict", "same key with a different request body")
 		return
 	case errors.Is(err, worker.ErrSnapshotForbidden):
-		writeErr(w, http.StatusForbidden, "forbidden", "snapshot belongs to another actor")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "snapshot belongs to another actor")
 		return
 	case errors.Is(err, worker.ErrTemplateMismatch):
-		writeErr(w, http.StatusUnprocessableEntity, "config_template_mismatch",
+		s.writeErr(w, http.StatusUnprocessableEntity, "config_template_mismatch",
 			"ci.json vm.template does not match the configured template")
 		return
 	case errors.Is(err, worker.ErrBadFlags):
-		writeErr(w, http.StatusUnprocessableEntity, "bad_flags", "flags must be an object with known boolean keys")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_flags", "flags must be an object with known boolean keys")
 		return
 	case errors.Is(err, store.ErrNotFound):
-		writeErr(w, http.StatusUnprocessableEntity, "unknown_snapshot_or_config", "snapshot or ci config not found")
+		s.writeErr(w, http.StatusUnprocessableEntity, "unknown_snapshot_or_config", "snapshot or ci config not found")
 		return
 	case errors.Is(err, store.ErrForbiddenActor):
 		s.auditDenied(r, sub.ID, "submit_run", body.Project)
-		writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	case err != nil:
 		// worker/store 的原始错误可能带节点地址或 schema 细节：只进日志，不回显。
@@ -117,19 +117,19 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	if created {
 		status = http.StatusAccepted
 	}
-	writeJSON(w, status, map[string]any{"runId": run.ID, "state": run.State, "attachedTo": run.AttachedTo})
+	s.writeJSON(w, status, map[string]any{"runId": run.ID, "state": run.State, "attachedTo": run.AttachedTo})
 }
 
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	project := r.URL.Query().Get("project")
 	if project == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "project query required")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "project query required")
 		return
 	}
 	if !s.can(r.Context(), sub, project, auth.ActionReadRun) {
 		s.auditDenied(r, sub.ID, "list_runs", project)
-		writeErr(w, http.StatusForbidden, "forbidden", "read_run role required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "read_run role required")
 		return
 	}
 	runs, err := s.cfg.Store.ListRuns(r.Context(), project, 50)
@@ -141,8 +141,13 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	for _, run := range runs {
 		out = append(out, runSummary(run))
 	}
-	writeJSON(w, http.StatusOK, out)
+	s.writeJSON(w, http.StatusOK, out)
 }
+
+const (
+	eventsDefaultLimit = 1000
+	eventsMaxLimit     = 5000
+)
 
 func runSummary(run *store.Run) map[string]any {
 	var verdict any
@@ -163,7 +168,7 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, runSummary(run))
+	s.writeJSON(w, http.StatusOK, runSummary(run))
 }
 
 func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
@@ -173,22 +178,37 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	// 分页上限：event 表按 run 增长，无上限的读会把整段事件流一次读进内存并原样下发。
+	// 一次多取一条用来判断是否还有下一页（X-Next-After 给出续读游标）。
+	limit := eventsDefaultLimit
+	if lstr := r.URL.Query().Get("limit"); lstr != "" {
+		n, perr := strconv.Atoi(lstr)
+		if perr != nil || n <= 0 || n > eventsMaxLimit {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "limit must be between 1 and 5000")
+			return
+		}
+		limit = n
+	}
 	var evs []store.Event
 	var err error
 	if epStr := r.URL.Query().Get("epoch"); epStr != "" {
 		// 新游标 (epoch, seq)：兼容旧客户端（只带 after 时仍是原 seq 语义）。
 		epoch, perr := strconv.ParseInt(epStr, 10, 64)
 		if perr != nil || epoch < 0 {
-			writeErr(w, http.StatusBadRequest, "invalid_args", "epoch must be a non-negative integer")
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "epoch must be a non-negative integer")
 			return
 		}
-		evs, err = s.cfg.Store.EventsAfter(r.Context(), run.ID, epoch, after)
+		evs, err = s.cfg.Store.EventsAfterPage(r.Context(), run.ID, epoch, after, limit+1)
 	} else {
-		evs, err = s.cfg.Store.Events(r.Context(), run.ID, after)
+		evs, err = s.cfg.Store.EventsPage(r.Context(), run.ID, after, limit+1)
 	}
 	if err != nil {
 		s.internalErr(w, r, "getEvents", err)
 		return
+	}
+	if len(evs) > limit {
+		evs = evs[:limit]
+		w.Header().Set("X-Next-After", strconv.FormatInt(evs[len(evs)-1].Seq, 10))
 	}
 	out := make([]map[string]any, 0, len(evs))
 	for _, ev := range evs {
@@ -196,7 +216,7 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
 			"epoch": ev.Epoch, "seq": ev.Seq, "type": ev.Type, "at": ev.At, "data": json.RawMessage(archive.Redact(ev.Data)),
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
@@ -206,34 +226,40 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.can(r.Context(), sub, run.Project, auth.ActionReadLogs) {
-		writeErr(w, http.StatusForbidden, "forbidden", "read_logs role required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "read_logs role required")
 		return
 	}
 	step := r.PathValue("step")
 	if !validStepName(step) {
-		writeErr(w, http.StatusBadRequest, "bad_request", "invalid step name")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid step name")
 		return
 	}
 	dir, ok := s.archiveDir(run)
 	if !ok {
-		writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
+		s.writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
 		return
 	}
 	// 与 CLI logs 同口径：只有经 checksums 校验的文件才发出去。
-	b, err := archive.ReadSealed(dir, "steps/"+step+".log")
+	// 流式读取（先算摘要比对清单，再流式脱敏输出）：单份日志最大可达 500MiB，
+	// 整份读进内存会把并发请求打成 OOM。
+	f, err := archive.OpenSealed(dir, "steps/"+step+".log")
 	if err != nil {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			writeErr(w, http.StatusNotFound, "not_found", "log not found")
+			s.writeErr(w, http.StatusNotFound, "not_found", "log not found")
 		case errors.Is(err, archive.ErrIntegrity):
-			writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
+			s.writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
 		default:
 			s.internalErr(w, r, "getLogs", err)
 		}
 		return
 	}
+	defer f.Close()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write(archive.Redact(b))
+	if err := archive.StreamRedact(w, f); err != nil {
+		// 响应头已发出，只能记日志；连接中断是客户端侧原因，不代表服务故障。
+		s.logf("getLogs %s: stream: %v", step, err)
+	}
 }
 
 func validStepName(s string) bool {
@@ -249,7 +275,8 @@ func validStepName(s string) bool {
 	return !strings.Contains(s, "..")
 }
 
-// getArtifact 返回归档 tar 流；X-Archive-SHA256 是该 tar 的原始摘要，内容已脱敏。
+// getArtifact 返回归档 tar 流；X-Archive-SHA256 是脱敏后 tar 流的摘要（与 SECURITY.md 同口径），
+// 不是原始证据的摘要——原文只在服务端，出口一律先脱敏。
 func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	run, ok := s.runOrErr(w, r, sub)
@@ -257,17 +284,17 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.PathValue("n") != "1" {
-		writeErr(w, http.StatusNotFound, "not_found", "artifact index out of range")
+		s.writeErr(w, http.StatusNotFound, "not_found", "artifact index out of range")
 		return
 	}
 	dir, ok := s.archiveDir(run)
 	if !ok {
-		writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
+		s.writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
 		return
 	}
 	if err := archive.Verify(dir); err != nil {
 		if errors.Is(err, archive.ErrIntegrity) {
-			writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
+			s.writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
 		} else {
 			s.internalErr(w, r, "getArtifact", err)
 		}
@@ -319,19 +346,33 @@ func writeArchiveTar(dir string, dst io.Writer) (string, error) {
 	sort.Strings(files)
 	hw := newHashWriter(dst)
 	tw := tar.NewWriter(hw)
+	// 小文件内存脱敏；大文件流式脱敏到临时文件再打包（tar 头需要长度）。
+	// 单份证据最大 500MiB，整份读进内存会让并发下载把服务打成 OOM。
+	memoryCap := artifactMemoryCap
 	for _, rel := range files {
-		b, rerr := os.ReadFile(filepath.Join(dir, rel))
-		if rerr != nil {
-			return "", rerr
+		p := filepath.Join(dir, rel)
+		fi, serr := os.Stat(p)
+		if serr != nil {
+			return "", serr
 		}
-		if rel != "attestation.json" {
-			b = archive.Redact(b)
+		if fi.Size() <= memoryCap {
+			b, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return "", rerr
+			}
+			if rel != "attestation.json" {
+				b = archive.Redact(b)
+			}
+			if werr := tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o600, Size: int64(len(b))}); werr != nil {
+				return "", werr
+			}
+			if _, werr := tw.Write(b); werr != nil {
+				return "", werr
+			}
+			continue
 		}
-		if werr := tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o600, Size: int64(len(b))}); werr != nil {
-			return "", werr
-		}
-		if _, werr := tw.Write(b); werr != nil {
-			return "", werr
+		if err := writeLargeEntry(tw, p, rel); err != nil {
+			return "", err
 		}
 	}
 	if err := tw.Close(); err != nil {
@@ -339,6 +380,46 @@ func writeArchiveTar(dir string, dst io.Writer) (string, error) {
 	}
 	return hw.Sum(), nil
 }
+
+// writeLargeEntry 把大文件流式脱敏到临时文件后写进 tar（长度未知时先落到磁盘，
+// 不整份读进内存）。attestation.json 不脱敏，原样流式拷贝。
+func writeLargeEntry(tw *tar.Writer, p, rel string) error {
+	src, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp("", "pveci-redact-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if rel == "attestation.json" {
+		_, err = io.Copy(tmp, src)
+	} else {
+		err = archive.StreamRedact(tmp, src)
+	}
+	if err != nil {
+		return err
+	}
+	fi, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o600, Size: fi.Size()}); err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err = io.Copy(tw, tmp)
+	return err
+}
+
+// artifactMemoryCap 是打包时单文件走内存脱敏的上限；超过则流式落到临时文件。
+// 变量而非常量：测试可以调小以覆盖大文件路径。
+var artifactMemoryCap int64 = 4 << 20
 
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
@@ -349,11 +430,11 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 	own := run.Actor == sub.ID && s.can(r.Context(), sub, run.Project, auth.ActionCancelOwn)
 	other := s.can(r.Context(), sub, run.Project, auth.ActionCancelOther)
 	if !own && !other {
-		writeErr(w, http.StatusForbidden, "forbidden", "cancel not allowed")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "cancel not allowed")
 		return
 	}
 	if run.State == "done" {
-		writeErr(w, http.StatusConflict, "run_finished", "run already finished")
+		s.writeErr(w, http.StatusConflict, "run_finished", "run already finished")
 		return
 	}
 	if err := s.cfg.Store.RequestCancel(r.Context(), run.ID); err != nil {
@@ -361,7 +442,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), sub.ID, "cancel_run", run.ID, "ok", nil)
-	writeJSON(w, http.StatusOK, map[string]any{"runId": run.ID, "cancelRequested": true})
+	s.writeJSON(w, http.StatusOK, map[string]any{"runId": run.ID, "cancelRequested": true})
 }
 
 func (s *Server) waitRun(w http.ResponseWriter, r *http.Request) {
@@ -379,25 +460,27 @@ func (s *Server) waitRun(w http.ResponseWriter, r *http.Request) {
 	if timeout > waitMax {
 		timeout = waitMax
 	}
-	deadline := time.Now().Add(timeout)
+	deadline := s.now().Add(timeout)
 	for {
 		cur, err := s.cfg.Store.GetRun(r.Context(), run.ID)
 		if err != nil {
-			writeErr(w, http.StatusNotFound, "not_found", "run not found")
+			s.writeErr(w, http.StatusNotFound, "not_found", "run not found")
 			return
 		}
 		if cur.State == "done" {
-			writeJSON(w, http.StatusOK, runSummary(cur))
+			s.writeJSON(w, http.StatusOK, runSummary(cur))
 			return
 		}
-		if time.Now().After(deadline) {
-			writeErr(w, http.StatusRequestTimeout, "wait_timeout", "run still in progress")
+		if s.now().After(deadline) {
+			s.writeErr(w, http.StatusRequestTimeout, "wait_timeout", "run still in progress")
 			return
 		}
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(100 * time.Millisecond):
+		// 500ms 轮询：100ms 时每个等待中的客户端每秒打 10 次 DB，几十个 agent
+		// 同时 wait 就把 SQLite 读侧打成热点。
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
@@ -422,7 +505,12 @@ func (h *hashWriter) Sum() string {
 func (s *Server) listClusters(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if sub == nil {
-		writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
+		s.writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
+		return
+	}
+	// 集群清单是全局基础设施元数据（节点地址），与 capacity 同口径只对组织管理员开放。
+	if !s.isOrgAdmin(sub) {
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
@@ -430,5 +518,5 @@ func (s *Server) listClusters(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, r, "listClusters", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, clusters)
+	s.writeJSON(w, http.StatusOK, clusters)
 }

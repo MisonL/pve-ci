@@ -12,7 +12,7 @@ import (
 func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	var body struct {
@@ -20,25 +20,25 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		OrgRole  string `json:"orgRole"`
 	}
-	if !readJSON(w, r, &body) {
+	if !s.readJSON(w, r, &body) {
 		return
 	}
 	if body.Name == "" {
-		writeErr(w, http.StatusUnprocessableEntity, "bad_name", "name is required")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_name", "name is required")
 		return
 	}
 	if len(body.Password) < 8 {
-		writeErr(w, http.StatusUnprocessableEntity, "weak_password", "password must be at least 8 characters")
+		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", "password must be at least 8 characters")
 		return
 	}
 	switch body.OrgRole {
 	case "viewer", "runner", "admin":
 	default:
-		writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetUserByName(r.Context(), body.Name); gerr == nil {
-		writeErr(w, http.StatusConflict, "user_exists", "user already exists")
+		s.writeErr(w, http.StatusConflict, "user_exists", "user already exists")
 		return
 	} else if !errors.Is(gerr, store.ErrNotFound) {
 		s.internalErr(w, r, "adminCreateUser", gerr)
@@ -47,12 +47,84 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	id, err := s.cfg.Auth.CreateUser(r.Context(), body.Name, body.Password, body.OrgRole)
 	if err != nil {
 		if errors.Is(err, auth.ErrForbidden) {
-			writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
+			s.writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
 			return
 		}
 		s.internalErr(w, r, "adminCreateUser", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "create_user", body.Name, "ok", map[string]any{"orgRole": body.OrgRole})
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id, "name": body.Name, "orgRole": body.OrgRole})
+	s.writeJSON(w, http.StatusCreated, map[string]string{"id": id, "name": body.Name, "orgRole": body.OrgRole})
+}
+
+// adminDisableUser 停用账号并吊销其会话与 PAT（auth.DisableUser 已有实现，此前没有 HTTP 入口，
+// 运维只能直改数据库）。
+func (s *Server) adminDisableUser(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	if !s.isOrgAdmin(sub) {
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "user id required")
+		return
+	}
+	u, err := s.cfg.Store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeErr(w, http.StatusNotFound, "not_found", "user not found")
+		return
+	} else if err != nil {
+		s.internalErr(w, r, "adminDisableUser", err)
+		return
+	}
+	if u.ID == sub.ID {
+		// 自锁会把最后一个管理员踢出去；交给另一个管理员操作。
+		s.writeErr(w, http.StatusConflict, "self_disable", "cannot disable your own account")
+		return
+	}
+	if err := s.cfg.Auth.DisableUser(r.Context(), id); err != nil {
+		s.internalErr(w, r, "adminDisableUser", err)
+		return
+	}
+	s.audit(r.Context(), sub.ID, "disable_user", u.Name, "ok", nil)
+	s.writeJSON(w, http.StatusOK, map[string]string{"id": u.ID, "status": "disabled"})
+}
+
+// adminSetPassword 由组织管理员重置账号口令（改口令同时吊销既有凭据，见 auth.ChangePassword）。
+func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	if !s.isOrgAdmin(sub) {
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		Password string `json:"password"`
+	}
+	if !s.readJSON(w, r, &body) {
+		return
+	}
+	if len(body.Password) < 8 {
+		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", "password must be at least 8 characters")
+		return
+	}
+	u, err := s.cfg.Store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeErr(w, http.StatusNotFound, "not_found", "user not found")
+		return
+	} else if err != nil {
+		s.internalErr(w, r, "adminSetPassword", err)
+		return
+	}
+	if err := s.cfg.Auth.ChangePassword(r.Context(), id, body.Password); err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			s.writeErr(w, http.StatusConflict, "user_disabled", "user is disabled")
+			return
+		}
+		s.internalErr(w, r, "adminSetPassword", err)
+		return
+	}
+	s.audit(r.Context(), sub.ID, "change_password", u.Name, "ok", nil)
+	s.writeJSON(w, http.StatusOK, map[string]string{"id": u.ID})
 }

@@ -377,8 +377,9 @@ func TestProjectScopedReadsAuditTokensAndSecondInstance(t *testing.T) {
 	fx := newServerFx(t)
 	_ = fx.seedRun("p1", "20261216T010101-p1-ffff", "queued")
 	runnerB := fx.patFor("p2", "runner")
-	if fx.do("GET", "/v1/runs/20261216T010101-p1-ffff", "", runnerB, "", "").Code != http.StatusForbidden {
-		t.Fatal("cross-project read must 403")
+	// 与「不存在」同形（404）：403/404 的差异会暴露 run id 是否存在。
+	if got := fx.do("GET", "/v1/runs/20261216T010101-p1-ffff", "", runnerB, "", "").Code; got != http.StatusNotFound {
+		t.Fatalf("cross-project read must 404 (existence must not leak), got %d", got)
 	}
 	if fx.do("GET", "/v1/audit", "", runnerB, "", "").Code != http.StatusForbidden {
 		t.Fatal("audit gate")
@@ -386,7 +387,7 @@ func TestProjectScopedReadsAuditTokensAndSecondInstance(t *testing.T) {
 	if fx.do("GET", "/v1/audit", "", fx.adminPAT(), "", "").Code != http.StatusOK {
 		t.Fatal("admin audit")
 	}
-	rec := fx.do("POST", "/v1/projects/p2/tokens", "", fx.projectAdminPAT("p2"), "", `{"role":"viewer"}`)
+	rec := fx.do("POST", "/v1/projects/p2/tokens", "", fx.projectAdminPAT("p2"), "k-tok-p2", `{"role":"viewer"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("project token: %d %s", rec.Code, rec.Body.String())
 	}
@@ -398,7 +399,7 @@ func TestProjectScopedReadsAuditTokensAndSecondInstance(t *testing.T) {
 
 func TestRevokeTokenScopedToProject(t *testing.T) {
 	fx := newServerFx(t)
-	rec := fx.do("POST", "/v1/projects/p1/tokens", "", fx.projectAdminPAT("p1"), "", `{"role":"runner"}`)
+	rec := fx.do("POST", "/v1/projects/p1/tokens", "", fx.projectAdminPAT("p1"), "k-tok-p1", `{"role":"runner"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1091,9 +1092,12 @@ func TestArchiveDirRejectsNonCanonicalArchive(t *testing.T) {
 	if dir, ok := fx.s.archiveDir(run2); ok {
 		t.Fatalf("non-canonical archive must be rejected, got %q", dir)
 	}
-	// 合法布局仍要认得。
+	// 合法布局且已封存仍要认得（未封存目录可能正在写入，checksums 不完整）。
 	goodRel := "p1/2026/12/16/" + run.ID
 	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(goodRel), "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Seal(filepath.Join(fx.dir, filepath.FromSlash(goodRel))); err != nil {
 		t.Fatal(err)
 	}
 	run3 := &store.Run{ID: run.ID, Project: "p1", VerdictJSON: []byte(`{"archive":"` + goodRel + `"}`)}
@@ -1544,5 +1548,266 @@ func TestOversizedBodiesAre413(t *testing.T) {
 	rec = fx.do("POST", "/v1/admin/users", "", admin, "", `{"name":"`+strings.Repeat("x", (4<<20)+10))
 	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "body_too_large") {
 		t.Fatalf("oversized JSON body: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// events 必须有分页上限：无上限时一个事件很多的 run 会把整段事件流读进内存并原样下发。
+func TestEventsPagination(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	run := fx.seedRun("p1", "20261216T010101-p1-evt1", "running")
+	for i := 1; i <= 5; i++ {
+		if _, err := fx.st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: 1, Type: "log", Data: []byte(`{"i":` + strconv.Itoa(i) + `}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admin := fx.adminPAT()
+	rec := fx.do("GET", "/v1/runs/"+run.ID+"/events?limit=2", "", admin, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("events: %d %s", rec.Code, rec.Body.String())
+	}
+	var evs []struct {
+		Seq int64 `json:"seq"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &evs); err != nil || len(evs) != 2 {
+		t.Fatalf("page 1: %d events %v (%s)", len(evs), err, rec.Body.String())
+	}
+	if next := rec.Header().Get("X-Next-After"); next != strconv.FormatInt(evs[1].Seq, 10) {
+		t.Fatalf("X-Next-After = %q, want %d", next, evs[1].Seq)
+	}
+	rec = fx.do("GET", "/v1/runs/"+run.ID+"/events?limit=2&after="+rec.Header().Get("X-Next-After"), "", admin, "", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &evs); err != nil || len(evs) != 2 {
+		t.Fatalf("page 2: %d events (%s)", len(evs), rec.Body.String())
+	}
+	// 最后一页没有更多：不带 X-Next-After。
+	rec = fx.do("GET", "/v1/runs/"+run.ID+"/events?limit=2&after="+rec.Header().Get("X-Next-After"), "", admin, "", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &evs); err != nil || len(evs) != 1 {
+		t.Fatalf("page 3: %d events (%s)", len(evs), rec.Body.String())
+	}
+	if next := rec.Header().Get("X-Next-After"); next != "" {
+		t.Fatalf("last page must not advertise a next cursor: %q", next)
+	}
+	if rec := fx.do("GET", "/v1/runs/"+run.ID+"/events?limit=0", "", admin, "", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("limit=0 must be 400, got %d", rec.Code)
+	}
+	if rec := fx.do("GET", "/v1/runs/"+run.ID+"/events?limit=999999", "", admin, "", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("limit over max must be 400, got %d", rec.Code)
+	}
+}
+
+// 大文件（>4MiB）走临时文件流式脱敏：内容仍脱敏、摘要仍与目录一致。
+func TestArtifactLargeFileStreamedRedacted(t *testing.T) {
+	fx := newServerFx(t)
+	r := fx.completedRunWithArchive("small")
+	run, err := fx.st.GetRun(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, ok := fx.s.archiveDir(run)
+	if !ok {
+		t.Fatal("archive missing")
+	}
+	// 追加一个 5MiB 日志（含内网地址），重新封存。
+	// 调小内存阈值，让这个文件走临时文件流式路径（词边界要留空格，否则 IP 粘在字里不构成独立 token）。
+	oldCap := artifactMemoryCap
+	artifactMemoryCap = 1024
+	t.Cleanup(func() { artifactMemoryCap = oldCap })
+	big := strings.Repeat("payload 192.0.2.19 line\n", 100)
+	if err := os.WriteFile(filepath.Join(dir, "steps", "big.log"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Seal(dir); err != nil {
+		t.Fatal(err)
+	}
+	resp := fx.do("GET", "/v1/runs/"+r+"/artifacts/1", "", fx.adminPAT(), "", "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("artifact: %d %s", resp.Code, resp.Body.String())
+	}
+	body := resp.Body.String()
+	if strings.Contains(body, "192.0.2.19") {
+		t.Fatal("large file leaked internal address")
+	}
+	if got := resp.Header().Get("X-Archive-SHA256"); got != fx.archiveSHA(r) {
+		t.Fatalf("archive sha = %q, want %q", got, fx.archiveSHA(r))
+	}
+}
+
+// 集群清单是全局基础设施元数据：非组织管理员不能读。
+func TestClustersRequireOrgAdmin(t *testing.T) {
+	fx := newServerFx(t)
+	runner := fx.patFor("p1", "runner")
+	if rec := fx.do("GET", "/v1/clusters", "", runner, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("runner clusters: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/clusters", "", fx.adminPAT(), "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("admin clusters: %d", rec.Code)
+	}
+}
+
+// 项目管理员可以看本项目的审计；全局审计仍只对 org admin。
+func TestAuditProjectScope(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	r1 := fx.seedRun("p1", "20261216T010101-p1-aud1", "queued")
+	_ = fx.seedRun("p2", "20261216T010101-p2-aud2", "queued")
+	_ = fx.st.AppendAudit(ctx, "u1", "submit_run", r1.ID, "ok", nil)
+	_ = fx.st.AppendAudit(ctx, "u1", "submit_run", "20261216T010101-p2-aud2", "ok", nil)
+	p1admin := fx.patFor("p1", "admin")
+	rec := fx.do("GET", "/v1/audit?project=p1", "", p1admin, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("project audit: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "20261216T010101-p2-aud2") {
+		t.Fatalf("project audit leaked another project's rows: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "20261216T010101-p1-aud1") {
+		t.Fatalf("project audit missing own rows: %s", rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/audit", "", p1admin, "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("global audit must stay org-admin only: %d", rec.Code)
+	}
+}
+
+// ci-configs 列表必须有分页上限（每份带 raw 原文）。
+func TestListConfigsPagination(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	for _, sha := range []string{"cfg2", "cfg3"} {
+		if err := fx.st.PutCIConfig(ctx, "p1", sha, "2", []byte(`{"schemaVersion":2}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admin := fx.projectAdminPAT("p1")
+	if rec := fx.do("GET", "/v1/projects/p1/ci-configs?limit=2", "", admin, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("list: %d %s", rec.Code, rec.Body.String())
+	}
+	var out []map[string]any
+	rec := fx.do("GET", "/v1/projects/p1/ci-configs?limit=2", "", admin, "", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out) != 2 {
+		t.Fatalf("limit=2 -> %d rows (%v)", len(out), err)
+	}
+	if rec := fx.do("GET", "/v1/projects/p1/ci-configs?limit=0", "", admin, "", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("limit=0 must be 400, got %d", rec.Code)
+	}
+}
+
+// 会话 cookie 的 Secure 只在 HTTPS 下设置：恒为 true 时本机/内网 HTTP 调试永远登录不上。
+func TestSessionCookieSecureOnlyOverTLS(t *testing.T) {
+	fx := newServerFx(t)
+	req := httptest.NewRequest("POST", "/v1/login", strings.NewReader(`{"name":"admin","password":"pw-admin-1"}`))
+	req.Header.Set("X-PVE-CI-Client", "cli")
+	rec := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
+	}
+	var found bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie {
+			found = true
+			if c.Secure {
+				t.Fatal("plaintext HTTP login must not set Secure (cookie would be dropped)")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("session cookie missing")
+	}
+	// HTTPS（TLS 已终止）下必须带 Secure。
+	req = httptest.NewRequest("POST", "/v1/login", strings.NewReader(`{"name":"admin","password":"pw-admin-1"}`))
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec, req)
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie && !c.Secure {
+			t.Fatal("https login must set Secure")
+		}
+	}
+}
+
+// 安全响应头：CSP 必须存在（含默认拒绝与 frame-ancestors）；TLS 下带 HSTS。
+func TestSecurityHeaders(t *testing.T) {
+	fx := newServerFx(t)
+	rec := fx.do("GET", "/healthz", "", "", "", "")
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("CSP = %q", csp)
+	}
+	if rec.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatal("plaintext response must not advertise HSTS")
+	}
+	req := httptest.NewRequest("GET", "/healthz", nil)
+	req.TLS = &tls.ConnectionState{}
+	rec2 := httptest.NewRecorder()
+	fx.s.Handler().ServeHTTP(rec2, req)
+	if rec2.Header().Get("Strict-Transport-Security") == "" {
+		t.Fatal("TLS response must set HSTS")
+	}
+}
+
+// 用户管理补两个 HTTP 入口：停用（连带吊销会话/PAT）与重置口令。
+func TestAdminDisableUserAndSetPassword(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	admin := fx.adminPAT()
+	bob, err := fx.st.GetUserByName(ctx, "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 非组织管理员（项目 admin）不能动用户。
+	if rec := fx.do("POST", "/v1/admin/users/"+bob.ID+"/disable", "", fx.projectAdminPAT("p1"), "", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("project admin disable: %d", rec.Code)
+	}
+	// 重置口令：旧口令失效、新口令可登录。
+	rec := fx.do("POST", "/v1/admin/users/"+bob.ID+"/password", "", admin, "", `{"password":"newpw-12345"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set password: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, _, err := fx.auth.Login(ctx, "runner", "pw-runner1", "ua", "192.0.2.9"); err == nil {
+		t.Fatal("old password must fail after reset")
+	}
+	if _, _, err := fx.auth.Login(ctx, "runner", "newpw-12345", "ua", "192.0.2.9"); err != nil {
+		t.Fatalf("new password must work: %v", err)
+	}
+	// 停用：账号不可再登录。
+	if rec := fx.do("POST", "/v1/admin/users/"+bob.ID+"/disable", "", admin, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("disable: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, _, err := fx.auth.Login(ctx, "runner", "newpw-12345", "ua", "192.0.2.9"); err == nil {
+		t.Fatal("disabled user must not log in")
+	}
+	// 管理员不能停用自己（会把最后一个管理员踢出去）。
+	adminUser, err := fx.st.GetUserByName(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("POST", "/v1/admin/users/"+adminUser.ID+"/disable", "", admin, "", ""); rec.Code != http.StatusConflict {
+		t.Fatalf("self disable: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 建令牌必须带幂等键：同一 key 重放 409（同一枚 PAT 不会被铸两次），缺 key 422。
+func TestCreateTokenIsIdempotent(t *testing.T) {
+	fx := newServerFx(t)
+	admin := fx.projectAdminPAT("p1")
+	if rec := fx.do("POST", "/v1/projects/p1/tokens", "", admin, "", `{"role":"runner"}`); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("missing idempotency key: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := fx.do("POST", "/v1/projects/p1/tokens", "", admin, "k-token-1", `{"role":"runner"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first: %d %s", rec.Code, rec.Body.String())
+	}
+	var first struct{ ID, Token string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil || first.Token == "" {
+		t.Fatalf("first token: %v %s", err, rec.Body.String())
+	}
+	rec = fx.do("POST", "/v1/projects/p1/tokens", "", admin, "k-token-1", `{"role":"runner"}`)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "token_already_issued") {
+		t.Fatalf("replay must 409, got %d %s", rec.Code, rec.Body.String())
+	}
+	// 不同 key 才能再铸一枚。
+	rec = fx.do("POST", "/v1/projects/p1/tokens", "", admin, "k-token-2", `{"role":"runner"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("different key: %d %s", rec.Code, rec.Body.String())
 	}
 }

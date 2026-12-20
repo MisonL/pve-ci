@@ -127,11 +127,19 @@ func NewHTTPServer(addr string, h http.Handler, logW io.Writer) *http.Server {
 }
 
 // securityHeaders 给所有响应加基础安全头；CSP 由页面自身模板控制。
+// securityHeaders 给所有响应加基础安全头；CSP 由页面自身模板控制。
+// UI 页含内联脚本（login/index），script 与 style 允许 inline，但禁止外部源。
 func securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "+
+				"img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		if r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		h.ServeHTTP(w, r)
 	})
 }
@@ -146,7 +154,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.rateAllowed(clientIP(r)) {
-		writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+		s.writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
 	}
 	if r.URL.Path == "/v1/login" && r.Method == http.MethodPost {
@@ -160,19 +168,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	bearer := bearerToken(r)
 	if tok != "" && bearer != "" {
-		writeErr(w, http.StatusBadRequest, "dual_credentials", "cookie and bearer are mutually exclusive")
+		s.writeErr(w, http.StatusBadRequest, "dual_credentials", "cookie and bearer are mutually exclusive")
 		return
 	}
 	sub, err := s.cfg.Auth.Authenticate(ctx, tok, bearer)
 	if err != nil {
 		s.auditAuthFailure(r)
-		writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
+		s.writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
 		return
 	}
 	if isUnsafe(r.Method) && bearer == "" {
 		if err := s.cfg.Auth.CheckCSRF(ctx, tok, r.Header.Get("X-CSRF-Token")); err != nil {
 			s.auditDenied(r, sub.ID, "csrf", r.URL.Path)
-			writeErr(w, http.StatusForbidden, "csrf_required", "missing or invalid CSRF token")
+			s.writeErr(w, http.StatusForbidden, "csrf_required", "missing or invalid CSRF token")
 			return
 		}
 	}
@@ -207,6 +215,8 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("POST /v1/admin/clusters", s.adminAddCluster)
 	s.mux.HandleFunc("POST /v1/admin/users", s.adminCreateUser)
+	s.mux.HandleFunc("POST /v1/admin/users/{id}/disable", s.adminDisableUser)
+	s.mux.HandleFunc("POST /v1/admin/users/{id}/password", s.adminSetPassword)
 	s.mux.HandleFunc("GET /v1/admin/tokens", s.adminListTokens)
 	s.mux.HandleFunc("POST /v1/admin/reap", s.adminReap)
 	s.mux.HandleFunc("GET /v1/capacity", s.capacity)
@@ -422,14 +432,17 @@ func (s *Server) isOrgAdmin(sub *auth.Subject) bool {
 
 // ---------- responses ----------
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	// Encode 写失败（客户端断开、连接重置）此前静默丢弃：记一行日志，别让响应截断无迹可查。
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		s.logf("writeJSON %d: %v", status, err)
+	}
 }
 
-func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]string{"code": code, "message": msg})
+func (s *Server) writeErr(w http.ResponseWriter, status int, code, msg string) {
+	s.writeJSON(w, status, map[string]string{"code": code, "message": msg})
 }
 
 // internalErr 是 500 的统一出口：原始错误（可能含存储路径、SQL 片段等实现细节）
@@ -440,7 +453,7 @@ func (s *Server) internalErr(w http.ResponseWriter, r *http.Request, op string, 
 
 func (s *Server) internalErrCode(w http.ResponseWriter, r *http.Request, op, code string, err error) {
 	s.logf("%s %s: %v", op, r.URL.Path, err)
-	writeErr(w, http.StatusInternalServerError, code, "internal error")
+	s.writeErr(w, http.StatusInternalServerError, code, "internal error")
 }
 
 // logf 是服务端日志唯一出口：写 cfg.Log（生产为轮转后的 server.log），并且一律先脱敏，
@@ -451,7 +464,7 @@ func (s *Server) logf(format string, args ...any) {
 	s.log.Println(string(red))
 }
 
-func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+func (s *Server) readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	defer r.Body.Close()
 	// MaxBytesReader 在超限时报 MaxBytesError：此前 LimitReader 静默截断，
 	// 一个超限请求会以 "invalid JSON" 收场，客户端以为体是坏的。
@@ -459,11 +472,11 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		if isMaxBytesError(err) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
+			s.writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
 			return false
 		}
 		// 固定文案：解码器错误会带偏移/原始片段，属于实现细节，只走日志脱敏不失真的出口。
-		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return false
 	}
 	return true
@@ -485,42 +498,45 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	// 但状态必须显式可见——此前它只活在 worker 进程内，运维看不到。
 	degraded := s.cfg.Worker != nil && s.cfg.Worker.Degraded()
 	if r.URL.Path == "/healthz" {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "degraded": degraded})
+		s.writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "degraded": degraded})
 		return
 	}
 	// readyz 要求 store 可查询。
 	if _, err := s.cfg.Store.ListProjects(r.Context()); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "not_ready", "store unavailable")
+		s.writeErr(w, http.StatusServiceUnavailable, "not_ready", "store unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "degraded": degraded})
+	s.writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "degraded": degraded})
 }
 
 // ---------- login / logout ----------
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !loginOriginAllowed(r) {
-		writeErr(w, http.StatusForbidden, "forbidden", "cross-origin login rejected")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "cross-origin login rejected")
 		return
 	}
 	var body struct {
 		Name     string `json:"name"`
 		Password string `json:"password"`
 	}
-	if !readJSON(w, r, &body) {
+	if !s.readJSON(w, r, &body) {
 		return
 	}
 	tok, csrf, err := s.cfg.Auth.Login(r.Context(), body.Name, body.Password, r.UserAgent(), clientIP(r))
 	switch {
 	case errors.Is(err, auth.ErrLocked):
-		writeErr(w, http.StatusLocked, "locked", "too many attempts; try later")
+		s.writeErr(w, http.StatusLocked, "locked", "too many attempts; try later")
 		return
 	case err != nil:
-		writeErr(w, http.StatusUnauthorized, "bad_credentials", "invalid credentials")
+		s.writeErr(w, http.StatusUnauthorized, "bad_credentials", "invalid credentials")
 		return
 	}
+	// Secure 只在 HTTPS 下设置：恒为 true 时，http://127.0.0.1 的本机/内网调试场景
+	// 浏览器不会回传 cookie，登录永远"成功但未登录"。
+	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true, Secure: true,
+		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true, Secure: secure,
 		SameSite: http.SameSiteStrictMode, MaxAge: int((12 * time.Hour).Seconds()),
 	})
 	sub, _ := s.cfg.Auth.Authenticate(r.Context(), tok, "")
@@ -532,7 +548,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if sub != nil {
 		resp["user"] = map[string]string{"id": sub.ID, "name": sub.Name, "orgRole": sub.OrgRole}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 // loginOriginAllowed 防 login CSRF：浏览器跨站 POST 必带 Origin（或至少 Referer）。
@@ -605,12 +621,13 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) runOrErr(w http.ResponseWriter, r *http.Request, sub *auth.Subject) (*store.Run, bool) {
 	run, err := s.cfg.Store.GetRun(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", "run not found")
+		s.writeErr(w, http.StatusNotFound, "not_found", "run not found")
 		return nil, false
 	}
 	if !s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {
 		s.auditDenied(r, sub.ID, "read_run", run.ID)
-		writeErr(w, http.StatusForbidden, "forbidden", "read_run role required")
+		// 与「不存在」同形：403/404 的差异会暴露 run id 是否存在。
+		s.writeErr(w, http.StatusNotFound, "not_found", "run not found")
 		return nil, false
 	}
 	return run, true
@@ -635,6 +652,10 @@ func (s *Server) archiveDir(run *store.Run) (string, bool) {
 	}
 	dir := filepath.Join(s.cfg.StateDir, filepath.FromSlash(v.Archive))
 	if _, err := os.Stat(dir); err != nil {
+		return "", false
+	}
+	// 只认封存归档：未封存的目录可能正在写入，checksums 不完整，读出去就是半份证据。
+	if !archive.Sealed(dir) {
 		return "", false
 	}
 	return dir, true

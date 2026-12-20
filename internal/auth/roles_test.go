@@ -6,27 +6,27 @@ import (
 	"github.com/MisonL/pve-ci/internal/auth"
 )
 
+// 项目级角色矩阵：org 范围的动作（reap/destroy/audit 全局）只由组织管理员承担，
+// 由 server 侧 isOrgAdmin/effectiveOrgRole 判定，不在项目角色表里重复。
 func TestRoleMatrix(t *testing.T) {
 	cases := []struct {
 		role string
 		act  auth.Action
-		ok   bool
 		proj bool
 	}{
-		{"viewer", auth.ActionReadRun, true, true},
-		{"viewer", auth.ActionSubmitRun, false, false},
-		{"runner", auth.ActionSubmitRun, true, true},
-		{"runner", auth.ActionCancelOther, false, false},
-		{"runner", auth.ActionReap, false, false},
-		{"maintainer", auth.ActionPublishConfig, false, true},
-		{"maintainer", auth.ActionManageMembers, false, false},
-		{"admin", auth.ActionManageMembers, true, true},
-		{"admin", auth.ActionReadAudit, true, true},
+		{"viewer", auth.ActionReadRun, true},
+		{"viewer", auth.ActionSubmitRun, false},
+		{"runner", auth.ActionSubmitRun, true},
+		{"runner", auth.ActionCancelOther, false},
+		{"runner", auth.ActionReap, false},
+		{"maintainer", auth.ActionPublishConfig, true},
+		// maintainer 是项目运营角色：能发布配置，也要能取消项目内别人的 run。
+		{"maintainer", auth.ActionCancelOther, true},
+		{"maintainer", auth.ActionManageMembers, false},
+		{"admin", auth.ActionManageMembers, true},
+		{"admin", auth.ActionReadAudit, true},
 	}
 	for _, c := range cases {
-		if got := auth.Allowed(c.role, c.act); got != c.ok {
-			t.Fatalf("org %s/%s => %v", c.role, c.act, got)
-		}
 		if got := auth.ProjectAllowed(c.role, c.act); got != c.proj {
 			t.Fatalf("project %s/%s => %v", c.role, c.act, got)
 		}

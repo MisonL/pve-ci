@@ -4,8 +4,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -336,7 +338,11 @@ func (c *Client) PublishConfig(ctx context.Context, project string, raw []byte) 
 }
 
 func (c *Client) CreateToken(ctx context.Context, project, role string) (id, token string, err error) {
-	data, err := c.json(ctx, http.MethodPost, projectPath(project)+"/tokens", map[string]string{"role": role}, nil)
+	// 建令牌是铸凭据：带幂等键，HTTP 层重试不会铸出第二枚 PAT。
+	key := make([]byte, 8)
+	_, _ = rand.Read(key)
+	data, err := c.json(ctx, http.MethodPost, projectPath(project)+"/tokens", map[string]string{"role": role},
+		map[string]string{"Idempotency-Key": "token-" + hex.EncodeToString(key)})
 	if err != nil {
 		return "", "", err
 	}

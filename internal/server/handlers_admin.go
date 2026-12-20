@@ -35,28 +35,28 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, p)
 	}
-	writeJSON(w, http.StatusOK, out)
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	var body struct{ ID, Name string }
-	if !readJSON(w, r, &body) {
+	if !s.readJSON(w, r, &body) {
 		return
 	}
 	if !schema.ValidProjectSlug(body.ID) {
-		writeErr(w, http.StatusUnprocessableEntity, "bad_project", "invalid project id")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_project", "invalid project id")
 		return
 	}
 	if body.Name == "" {
 		body.Name = body.ID
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), body.ID); gerr == nil {
-		writeErr(w, http.StatusConflict, "project_exists", "project already exists")
+		s.writeErr(w, http.StatusConflict, "project_exists", "project already exists")
 		return
 	} else if !errors.Is(gerr, store.ErrNotFound) {
 		s.internalErr(w, r, "createProject", gerr)
@@ -67,18 +67,18 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), sub.ID, "create_project", body.ID, "ok", nil)
-	writeJSON(w, http.StatusCreated, store.Project{ID: body.ID, Name: body.Name})
+	s.writeJSON(w, http.StatusCreated, store.Project{ID: body.ID, Name: body.Name})
 }
 
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	id := r.PathValue("id")
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	} else if gerr != nil {
 		s.internalErr(w, r, "delete_project", gerr)
@@ -87,9 +87,9 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.DeleteProject(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, store.ErrProjectBusy):
-			writeErr(w, http.StatusConflict, "project_busy", "project still has non-terminal runs")
+			s.writeErr(w, http.StatusConflict, "project_busy", "project still has non-terminal runs")
 		case errors.Is(err, store.ErrProjectHeld):
-			writeErr(w, http.StatusConflict, "project_busy", "project still holds active VM allocations")
+			s.writeErr(w, http.StatusConflict, "project_busy", "project still holds active VM allocations")
 		default:
 			s.internalErr(w, r, "delete_project", err)
 		}
@@ -122,7 +122,7 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageMembers) && !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
 		return
 	}
 	members, err := s.cfg.Store.ListMembers(r.Context(), id)
@@ -133,28 +133,28 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {
 	if members == nil {
 		members = []store.Member{}
 	}
-	writeJSON(w, http.StatusOK, members)
+	s.writeJSON(w, http.StatusOK, members)
 }
 
 func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageMembers) && !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
 		return
 	}
 	var body struct{ UserID, Role string }
-	if !readJSON(w, r, &body) {
+	if !s.readJSON(w, r, &body) {
 		return
 	}
 	if body.UserID == "" {
-		writeErr(w, http.StatusUnprocessableEntity, "bad_member", "userId is required")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_member", "userId is required")
 		return
 	}
 	switch body.Role {
 	case "viewer", "runner", "maintainer", "admin":
 	default:
-		writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown project role")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown project role")
 		return
 	}
 	// 项目存在、actor 授权、目标账号有效、最后一名 admin 保护都在 store 事务内复核，
@@ -163,28 +163,28 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.AddMemberChecked(r.Context(), actor, body.UserID, body.Role); err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			writeErr(w, http.StatusNotFound, "not_found", "project not found")
+			s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		case errors.Is(err, store.ErrForbiddenActor):
 			s.auditDenied(r, sub.ID, "add_member", id)
-			writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+			s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
 		case errors.Is(err, store.ErrUnknownUser):
-			writeErr(w, http.StatusUnprocessableEntity, "unknown_user", "user not found or inactive")
+			s.writeErr(w, http.StatusUnprocessableEntity, "unknown_user", "user not found or inactive")
 		case errors.Is(err, store.ErrLastAdmin):
-			writeErr(w, http.StatusConflict, "last_admin", "cannot demote the last project admin; transfer admin first")
+			s.writeErr(w, http.StatusConflict, "last_admin", "cannot demote the last project admin; transfer admin first")
 		default:
 			s.internalErr(w, r, "addMember", err)
 		}
 		return
 	}
 	s.audit(r.Context(), sub.ID, "add_member", id, "ok", map[string]any{"userId": body.UserID, "role": body.Role})
-	writeJSON(w, http.StatusOK, map[string]string{"project": id, "userId": body.UserID, "role": body.Role})
+	s.writeJSON(w, http.StatusOK, map[string]string{"project": id, "userId": body.UserID, "role": body.Role})
 }
 
 func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageMembers) && !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
 		return
 	}
 	uid := r.PathValue("uid")
@@ -192,12 +192,12 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.RemoveMemberChecked(r.Context(), actor, uid); err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			writeErr(w, http.StatusNotFound, "not_found", "member not found")
+			s.writeErr(w, http.StatusNotFound, "not_found", "member not found")
 		case errors.Is(err, store.ErrForbiddenActor):
 			s.auditDenied(r, sub.ID, "remove_member", id)
-			writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+			s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
 		case errors.Is(err, store.ErrLastAdmin):
-			writeErr(w, http.StatusConflict, "last_admin", "cannot remove the last project admin; transfer admin first")
+			s.writeErr(w, http.StatusConflict, "last_admin", "cannot remove the last project admin; transfer admin first")
 		default:
 			s.internalErr(w, r, "removeMember", err)
 		}
@@ -212,21 +212,21 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionPublishConfig) {
 		s.auditDenied(r, sub.ID, "publish_config", id)
-		writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "unreadable body")
 		return
 	}
 	if len(raw) > 1<<20 {
 		// 超限不能静默截断：截断的 ci.json 会被当成"格式坏了"，客户端修错方向。
-		writeErr(w, http.StatusRequestEntityTooLarge, "config_too_large", "ci.json exceeds 1 MiB")
+		s.writeErr(w, http.StatusRequestEntityTooLarge, "config_too_large", "ci.json exceeds 1 MiB")
 		return
 	}
 	if len(raw) == 0 {
-		writeErr(w, http.StatusBadRequest, "bad_request", "empty ci.json")
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "empty ci.json")
 		return
 	}
 	sha := sha256Hex(raw)
@@ -234,18 +234,20 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		SchemaVersion int `json:"schemaVersion"`
 	}
 	if err := json.Unmarshal(raw, &probe); err != nil {
-		writeErr(w, http.StatusBadRequest, "config_rejected", "invalid ci.json: "+err.Error())
+		// 解码错误可能带出片段原文（含凭据）：与后续校验失败同口径脱敏。
+		s.writeErr(w, http.StatusBadRequest, "config_rejected",
+			string(archive.Redact([]byte("invalid ci.json: "+err.Error()))))
 		return
 	}
 	if probe.SchemaVersion != 2 {
-		writeErr(w, http.StatusBadRequest, "config_rejected",
+		s.writeErr(w, http.StatusBadRequest, "config_rejected",
 			fmt.Sprintf("unsupported schemaVersion %d (want 2)", probe.SchemaVersion))
 		return
 	}
 	// 校验器文案会回显 %q 原值（duration/step id/path 等）：这些值可能是被粘进来的
 	// token 或口令，回显前统一脱敏。
 	writeRejected := func(msg string) {
-		writeErr(w, http.StatusBadRequest, "config_rejected", string(archive.Redact([]byte(msg))))
+		s.writeErr(w, http.StatusBadRequest, "config_rejected", string(archive.Redact([]byte(msg))))
 	}
 	doc, err := ciproj.Parse(raw, "publish")
 	if err != nil {
@@ -254,7 +256,7 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// 项目不存在先报 404（与既有契约一致），再谈 project 是否匹配。
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	} else if gerr != nil {
 		s.internalErr(w, r, "publishConfig", gerr)
@@ -270,17 +272,17 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.PutCIConfigChecked(r.Context(), actor, sha, strconv.Itoa(probe.SchemaVersion), raw); err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			writeErr(w, http.StatusNotFound, "not_found", "project not found")
+			s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		case errors.Is(err, store.ErrForbiddenActor):
 			s.auditDenied(r, sub.ID, "publish_config", id)
-			writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
+			s.writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
 		default:
 			s.internalErr(w, r, "publishConfig", err)
 		}
 		return
 	}
 	s.audit(r.Context(), sub.ID, "publish_config", id, "ok", map[string]any{"sha": sha})
-	writeJSON(w, http.StatusCreated, map[string]string{"sha": sha})
+	s.writeJSON(w, http.StatusCreated, map[string]string{"sha": sha})
 }
 
 func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
@@ -289,13 +291,26 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 	// ci.json 内含 env 等运行配置：只对可发布配置的角色（maintainer+）开放原文。
 	if !s.can(r.Context(), sub, id, auth.ActionPublishConfig) {
 		s.auditDenied(r, sub.ID, "list_configs", id)
-		writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
 		return
+	}
+	// 分页上限：项目可能积累了成百上千份历史配置，每份带 raw 原文。
+	limit := 50
+	if lstr := r.URL.Query().Get("limit"); lstr != "" {
+		n, perr := strconv.Atoi(lstr)
+		if perr != nil || n <= 0 || n > 200 {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "limit must be between 1 and 200")
+			return
+		}
+		limit = n
 	}
 	cfgs, err := s.cfg.Store.ListCIConfigs(r.Context(), id)
 	if err != nil {
 		s.internalErr(w, r, "listConfigs", err)
 		return
+	}
+	if len(cfgs) > limit {
+		cfgs = cfgs[:limit]
 	}
 	out := make([]map[string]any, 0, len(cfgs))
 	for _, c := range cfgs {
@@ -304,49 +319,75 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 			"raw": json.RawMessage(c.Raw), "createdAt": c.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	} else if gerr != nil {
 		s.internalErr(w, r, "createProjectToken", gerr)
 		return
 	}
+	// 建令牌是铸凭据：重试（超时后重投）不能留下多枚有效 PAT。
+	// 必须带 Idempotency-Key；同一 key 1 小时内重放返回 409（明文令牌只发一次，无法重放）。
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" || len(key) > 200 {
+		s.writeErr(w, http.StatusUnprocessableEntity, "idempotency_required", "Idempotency-Key header is required")
+		return
+	}
 	var body struct{ Role string }
-	if !readJSON(w, r, &body) {
+	if !s.readJSON(w, r, &body) {
+		return
+	}
+	existing, reserved, ierr := s.cfg.Store.ReserveTokenIssue(r.Context(), sub.ID, id, key, "pending")
+	if ierr != nil {
+		s.internalErr(w, r, "createProjectToken", ierr)
+		return
+	}
+	if !reserved {
+		msg := "a token was already issued for this idempotency key"
+		if existing == "pending" {
+			msg = "token issuance for this idempotency key is still in progress"
+		}
+		s.writeErr(w, http.StatusConflict, "token_already_issued", msg)
 		return
 	}
 	tid, plain, err := s.cfg.Auth.CreateToken(r.Context(), sub, id, body.Role, 90*24*time.Hour)
 	if err != nil {
+		_ = s.cfg.Store.AbortTokenIssue(r.Context(), sub.ID, id, key)
 		if errors.Is(err, auth.ErrForbidden) {
-			writeErr(w, http.StatusForbidden, "forbidden", "token role exceeds issuer role")
+			s.writeErr(w, http.StatusForbidden, "forbidden", "token role exceeds issuer role")
 			return
 		}
 		s.internalErr(w, r, "createProjectToken", err)
 		return
 	}
+	if cerr := s.cfg.Store.CompleteTokenIssue(r.Context(), sub.ID, id, key, tid); cerr != nil {
+		// 令牌已铸出但幂等记录没补上：记录错误即可（同一 key 的后续重放会拿到 409），
+		// 不回滚凭据——回滚会丢一枚已经发给调用方的 token。
+		s.logf("createProjectToken: complete issue record: %v", cerr)
+	}
 	s.audit(r.Context(), sub.ID, "create_token", id, "ok", map[string]any{"role": body.Role})
-	writeJSON(w, http.StatusOK, map[string]string{"id": tid, "token": plain, "role": body.Role})
+	s.writeJSON(w, http.StatusOK, map[string]string{"id": tid, "token": plain, "role": body.Role})
 }
 
 func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
 		return
 	} else if gerr != nil {
 		s.internalErr(w, r, "listProjectTokens", gerr)
@@ -360,18 +401,18 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	if toks == nil {
 		toks = []store.Token{}
 	}
-	writeJSON(w, http.StatusOK, toks)
+	s.writeJSON(w, http.StatusOK, toks)
 }
 
 func (s *Server) revokeProjectToken(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
 		return
 	}
 	if err := s.cfg.Store.RevokeToken(r.Context(), id, r.PathValue("tid")); err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", "token not found")
+		s.writeErr(w, http.StatusNotFound, "not_found", "token not found")
 		return
 	}
 	s.audit(r.Context(), sub.ID, "revoke_token", id, "ok", nil)
@@ -381,28 +422,28 @@ func (s *Server) revokeProjectToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminAddCluster(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	var body struct{ ID, Node string }
-	if !readJSON(w, r, &body) {
+	if !s.readJSON(w, r, &body) {
 		return
 	}
 	if !schema.ValidClusterID(body.ID) || body.Node == "" {
-		writeErr(w, http.StatusUnprocessableEntity, "bad_cluster", "invalid cluster id or node")
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_cluster", "invalid cluster id or node")
 		return
 	}
 	if err := s.cfg.Store.CreateCluster(r.Context(), body.ID, body.Node); err != nil {
 		s.internalErr(w, r, "adminAddCluster", err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, store.Cluster{ID: body.ID, Node: body.Node})
+	s.writeJSON(w, http.StatusCreated, store.Cluster{ID: body.ID, Node: body.Node})
 }
 
 func (s *Server) adminListTokens(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	toks, err := s.cfg.Store.ListTokens(r.Context(), "")
@@ -413,17 +454,17 @@ func (s *Server) adminListTokens(w http.ResponseWriter, r *http.Request) {
 	if toks == nil {
 		toks = []store.Token{}
 	}
-	writeJSON(w, http.StatusOK, toks)
+	s.writeJSON(w, http.StatusOK, toks)
 }
 
 func (s *Server) adminReap(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	if s.cfg.Worker == nil {
-		writeErr(w, http.StatusServiceUnavailable, "not_ready", "worker unavailable")
+		s.writeErr(w, http.StatusServiceUnavailable, "not_ready", "worker unavailable")
 		return
 	}
 	dry := r.URL.Query().Get("execute") != "true"
@@ -433,14 +474,14 @@ func (s *Server) adminReap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), sub.ID, "reap", "host", "ok", map[string]any{"dryRun": dry, "actions": len(acts)})
-	writeJSON(w, http.StatusOK, map[string]any{"dryRun": dry, "actions": acts})
+	s.writeJSON(w, http.StatusOK, map[string]any{"dryRun": dry, "actions": acts})
 }
 
 func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	// 全集群分配视图含各项目 run 信息：只对组织管理员开放。
 	if !s.isOrgAdmin(sub) {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
@@ -457,13 +498,31 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		}
 		out[c.ID] = allocs
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"allocations": out})
+	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out})
 }
 
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
+	// 项目管理员可以看本项目的审计（项目/配置/成员 + 项目内 run 的动作）；
+	// 全局视图仍是组织管理员专属，项目级 PAT 也不能看全局。
+	if project := r.URL.Query().Get("project"); project != "" {
+		if !s.can(r.Context(), sub, project, auth.ActionReadAudit) {
+			s.writeErr(w, http.StatusForbidden, "forbidden", "read_audit role required")
+			return
+		}
+		rows, err := s.cfg.Store.ListAuditForProject(r.Context(), project, 200)
+		if err != nil {
+			s.internalErr(w, r, "listAudit", err)
+			return
+		}
+		for i := range rows {
+			rows[i].DetailJSON = string(archive.Redact([]byte(rows[i].DetailJSON)))
+		}
+		s.writeJSON(w, http.StatusOK, rows)
+		return
+	}
 	if effectiveOrgRole(sub) != "admin" || sub.TokenProject != "" {
-		writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
 		return
 	}
 	rows, err := s.cfg.Store.ListAudit(r.Context(), 200)
@@ -477,5 +536,5 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	for i := range rows {
 		rows[i].DetailJSON = string(archive.Redact([]byte(rows[i].DetailJSON)))
 	}
-	writeJSON(w, http.StatusOK, rows)
+	s.writeJSON(w, http.StatusOK, rows)
 }

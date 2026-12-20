@@ -20,7 +20,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
-//go:embed schema.sql migration_v2.sql
+//go:embed schema.sql migration_v2.sql migration_v4.sql
 var schemaFS embed.FS
 
 var (
@@ -215,12 +215,13 @@ func sqlMigration(version int, file string) migration {
 // SchemaTargetVersion 是本二进制认识的最新 schema 版本。
 // 加 schema 变更的做法：在 schemaMigrations 末尾追加一条（版本 = 上一条 + 1），
 // 并把这里 +1；已发布的迁移文件不再改动（v1 = schema.sql 基线，v2 = 热路径索引）。
-const SchemaTargetVersion = 3
+const SchemaTargetVersion = 4
 
 var schemaMigrations = []migration{
 	sqlMigration(1, "schema.sql"),
 	sqlMigration(2, "migration_v2.sql"),
 	{version: 3, apply: backfillLegacySnapshotCreatedAt},
+	sqlMigration(4, "migration_v4.sql"),
 }
 
 // backfillLegacySnapshotCreatedAt：旧版本 PutSnapshot 不填 created_at，存量登记行落成 0，
@@ -737,6 +738,20 @@ func (s *Store) EventsAfter(ctx context.Context, runID string, afterEpoch, after
 	return s.queryEvents(ctx,
 		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND (epoch>? OR (epoch=? AND seq>?)) ORDER BY epoch, seq`,
 		runID, afterEpoch, afterEpoch, afterSeq)
+}
+
+// EventsPage / EventsAfterPage 是带 LIMIT 的读法（HTTP 出口用）：event 表按 run 增长，
+// 无上限的读会把整段事件流一次读进内存。
+func (s *Store) EventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]Event, error) {
+	return s.queryEvents(ctx,
+		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND seq>? ORDER BY epoch, seq LIMIT ?`,
+		runID, afterSeq, limit)
+}
+
+func (s *Store) EventsAfterPage(ctx context.Context, runID string, afterEpoch, afterSeq int64, limit int) ([]Event, error) {
+	return s.queryEvents(ctx,
+		`SELECT run_id, epoch, seq, type, at, data FROM event WHERE run_id=? AND (epoch>? OR (epoch=? AND seq>?)) ORDER BY epoch, seq LIMIT ?`,
+		runID, afterEpoch, afterEpoch, afterSeq, limit)
 }
 
 func (s *Store) queryEvents(ctx context.Context, q string, args ...any) ([]Event, error) {
@@ -1279,6 +1294,74 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result s
 		`INSERT INTO audit_log(at, actor, action, target, result, detail_json) VALUES(?,?,?,?,?,?)`,
 		s.now().UnixNano(), actor, action, target, result, string(archive.Redact(raw)))
 	return err
+}
+
+// ListAuditForProject 返回与项目相关的审计行：target 是项目本身（项目/配置/成员类动作）
+// 或 target 是该项目下的 run id（run 类动作）。
+// ReserveTokenIssue 抢占（actor, project, key）以便幂等建令牌：同一 key 在 1 小时内
+// 重放时返回已有记录（token_id 可能是 "pending"，说明首次请求还在进行）。
+// reserved=false 表示该 key 已被用过，调用方不得再铸新令牌。
+func (s *Store) ReserveTokenIssue(ctx context.Context, actor, project, key, placeholder string) (existing string, reserved bool, err error) {
+	now := s.now()
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM token_issue WHERE actor=? AND project_id=? AND key=? AND created_at<?`,
+		actor, project, key, now.Add(-time.Hour).UnixNano()); err != nil {
+		return "", false, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO token_issue(actor, project_id, key, token_id, created_at) VALUES(?,?,?,?,?)
+		 ON CONFLICT(actor, project_id, key) DO NOTHING`,
+		actor, project, key, placeholder, now.UnixNano())
+	if err != nil {
+		return "", false, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return "", true, nil
+	}
+	var tok string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT token_id FROM token_issue WHERE actor=? AND project_id=? AND key=?`,
+		actor, project, key).Scan(&tok); err != nil {
+		return "", false, err
+	}
+	return tok, false, nil
+}
+
+// CompleteTokenIssue 把抢占行补上真实令牌 id。
+func (s *Store) CompleteTokenIssue(ctx context.Context, actor, project, key, tokenID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE token_issue SET token_id=? WHERE actor=? AND project_id=? AND key=?`,
+		tokenID, actor, project, key)
+	return err
+}
+
+// AbortTokenIssue 在铸令牌失败后释放抢占，允许同 key 重试。
+func (s *Store) AbortTokenIssue(ctx context.Context, actor, project, key string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM token_issue WHERE actor=? AND project_id=? AND key=?`, actor, project, key)
+	return err
+}
+
+func (s *Store) ListAuditForProject(ctx context.Context, project string, limit int) ([]AuditRow, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT at, actor, action, target, result, detail_json FROM audit_log
+		 WHERE target=? OR target IN (SELECT id FROM runs WHERE project=?)
+		 ORDER BY id DESC LIMIT ?`, project, project, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditRow
+	for rows.Next() {
+		var a AuditRow
+		var at int64
+		if err := rows.Scan(&at, &a.Actor, &a.Action, &a.Target, &a.Result, &a.DetailJSON); err != nil {
+			return nil, err
+		}
+		a.At = dbToTime(at)
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditRow, error) {
