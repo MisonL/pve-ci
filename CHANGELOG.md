@@ -306,3 +306,9 @@
   摘要，宿主不可达/降级期间提交直接 500，违背「降级时服务仍在线、仍能收 run 排队等收敛」的承诺；
   且与 spec §13.1 不符——preKey 只含模板逻辑选择（一期为 `vmid:<n>`），解析后的模板摘要只进
   envFingerprint/fullKey/identity（runner 与 CLI 已同口径）。
+
+- SQLite 热路径索引补齐：runs 的队列选取（cluster/state/attached_to/deadline）、按 preKey 合并、
+  follower 查询、非终态扫描、按 tar_sha 引用计数、按项目/时间列表，以及 audit_log 按
+  action/target 的查询与 lease 的 epoch 查询此前全是全表扫，run 历史增长后 worker 每轮轮询
+  线性变慢。补齐索引（`CREATE INDEX IF NOT EXISTS`，已有库在下次 Migrate 时自动生效），并加
+  EXPLAIN QUERY PLAN 测试钉住这些查询不得退化为不带索引的 SCAN。
