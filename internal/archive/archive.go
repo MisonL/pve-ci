@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MisonL/pve-ci/internal/schema"
@@ -62,12 +63,34 @@ func ValidRelPath(rel string) bool {
 	return true
 }
 
+// verifyMu 串行化归档的「写清单/改 verdict」与「校验/打包读」，把两者之间的
+// 毫秒级窗口关掉（refreshArchiveVerdict 先写 verdict.json 再重算清单，中间读到会误报
+// integrity broken）。只保护本进程；不与其他进程共享。
+var verifyMu sync.RWMutex
+
 // Seal 计算全部文件的校验和清单并写 sealed 标记（先 fsync 清单，再原子落标记）。
 func Seal(dir string) error {
+	verifyMu.Lock()
+	defer verifyMu.Unlock()
+	return sealLocked(dir)
+}
+
+func sealLocked(dir string) error {
 	if err := writeChecksums(dir); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, sealedName), []byte("sealed\n"), 0o600)
+}
+
+// UpdateSealed 在写锁内先执行 mutate（例如重写 verdict.json），再整体重算清单与封存标记：
+// 读路径不会观察到「新 verdict + 旧清单」的中间态。
+func UpdateSealed(dir string, mutate func() error) error {
+	verifyMu.Lock()
+	defer verifyMu.Unlock()
+	if err := mutate(); err != nil {
+		return err
+	}
+	return sealLocked(dir)
 }
 
 // writeChecksums 按当前目录内容重写 checksums.sha256（不含清单与 sealed 标记本身）。
@@ -140,6 +163,8 @@ func Sealed(dir string) bool {
 
 // ReadSealed 读封存目录中的文件：清单必须列出该文件且磁盘内容与清单一致。
 func ReadSealed(dir, rel string) ([]byte, error) {
+	verifyMu.RLock()
+	defer verifyMu.RUnlock()
 	if !Sealed(dir) {
 		return nil, fmt.Errorf("archive %s not sealed", dir)
 	}
@@ -167,6 +192,8 @@ func ReadSealed(dir, rel string) ([]byte, error) {
 // 目录里也没有清单外的普通文件（清单/封存标记与 .pinned 元数据除外）。
 // HTTP 的 /artifacts 出口在打包前用它，与 CLI logs 的逐文件校验同口径。
 func Verify(dir string) error {
+	verifyMu.RLock()
+	defer verifyMu.RUnlock()
 	if !Sealed(dir) {
 		return fmt.Errorf("archive %s not sealed", dir)
 	}
@@ -359,6 +386,8 @@ func truncateFileTo(p string, maxKeep int64) error {
 // 再返回新句柄供调用方流式读取，内存占用与文件大小无关）。
 // 摘要不符返回 ErrIntegrity；文件不存在返回 os.ErrNotExist。
 func OpenSealed(dir, rel string) (io.ReadCloser, error) {
+	verifyMu.RLock()
+	defer verifyMu.RUnlock()
 	if !Sealed(dir) {
 		return nil, fmt.Errorf("archive %s not sealed", dir)
 	}

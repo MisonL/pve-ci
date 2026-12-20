@@ -165,6 +165,9 @@ func classifyArchive(dir string) archiveState {
 }
 
 func removeNonSteps(dir string) error {
+	// 删除与重写清单必须在写锁内：读路径（Verify/打包）不能看到「文件已删、清单仍旧」。
+	verifyMu.Lock()
+	defer verifyMu.Unlock()
 	var victims []string
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {

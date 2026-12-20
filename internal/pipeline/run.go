@@ -1156,10 +1156,10 @@ func refreshArchiveVerdict(d Deps, v *verdict.Verdict) error {
 		return err
 	}
 	// 与 steps 日志同出口口径：errorKind 可能带构建机/ssh 的 stderr，脱敏后再落盘。
-	if err := os.WriteFile(filepath.Join(dir, "verdict.json"), archive.Redact(b), 0o600); err != nil {
-		return err
-	}
-	return archive.Seal(dir)
+	// 写 verdict 与重算清单在同一个写锁内完成：服务端 Verify/打包读不会看到中间态。
+	return archive.UpdateSealed(dir, func() error {
+		return os.WriteFile(filepath.Join(dir, "verdict.json"), archive.Redact(b), 0o600)
+	})
 }
 
 // writeRunArchive：steps 日志/prechecks/attestation 落盘 → TruncateNonAssert → Seal。

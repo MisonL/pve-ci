@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -193,5 +194,38 @@ func TestVerifyDetectsMissingListedFile(t *testing.T) {
 	}
 	if err := Verify(dir); !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("missing listed file must be integrity error, got %v", err)
+	}
+}
+
+// 重封（改 verdict + 重算清单）与校验并发时，Verify 不能看到「新 verdict + 旧清单」的中间态
+// （线上表现是 /artifacts 偶发 409 integrity_broken）。
+func TestVerifyNeverSeesPartialReseal(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "verdict.json"), `{"status":"passed"}`)
+	if err := Seal(dir); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			body := []byte(`{"status":"failed","n":` + strconv.Itoa(i) + `}`)
+			if err := UpdateSealed(dir, func() error {
+				return os.WriteFile(filepath.Join(dir, "verdict.json"), body, 0o600)
+			}); err != nil {
+				t.Errorf("UpdateSealed: %v", err)
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+			if err := Verify(dir); err != nil {
+				t.Fatalf("Verify saw a partial reseal: %v", err)
+			}
+		}
 	}
 }
