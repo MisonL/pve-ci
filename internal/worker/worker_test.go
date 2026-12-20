@@ -2,6 +2,7 @@ package worker
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2267,5 +2268,60 @@ func TestReconcileFinalUnreachableKeepsRunWhenDestroyedEventFails(t *testing.T) 
 	}
 	if allocs, _ := fx.st.Allocations(ctx, "c1"); len(allocs) != 1 {
 		t.Fatalf("allocation must be kept while destroy proof is missing: %+v", allocs)
+	}
+}
+
+// 崩溃遗留的 work/<runID>（上个进程解包中途退出）不得让再次解包直接失败：
+// Unpack 用 O_EXCL 防覆盖，残片会让 prepareSource 报 EEXIST。目录是 run 私有临时物，先清再解。
+func TestPrepareSourceClearsCrashLeftoverWorkDir(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	stateDir := t.TempDir()
+	fx.w.d.StateDir = stateDir
+	srcRoot := t.TempDir()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	body := []byte("hello")
+	if err := tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	tarSHA := hex.EncodeToString(sum[:])
+	if err := os.MkdirAll(filepath.Join(srcRoot, "sources"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRoot, "sources", tarSHA+".tar"), buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx.w.d.Source = source.NewStore(srcRoot, fx.st)
+
+	run := &store.Run{ID: "20261216T010101-p1-cccc", TarSHA: tarSHA}
+	leftover := filepath.Join(stateDir, "work", run.ID)
+	if err := os.MkdirAll(leftover, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 与解包内容同名：不清目录时 O_EXCL 直接 EEXIST。
+	if err := os.WriteFile(filepath.Join(leftover, "a.txt"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, dir, err := fx.w.prepareSource(ctx, run)
+	if err != nil {
+		t.Fatalf("stale work dir must not block unpack: %v", err)
+	}
+	if dir != leftover {
+		t.Fatalf("unpack dir = %q, want %q", dir, leftover)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "a.txt"))
+	if err != nil {
+		t.Fatalf("unpacked file missing: %v", err)
+	}
+	if string(b) != "hello" {
+		t.Fatalf("a.txt = %q, want freshly unpacked content", b)
 	}
 }

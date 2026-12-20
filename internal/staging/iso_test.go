@@ -39,7 +39,7 @@ func fixtureRequest(t *testing.T) BuildRequest {
 		RepoDir: repo,
 		StageEntries: []StageEntry{
 			{From: "bin/app.exe", To: `C:\ci\app.exe`},
-			{From: "fixture/fx64.reg", To: `C:\fx64.reg`},
+			{From: "fixture/fx64.reg", To: `C:\ci\fx64.reg`},
 		},
 		GuestScripts: fsys,
 		OutDir:       t.TempDir(),
@@ -133,7 +133,7 @@ func TestGuestScriptsLayout(t *testing.T) {
 	for _, p := range []string{
 		filepath.Join(tree.Dir, "guest", "run-step.ps1"),
 		filepath.Join(tree.Dir, "layout", "ci", "app.exe"),
-		filepath.Join(tree.Dir, "layout", "C_", "fx64.reg"),
+		filepath.Join(tree.Dir, "layout", "ci", "fx64.reg"),
 		filepath.Join(tree.Dir, "nonce.txt"),
 		filepath.Join(tree.Dir, "manifest.sha256"),
 	} {
@@ -235,6 +235,19 @@ func TestStageRejectsCaseInsensitiveCollisions(t *testing.T) {
 	)
 	if _, err := AssembleTree(req); err == nil {
 		t.Fatal("case-insensitive stage collision must be rejected")
+	}
+}
+
+// 只允许暂存到 C:\ci\：驱动根下的任意单段文件名（C:\bootmgr 等）此前也能当暂存目标，
+// 等于允许覆盖系统盘根目录的任意文件。
+func TestStageRejectsDriveRootTargets(t *testing.T) {
+	for _, to := range []string{`C:\pagefile.sys`, `C:\bootmgr`, `C:\fx64.reg`, `C:\Windows`} {
+		if _, err := guestRelLayout(to); err == nil {
+			t.Fatalf("drive-root stage target %q must be rejected", to)
+		}
+	}
+	if _, err := guestRelLayout(`C:\ci\app.exe`); err != nil {
+		t.Fatalf("C:\\ci target must stay valid: %v", err)
 	}
 }
 

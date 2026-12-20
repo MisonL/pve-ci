@@ -136,8 +136,9 @@ var reservedGuestCIPaths = map[string]bool{
 	"hashes.json":      true,
 }
 
-// guestRelLayout 把 guest 目标映射为 ISO 内部布局：
-// C:\ci\X → /layout/ci/X；C:\X → /layout/C_/X（stage-verify.ps1 按同一规则还原）。
+// guestRelLayout 把 guest 目标映射为 ISO 内部布局：C:\ci\X → /layout/ci/X。
+// 只允许暂存到 C:\ci\：驱动根下的任意单段文件名（C:\bootmgr 等）此前也能当目标，
+// 等于允许覆盖系统盘根目录的任意文件，现已拒绝。
 func guestRelLayout(to string) (string, error) {
 	n := strings.ReplaceAll(to, "/", `\`)
 	lower := strings.ToLower(n)
@@ -158,17 +159,8 @@ func guestRelLayout(to string) (string, error) {
 			return "", fmt.Errorf("stage target %q conflicts with trusted guest harness", to)
 		}
 		return "/layout/ci/" + base, nil
-	case strings.HasPrefix(lower, `c:\`):
-		base = n[len(`c:\`):]
-		if base == "" || strings.Contains(base, `\`) {
-			return "", fmt.Errorf("stage target %q must be directly under C:\\", to)
-		}
-		if base != strings.TrimRight(base, " .") || strings.ContainsAny(base, `:*?"<>|[]`) {
-			return "", fmt.Errorf("stage target %q rejected: trailing dot/space or unsupported char (: * ? \" < > | [ ] not allowed)", to)
-		}
-		return "/layout/C_/" + base, nil
 	}
-	return "", fmt.Errorf("stage target %q outside C:\\", to)
+	return "", fmt.Errorf("stage target %q must be under C:\\ci\\", to)
 }
 
 func sha256File(p string) (string, error) {

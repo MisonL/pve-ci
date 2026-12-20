@@ -153,6 +153,23 @@ func TestValidateAcceptsDotRelativePaths(t *testing.T) {
 	}
 }
 
+// 单段 255 字节有上限，但整条路径没有：深路径在解包/构建侧可能超出文件系统限制
+// （Linux PATH_MAX 4096），也会让 tar 成员名撑爆下游按路径处理的位置。
+func TestCleanPathRejectsOverlongPath(t *testing.T) {
+	seg := strings.Repeat("a", 100)
+	deep := strings.Repeat(seg+"/", 50) + "f.txt"
+	if len(deep) <= 4096 {
+		t.Fatalf("fixture path too short: %d", len(deep))
+	}
+	if _, err := CleanPath(deep); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("overlong path must be rejected, got %v", err)
+	}
+	ok := strings.Repeat("b", 100) + "/" + strings.Repeat("c", 100) + ".txt"
+	if _, err := CleanPath(ok); err != nil {
+		t.Fatalf("legal path rejected: %v", err)
+	}
+}
+
 func TestValidateRejectsRegularFileAtArchiveRoot(t *testing.T) {
 	// A regular file whose name normalizes to the archive root has no
 	// place to land; it must be rejected rather than mapped to "".

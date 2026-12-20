@@ -18,6 +18,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/pipeline"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/runner"
+	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/secrets"
 	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
@@ -500,7 +501,15 @@ func (w *Worker) prepareSource(ctx context.Context, run *store.Run) (tarPath, di
 	if w.d.StateDir == "" {
 		return "", "", fmt.Errorf("state dir unset")
 	}
+	if !schema.ValidRunID(run.ID) {
+		return "", "", fmt.Errorf("invalid run id %q", run.ID)
+	}
 	dir = filepath.Join(w.d.StateDir, "work", run.ID)
+	// 崩溃遗留：同一 run 的 work 目录可能已存在（上个进程解包中途退出），
+	// Unpack 用 O_EXCL 防覆盖，残片会让重跑直接 EEXIST。目录是本 run 私有临时物，先清再解包。
+	if rerr := os.RemoveAll(dir); rerr != nil {
+		return "", "", rerr
+	}
 	if _, uerr := source.Unpack(tarPath, dir, run.TarSHA, source.DefaultLimits()); uerr != nil {
 		return "", "", uerr
 	}

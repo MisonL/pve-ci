@@ -40,6 +40,9 @@ type Manifest struct {
 	TotalBytes int64
 }
 
+// maxPathBytes 是规范化后的整条相对路径长度上限（Linux PATH_MAX）。
+const maxPathBytes = 4096
+
 var reservedNames = map[string]bool{
 	"CON": true, "PRN": true, "AUX": true, "NUL": true,
 	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
@@ -74,6 +77,11 @@ func cleanPath(name string) ([]string, error) {
 			continue
 		}
 		segs = append(segs, seg)
+	}
+	// 单段有 255 字节上限，整条路径此前没有：深路径会超出下游文件系统限制
+	// （Linux PATH_MAX 4096），或让按路径处理的位置撑爆。这里按拼好的相对路径限长。
+	if total := len(joinSegs(segs)); total > maxPathBytes {
+		return nil, ErrUnsupportedEntry
 	}
 	for _, seg := range segs {
 		if seg == "" {
