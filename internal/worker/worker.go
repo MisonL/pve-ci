@@ -308,6 +308,9 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		return w.finalizeRunning(ctx, run, classVerdict(verdict.FCConfigInvalid, "config: "+err.Error()))
 	}
 	flags := decodeFlags(run.FlagsJSON)
+	// runDeadline 是单 run 总预算：所有 attempt 与重试退避共用同一个截止时刻。
+	// 此前每次 attempt 各自 WithTimeout(runDeadline)，3 次 attempt 最坏放大到 3×预算 + 退避。
+	budgetEnd := w.d.Now().Add(w.runDeadline())
 
 	var (
 		outcomeRaw []byte
@@ -318,7 +321,16 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 	)
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		res, runErr := w.attempt(ctx, run, vmid, srcDir, srcTar, cfgRow.Raw, flags)
+		remaining := budgetEnd.Sub(w.d.Now())
+		if remaining <= 0 {
+			// 总预算耗尽：不再发起新一轮（它只会立刻超时）。
+			if outcomeRaw == nil {
+				class = verdict.FCInfraTimeout
+				outcomeRaw = classVerdict(class, "run deadline exhausted before attempt")
+			}
+			break
+		}
+		res, runErr := w.attempt(ctx, run, vmid, srcDir, srcTar, cfgRow.Raw, flags, remaining)
 		if runErr != nil {
 			class = verdict.FCInfraFailed
 			outcomeRaw = classVerdict(class, runErr.Error())
@@ -346,6 +358,10 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		if ctx.Err() != nil || w.cancelRequested(ctx, run.ID) {
 			class = verdict.FCCancelled
 			outcomeRaw = classVerdict(class, "cancel requested during build retry")
+			break
+		}
+		if budgetEnd.Sub(w.d.Now()) <= 0 {
+			// 总预算已耗尽：不再退避重试，以上一轮结果收口。
 			break
 		}
 		if serr := w.d.Sleep(ctx, buildRetryBackoff(attempt)); serr != nil {
@@ -391,8 +407,8 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 	return out, nil
 }
 
-func (w *Worker) attempt(ctx context.Context, run *store.Run, vmid int, srcDir, srcTar string, cfgRaw []byte, flags pipeline.RunOptions) (res runner.Result, err error) {
-	rctx, cancel := context.WithTimeout(ctx, w.runDeadline())
+func (w *Worker) attempt(ctx context.Context, run *store.Run, vmid int, srcDir, srcTar string, cfgRaw []byte, flags pipeline.RunOptions, budget time.Duration) (res runner.Result, err error) {
+	rctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	stop := w.watchCancel(rctx, run.ID, cancel)
 	defer stop()

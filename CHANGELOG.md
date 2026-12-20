@@ -322,3 +322,7 @@
   补上），v3 回填旧版 `source_snapshots.created_at=0` 存量行（按最早引用该快照的 run 时间，
   只延长保留窗口）。`deploy/lxc/install.md` 升级/回滚一节按新口径改写（迁移后再回滚必须用
   升级前快照恢复数据库）。
+
+- `--run-deadline` 成为单 run 总预算：此前每个 attempt 各自 `WithTimeout(runDeadline)`，
+  3 次 attempt 最坏放大到 3× 预算 + 退避。现在 worker 在 run 开始时定下唯一截止时刻，
+  每次 attempt 只拿到剩余时间；预算耗尽就不再退避也不再发起新一轮，按上一轮结果收口。
