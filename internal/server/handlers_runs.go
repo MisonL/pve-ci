@@ -9,6 +9,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -210,9 +211,17 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "steps", step+".log"))
+	// 与 CLI logs 同口径：只有经 checksums 校验的文件才发出去。
+	b, err := archive.ReadSealed(dir, "steps/"+step+".log")
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", "log not found")
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			writeErr(w, http.StatusNotFound, "not_found", "log not found")
+		case errors.Is(err, archive.ErrIntegrity):
+			writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
+		default:
+			s.internalErr(w, r, "getLogs", err)
+		}
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -246,6 +255,14 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 	dir, ok := s.archiveDir(run)
 	if !ok {
 		writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
+		return
+	}
+	if err := archive.Verify(dir); err != nil {
+		if errors.Is(err, archive.ErrIntegrity) {
+			writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
+		} else {
+			s.internalErr(w, r, "getArtifact", err)
+		}
 		return
 	}
 	tmp, err := os.CreateTemp("", "pveci-artifact-*.tar")

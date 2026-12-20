@@ -621,8 +621,10 @@ func (s *Server) archiveDir(run *store.Run) (string, bool) {
 		return "", false
 	}
 	// 归档路径必须符合归档 namespace 的叶子布局且属于这个 run 自己：
+	// 首段必须是 run 自己的项目（否则跨项目读证据）、末段必须是 run id；
 	// ".." 或形状不对的 archive 一律当作没有归档（否则 artifacts 接口会按它整树打包）。
-	if !archive.ValidRelPath(v.Archive) || !strings.HasSuffix(v.Archive, "/"+run.ID) {
+	if !archive.ValidRelPath(v.Archive) || strings.SplitN(v.Archive, "/", 2)[0] != run.Project ||
+		!strings.HasSuffix(v.Archive, "/"+run.ID) {
 		return "", false
 	}
 	dir := filepath.Join(s.cfg.StateDir, filepath.FromSlash(v.Archive))

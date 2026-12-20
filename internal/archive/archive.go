@@ -6,7 +6,9 @@ package archive
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -22,6 +24,10 @@ const (
 	checksumsName = "checksums.sha256"
 	sealedName    = ".sealed"
 )
+
+// ErrIntegrity：归档内容与清单不符（证据损坏/被改）。与读文件的 IO 错误区分开，
+// 调用方据此决定是「证据不可用」还是「服务端故障」。
+var ErrIntegrity = errors.New("archive: integrity broken")
 
 // RelPath 返回 verdict.archive 相对路径：<project>/<YYYY>/<MM>/<DD>/<runId>。
 func RelPath(project string, day time.Time, runID string) string {
@@ -58,6 +64,16 @@ func ValidRelPath(rel string) bool {
 
 // Seal 计算全部文件的校验和清单并写 sealed 标记（先 fsync 清单，再原子落标记）。
 func Seal(dir string) error {
+	if err := writeChecksums(dir); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, sealedName), []byte("sealed\n"), 0o600)
+}
+
+// writeChecksums 按当前目录内容重写 checksums.sha256（不含清单与 sealed 标记本身）。
+// Seal 与压力回收（removeNonSteps 删掉非 steps 文件后）共用：清单必须与磁盘一致，
+// 否则读路径按清单逐项校验时会把已回收的文件报成 integrity broken。
+func writeChecksums(dir string) error {
 	var files []string
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -98,10 +114,7 @@ func Seal(dir string) error {
 		_ = f.Sync()
 		f.Close()
 	}
-	if err := os.Rename(tmp, csPath); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, sealedName), []byte("sealed\n"), 0o600)
+	return os.Rename(tmp, csPath)
 }
 
 func sha256File(p string) (string, error) {
@@ -139,9 +152,51 @@ func ReadSealed(dir, rel string) ([]byte, error) {
 	}
 	sum := sha256.Sum256(b)
 	if hex.EncodeToString(sum[:]) != want {
-		return nil, fmt.Errorf("integrity broken: %s (checksum mismatch)", rel)
+		return nil, fmt.Errorf("%w: %s (checksum mismatch)", ErrIntegrity, rel)
 	}
 	return b, nil
+}
+
+// Verify 按清单核对整个归档目录：目录已封存、清单里每个文件存在且摘要一致，
+// 目录里也没有清单外的普通文件（清单/封存标记与 .pinned 元数据除外）。
+// HTTP 的 /artifacts 出口在打包前用它，与 CLI logs 的逐文件校验同口径。
+func Verify(dir string) error {
+	if !Sealed(dir) {
+		return fmt.Errorf("archive %s not sealed", dir)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, checksumsName))
+	if err != nil {
+		return err
+	}
+	listed := map[string]bool{}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.SplitN(line, "  ", 2)
+		if len(f) == 2 {
+			listed[f[1]] = true
+		}
+	}
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		rel = filepath.ToSlash(rel)
+		switch rel {
+		case checksumsName, sealedName, ".pinned":
+			return nil
+		}
+		if !listed[rel] {
+			return fmt.Errorf("%w: %s not in checksums", ErrIntegrity, rel)
+		}
+		_, verr := ReadSealed(dir, rel)
+		return verr
+	})
 }
 
 func checksumOf(dir, rel string) (string, error) {
@@ -155,58 +210,7 @@ func checksumOf(dir, rel string) (string, error) {
 			return f[0], nil
 		}
 	}
-	return "", fmt.Errorf("integrity broken: %s not in checksums", rel)
-}
-
-// Entry 是清理判定的输入（reaper/GC 共用）。
-type Entry struct {
-	RunID       string
-	Dir         string
-	Status      string
-	TerminalAt  time.Time
-	RetainUntil *time.Time
-	Pinned      bool
-}
-
-type KeepOpts struct {
-	KeepLast    int
-	SuccessDays int
-	FailDays    int
-}
-
-// SelectForDelete 按 spec §5.8 优先级：retainUntil/pinned 永不删 > 失败 30 天 >
-// keep-last N（按完成时间）> 成功 7 天。返回待删 RunID 列表。
-func SelectForDelete(entries []Entry, now time.Time, opts KeepOpts) []string {
-	sorted := append([]Entry{}, entries...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].TerminalAt.After(sorted[j].TerminalAt) })
-
-	var del []string
-	successKept := 0
-	for _, e := range sorted {
-		if e.Pinned {
-			continue
-		}
-		if e.RetainUntil != nil && now.Before(*e.RetainUntil) {
-			continue
-		}
-		age := now.Sub(e.TerminalAt)
-		if e.Status == "failed" {
-			if age > time.Duration(opts.FailDays)*24*time.Hour {
-				del = append(del, e.RunID)
-			}
-			continue // 30 天内的失败归档保留（优先级高于 keep-last）
-		}
-		// 成功归档
-		if age > time.Duration(opts.SuccessDays)*24*time.Hour {
-			del = append(del, e.RunID)
-			continue
-		}
-		successKept++
-		if successKept > opts.KeepLast {
-			del = append(del, e.RunID)
-		}
-	}
-	return del
+	return "", fmt.Errorf("%w: %s not in checksums", ErrIntegrity, rel)
 }
 
 // TruncateNonAssert：总大小超 cap 时只截断非断言证据；断言证据自身超限报 evidence_overflow。
@@ -245,12 +249,19 @@ func TruncateNonAssert(dir string, assertPaths []string, cap int64) error {
 		return nil
 	}
 	for _, f := range files {
-		if !assertSet[f.rel] {
-			if err := truncateFile(filepath.Join(dir, filepath.FromSlash(f.rel))); err != nil {
-				return err
-			}
-			total -= f.size
+		if assertSet[f.rel] {
+			continue
 		}
+		p := filepath.Join(dir, filepath.FromSlash(f.rel))
+		if err := truncateFile(p); err != nil {
+			return err
+		}
+		// 按截断后的实际大小核算：truncateFile 只保留前 1/4，按原大小扣减会让 cap 形同虚设。
+		info, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		total += info.Size() - f.size
 	}
 	if total > cap {
 		return fmt.Errorf("evidence_overflow: assert evidence alone exceeds cap (%d > %d)", total, cap)
@@ -259,14 +270,28 @@ func TruncateNonAssert(dir string, assertPaths []string, cap int64) error {
 }
 
 // truncateFile 保留前 1/4 内容并追加 [truncated] 标记（非断言证据才允许走这里）。
+// 只读需要保留的前缀，不把整份文件读进内存。
 func truncateFile(p string) error {
-	b, err := os.ReadFile(p)
+	fi, err := os.Stat(p)
 	if err != nil {
 		return err
 	}
-	if len(b) <= 16 {
+	if fi.Size() <= 16 {
 		return nil
 	}
-	keep := b[:len(b)/4]
-	return os.WriteFile(p, append(append([]byte{}, keep...), []byte("\n[truncated]\n")...), 0o600)
+	keepLen := fi.Size() / 4
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	keep := make([]byte, keepLen)
+	if _, err := io.ReadFull(f, keep); err != nil {
+		return err
+	}
+	marker := []byte("\n[truncated]\n")
+	if _, err := f.WriteAt(append(keep, marker...), 0); err != nil {
+		return err
+	}
+	return f.Truncate(keepLen + int64(len(marker)))
 }

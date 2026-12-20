@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/config"
 	"github.com/MisonL/pve-ci/internal/lock"
@@ -282,6 +283,9 @@ func (fx *serverFx) completedRunWithArchive(secret string) string {
 		fx.t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(fx.dir, filepath.FromSlash(rel), "steps", "s1.log"), []byte("line\n"+secret+"\n"), 0o600); err != nil {
+		fx.t.Fatal(err)
+	}
+	if err := archive.Seal(filepath.Join(fx.dir, filepath.FromSlash(rel))); err != nil {
 		fx.t.Fatal(err)
 	}
 	v := verdict.Verdict{Status: verdict.StatusFailed, Archive: rel}
@@ -1074,7 +1078,7 @@ func TestDeleteProjectWithActiveRunRefused(t *testing.T) {
 // 否则 artifacts 接口会把状态目录外的树打包出去。
 func TestArchiveDirRejectsNonCanonicalArchive(t *testing.T) {
 	fx := newServerFx(t)
-	run := &store.Run{ID: "20261216T010101-p1-eeee", VerdictJSON: []byte(`{"archive":".."}`)}
+	run := &store.Run{ID: "20261216T010101-p1-eeee", Project: "p1", VerdictJSON: []byte(`{"archive":".."}`)}
 	if dir, ok := fx.s.archiveDir(run); ok {
 		t.Fatalf("archive \"..\" must be rejected, got %q", dir)
 	}
@@ -1083,7 +1087,7 @@ func TestArchiveDirRejectsNonCanonicalArchive(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(shortRel), "steps"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	run2 := &store.Run{ID: run.ID, VerdictJSON: []byte(`{"archive":"` + shortRel + `"}`)}
+	run2 := &store.Run{ID: run.ID, Project: "p1", VerdictJSON: []byte(`{"archive":"` + shortRel + `"}`)}
 	if dir, ok := fx.s.archiveDir(run2); ok {
 		t.Fatalf("non-canonical archive must be rejected, got %q", dir)
 	}
@@ -1092,9 +1096,47 @@ func TestArchiveDirRejectsNonCanonicalArchive(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(goodRel), "steps"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	run3 := &store.Run{ID: run.ID, VerdictJSON: []byte(`{"archive":"` + goodRel + `"}`)}
+	run3 := &store.Run{ID: run.ID, Project: "p1", VerdictJSON: []byte(`{"archive":"` + goodRel + `"}`)}
 	if dir, ok := fx.s.archiveDir(run3); !ok || !strings.HasSuffix(filepath.ToSlash(dir), goodRel) {
 		t.Fatalf("canonical archive must be accepted, got %q ok=%v", dir, ok)
+	}
+}
+
+// 归档首段必须是 run 自己的项目：同一 run id 出现在别的项目目录下也不认（跨项目读证据）。
+func TestArchiveDirRejectsForeignProjectSegment(t *testing.T) {
+	fx := newServerFx(t)
+	run := &store.Run{ID: "20261216T010101-p1-eeee", Project: "p1"}
+	foreignRel := "p2/2026/12/16/" + run.ID
+	if err := os.MkdirAll(filepath.Join(fx.dir, filepath.FromSlash(foreignRel), "steps"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run.VerdictJSON = []byte(`{"archive":"` + foreignRel + `"}`)
+	if dir, ok := fx.s.archiveDir(run); ok {
+		t.Fatalf("foreign project archive must be rejected, got %q", dir)
+	}
+}
+
+// HTTP 日志/归档出口必须与 CLI logs 同口径校验 checksums：归档被篡改时
+// 不能照常 200 把内容发出去（此前只有 CLI 校验）。
+func TestArchiveEndpointsVerifyChecksums(t *testing.T) {
+	fx := newServerFx(t)
+	r := fx.completedRunWithArchive("hello")
+	run, err := fx.st.GetRun(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, ok := fx.s.archiveDir(run)
+	if !ok {
+		t.Fatal("archive missing")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "steps", "s1.log"), []byte("tampered\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fx.do("GET", "/v1/runs/"+r+"/logs/s1", "", fx.adminPAT(), "", ""); rec.Code != http.StatusConflict {
+		t.Fatalf("tampered log must be 409, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := fx.do("GET", "/v1/runs/"+r+"/artifacts/1", "", fx.adminPAT(), "", ""); rec.Code != http.StatusConflict {
+		t.Fatalf("tampered archive must be 409, got %d %s", rec.Code, rec.Body.String())
 	}
 }
 

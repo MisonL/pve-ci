@@ -246,6 +246,48 @@ func TestGCPressurePreservesSealAndChecksums(t *testing.T) {
 	}
 }
 
+// 压力回收删掉非 steps 文件后必须重算 checksums.sha256：
+// 清单还列着已删文件时，logs 按清单逐项 ReadSealed 会报 evidenceIntegrity=broken。
+func TestGCPressureRecomputesChecksumsAfterReclaim(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	failedDir := mkArchive(t, dir, "failed-reseal", old, true)
+	write(t, filepath.Join(failedDir, "stdout.log"), "stdout body\n")
+	if err := Seal(failedDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(failedDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Collect(dir, 30*24*time.Hour, time.Now(), map[string]bool{},
+		func() (int64, error) { return 0, nil }, 1<<28); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(failedDir, "stdout.log")); !os.IsNotExist(err) {
+		t.Fatalf("stdout.log must be reclaimed under pressure: %v", err)
+	}
+	manifest, err := os.ReadFile(filepath.Join(failedDir, checksumsName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(manifest), "stdout.log") {
+		t.Fatal("reclaimed file still listed in checksums")
+	}
+	if !strings.Contains(string(manifest), "steps/s1.log") {
+		t.Fatal("remaining steps log missing from recomputed checksums")
+	}
+	// 与 logs 同口径：清单里每项都必须能通过 ReadSealed。
+	for _, line := range strings.Split(strings.TrimSpace(string(manifest)), "\n") {
+		parts := strings.SplitN(line, "  ", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if _, err := ReadSealed(failedDir, parts[1]); err != nil {
+			t.Errorf("manifest entry %q unreadable after pressure reclaim: %v", parts[1], err)
+		}
+	}
+}
+
 // logs --pin 写下的 .pinned 必须让归档同时免于保留期清理和水位压力。
 func TestGCRespectsPinnedArchives(t *testing.T) {
 	dir := t.TempDir()

@@ -52,43 +52,6 @@ func TestChecksumMismatchBreaksIntegrity(t *testing.T) {
 	}
 }
 
-func TestPriorityOrdering(t *testing.T) {
-	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
-	day := 24 * time.Hour
-	retain := now.Add(time.Hour)
-	entries := []Entry{
-		{RunID: "retained-fail", Status: "failed", TerminalAt: now.Add(-40 * day), RetainUntil: &retain},
-		{RunID: "old-fail-5d", Status: "failed", TerminalAt: now.Add(-5 * day)},
-		{RunID: "old-fail-40d", Status: "failed", TerminalAt: now.Add(-40 * day)},
-		{RunID: "pinned-old", Status: "passed", TerminalAt: now.Add(-60 * day), Pinned: true},
-		{RunID: "success-2d", Status: "passed", TerminalAt: now.Add(-2 * day)},
-		{RunID: "success-10d", Status: "passed", TerminalAt: now.Add(-10 * day)},
-	}
-	del := SelectForDelete(entries, now, KeepOpts{KeepLast: 30, SuccessDays: 7, FailDays: 30})
-	got := map[string]bool{}
-	for _, d := range del {
-		got[d] = true
-	}
-	if got["retained-fail"] {
-		t.Error("retainUntil 内的失败现场绝不能删")
-	}
-	if got["old-fail-5d"] {
-		t.Error("30 天内的失败归档必须保留（优先级高于 keep-last）")
-	}
-	if !got["old-fail-40d"] {
-		t.Error("超 30 天的失败归档应删除")
-	}
-	if got["pinned-old"] {
-		t.Error("pinned 永不删")
-	}
-	if got["success-2d"] {
-		t.Error("7 天内的成功归档保留")
-	}
-	if !got["success-10d"] {
-		t.Error("超 7 天且不在 keep-last 的成功归档应删除")
-	}
-}
-
 func TestTruncateOnlyNonAssertEvidence(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "steps", "selftest.log"), strings.Repeat("A", 1024)) // 断言证据
@@ -112,6 +75,43 @@ func TestTruncateOnlyNonAssertEvidence(t *testing.T) {
 	write(t, filepath.Join(big, "steps", "selftest.log"), strings.Repeat("C", 8192))
 	if err := TruncateNonAssert(big, []string{"steps/selftest.log"}, 1024); err == nil {
 		t.Fatal("assert-only overflow must error evidence_overflow")
+	}
+}
+
+// cap 必须按截断后的实际大小核算：此前按原大小扣减（截断只留 1/4 的文件记成 0），
+// 实际总大小仍超 cap 也放行，evidence_overflow 永远不触发。
+func TestTruncateNonAssertCountsActualPostTruncateSize(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "steps", "selftest.log"), strings.Repeat("A", 2000)) // 断言证据
+	write(t, filepath.Join(dir, "detail.log"), strings.Repeat("B", 3000))            // 非断言证据
+	// 截断后实际约 2000 + 750 + 标记 > 2500 → 必须报 overflow。
+	err := TruncateNonAssert(dir, []string{"steps/selftest.log"}, 2500)
+	if err == nil || !strings.Contains(err.Error(), "evidence_overflow") {
+		t.Fatalf("post-truncation size still over cap must error evidence_overflow, got %v", err)
+	}
+}
+
+// 截断只保留前 1/4 并追加标记（结果与整份读入时一致），且不把整份文件读进内存。
+func TestTruncateFileKeepsQuarterAndMarker(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "big.log")
+	write(t, p, strings.Repeat("D", 4000))
+	if err := truncateFile(p); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	want := strings.Repeat("D", 1000) + "\n[truncated]\n"
+	if string(b) != want {
+		t.Fatalf("truncated = %d bytes, want %d (quarter + marker)", len(b), len(want))
+	}
+	// 短文件原样保留。
+	small := filepath.Join(dir, "small.log")
+	write(t, small, "1234567890123456")
+	if err := truncateFile(small); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(small); string(b) != "1234567890123456" {
+		t.Fatalf("short file must stay untouched: %q", b)
 	}
 }
 

@@ -198,5 +198,12 @@ func removeNonSteps(dir string) error {
 			return err
 		}
 	}
+	if len(victims) > 0 {
+		// 清单必须跟着剩余文件重算：logs 按清单逐项 ReadSealed，
+		// 还列着已回收的文件会把整份证据报成 evidenceIntegrity=broken。
+		if err := writeChecksums(dir); err != nil {
+			return err
+		}
+	}
 	return nil
 }
