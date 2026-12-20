@@ -243,6 +243,9 @@ func (c *Client) SubmitRun(ctx context.Context, project, tarSHA, configSHA strin
 // id 来自 CLI 参数与 API 输入，不转义时含 "/" 或 ".." 的值会改写路由，打到别的端点。
 func runPath(id string) string { return "/v1/runs/" + url.PathEscape(id) }
 
+// projectPath 把项目 id 作为一个路径段转义：含 "/" 或 ".." 的项目 id 不转义会改写路由。
+func projectPath(id string) string { return "/v1/projects/" + url.PathEscape(id) }
+
 func (c *Client) ListRuns(ctx context.Context, project string) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/runs?project="+url.QueryEscape(project), nil, nil)
 }
@@ -312,7 +315,7 @@ func (c *Client) CreateProject(ctx context.Context, id, name string) ([]byte, er
 }
 
 func (c *Client) DeleteProject(ctx context.Context, id string) error {
-	_, _, err := c.do(ctx, http.MethodDelete, "/v1/projects/"+id, nil, "", nil)
+	_, _, err := c.do(ctx, http.MethodDelete, projectPath(id), nil, "", nil)
 	return err
 }
 
@@ -321,7 +324,7 @@ func (c *Client) AddCluster(ctx context.Context, id, node string) ([]byte, error
 }
 
 func (c *Client) PublishConfig(ctx context.Context, project string, raw []byte) (string, error) {
-	data, err := c.json(ctx, http.MethodPost, "/v1/projects/"+project+"/ci-configs", json.RawMessage(raw), nil)
+	data, err := c.json(ctx, http.MethodPost, projectPath(project)+"/ci-configs", json.RawMessage(raw), nil)
 	if err != nil {
 		return "", err
 	}
@@ -333,7 +336,7 @@ func (c *Client) PublishConfig(ctx context.Context, project string, raw []byte) 
 }
 
 func (c *Client) CreateToken(ctx context.Context, project, role string) (id, token string, err error) {
-	data, err := c.json(ctx, http.MethodPost, "/v1/projects/"+project+"/tokens", map[string]string{"role": role}, nil)
+	data, err := c.json(ctx, http.MethodPost, projectPath(project)+"/tokens", map[string]string{"role": role}, nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -346,11 +349,11 @@ func (c *Client) CreateToken(ctx context.Context, project, role string) (id, tok
 }
 
 func (c *Client) ListTokens(ctx context.Context, project string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, "/v1/projects/"+project+"/tokens", nil, nil)
+	return c.json(ctx, http.MethodGet, projectPath(project)+"/tokens", nil, nil)
 }
 
 func (c *Client) RevokeToken(ctx context.Context, project, id string) error {
-	_, _, err := c.do(ctx, http.MethodDelete, "/v1/projects/"+project+"/tokens/"+id, nil, "", nil)
+	_, _, err := c.do(ctx, http.MethodDelete, projectPath(project)+"/tokens/"+url.PathEscape(id), nil, "", nil)
 	return err
 }
 

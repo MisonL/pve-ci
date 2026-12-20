@@ -42,22 +42,27 @@ func runPrecheckWrapper(args []string) int {
 	_ = fs.Parse(args)
 
 	cfg, err := loadConfig(*cfgPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "precheck-wrapper:", err)
-		return 1
-	}
-	res, err := preflight.Run(context.Background(), pvetransport.New(cfg), cfg, preflight.Options{
-		Phase: "pre-run", OfflineSafe: true, Now: time.Now(),
-		StateDir: paths.StateDir(), LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
-	})
-	if err != nil {
-		res = preflight.Result{Ready: false, Items: []preflight.Item{{ID: "runtime", State: "fail", Reason: string(archive.Redact([]byte(err.Error())))}}}
+	var res preflight.Result
+	switch {
+	case err != nil:
+		// 配置读取失败同样是「不就绪」：包装器契约要求非 0 必带 alert，
+		// 此前这里直接 return 1，调度器只看到跳过、看不到原因。
+		eprintln("precheck-wrapper:", err)
+		res = preflight.Result{Ready: false, Items: []preflight.Item{{ID: "config", State: "fail", Reason: string(archive.Redact([]byte(err.Error())))}}}
+	default:
+		res, err = preflight.Run(context.Background(), pvetransport.New(cfg), cfg, preflight.Options{
+			Phase: "pre-run", OfflineSafe: true, Now: time.Now(),
+			StateDir: paths.StateDir(), LedgerFile: paths.LedgerPath(), CIJSONPath: *ciFile,
+		})
+		if err != nil {
+			res = preflight.Result{Ready: false, Items: []preflight.Item{{ID: "runtime", State: "fail", Reason: string(archive.Redact([]byte(err.Error())))}}}
+		}
 	}
 	res = redactPreflightResult(res)
 	code, alert := wrapperOutput(res)
 	if alert != nil {
 		if _, werr := writeAlertJSON(paths.AlertsDir(), alert, time.Now()); werr != nil {
-			fmt.Fprintln(os.Stderr, "precheck-wrapper: write alert:", werr)
+			eprintln("precheck-wrapper: write alert:", werr)
 		}
 	}
 	if *jsonOut {

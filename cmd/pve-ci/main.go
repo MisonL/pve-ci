@@ -28,10 +28,10 @@ import (
 )
 
 func main() {
-	applyStateDirFlag(os.Args[1:])
+	os.Args = stripStateDirFlag(os.Args)
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
+		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
 	}
 	flag.Parse()
 
@@ -89,18 +89,25 @@ func main() {
 	}
 }
 
-// applyStateDirFlag 在解析命令前收口 --state-dir：优先于 PVE_CI_STATE_DIR。
-func applyStateDirFlag(args []string) {
-	for i, a := range args {
+// stripStateDirFlag 在解析命令前收口 --state-dir：优先于 PVE_CI_STATE_DIR，并从参数里移除。
+// 各子命令的 FlagSet 不注册它——此前只预扫、不摘除，命令里带 --state-dir 会被 flag 当成
+// 未知旗标退 2。返回新的参数切片（含 argv[0]）。
+func stripStateDirFlag(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--state-dir" && i+1 < len(args) {
 			_ = os.Setenv("PVE_CI_STATE_DIR", args[i+1])
-			return
+			i++
+			continue
 		}
 		if v, ok := strings.CutPrefix(a, "--state-dir="); ok {
 			_ = os.Setenv("PVE_CI_STATE_DIR", v)
-			return
+			continue
 		}
+		out = append(out, a)
 	}
+	return out
 }
 
 func loadConfig(displayPath string) (*config.Config, error) {
@@ -118,42 +125,44 @@ func runStatus(args []string) int {
 
 	var epoch ledger.EpochSource
 	var tok *lock.Token
+	var deferredReconcile *pipeline.Report
 	var err error
 	if *reconcile {
 		cfg, err := loadConfig(*cfgPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "status: %v\n", err)
+			eprintf("status: %v\n", err)
 			return 40
 		}
 		tok, err = lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
 		if err != nil {
 			var held *lock.ErrHeld
 			if errors.As(err, &held) {
-				fmt.Fprintf(os.Stderr, "status: %v (mode=attach/queue)\n", err)
+				eprintf("status: %v (mode=attach/queue)\n", err)
 				return 22
 			}
-			fmt.Fprintf(os.Stderr, "status: %v\n", err)
+			eprintf("status: %v\n", err)
 			return 20
 		}
 		defer tok.Release()
 		epoch = tok
 		l, err := ledger.Open(paths.LedgerPath(), epoch, clock.System())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "status: %v\n", err)
+			eprintf("status: %v\n", err)
 			return 20
 		}
 		key, kerr := loadHMACKey()
 		if kerr != nil {
-			fmt.Fprintf(os.Stderr, "status: hmac key: %v\n", kerr)
+			eprintf("status: hmac key: %v\n", kerr)
 			return 20
 		}
 		rep, err := pipeline.Reconcile(context.Background(), pvetransport.New(cfg), l, clock.System(), cfg, key)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "status: reconcile: %v\n", err)
+			eprintf("status: reconcile: %v\n", err)
 			return 20
 		}
 		if *jsonOut {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"reconcile": rep})
+			// 与下面的 runs 合并成单帧 JSON（此前分两段输出，--json 的消费者只能解析到第一段）。
+			deferredReconcile = &rep
 		} else {
 			fmt.Printf("reconcile: adopted=%v lost=%v abandoned=%v freed=%v residues=%v waiting=%v\n",
 				rep.Adopted, rep.Lost, rep.Abandoned, rep.Freed, rep.Residues, rep.WaitingForTask)
@@ -161,12 +170,12 @@ func runStatus(args []string) int {
 	}
 	l, err := ledger.Open(paths.LedgerPath(), epoch, clock.System())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "status: %v\n", err)
+		eprintf("status: %v\n", err)
 		return 20
 	}
 	v, err := l.View()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "status: %v\n", err)
+		eprintf("status: %v\n", err)
 		return 20
 	}
 	type runOut struct {
@@ -184,13 +193,23 @@ func runStatus(args []string) int {
 	}
 	sort.Slice(runs, func(i, j int) bool { return runs[i].RunID < runs[j].RunID })
 	if *jsonOut {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"runs": runs})
+		_ = json.NewEncoder(os.Stdout).Encode(statusJSONFrame(deferredReconcile, runs))
 	} else {
 		for _, r := range runs {
 			fmt.Printf("%s  %-12s terminal=%v\n", r.RunID, r.Status, r.Terminal)
 		}
 	}
 	return 0
+}
+
+// statusJSONFrame 把 reconcile 与 runs 合成单帧 JSON（--json 的消费者只读一帧，
+// 此前 --reconcile 先打一段 reconcile、再打一段 runs，第二段会被静默丢掉）。
+func statusJSONFrame(rep *pipeline.Report, runs any) map[string]any {
+	out := map[string]any{"runs": runs}
+	if rep != nil {
+		out["reconcile"] = rep
+	}
+	return out
 }
 
 func printServerModeLedgerHint(command string) {
@@ -206,7 +225,7 @@ func printServerModeLedgerHint(command string) {
 	if _, lerr := os.Stat(filepath.Join(paths.StateDir(), "logs", "server.log")); lerr != nil {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "%s: 本地 ledger 为空/不存在，当前看起来是 v3 server 模式；server 模式请用 `pve-ci run list` 或登录后看 Web UI（`/`）\n", command)
+	eprintf("%s: 本地 ledger 为空/不存在，当前看起来是 v3 server 模式；server 模式请用 `pve-ci run list` 或登录后看 Web UI（`/`）\n", command)
 }
 
 func runTemplateVerify(args []string) int {
@@ -217,13 +236,13 @@ func runTemplateVerify(args []string) int {
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "template verify: %v\n", err)
+		eprintf("template verify: %v\n", err)
 		return 40
 	}
 	tr := pvetransport.New(cfg)
 	res, err := templateverify.Run(context.Background(), tr, cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "template verify: %v\n", err)
+		eprintf("template verify: %v\n", err)
 		return 40
 	}
 	if *jsonOut {
@@ -259,25 +278,25 @@ func runReap(args []string) int {
 	if *execute && *yes && !*dryRunFlag {
 		gate := reapExecutionGate{Interactive: reapInteractive(), Role: os.Getenv(reapSchedulerRoleEnv)}
 		if gerr := gate.check(); gerr != nil {
-			fmt.Fprintf(os.Stderr, "reap: %v\n", gerr)
+			eprintf("reap: %v\n", gerr)
 			return cliexit.Infra
 		}
 	}
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reap: %v\n", err)
+		eprintf("reap: %v\n", err)
 		return 40
 	}
 	key, err := secrets.LoadOrCreateChecked(filepath.Join(paths.StateDir(), "reap-hmac.key"), paths.StateDir())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reap: key: %v\n", err)
+		eprintf("reap: key: %v\n", err)
 		return 20
 	}
 	tr := pvetransport.New(cfg)
 	rows, err := tr.QmList(context.Background())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reap: qm list: %v\n", err)
+		eprintf("reap: qm list: %v\n", err)
 		return 20
 	}
 	var vms []pipeline.VMInfo
@@ -287,7 +306,7 @@ func runReap(args []string) int {
 		}
 		cfgOut, err := tr.QmConfig(context.Background(), r.VMID)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "reap: read config vm %d: %v\n", r.VMID, err)
+			eprintf("reap: read config vm %d: %v\n", r.VMID, err)
 			vms = append(vms, pipeline.VMInfo{VMID: r.VMID, Name: r.Name, Status: r.Status})
 			continue
 		}
@@ -311,22 +330,22 @@ func runReap(args []string) int {
 		if err != nil {
 			var held *lock.ErrHeld
 			if errors.As(err, &held) {
-				fmt.Fprintf(os.Stderr, "reap: %v (mode=attach/queue)\n", err)
+				eprintf("reap: %v (mode=attach/queue)\n", err)
 				return 22
 			}
-			fmt.Fprintf(os.Stderr, "reap: %v\n", err)
+			eprintf("reap: %v\n", err)
 			return 20
 		}
 		defer tok.Release()
 		l, err = ledger.Open(paths.LedgerPath(), tok, clock.System())
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reap: ledger: %v\n", err)
+		eprintf("reap: ledger: %v\n", err)
 		return 20
 	}
 	view, err := l.View()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reap: view: %v\n", err)
+		eprintf("reap: view: %v\n", err)
 		return 20
 	}
 	plan := pipeline.ReapPlan(pipeline.ReapInput{
@@ -335,7 +354,7 @@ func runReap(args []string) int {
 	})
 	rep, err := pipeline.ReapExecute(context.Background(), tr, l, plan, dryRun, key, cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reap: execute: %v\n", err)
+		eprintf("reap: execute: %v\n", err)
 		return 20
 	}
 	after := reapAfterExecute(dryRun, paths.StateDir(), cfg, time.Now,
@@ -373,13 +392,13 @@ func reapAfterExecute(dryRun bool, stateDir string, cfg *config.Config, now func
 	}
 	a.ISOs, a.ISOErr = orphanISOs()
 	if a.ISOErr != nil {
-		fmt.Fprintf(os.Stderr, "reap: orphan iso scan: %v\n", a.ISOErr)
+		eprintf("reap: orphan iso scan: %v\n", a.ISOErr)
 	}
 	// 常驻 server 由持 cache 实例的 gcLoop 独占产物 GC；本地 CLI 模式没有 server，
 	// 调用方已持 stateDir 排他锁，可安全重开 cache.jsonl 回收未被引用且过窗的产物。
 	a.Products, a.ProductErr = gcProducts(stateDir, cfg, now())
 	if a.ProductErr != nil {
-		fmt.Fprintf(os.Stderr, "reap: products gc: %v\n", a.ProductErr)
+		eprintf("reap: products gc: %v\n", a.ProductErr)
 	}
 	return a
 }
@@ -413,7 +432,7 @@ func runVMDestroy(args []string) int {
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
 	if *vmid < 900 || *vmid > 999 {
-		fmt.Fprintf(os.Stderr, "vm destroy: vmid %d outside 900-999\n", *vmid)
+		eprintf("vm destroy: vmid %d outside 900-999\n", *vmid)
 		return 30
 	}
 	if !(*execute && *yes) {
@@ -422,29 +441,29 @@ func runVMDestroy(args []string) int {
 	}
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
+		eprintf("vm destroy: %v\n", err)
 		return 40
 	}
 	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", err)
+		eprintf("vm destroy: %v\n", err)
 		return 22
 	}
 	defer tok.Release()
 	tr := pvetransport.New(cfg)
 	// 逃生舱同样按销毁证明纪律：config 消失 + 卷无残留才记账并报告 destroyed。
 	if derr := destroyWithProof(context.Background(), tr, cfg.Storage.Thin, *vmid); derr != nil {
-		fmt.Fprintf(os.Stderr, "vm destroy: %v\n", derr)
+		eprintf("vm destroy: %v\n", derr)
 		return 20
 	}
 	l, lerr := ledger.Open(paths.LedgerPath(), tok, clock.System())
 	if lerr != nil {
-		fmt.Fprintf(os.Stderr, "vm destroy: ledger open: %v\n", lerr)
+		eprintf("vm destroy: ledger open: %v\n", lerr)
 		return 20
 	}
 	defer func() { _ = l.Close() }()
 	if aerr := recordEscapeHatchDestroy(l, *vmid); aerr != nil {
-		fmt.Fprintf(os.Stderr, "vm destroy: ledger: %v\n", aerr)
+		eprintf("vm destroy: ledger: %v\n", aerr)
 		return 20
 	}
 	fmt.Printf("destroyed vm %d\n", *vmid)
@@ -507,7 +526,7 @@ func runPreflight(args []string) int {
 	}
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "preflight: %v\n", err)
+		eprintf("preflight: %v\n", err)
 		return 40
 	}
 	opts := preflight.Options{
@@ -516,7 +535,7 @@ func runPreflight(args []string) int {
 	}
 	res, err := preflight.Run(context.Background(), pvetransport.New(cfg), cfg, opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "preflight: %v\n", err)
+		eprintf("preflight: %v\n", err)
 		return 40
 	}
 	if *jsonOut {

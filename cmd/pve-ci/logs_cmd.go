@@ -12,6 +12,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/archive"
 	"github.com/MisonL/pve-ci/internal/paths"
+	"github.com/MisonL/pve-ci/internal/schema"
 )
 
 func runLogs(args []string) int {
@@ -24,6 +25,11 @@ func runLogs(args []string) int {
 	_ = fs.Parse(args)
 
 	findArchive := func(id string) (string, error) {
+		// run id 直接进 glob 模式：含通配符/路径分隔符的值会匹配到别的归档
+		// （甚至跳出归档 namespace）。先按 run id 语法收口。
+		if !schema.ValidRunID(id) {
+			return "", fmt.Errorf("invalid run id %q", id)
+		}
 		matches, err := filepath.Glob(filepath.Join(paths.StateDir(), "*", "*", "*", "*", id))
 		if err != nil || len(matches) == 0 {
 			return "", fmt.Errorf("archive for %s not found under %s", id, paths.StateDir())
@@ -32,37 +38,49 @@ func runLogs(args []string) int {
 	}
 
 	if *pinID != "" {
+		if !schema.ValidRunID(*pinID) {
+			eprintln("logs: --pin:", fmt.Errorf("invalid run id %q", *pinID))
+			return 30
+		}
 		dir, err := findArchive(*pinID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "logs:", err)
+			eprintln("logs:", err)
 			return 20
 		}
 		if err := os.WriteFile(filepath.Join(dir, ".pinned"), []byte("pinned\n"), 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, "logs: pin:", err)
+			eprintln("logs: pin:", err)
 			return 20
 		}
-		fmt.Printf("pinned %s\n", *pinID)
+		if *jsonOut {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"pinned": *pinID})
+		} else {
+			fmt.Printf("pinned %s\n", *pinID)
+		}
 		return 0
 	}
 	if *runID == "" {
-		fmt.Fprintln(os.Stderr, "logs: --run-id or --pin required")
+		eprintln("logs: --run-id or --pin required")
+		return 30
+	}
+	if !schema.ValidRunID(*runID) {
+		eprintln("logs: --run-id:", fmt.Errorf("invalid run id %q", *runID))
 		return 30
 	}
 	if !*redacted {
-		fmt.Fprintln(os.Stderr, "WARNING: unredacted output — local terminal only, never paste into tickets or public channels")
+		eprintln("WARNING: unredacted output — local terminal only, never paste into tickets or public channels")
 	}
 	dir, err := findArchive(*runID)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "logs:", err)
+		eprintln("logs:", err)
 		return 20
 	}
 	if !archive.Sealed(dir) {
-		fmt.Fprintln(os.Stderr, "logs: archive not sealed (still active?)")
+		eprintln("logs: archive not sealed (still active?)")
 		return 20
 	}
 	manifest, err := os.ReadFile(filepath.Join(dir, "checksums.sha256"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "logs:", err)
+		eprintln("logs:", err)
 		return 20
 	}
 	type fileOut struct {

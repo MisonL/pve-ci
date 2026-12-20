@@ -57,3 +57,29 @@ func TestSubmitRejectsInvalidFlags(t *testing.T) {
 		t.Fatalf("runs = %d, want 1 (rejected submits must not create runs)", len(runs))
 	}
 }
+
+// ci.json 的 vm.template 与控制面配置不一致时提交期即拒：这类配置注定在 clone 期
+// 失败（传输层按配置模板校验，返回 ErrTokenInvalid），没必要先占一次 vmid。
+func TestSubmitRejectsConfigTemplateMismatch(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+	submit := func(cfgSHA string) error {
+		_, _, err := fx.w.Submit(ctx, SubmitParams{
+			Project: "p1", Actor: "u1", TarSHA: "tar1", ConfigSHA: cfgSHA,
+			FlagsJSON: "{}", IdempotencyKey: "k-" + cfgSHA, RequestHash: "rh-" + cfgSHA,
+		})
+		return err
+	}
+	if err := fx.st.PutCIConfig(ctx, "p1", "cfg-mismatch", "2", []byte(`{"schemaVersion":2,"vm":{"template":950}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit("cfg-mismatch"); !errors.Is(err, ErrTemplateMismatch) {
+		t.Fatalf("mismatched template: err=%v, want ErrTemplateMismatch", err)
+	}
+	if err := fx.st.PutCIConfig(ctx, "p1", "cfg-match", "2", []byte(`{"schemaVersion":2,"vm":{"template":899}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit("cfg-match"); err != nil {
+		t.Fatalf("matching template must be accepted: %v", err)
+	}
+}

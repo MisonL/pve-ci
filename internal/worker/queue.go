@@ -23,6 +23,11 @@ import (
 // ErrBadFlags：flags 不是合法对象或含未知键。属于客户端输入错误（服务端映射 4xx）。
 var ErrBadFlags = errors.New("worker: invalid flags")
 
+// ErrTemplateMismatch：ci.json 的 vm.template 与控制面配置的模板不一致。
+// 传输层按配置模板校验 clone 源（不一致返回 ErrTokenInvalid），这类配置注定在
+// clone 期失败——提交期就拒掉，别等占了一次 vmid 才失败。
+var ErrTemplateMismatch = errors.New("worker: ci.json vm.template does not match the configured template")
+
 type SubmitParams struct {
 	Project        string
 	Actor          string
@@ -60,6 +65,18 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	cfgRow, err := w.d.Store.GetCIConfig(ctx, p.Project, p.ConfigSHA)
 	if err != nil {
 		return nil, false, err
+	}
+	if w.d.Cfg != nil && w.d.Cfg.VMID.Template > 0 {
+		var probe struct {
+			VM struct {
+				Template int `json:"template"`
+			} `json:"vm"`
+		}
+		if err := json.Unmarshal(cfgRow.Raw, &probe); err == nil && probe.VM.Template != 0 &&
+			probe.VM.Template != w.d.Cfg.VMID.Template {
+			return nil, false, fmt.Errorf("%w: ci.json vm.template=%d, configured template=%d",
+				ErrTemplateMismatch, probe.VM.Template, w.d.Cfg.VMID.Template)
+		}
 	}
 	preKey, err := w.preKey(p.Project, snap.ContentSHA, cfgRow.Raw)
 	if err != nil {

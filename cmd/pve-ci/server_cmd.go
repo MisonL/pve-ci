@@ -51,23 +51,23 @@ func runServer(args []string) int {
 	reconcileEvery := fs.Duration("reconcile-interval", time.Minute, "crash-recovery sweep interval")
 	fs.Parse(args)
 	if qderr := validateQueueDeadline(fs, *queueDeadline); qderr != nil {
-		fmt.Fprintln(os.Stderr, "server:", qderr)
+		eprintln("server:", qderr)
 		return 30
 	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server:", err)
+		eprintln("server:", err)
 		return 30
 	}
 	// 故障注入是验收用的显式开关；一旦被设置必须留在启动日志里，绝不静默生效。
 	if os.Getenv("PVE_CI_FAULT_ALLOW") == "1" {
-		fmt.Fprintf(os.Stderr, "server: WARNING fault injection armed (PVE_CI_FAULT=%q)\n", os.Getenv("PVE_CI_FAULT"))
+		eprintf("server: WARNING fault injection armed (PVE_CI_FAULT=%q)\n", os.Getenv("PVE_CI_FAULT"))
 	}
 	// 证据镜像的挂载根必须显式配置：server 模式没有 preflight 兜底，空 mirrorRoot
 	// 会让 mirrorEvidence 每次 run 都被宿主 wrapper 拒绝，证据静默丢失（fail closed）。
 	if cfg.MirrorRoot == "" {
-		fmt.Fprintln(os.Stderr, "server: mirrorRoot is required (see deploy/lxc/config.example.json)")
+		eprintln("server: mirrorRoot is required (see deploy/lxc/config.example.json)")
 		return 30
 	}
 	dir := *stateDir
@@ -82,10 +82,10 @@ func runServer(args []string) int {
 	if err != nil {
 		var held *lock.ErrHeld
 		if errors.As(err, &held) {
-			fmt.Fprintln(os.Stderr, "server: another instance holds the writer lock:", err)
+			eprintln("server: another instance holds the writer lock:", err)
 			return 22
 		}
-		fmt.Fprintln(os.Stderr, "server:", err)
+		eprintln("server:", err)
 		return 20
 	}
 	defer func() { _ = tok.Release() }()
@@ -95,16 +95,16 @@ func runServer(args []string) int {
 
 	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server:", err)
+		eprintln("server:", err)
 		return 20
 	}
 	defer func() { _ = st.Close() }()
 	// 启动只校验 schema 版本；迁移必须显式 `pve-ci server migrate`。
 	if v, verr := st.SchemaVersion(ctx); verr != nil {
-		fmt.Fprintln(os.Stderr, "server: schema:", verr)
+		eprintln("server: schema:", verr)
 		return 20
 	} else if msg, code := serverSchemaGate(v); msg != "" {
-		fmt.Fprintln(os.Stderr, msg)
+		eprintln(msg)
 		return code
 	}
 	authr := auth.NewLocal(st, nil)
@@ -112,22 +112,22 @@ func runServer(args []string) int {
 	tr := pvetransport.New(cfg)
 	key, err := secrets.LoadOrCreateChecked(filepath.Join(dir, "reap-hmac.key"), dir)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server: hmac key:", err)
+		eprintln("server: hmac key:", err)
 		return 30
 	}
 	cache, err := pipeline.OpenCache(filepath.Join(dir, "cache.jsonl"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server: cache:", err)
+		eprintln("server: cache:", err)
 		return 20
 	}
 	if cfg.Build.WindowsCI.Host == "" {
-		fmt.Fprintln(os.Stderr, "server: build.windowsCI is required in server mode")
+		eprintln("server: build.windowsCI is required in server mode")
 		return 30
 	}
 	backend := buildbackend.NewWindowsCI(cfg.Build.WindowsCI)
 	logW, err := logging.Open(filepath.Join(dir, "logs", "server.log"), 50<<20, 5, 14, time.Now)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server: log:", err)
+		eprintln("server: log:", err)
 		return 20
 	}
 	defer func() { _ = logW.Close() }()
@@ -170,7 +170,7 @@ func runServer(args []string) int {
 		MaxSourceBytes: cfg.MaxSourceBytes,
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server:", err)
+		eprintln("server:", err)
 		return 30
 	}
 	httpSrv := server.NewHTTPServer(listen, srv.Handler(), redLog)
@@ -402,30 +402,30 @@ func runServerMigrate(args []string) int {
 	}
 	tok, err := lock.Acquire(dir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server migrate: writer lock:", err)
+		eprintln("server migrate: writer lock:", err)
 		return 22
 	}
 	defer func() { _ = tok.Release() }()
 	// key 先于建库处理：新状态目录没有历史，可以铸造；已有 ci.db/账本却没有 key 必须拒绝。
 	key, err := secrets.LoadOrCreateChecked(filepath.Join(dir, "reap-hmac.key"), dir)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server migrate: hmac key:", err)
+		eprintln("server migrate: hmac key:", err)
 		return 20
 	}
 	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server migrate:", err)
+		eprintln("server migrate:", err)
 		return 20
 	}
 	defer func() { _ = st.Close() }()
 	ctx := context.Background()
 	if err := st.Migrate(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "server migrate:", err)
+		eprintln("server migrate:", err)
 		return 20
 	}
 	v, err := st.SchemaVersion(ctx)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server migrate:", err)
+		eprintln("server migrate:", err)
 		return 20
 	}
 	fmt.Printf("schema=%d stateDir=%s hmacFingerprint=%s\n", v, dir, key.Fingerprint())

@@ -89,6 +89,10 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, worker.ErrSnapshotForbidden):
 		writeErr(w, http.StatusForbidden, "forbidden", "snapshot belongs to another actor")
 		return
+	case errors.Is(err, worker.ErrTemplateMismatch):
+		writeErr(w, http.StatusUnprocessableEntity, "config_template_mismatch",
+			"ci.json vm.template does not match the configured template")
+		return
 	case errors.Is(err, worker.ErrBadFlags):
 		writeErr(w, http.StatusUnprocessableEntity, "bad_flags", "flags must be an object with known boolean keys")
 		return

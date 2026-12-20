@@ -3,9 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
-	"fmt"
 	"net/http"
-	"os"
 
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/client"
@@ -45,6 +43,6 @@ func rejectPositional(fs *flag.FlagSet) bool {
 	if fs.NArg() == 0 {
 		return false
 	}
-	fmt.Fprintf(os.Stderr, "%s: 不接受位置参数 %q（输入请用旗标）\n", fs.Name(), fs.Arg(0))
+	eprintf("%s: 不接受位置参数 %q（输入请用旗标）\n", fs.Name(), fs.Arg(0))
 	return true
 }

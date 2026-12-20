@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -52,7 +53,7 @@ func checkSkill(dir string) error {
 
 func runSkill(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci skill install|where|check")
+		eprintln("usage: pve-ci skill install|where|check")
 		return 30
 	}
 	switch args[0] {
@@ -72,7 +73,7 @@ func runSkill(args []string) int {
 			}
 			_ = json.NewEncoder(os.Stdout).Encode(out)
 		} else if err != nil {
-			fmt.Fprintln(os.Stderr, "skill check:", err)
+			eprintln("skill check:", err)
 		} else {
 			fmt.Println("skill ok:", *dir)
 		}
@@ -94,25 +95,66 @@ func runSkill(args []string) int {
 			case "codex":
 				dir = filepath.Join(home, ".codex", "skills", "pve-ci")
 			default:
-				fmt.Fprintln(os.Stderr, "skill install: unknown agent", *agent)
+				eprintln("skill install: unknown agent", *agent)
 				return 30
 			}
 		}
 		src := skillSourceDir()
+		if err := skillInstallReplaceable(dir); err != nil {
+			eprintln("skill install:", err)
+			return 30
+		}
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-			fmt.Fprintln(os.Stderr, "skill install:", err)
+			eprintln("skill install:", err)
 			return 20
 		}
 		_ = os.RemoveAll(dir)
 		if err := os.Symlink(absPath(src), dir); err != nil {
-			fmt.Fprintln(os.Stderr, "skill install:", err)
+			eprintln("skill install:", err)
 			return 20
 		}
 		fmt.Printf("installed %s -> %s\n", dir, absPath(src))
 		return 0
 	}
-	fmt.Fprintln(os.Stderr, "skill: unknown subcommand", args[0])
+	eprintln("skill: unknown subcommand", args[0])
 	return 30
+}
+
+// skillInstallReplaceable 判断 --target-dir 能否被替换：只允许不存在、空目录、
+// 符号链接，或已经装着 pve-ci skill 的目录。此前无条件 RemoveAll：目标指到
+// ~/.claude 或用户自己的任意目录会整目录删掉。
+func skillInstallReplaceable(dir string) error {
+	if dir == "" || dir == string(filepath.Separator) {
+		return fmt.Errorf("refusing to install into %q", dir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(dir) == filepath.Clean(home) {
+		return fmt.Errorf("refusing to install into the home directory (%s)", dir)
+	}
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("refusing to replace non-directory %s", dir)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(ents) == 0 {
+		return nil
+	}
+	b, rerr := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	if rerr != nil || !strings.Contains(string(b), "name: pve-ci") {
+		return fmt.Errorf("refusing to replace %s: not a pve-ci skill install", dir)
+	}
+	return nil
 }
 
 func absPath(p string) string {

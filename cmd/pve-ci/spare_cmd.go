@@ -26,12 +26,12 @@ func runSpareStatus(args []string) int {
 	_ = fs.Parse(args)
 	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare status:", err)
+		eprintln("spare status:", err)
 		return 20
 	}
 	evs, err := l.Events()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare status:", err)
+		eprintln("spare status:", err)
 		return 20
 	}
 	ready := map[int]bool{}
@@ -67,28 +67,28 @@ func runSpareProvision(args []string) int {
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		eprintln("spare provision:", err)
 		return cliexit.PreflightNotReady
 	}
 	ci, err := ciproj.Load(*ciFile)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		eprintln("spare provision:", err)
 		return cliexit.SchemaInvalid
 	}
 	key, err := loadHMACKey()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		eprintln("spare provision:", err)
 		return cliexit.Infra
 	}
 	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 120 * time.Second})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		eprintln("spare provision:", err)
 		return cliexit.QueueRefused
 	}
 	defer tok.Release()
 	l, err := ledger.Open(paths.LedgerPath(), tok, clock.System())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision:", err)
+		eprintln("spare provision:", err)
 		return cliexit.Infra
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -96,16 +96,16 @@ func runSpareProvision(args []string) int {
 	tr := pvetransport.New(cfg)
 	view, err := l.View()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision: view:", err)
+		eprintln("spare provision: view:", err)
 		return cliexit.Infra
 	}
 	rows, err := tr.QmList(ctx)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "spare provision: qm list:", err)
+		eprintln("spare provision: qm list:", err)
 		return cliexit.Infra
 	}
 	if ci.Policy.Reuse.WarmSpare <= 0 {
-		fmt.Fprintln(os.Stderr, "spare provision: project policy disables warm spare")
+		eprintln("spare provision: project policy disables warm spare")
 		return cliexit.SchemaInvalid
 	}
 	if ready, rerr := pipeline.ReadySpares(l); rerr == nil && len(ready) >= ci.Policy.Reuse.WarmSpare {
@@ -123,14 +123,16 @@ func runSpareProvision(args []string) int {
 		if _, alloc := view.VMIDsAllocated[vmid]; alloc {
 			continue
 		}
-		if err := pipeline.ProvisionSpare(ctx, tr, l, key, vmid, ci.VM.Template, time.Now()); err != nil {
-			fmt.Fprintln(os.Stderr, "spare provision:", err)
+		// 模板以控制面配置为准：传输层按 cfg.VMID.Template 校验 clone 源，
+		// ci.json 的 vm.template 若与之不一致（历史配置），用 ci 值只会得到 ErrTokenInvalid。
+		if err := pipeline.ProvisionSpare(ctx, tr, l, key, vmid, cfg.VMID.Template, time.Now()); err != nil {
+			eprintln("spare provision:", err)
 			return cliexit.Infra
 		}
 		fmt.Printf("provisioned spare vm %d\n", vmid)
 		return 0
 	}
-	fmt.Fprintln(os.Stderr, "spare provision: no free vmid")
+	eprintln("spare provision: no free vmid")
 	return cliexit.Infra
 }
 

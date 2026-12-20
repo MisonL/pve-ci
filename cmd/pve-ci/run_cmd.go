@@ -50,41 +50,41 @@ func runMain(args []string) int {
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "run: unexpected argument %q (remote run subcommands: %s)\n", fs.Arg(0), strings.Join(remoteRunVerbs, "|"))
+		eprintf("run: unexpected argument %q (remote run subcommands: %s)\n", fs.Arg(0), strings.Join(remoteRunVerbs, "|"))
 		return cliexit.SchemaInvalid
 	}
 	_ = jsonOut
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		eprintf("run: %v\n", err)
 		return cliexit.PreflightNotReady
 	}
 	ci, err := ciproj.Load(*ciFile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		eprintf("run: %v\n", err)
 		return cliexit.SchemaInvalid
 	}
 	tok, err := lock.AcquireWait(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second}, *wait, 2*time.Second)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run: %v (mode=attach/queue)\n", err)
+		eprintf("run: %v (mode=attach/queue)\n", err)
 		return cliexit.QueueRefused
 	}
 	defer tok.Release()
 	l, err := ledger.Open(paths.LedgerPath(), tok, clock.System())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		eprintf("run: %v\n", err)
 		return cliexit.Infra
 	}
 	cache, err := pipeline.OpenCache(filepath.Join(paths.StateDir(), "cache.jsonl"))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		eprintf("run: %v\n", err)
 		return cliexit.Infra
 	}
 	tr := pvetransport.New(cfg)
 	hmacKey, err := loadHMACKey()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "run: hmac key: %v\n", err)
+		eprintf("run: hmac key: %v\n", err)
 		return cliexit.Infra
 	}
 	keyrefresh()

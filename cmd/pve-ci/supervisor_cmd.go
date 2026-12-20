@@ -22,24 +22,24 @@ import (
 
 func runSupervisor(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci supervisor tick|install|uninstall")
+		eprintln("usage: pve-ci supervisor tick|install|uninstall")
 		return 30
 	}
 	switch args[0] {
 	case "tick":
 		cfg, err := loadConfig(filepath.Join(paths.ConfigDir(), "default.json"))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "supervisor tick:", err)
+			eprintln("supervisor tick:", err)
 			return 40
 		}
 		l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "supervisor tick:", err)
+			eprintln("supervisor tick:", err)
 			return 20
 		}
 		key, kerr := secrets.LoadOrCreateChecked(filepath.Join(paths.StateDir(), "reap-hmac.key"), paths.StateDir())
 		if kerr != nil {
-			fmt.Fprintln(os.Stderr, "supervisor tick:", kerr)
+			eprintln("supervisor tick:", kerr)
 			return 20
 		}
 		rep, err := supervisor.Tick(context.Background(), supervisor.Deps{
@@ -47,12 +47,12 @@ func runSupervisor(args []string) int {
 			StateDir: paths.StateDir(), Now: time.Now, Key: key,
 		})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "supervisor tick:", err)
+			eprintln("supervisor tick:", err)
 			return 20
 		}
 		// 告警同时落 durable 文件（watch-alerts.sh 投递）：launchd 会话没人盯着 stdout。
 		if aerr := persistSupervisorAlerts(paths.StateDir(), rep, time.Now()); aerr != nil {
-			fmt.Fprintln(os.Stderr, "supervisor tick: alert file:", aerr)
+			eprintln("supervisor tick: alert file:", aerr)
 			return 20
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(rep)
@@ -65,7 +65,7 @@ func runSupervisor(args []string) int {
 		home, _ := os.UserHomeDir()
 		tmpl, err := os.ReadFile(findDeployFile("launchd/dev.pve-ci-supervisor.plist.tmpl"))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "supervisor install:", err)
+			eprintln("supervisor install:", err)
 			return 20
 		}
 		body := strings.ReplaceAll(string(tmpl), "__PVE_CI_BINARY__", bin)
@@ -85,13 +85,13 @@ func runSupervisor(args []string) int {
 		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.pve-ci.supervisor.plist")
 		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", os.Getuid()), plist).Run()
 		if err := os.Remove(plist); err != nil && !os.IsNotExist(err) {
-			fmt.Fprintln(os.Stderr, "supervisor uninstall:", err)
+			eprintln("supervisor uninstall:", err)
 			return 20
 		}
 		fmt.Println("removed", plist)
 		return 0
 	}
-	fmt.Fprintln(os.Stderr, "supervisor: unknown subcommand", args[0])
+	eprintln("supervisor: unknown subcommand", args[0])
 	return 30
 }
 
@@ -118,13 +118,13 @@ func runAudit(args []string) int {
 
 	cfg, err := loadConfig(filepath.Join(paths.ConfigDir(), "default.json"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "audit:", err)
+		eprintln("audit:", err)
 		return 40
 	}
 	tr := pvetransport.New(cfg)
 	out, err := tr.SSHAudit(context.Background(), *since)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "audit: read journal:", err)
+		eprintln("audit: read journal:", err)
 		return 20
 	}
 	var sessions []supervisor.Session
@@ -142,17 +142,17 @@ func runAudit(args []string) int {
 	}
 	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "audit:", err)
+		eprintln("audit:", err)
 		return 20
 	}
 	events, err := l.Events()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "audit:", err)
+		eprintln("audit:", err)
 		return 20
 	}
 	findings, err := supervisor.RunAudit(sessions, events)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "audit:", err)
+		eprintln("audit:", err)
 		return 20
 	}
 	if *jsonOut {

@@ -106,8 +106,14 @@ func randomIdem() string {
 func printJSON(b []byte) int {
 	var buf any
 	if err := json.Unmarshal(b, &buf); err != nil {
-		fmt.Print(string(b))
-		return 0
+		// 非 JSON 响应体（代理错误页/截断）不是 run 结论：原样打印并退 0 会被当成成功。
+		// 只回显前 200 字节（脱敏），完整内容留给服务端日志。
+		head := b
+		if len(head) > 200 {
+			head = head[:200]
+		}
+		eprintf("response is not JSON: %s\n", head)
+		return 20
 	}
 	out, _ := json.MarshalIndent(buf, "", "  ")
 	fmt.Println(string(out))
@@ -121,26 +127,26 @@ func runLogin(args []string) int {
 	name := fs.String("name", "", "account name")
 	fs.Parse(args)
 	if *server == "" || *name == "" {
-		fmt.Fprintln(os.Stderr, "login: --server and --name required")
+		eprintln("login: --server and --name required")
 		return 30
 	}
 	c, err := client.New(client.Config{BaseURL: *server, CACert: *cacert})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "login:", err)
+		eprintln("login:", err)
 		return 30
 	}
 	pw, err := readPassword("password: ")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "login:", err)
+		eprintln("login:", err)
 		return 30
 	}
 	tok, csrf, err := c.Login(context.Background(), *name, pw)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "login:", err)
+		eprintln("login:", err)
 		return serverErrorExit(err)
 	}
 	if err := saveSession(sessionFile{Server: *server, Token: tok, CSRF: csrf, CACert: *cacert}); err != nil {
-		fmt.Fprintln(os.Stderr, "login: save session:", err)
+		eprintln("login: save session:", err)
 		return 30
 	}
 	fmt.Println("logged in")
@@ -154,7 +160,7 @@ func runLogin(args []string) int {
 // 此前读到 EOF：交互终端里输入密码按 Enter 后命令会一直等 Ctrl-D，首装建管理员/登录直接卡住。
 func readPassword(prompt string) (string, error) {
 	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-		fmt.Fprint(os.Stderr, prompt)
+		eprint(prompt)
 		b, terr := term.ReadPassword(int(os.Stdin.Fd()))
 		if terr == nil {
 			fmt.Fprintln(os.Stderr)
@@ -184,7 +190,7 @@ func checkPassword(s string) (string, error) {
 
 func runUser(args []string) int {
 	if len(args) == 0 || args[0] != "add" {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline --state-dir <dir> | --server <url>]")
+		eprintln("usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline --state-dir <dir> | --server <url>]")
 		return 30
 	}
 	fs := flag.NewFlagSet("user add", flag.ExitOnError)
@@ -200,41 +206,41 @@ func runUser(args []string) int {
 		return 30
 	}
 	if *name == "" {
-		fmt.Fprintln(os.Stderr, "user add: --name required")
+		eprintln("user add: --name required")
 		return 30
 	}
 	// --org 只接受组织级角色。maintainer 是项目角色：Auth.CreateUser 以前只看
 	// RoleRank != 0 就放行，建出来的账号 org 权限全为 false。
 	if !auth.IsOrgRole(*role) {
-		fmt.Fprintf(os.Stderr, "user add: --org 只接受 viewer|runner|admin（收到 %q）\n", *role)
+		eprintf("user add: --org 只接受 viewer|runner|admin（收到 %q）\n", *role)
 		return 30
 	}
 	pw, err := readPassword("password: ")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "user add:", err)
+		eprintln("user add:", err)
 		return 30
 	}
 	if *offline {
 		if *stateDir == "" {
-			fmt.Fprintln(os.Stderr, "user add --offline: --state-dir required")
+			eprintln("user add --offline: --state-dir required")
 			return 30
 		}
 		tok, lerr := lock.Acquire(*stateDir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})
 		if lerr != nil {
-			fmt.Fprintln(os.Stderr, "user add --offline: server or another writer holds the lock:", lerr)
+			eprintln("user add --offline: server or another writer holds the lock:", lerr)
 			return 22
 		}
 		defer func() { _ = tok.Release() }()
 		st, err := store.Open(filepath.Join(*stateDir, "ci.db"), store.Options{})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			eprintln(err)
 			return 20
 		}
 		defer func() { _ = st.Close() }()
 		a := auth.NewLocal(st, nil)
 		id, err := a.CreateUser(context.Background(), *name, pw, *role)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "user add:", err)
+			eprintln("user add:", err)
 			return 20
 		}
 		fmt.Println(id)
@@ -242,12 +248,12 @@ func runUser(args []string) int {
 	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "user add:", err)
+		eprintln("user add:", err)
 		return 30
 	}
 	id, err := c.AdminCreateUser(context.Background(), *name, pw, *role)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "user add:", err)
+		eprintln("user add:", err)
 		return serverErrorExit(err)
 	}
 	fmt.Println(id)
@@ -256,7 +262,7 @@ func runUser(args []string) int {
 
 func runProject(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci project create|delete")
+		eprintln("usage: pve-ci project create|delete")
 		return 30
 	}
 	switch args[0] {
@@ -272,17 +278,17 @@ func runProject(args []string) int {
 			return 30
 		}
 		if *id == "" {
-			fmt.Fprintln(os.Stderr, "project create: --id required")
+			eprintln("project create: --id required")
 			return 30
 		}
 		c, _, err := newClient(server, cacert, pat)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			eprintln(err)
 			return 30
 		}
 		out, err := c.CreateProject(context.Background(), *id, *name)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "project create:", err)
+			eprintln("project create:", err)
 			return serverErrorExit(err)
 		}
 		return printJSON(out)
@@ -297,29 +303,29 @@ func runProject(args []string) int {
 			return 30
 		}
 		if *id == "" {
-			fmt.Fprintln(os.Stderr, "project delete: --id required")
+			eprintln("project delete: --id required")
 			return 30
 		}
 		c, _, err := newClient(server, cacert, pat)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			eprintln(err)
 			return 30
 		}
 		if err := c.DeleteProject(context.Background(), *id); err != nil {
-			fmt.Fprintln(os.Stderr, "project delete:", err)
+			eprintln("project delete:", err)
 			return serverErrorExit(err)
 		}
 		fmt.Println("deleted")
 		return 0
 	default:
-		fmt.Fprintln(os.Stderr, "unknown project subcommand", args[0])
+		eprintln("unknown project subcommand", args[0])
 		return 30
 	}
 }
 
 func runCluster(args []string) int {
 	if len(args) == 0 || args[0] != "add" {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci cluster add --id <c> --node <n>")
+		eprintln("usage: pve-ci cluster add --id <c> --node <n>")
 		return 30
 	}
 	fs := flag.NewFlagSet("cluster add", flag.ExitOnError)
@@ -333,17 +339,17 @@ func runCluster(args []string) int {
 		return 30
 	}
 	if *id == "" || *node == "" {
-		fmt.Fprintln(os.Stderr, "cluster add: --id and --node required")
+		eprintln("cluster add: --id and --node required")
 		return 30
 	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		eprintln(err)
 		return 30
 	}
 	out, err := c.AddCluster(context.Background(), *id, *node)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "cluster add:", err)
+		eprintln("cluster add:", err)
 		return serverErrorExit(err)
 	}
 	return printJSON(out)
@@ -361,22 +367,22 @@ func runConfigPublish(args []string) int {
 		return 30
 	}
 	if *project == "" {
-		fmt.Fprintln(os.Stderr, "config publish: --project required")
+		eprintln("config publish: --project required")
 		return 30
 	}
 	raw, err := os.ReadFile(*file)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "config publish:", err)
+		eprintln("config publish:", err)
 		return 30
 	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		eprintln(err)
 		return 30
 	}
 	sha, err := c.PublishConfig(context.Background(), *project, raw)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "config publish:", err)
+		eprintln("config publish:", err)
 		// 服务端 400 config_rejected 是配置问题，不是基础设施问题：serverErrorExit
 		// 按 4xx → 30（errors.md：按 stderr 修配置，不应重试）。
 		return serverErrorExit(err)
@@ -398,14 +404,14 @@ func runSnapshotUpload(args []string) int {
 		return 30
 	}
 	if *project == "" {
-		fmt.Fprintln(os.Stderr, "snapshot upload: --project required")
+		eprintln("snapshot upload: --project required")
 		return 30
 	}
 	var r io.Reader = os.Stdin
 	if *file != "-" {
 		f, err := os.Open(*file)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "snapshot upload:", err)
+			eprintln("snapshot upload:", err)
 			return 30
 		}
 		defer f.Close()
@@ -413,12 +419,12 @@ func runSnapshotUpload(args []string) int {
 	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		eprintln(err)
 		return 30
 	}
 	tarSHA, contentSHA, err := c.UploadSnapshot(context.Background(), *project, r)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "snapshot upload:", err)
+		eprintln("snapshot upload:", err)
 		return serverErrorExit(err)
 	}
 	fmt.Printf("tarSha=%s contentSha=%s\n", tarSHA, contentSHA)
@@ -427,7 +433,7 @@ func runSnapshotUpload(args []string) int {
 
 func runRemoteRun(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "usage: pve-ci run %s\n", strings.Join(remoteRunVerbs, "|"))
+		eprintf("usage: pve-ci run %s\n", strings.Join(remoteRunVerbs, "|"))
 		return 30
 	}
 	verb, rest := args[0], args[1:]
@@ -452,32 +458,32 @@ func runRemoteRun(args []string) int {
 		return 30
 	}
 	if verb == "submit" && (*project == "" || *tarSHA == "" || *configSHA == "") {
-		fmt.Fprintln(os.Stderr, "run submit: --project, --tar-sha and --config-sha required")
+		eprintln("run submit: --project, --tar-sha and --config-sha required")
 		return 30
 	}
 	if verb == "logs" && *step == "" {
-		fmt.Fprintln(os.Stderr, "run logs: 需要 --step <id>；step id 可从 run get 的 verdict.steps 或 run events 查看")
+		eprintln("run logs: 需要 --step <id>；step id 可从 run get 的 verdict.steps 或 run events 查看")
 		return 30
 	}
 	if verb == "list" && *project == "" {
-		fmt.Fprintln(os.Stderr, "run list: 需要 --project <project>（服务端按项目列 run）")
+		eprintln("run list: 需要 --project <project>（服务端按项目列 run）")
 		return 30
 	}
 	if verb == "get" && *runID == "" {
-		fmt.Fprintln(os.Stderr, "run get: 需要 --run-id <id>")
+		eprintln("run get: 需要 --run-id <id>")
 		return 30
 	}
 	if *runID == "" {
 		switch verb {
 		case "wait", "logs", "events", "artifacts", "cancel":
-			fmt.Fprintf(os.Stderr, "run %s: 需要 --run-id <id>\n", verb)
+			eprintf("run %s: 需要 --run-id <id>\n", verb)
 			return 30
 		}
 	}
 
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		eprintln(err)
 		return 30
 	}
 	ctx := context.Background()
@@ -490,7 +496,7 @@ func runRemoteRun(args []string) int {
 		ref, err := c.SubmitRun(ctx, *project, *tarSHA, *configSHA,
 			remoteSubmitFlags(*force, *keepOnFailure, *noDestroy, *coalesce), key)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run submit:", err)
+			eprintln("run submit:", err)
 			return serverErrorExit(err)
 		}
 		b, _ := json.Marshal(ref)
@@ -498,21 +504,21 @@ func runRemoteRun(args []string) int {
 	case "list":
 		b, err := c.ListRuns(ctx, *project)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run list:", err)
+			eprintln("run list:", err)
 			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	case "get":
 		b, err := c.GetRun(ctx, *runID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run get:", err)
+			eprintln("run get:", err)
 			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	case "wait":
 		b, err := c.WaitRun(ctx, *runID, *timeout)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run wait:", err)
+			eprintln("run wait:", err)
 			return serverErrorExit(err)
 		}
 		code := waitExitCode(b)
@@ -521,7 +527,7 @@ func runRemoteRun(args []string) int {
 	case "logs":
 		b, err := c.Logs(ctx, *runID, *step)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run logs:", err)
+			eprintln("run logs:", err)
 			return serverErrorExit(err)
 		}
 		fmt.Print(string(b))
@@ -529,7 +535,7 @@ func runRemoteRun(args []string) int {
 	case "events":
 		b, err := c.Events(ctx, *runID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run events:", err)
+			eprintln("run events:", err)
 			return serverErrorExit(err)
 		}
 		fmt.Print(string(b))
@@ -537,26 +543,26 @@ func runRemoteRun(args []string) int {
 	case "artifacts":
 		b, sha, err := c.Artifact(ctx, *runID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run artifacts:", err)
+			eprintln("run artifacts:", err)
 			return serverErrorExit(err)
 		}
 		if *outFile == "-" {
 			_, _ = os.Stdout.Write(b)
 		} else if err := os.WriteFile(*outFile, b, 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, "run artifacts:", err)
+			eprintln("run artifacts:", err)
 			return 30
 		}
-		fmt.Fprintf(os.Stderr, "archive %s (sha %s)\n", *outFile, sha)
+		eprintf("archive %s (sha %s)\n", *outFile, sha)
 		return 0
 	case "cancel":
 		b, err := c.Cancel(ctx, *runID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run cancel:", err)
+			eprintln("run cancel:", err)
 			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	default:
-		fmt.Fprintln(os.Stderr, "unknown run subcommand", verb)
+		eprintln("unknown run subcommand", verb)
 		return 30
 	}
 }
@@ -579,7 +585,7 @@ func remoteSubmitFlags(force, keepOnFailure, noDestroy, coalesce bool) map[strin
 
 func runToken(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pve-ci token create|revoke|list --project <p>")
+		eprintln("usage: pve-ci token create|revoke|list --project <p>")
 		return 30
 	}
 	verb, rest := args[0], args[1:]
@@ -587,7 +593,7 @@ func runToken(args []string) int {
 	case "create", "revoke", "list":
 	default:
 		// 动词先判：否则未配 server 时报的是「--server required」，答非所问。
-		fmt.Fprintf(os.Stderr, "unknown token subcommand %q（可用: create|revoke|list）\n", verb)
+		eprintf("unknown token subcommand %q（可用: create|revoke|list）\n", verb)
 		return 30
 	}
 	fs := flag.NewFlagSet("token "+verb, flag.ExitOnError)
@@ -604,18 +610,18 @@ func runToken(args []string) int {
 	switch verb {
 	case "create":
 		if *project == "" {
-			fmt.Fprintln(os.Stderr, "token create: --project required")
+			eprintln("token create: --project required")
 			return 30
 		}
 	case "revoke":
 		if *project == "" || *id == "" {
-			fmt.Fprintln(os.Stderr, "token revoke: --project and --id required")
+			eprintln("token revoke: --project and --id required")
 			return 30
 		}
 	}
 	c, _, err := newClient(server, cacert, pat)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		eprintln(err)
 		return 30
 	}
 	ctx := context.Background()
@@ -623,14 +629,14 @@ func runToken(args []string) int {
 	case "create":
 		tid, plain, err := c.CreateToken(ctx, *project, *role)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "token create:", err)
+			eprintln("token create:", err)
 			return serverErrorExit(err)
 		}
 		fmt.Printf("id=%s token=%s\n", tid, plain)
 		return 0
 	case "revoke":
 		if err := c.RevokeToken(ctx, *project, *id); err != nil {
-			fmt.Fprintln(os.Stderr, "token revoke:", err)
+			eprintln("token revoke:", err)
 			return serverErrorExit(err)
 		}
 		fmt.Println("revoked")
@@ -638,12 +644,12 @@ func runToken(args []string) int {
 	case "list":
 		b, err := c.ListTokens(ctx, *project)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "token list:", err)
+			eprintln("token list:", err)
 			return serverErrorExit(err)
 		}
 		return printJSON(b)
 	default:
-		fmt.Fprintln(os.Stderr, "unknown token subcommand", verb)
+		eprintln("unknown token subcommand", verb)
 		return 30
 	}
 }

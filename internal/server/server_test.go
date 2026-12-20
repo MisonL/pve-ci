@@ -1411,6 +1411,21 @@ func TestSubmitBadProjectNoRawError(t *testing.T) {
 	}
 }
 
+// ci.json 模板与控制面配置不一致 → 422 config_template_mismatch（别等 clone 期才 ErrTokenInvalid）。
+func TestSubmitConfigTemplateMismatchIs422(t *testing.T) {
+	fx := newServerFx(t)
+	ctx := context.Background()
+	if err := fx.st.PutCIConfig(ctx, "p1", "cfg-mismatch", "2", []byte(`{"schemaVersion":2,"vm":{"template":950}}`)); err != nil {
+		t.Fatal(err)
+	}
+	admin := fx.adminPAT()
+	rec := fx.do("POST", "/v1/runs", "", admin, "k-tpl",
+		`{"project":"p1","tarSha":"tar1","configSha":"cfg-mismatch","flags":{}}`)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"config_template_mismatch"`) {
+		t.Fatalf("template mismatch: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // flags 是外部输入：未知键/坏 JSON 是客户端错误（422），不能折成 500 submit_failed，
 // 也不能把 worker 的原始错误文本回显。
 func TestSubmitBadFlagsIs422(t *testing.T) {

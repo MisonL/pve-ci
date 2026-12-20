@@ -38,6 +38,7 @@ func TestErrorsTableMatchesCLIExit(t *testing.T) {
 		"| 20 | infra_failed |", "| 20 | infra_timeout |", "| 20 | cancelled |", "| 20 | aborted |",
 		"| 22 |", "| 30 |", "| 40 |", "| 130 |", "| 4 |",
 		"| 10 | build_failed |", "| 20 | build_infra_failed | true |", "| 30 | config_invalid |", "| 50 | internal |",
+		"| 1 | (wrapper/tool) |", "| 2 | (usage) |",
 	} {
 		if !strings.Contains(body, must) {
 			t.Errorf("errors.md missing row marker %q", must)
@@ -94,5 +95,39 @@ func TestSkillFlagsExist(t *testing.T) {
 				t.Errorf("SKILL.md references undefined flag --%s (line: %s)", m[1], strings.TrimSpace(line))
 			}
 		}
+	}
+}
+
+// --target-dir 指到任意目录时直接 RemoveAll 会删掉用户数据：
+// 只有「不存在/空目录/符号链接/看起来是 pve-ci skill 安装」的目标才允许替换。
+func TestSkillInstallRefusesToWipeForeignDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "important")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, "important.txt")
+	if err := os.WriteFile(keep, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStderr(t, func() { code = runSkill([]string{"install", "--target-dir", dir}) })
+	if code != 30 {
+		t.Fatalf("exit = %d, want 30", code)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("foreign target must stay untouched: %v (stderr %s)", err, out)
+	}
+
+	// 不存在的目标照常安装（符号链接）。
+	fresh := filepath.Join(t.TempDir(), "skills", "pve-ci")
+	out = captureStdout(t, func() {
+		code = runSkill([]string{"install", "--target-dir", fresh})
+	})
+	if code != 0 {
+		t.Fatalf("fresh install exit = %d (stderr %s)", code, out)
+	}
+	fi, err := os.Lstat(fresh)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("install must create symlink: %v %v", fi, err)
 	}
 }

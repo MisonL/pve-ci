@@ -232,3 +232,41 @@ func TestRunIDIsPathEscaped(t *testing.T) {
 		}
 	}
 }
+
+// 项目 id 出现在 URL 路径里，必须作为一段转义：含 "/" 的 id 会改写路由打到别的端点。
+func TestProjectIDIsPathEscaped(t *testing.T) {
+	pid := "p/../x"
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.EscapedPath())
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "t", "token": "tok"})
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := c.DeleteProject(ctx, pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.CreateToken(ctx, pid, "runner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListTokens(ctx, pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RevokeToken(ctx, pid, "t/../x"); err != nil {
+		t.Fatal(err)
+	}
+	want := "/v1/projects/p%2F..%2Fx"
+	expect := []string{want, want + "/tokens", want + "/tokens", want + "/tokens/t%2F..%2Fx"}
+	if len(paths) != len(expect) {
+		t.Fatalf("paths = %v", paths)
+	}
+	for i, p := range paths {
+		if p != expect[i] {
+			t.Fatalf("call %d path = %q, want %q", i, p, expect[i])
+		}
+	}
+}
