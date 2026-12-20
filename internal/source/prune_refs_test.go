@@ -32,7 +32,9 @@ func TestPruneSnapshotsCountsActiveRunsNotRegistryRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	old := time.Now().Add(-8 * 24 * time.Hour)
+	// 文件时间必须锚在测试传入的 now 上，不能用真实时钟：否则 now 一旦落后于
+	// time.Now() 超过零头，now.Sub(old) 就 <= window，用例会随日期漂移变红。
+	old := now.Add(-8 * 24 * time.Hour)
 	write := func(sha string, registeredAt time.Time) {
 		t.Helper()
 		p := filepath.Join(sourcesDir, sha+".tar")
