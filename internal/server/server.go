@@ -126,9 +126,8 @@ func NewHTTPServer(addr string, h http.Handler, logW io.Writer) *http.Server {
 	return srv
 }
 
-// securityHeaders 给所有响应加基础安全头；CSP 由页面自身模板控制。
-// securityHeaders 给所有响应加基础安全头；CSP 由页面自身模板控制。
-// UI 页含内联脚本（login/index），script 与 style 允许 inline，但禁止外部源。
+// securityHeaders 给所有响应加基础安全头。UI 页含内联脚本（login/index），
+// script 与 style 允许 inline，但禁止外部源；TLS 下追加 HSTS。
 func securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -137,7 +136,8 @@ func securityHeaders(h http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "+
 				"img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-		if r.TLS != nil {
+		// TLS 直连或在反向代理上终止 TLS（X-Forwarded-Proto）时都发 HSTS。
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		h.ServeHTTP(w, r)
