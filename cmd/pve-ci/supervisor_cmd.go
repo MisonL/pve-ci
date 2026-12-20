@@ -17,6 +17,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/secrets"
+	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/supervisor"
 )
 
@@ -77,6 +78,16 @@ func runSupervisor(args []string) int {
 		if err := os.MkdirAll(agents, 0o755); err != nil {
 			return 20
 		}
+		// StandardOutPath 的父目录必须存在，否则 launchd 起作业时打不开日志文件、作业直接失败。
+		// 新账号（StateDir 尚未创建）也要能装上。
+		if err := os.MkdirAll(paths.StateDir(), 0o700); err != nil {
+			eprintln("supervisor install: state dir:", err)
+			return 20
+		}
+		if err := os.MkdirAll(filepath.Join(home, ".local", "state", "pve-ci"), 0o700); err != nil {
+			eprintln("supervisor install: log dir:", err)
+			return 20
+		}
 		plist := filepath.Join(agents, "dev.pve-ci.supervisor.plist")
 		if err := os.WriteFile(plist, []byte(body), 0o644); err != nil {
 			return 20
@@ -109,6 +120,38 @@ func findDeployFile(rel string) string {
 		}
 	}
 	return filepath.Join("deploy", rel)
+}
+
+// auditEvents 给出审计窗口的来源：v3 server 模式把 run 生命周期放在 ci.db，
+// 没有 JSONL 账本；此前 audit 只读本地账本，server 模式下永远得到"0 条窗口"，
+// 所有 root 会话都会被报成 unledgered。v1 本地模式仍读账本。
+func auditEvents(ctx context.Context, stateDir string) ([]ledger.Event, error) {
+	if _, err := os.Stat(filepath.Join(stateDir, "ci.db")); err == nil {
+		st, err := store.Open(filepath.Join(stateDir, "ci.db"), store.Options{})
+		if err != nil {
+			return nil, err
+		}
+		defer st.Close()
+		runs, err := st.ListRuns(ctx, "", 10000)
+		if err != nil {
+			return nil, err
+		}
+		events := make([]ledger.Event, 0, len(runs)*2)
+		for _, r := range runs {
+			events = append(events, ledger.Event{Type: ledger.TypeRunCreated, RunID: r.ID,
+				TS: r.CreatedAt, MonoNS: r.CreatedAt.UnixNano()})
+			if r.State == "done" && !r.FinishedAt.IsZero() {
+				events = append(events, ledger.Event{Type: ledger.TypeVerdictFinal, RunID: r.ID,
+					TS: r.FinishedAt, MonoNS: r.FinishedAt.UnixNano()})
+			}
+		}
+		return events, nil
+	}
+	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
+	if err != nil {
+		return nil, err
+	}
+	return l.Events()
 }
 
 // runAudit：拉 SSH 会话时间线 vs 账本窗口。
@@ -144,12 +187,7 @@ func runAudit(args []string) int {
 			sessions = append(sessions, supervisor.Session{Begin: t, End: t.Add(time.Minute), Who: "root"})
 		}
 	}
-	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
-	if err != nil {
-		eprintln("audit:", err)
-		return 20
-	}
-	events, err := l.Events()
+	events, err := auditEvents(context.Background(), paths.StateDir())
 	if err != nil {
 		eprintln("audit:", err)
 		return 20

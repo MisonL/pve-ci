@@ -1,0 +1,66 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/store"
+)
+
+// v3 server 模式把 run 生命周期放在 ci.db：audit 必须从这里取窗口，
+// 否则所有 root 会话都会被报成 unledgered。
+func TestAuditEventsPreferServerStore(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCluster(ctx, "c1", "node"); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := st.CreateRun(ctx, store.CreateRunParams{
+		ID: "20261216T010101-p1-abcd", Project: "p1", Actor: "a", Cluster: "c1", PreKey: "pk",
+		TarSHA: "t", ContentSHA: "c", ConfigSHA: "g", FlagsJSON: "{}",
+		IdempotencyKey: "k1", RequestHash: "rh", Priority: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRun(ctx, run.ID, "queued", "running", run.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: cur.Epoch, Type: "log", At: time.Now(), Data: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRun(ctx, run.ID, "running", "done", cur.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	events, err := auditEvents(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created, final bool
+	for _, ev := range events {
+		switch ev.Type {
+		case "run_created":
+			created = true
+		case "verdict_final":
+			final = true
+		}
+	}
+	if !created || !final {
+		t.Fatalf("windows must come from ci.db runs: created=%v final=%v events=%d", created, final, len(events))
+	}
+}

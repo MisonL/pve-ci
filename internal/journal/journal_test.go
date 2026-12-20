@@ -50,7 +50,7 @@ func TestLedgerAdapterRedactsBeforeWrite(t *testing.T) {
 	defer l.Close()
 	v := NewLedger(l)
 	if err := v.Append(context.Background(), ledger.TypeEvidence, map[string]any{
-		"log": "PVEAPIToken=root@pam!ci=secret 172.16.84.19",
+		"log": "PVEAPIToken=root@pam!ci=secret 198.51.100.19",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestLedgerAdapterRedactsBeforeWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "172.16.84.19") {
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "198.51.100.19") {
 		t.Fatalf("secret leaked into ledger file: %s", raw)
 	}
 	evs, err := v.Events()

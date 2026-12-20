@@ -15,10 +15,12 @@ go test ./...
 - 不提交真实内网地址/主机名/公司数据；测试夹具用 TEST-NET（192.0.2.0/24、198.51.100.0/24）
   或占位路径。审计脚本命中时优先改夹具，确属样本的用行尾 `// audit:allow` 并说明原因。
 - 密钥、`.env`、`*.local.json`、数据库、备份、`dist/` 不进仓库。
-- 密钥扫描不加豁免：CI 的 gitleaks-action 只扫提交区间，测试夹具里的"假密钥"必须写成运行时
-  拼接（例如 `"-----BEGIN " + "PRIVATE KEY-----"`），不要新增 `.gitleaks.toml`——按文件路径豁免
-  是整文件放行，按行豁免会掩盖同一文件后面的真密钥。早期历史里仍有被改写前的合成夹具，
-  整段历史 `gitleaks detect` 会报旧提交；要验当前树用 `git ls-files` 导出副本再 `gitleaks dir`。
+- 密钥扫描的豁免口径（`.gitleaks.toml`）：CI 的 gitleaks-action 扫 git 历史。测试夹具里的
+  "假密钥"优先写成运行时拼接（例如 `"-----BEGIN " + "PRIVATE KEY-----"`）；确需字面量的，
+  只能把 **文件路径 + 夹具字面量** 同时加进 `.gitleaks.toml` 的 allowlist（`condition = "AND"`），
+  同一文件里新增的真实密钥仍会被扫出。按文件整体放行、按行 `audit:allow` 都不是 gitleaks 的豁免手段。
+  提交本文件或夹具改动时用 `gitleaks dir` 验证当前树（本地 `.superpowers/` scratch 不进版本控制，
+  CI 不扫它）。
 
 ## 约定
 

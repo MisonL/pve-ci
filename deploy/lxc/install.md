@@ -3,6 +3,26 @@
 一期部署形态：一个 Debian 12/13 LXC（2C/2G/30G），单进程 `pve-ci server` 独占状态目录。
 构建机（Windows CI）与 PVE 宿主按 `deploy/pve-host/` 的 wrapper/sudoers 说明准备。
 
+## 0. 前置条件
+
+宿主侧（PVE）先按 `deploy/pve-host/` 装 wrapper、sudoers 与 `authorized_keys`，并确认
+`MIRROR_ROOT` 与 `config.example.json` 的 `mirrorRoot` **逐字一致**（同一绝对路径）。
+两份文档只给示例值 `/mnt/pve/ci-mirror`；装错一侧时 worker 每条 run 的证据镜像都会被宿主 wrapper
+拒绝，run 以 infra 失败收场（错误里带 "bad mirror path"）。
+
+LXC 内需要的命令（最小化 Debian 模板不全有）：
+
+| 命令 | 用途 | 安装 |
+| --- | --- | --- |
+| `sqlite3` | `server migrate`、备份一致性检查、恢复演练 | `apt-get install -y sqlite3` |
+| `rsync` | 备份状态镜像、恢复演练 | `apt-get install -y rsync` |
+| `curl` | 恢复演练就绪探针 | `apt-get install -y curl` |
+| `age` | 仅加密备份集需要（`PVE_CI_BACKUP_AGE_RECIPIENT`） | `apt-get install -y age` |
+| `openssh-client` | 备份/恢复的远端复制、宿主 wrapper 的 ssh | `apt-get install -y openssh-client` |
+| `ca-certificates` | 系统证书链（访问外部服务时） | 模板通常自带 |
+
+`pve-ci` 二进制用 `make build` 产出，见 §2。
+
 ## 1. 账号与目录
 
 ```sh
@@ -36,7 +56,10 @@ sudo -u pve-ci /usr/local/lib/pve-ci/tls.sh "$(hostname -f)" 825 /etc/pve-ci
 
 `addr` 默认 `127.0.0.1:8165`；对团队开放时把 `addr` 改成 `0.0.0.0:8165` 或管理地址（TLS 已在上面生成）。
 客户端首次连接需带 `--cacert /etc/pve-ci/server.crt` 或把证书装入系统信任库。
-`tls.sh` 默认把 `hostname -f` 写入证书 CN/SAN（SAN 另含 `IP:127.0.0.1`，仅本机回环可用），因此客户端应使用这个名字访问，并在 hosts 中把它解析到 LXC IP；使用其他名字会触发 TLS 主机名校验失败。`--cacert` 只解决 CA 信任，仍须使用与证书 CN/SAN 一致的名字。
+`tls.sh` 默认把 `hostname -f` 写入证书 CN/SAN（SAN 另含 `IP:127.0.0.1`，仅本机回环可用）。
+本机客户端直接用 `https://127.0.0.1:8165`；远端客户端要么先把 `addr` 改成可达地址并让客户端
+用证书 CN 访问（hosts/DNS 把该名字解析到 LXC IP），要么给证书加对应 IP SAN。`--cacert` 只解决
+CA 信任，仍须使用与证书 CN/SAN 一致的名字。
 
 ### 2.1 SSH 密钥与 known_hosts
 
@@ -79,7 +102,9 @@ systemctl daemon-reload
 systemctl enable --now pve-ci.service
 systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
 
-pve-ci login --server https://$(hostname -f):8165 --cacert /etc/pve-ci/server.crt --name admin
+# 服务默认只监听 127.0.0.1（`addr`），证书 SAN 含 IP:127.0.0.1：本机就用 127.0.0.1 访问。
+# 远端客户端需先把 `addr` 改成可达地址再接 DNS/证书名（见 §2），否则会 connection refused。
+pve-ci login --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt --name admin
 pve-ci project create --id hello-win --name hello-win
 pve-ci cluster add --id c1 --node pve-node-a
 pve-ci config publish --project hello-win --file examples/hello-win/ci.json
@@ -102,7 +127,8 @@ pve-ci run get --run-id <id>
 - `systemctl stop pve-ci.service` 会等正在跑的 run 收尾（`--stop-grace`，默认 5 分钟）。收尾超时后进程以退出码 20 退出，systemd 把单元记为 failed 并触发上面那条告警——这是故意的：teardown 可能没做完、VM 可能留在宿主上，需要人看一眼。正常收尾完成时退出码是 0，单元是干净的 inactive。
 - run 失败的 verdict 可用 `pve-ci run wait --run-id <id>` 查看，归档步骤日志用 `pve-ci run logs --run-id <id> --step <step-id>`，Web UI 根路径 `/` 也显示 run 状态与 verdict。
 - 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
-- LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如调用自建 webhook 的 `curl -fsS` 命令）。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
+- LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如 `curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- https://ops.example.test/alert`）；
+投递命令的 stdin 是告警 JSON 内容，不读 stdin 的命令会投出空正文却仍记成 delivered。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
 
 ## 5. 备份与恢复
 
@@ -117,6 +143,11 @@ pve-ci run get --run-id <id>
   `ci.db`（`sqlite3 .backup` 一致性备份）与 `state/`（状态目录镜像，排除 work/logs/rolling db），
   **DB 与 state 永远同处一个备份集**；目录 0700、文件 0600。成功后按
   `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）清理旧备份集。
+- 时点语义：先取 DB、再镜像文件，两次操作之间不是原子的。DB 是权威视图，文件镜像只会比 DB 新
+  （多出的归档/账本记录是无引用残留，GC 会收）；因此恢复后的 DB 不会引用"文件镜像里不存在"的归档。
+- 备份集除状态目录外还收录（存在且可读时）`/etc/pve-ci/`（配置、TLS 证书/私钥、backup.env）与
+  运行账户的 `~/.ssh/known_hosts`：恢复时缺这些会起不来或首次连 PVE 因陌生主机键失败。它们与
+  备份同样敏感（含私钥），备份集的访问控制按最高密级处理。
 - 加密：备份侧只需要**公钥收件人**；把 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...` 写进 `/etc/pve-ci/backup.env`（0600，属主 pve-ci），
   `pve-ci-backup.service` 通过 `EnvironmentFile` 读取；加密模式备份集里只有 `backup.tar.gz.age`。
   收件人已配置但 `age` 未安装时备份直接失败，不会静默退回明文。
@@ -190,7 +221,9 @@ PREV_DIR=""
 tmp=$(mktemp -d /var/lib/.pve-ci-restore.XXXXXX) || { echo "restore: mktemp failed" >&2; exit 1; }
 # 临时目录里会解开包含 reap-hmac.key 与 ci.db 的备份集：默认 0700，不让同机其他
 # 用户穿越目录读明文（mktemp 本身已是 0700，显式写在这里防止以后被"方便调试"改掉）。
-chmod 700 "$tmp"
+# 711：pve-ci（非 root）要能穿过 $tmp 进入 $tmp/new 跑 migrate 校验，但既不能列目录
+# 也不能读其它同级内容（$tmp/new 自身是 pve-ci 所有、0700）。700 会让迁移校验直接 EACCES。
+chmod 711 "$tmp"
 # 信号只清理临时目录并以非零退出：不能让被中断的脚本继续走完替换步骤。
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 130' INT
@@ -364,3 +397,21 @@ fi
 - `pve-ci-host` wrapper + sudoers `env_keep SSH_ORIGINAL_COMMAND`；客户端不得绕过 CLI 直接 ssh/qm/pvesh。
 - 构建机 `lan` 模式下防火墙按 `deploy/pve-host` 说明放行；共享网络上残余风险见 SECURITY。
 - 密钥 `<stateDir>/reap-hmac.key` 0600、属主 pve-ci；`server migrate` 会打印指纹，备份对账用。
+
+## 8. 卸载与凭据处置
+
+```sh
+systemctl disable --now pve-ci.service pve-ci-backup.timer
+rm -f /etc/systemd/system/pve-ci.service /etc/systemd/system/pve-ci-backup.service \
+      /etc/systemd/system/pve-ci-backup.timer /etc/systemd/system/pve-ci-alert@.service
+systemctl daemon-reload
+rm -rf /usr/local/lib/pve-ci
+rm -f /usr/local/bin/pve-ci
+```
+
+- 状态目录 `/var/lib/pve-ci`（含 `ci.db`、归档、`reap-hmac.key`）与备份集**都不是卸载的一部分**：
+  确认不再需要后手工删除，或先按 §5 留一份备份归档。
+- 凭据去留：PVE 侧的 pve-ci API token（`deploy/pve-host/`）、宿主 sudoers 条目、宿主
+  `authorized_keys` 里的 pve-ci 公钥、构建机 SSH key、`/etc/pve-ci/backup.env` 的 age 收件人、
+  age 私钥——按各自文档撤销/删除；age 私钥只影响旧备份能否解密，若备份集还留着就先别删。
+- LXC 本身若不再用于 pve-ci，按 PVE 常规流程销毁；销毁前确认备份集已迁出或不再需要。

@@ -1,5 +1,6 @@
 // Package paths 收口所有本机状态路径（spec §5.5 artifactsDir、§5.4 ledger 位置）。
-// PVE_CI_STATE_DIR 仅供测试与开发期隔离使用。
+// PVE_CI_STATE_DIR 覆盖状态根目录：生产 systemd 单元用它指向 /var/lib/pve-ci，
+// 测试与开发用它做隔离；未设置时回落到 ~/.local/state/pve-ci。
 package paths
 
 import (

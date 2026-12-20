@@ -14,16 +14,26 @@ RETAIN_DAYS=${PVE_CI_BACKUP_RETAIN_DAYS:-30}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 SETS="$DEST/sets"
 
+# 前置工具先查：缺 sqlite3/rsync 时此前要到备份中途才失败（timer 每天 03:30 静默失败，
+# 直到需要恢复才发现没有可用备份）。
+for tool in sqlite3 rsync find; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "backup: required tool not found: $tool (install it, see deploy/lxc/install.md)" >&2; exit 1; }
+done
 [ -f "$STATE_DIR/ci.db" ] || { echo "backup: $STATE_DIR/ci.db not found" >&2; exit 1; }
-mkdir -p "$SETS"
-chmod 700 "$DEST" "$SETS"
-# 非 root 运行时（unprivileged LXC + 主机 bind mount）最容易踩 UID 映射：先确认可写再继续。
+# 非 root 运行时（unprivileged LXC + 主机 bind mount）最容易踩 UID 映射：
+# 目录创建与可写性检查给出明确原因，不要把 mkdir/chmod 的裸报错留给 journal。
+mkdir -p "$SETS" 2>/dev/null || { echo "backup: cannot create $SETS (check mount/ownership/uid mapping)" >&2; exit 1; }
 [ -w "$SETS" ] || { echo "backup: $SETS not writable (check mount/uid mapping)" >&2; exit 1; }
+chmod 700 "$DEST" "$SETS" 2>/dev/null || echo "backup: WARNING: could not tighten permissions on $DEST" >&2
 
 # 临时目录用 mktemp -d：固定 `.tmp-$STAMP`（秒级时间戳）在同秒两次备份时会互相
 # rm -rf（手动补跑撞上 timer），且名字可预测。mktemp 的 0700 归一由 umask 077 保证。
 TMP=$(mktemp -d "$SETS/.tmp-XXXXXX")
-trap 'rm -rf -- "$TMP"' EXIT INT TERM
+trap 'rm -rf -- "$TMP"' EXIT
+# INT/TERM 只清理不退出会让脚本继续跑到下一个阶段（用半截临时目录做备份集）：
+# 清理后按信号语义退出。
+trap 'rm -rf -- "$TMP"; exit 130' INT
+trap 'rm -rf -- "$TMP"; exit 143' TERM
 
 # 备份集含 reap-hmac.key 与口令/令牌哈希：默认放 /var/backups/pve-ci 时与状态目录同卷，
 # 状态卷损坏会一起带走。至少先提示；PVE_CI_BACKUP_REQUIRE_SEPARATE_VOL=1 时直接拒绝出包。
@@ -36,6 +46,10 @@ if [ -n "$state_dev" ] && [ "$state_dev" = "$dest_dev" ]; then
     exit 1
   fi
 fi
+
+# 时点语义：先取 DB、再镜像文件。DB 是权威视图，文件镜像只会比 DB 新（多出的归档/账本
+# 记录是无引用残留，GC 会收）；反序（文件旧、DB 新）会让恢复后的 DB 引用不存在的归档。
+# 两次操作之间不可能原子，这一点在 install.md 的恢复说明里写明。
 
 # 1) SQLite 一致性备份 + 完整性校验（写事务进行中也可用）。
 # sqlite3 的 dot 命令自己解析参数：路径里的单引号会提前结束引号（`''` 不是它的转义），
@@ -51,6 +65,20 @@ rsync -a \
   --exclude 'ci.db' --exclude 'ci.db-*' \
   --exclude 'work/' --exclude 'logs/' --exclude 'runner-*.jsonl' \
   "$STATE_DIR/" "$TMP/state/"
+# 配置、TLS 私钥/证书与 known_hosts 不在状态目录里，但恢复时缺了它们就跑不起来：
+# 放在 /etc/pve-ci（服务账户可读时）与 ~/.ssh/known_hosts（SSH 主机键，避免恢复后
+# 第一次连 PVE 因陌生主机键失败）。读不到只告警，不阻断备份。
+if [ -d /etc/pve-ci ] && [ -r /etc/pve-ci ]; then
+  mkdir -p "$TMP/state/etc-pve-ci"
+  if rsync -a /etc/pve-ci/ "$TMP/state/etc-pve-ci/"; then
+    echo "backup: included /etc/pve-ci" >&2
+  else
+    echo "backup: WARNING: could not mirror /etc/pve-ci" >&2
+  fi
+fi
+if [ -f "${HOME:-/nonexistent}/.ssh/known_hosts" ] && [ -r "${HOME}/.ssh/known_hosts" ]; then
+  cp -- "$HOME/.ssh/known_hosts" "$TMP/state/known_hosts" && chmod 600 "$TMP/state/known_hosts"
+fi
 chmod -R go-rwx "$TMP/state"
 
 # 3) 可选 age 加密：配置了收件人就要求 age 可用，绝不静默退回明文。

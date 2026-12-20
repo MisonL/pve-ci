@@ -452,3 +452,35 @@ func TestRedactingWriterRedactsAndKeepsWriterContract(t *testing.T) {
 		t.Fatalf("leaked: %q", buf.String())
 	}
 }
+
+// StreamRedact 与 Redact 的行级语义对齐，且脱敏逐行生效（大文件出口用）。
+func TestStreamRedactMatchesLineSemantics(t *testing.T) {
+	in := strings.Join([]string{
+		"connect 192.0.2.19 ok",
+		`{"password":"hunter2","safe":"ok"}`,
+		"Authorization: Bearer abcdef",
+		"plain text",
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := StreamRedact(&out, strings.NewReader(in)); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, leaked := range []string{"192.0.2.19", "hunter2", "abcdef"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("stream leaked %q: %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "plain text") || !strings.Contains(got, `"safe":"ok"`) {
+		t.Fatalf("stream damaged ordinary text: %q", got)
+	}
+	// 跨行 PEM 块整体替换（流式路径也要覆盖）。
+	var pemOut bytes.Buffer
+	pemBlock := "-----BEGIN RSA PRIVATE KEY-----\nAAAA\nBBBB\n-----END RSA PRIVATE KEY-----\ntail\n"
+	if err := StreamRedact(&pemOut, strings.NewReader(pemBlock)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(pemOut.String(), "AAAA") || !strings.Contains(pemOut.String(), "REDACTED-PRIVATE-KEY") {
+		t.Fatalf("stream pem block not redacted: %q", pemOut.String())
+	}
+}

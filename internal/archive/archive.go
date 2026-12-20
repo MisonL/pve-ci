@@ -295,3 +295,35 @@ func truncateFile(p string) error {
 	}
 	return f.Truncate(keepLen + int64(len(marker)))
 }
+
+// OpenSealed 打开封存归档中的文件并流式校验摘要（两遍：先算摘要比对清单，
+// 再返回新句柄供调用方流式读取，内存占用与文件大小无关）。
+// 摘要不符返回 ErrIntegrity；文件不存在返回 os.ErrNotExist。
+func OpenSealed(dir, rel string) (io.ReadCloser, error) {
+	if !Sealed(dir) {
+		return nil, fmt.Errorf("archive %s not sealed", dir)
+	}
+	rel = filepath.ToSlash(rel)
+	want, err := checksumOf(dir, rel)
+	if err != nil {
+		return nil, err
+	}
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if !strings.HasPrefix(p, filepath.Clean(dir)+string(os.PathSeparator)) {
+		return nil, fmt.Errorf("archive path escape: %s", rel)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	if _, cerr := io.Copy(h, f); cerr != nil {
+		f.Close()
+		return nil, cerr
+	}
+	f.Close()
+	if hex.EncodeToString(h.Sum(nil)) != want {
+		return nil, fmt.Errorf("%w: %s (checksum mismatch)", ErrIntegrity, rel)
+	}
+	return os.Open(p)
+}

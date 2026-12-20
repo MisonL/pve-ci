@@ -1,8 +1,10 @@
-# pve-ci 调度示例（Unix cron）。安装：crontab -e 后按需粘贴。
-# 夜间回归：周日-周四 02:30（precheck 失败只落 alert，不启动 run）
-30 2 * * 0-4  cd /path/to/project && PVE_CI_BIN=/path/to/pve-ci /path/to/pve-ci/deploy/scheduler/nightly.sh
-# hourly reap（scheduler 角色，显式 --execute --yes）
-17 * * * *    PVE_CI_SCHEDULER_ROLE=scheduler /path/to/pve-ci reap --execute --yes --json >> "$HOME/.local/state/pve-ci/reap.log" 2>&1
+# pve-ci 调度示例（Unix cron）。安装：crontab -e 后按需粘贴，路径按本机替换。
+# 夜间回归：周日-周四 02:30（precheck 失败只落 alert，不启动 run）。
+# CI_FILE 的相对路径按 cron 行的 cwd 解析；PROJECT_DIR 显式给出时脚本会切到该目录。
+30 2 * * 0-4  cd /path/to/project && CI_FILE=ci.json PVE_CI_BIN=/path/to/pve-ci /path/to/pve-ci/deploy/scheduler/nightly.sh
+# hourly reap（scheduler 角色）：走 reap.sh 而不是直调 CLI——reap.sh 负责 ssh-agent
+# 引导与重试；直调 CLI 在 cron 无 tty、密钥带口令时会直接失败。日志目录由脚本自己建。
+17 * * * *    PVE_CI_SCHEDULER_ROLE=scheduler PVE_CI_BIN=/path/to/pve-ci PVE_CI_STATE_DIR="$HOME/.local/state/pve-ci" /path/to/pve-ci/deploy/scheduler/reap.sh >> "$HOME/.local/state/pve-ci/reap.log" 2>&1
 # watchdog 告警投递：每 15 分钟扫一次 alert 文件
 */15 * * * *  /path/to/pve-ci/deploy/scheduler/watch-alerts.sh
 # 注意：cron 无 missed-run 补跑语义；需要补跑请用 launchd（StartCalendarInterval 自动补跑一次）或适配器。

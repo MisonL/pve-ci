@@ -1,28 +1,30 @@
-# gitleaks 配置：CI secrets job 扫全历史，需要把脱敏/密钥扫描自测里的假凭据样本
-# 精确豁免。只按“文件 + 夹具字面模式”放行，不整目录/整文件跳过：同一文件里新增的
-# 真实密钥仍会被扫出。
+# gitleaks 配置：CI secrets job 扫 git 历史。这里只豁免"测试夹具里的假凭据"。
 #
-# condition = "AND" 不能省：默认（OR）下 paths 一条命中就整文件跳过，等于对这些文件关闭扫描。
-# 用 gitleaks 8.30 实测过：同一 allowlisted 文件里另放一条 AKIA… 真样式密钥，OR 报 0 条，AND 报 1 条。
-
+# 规则形状：condition = "AND" + paths 列表 + regexes 列表。默认（OR）下 paths 一条命中
+# 就整文件跳过，等于对这些文件关闭扫描；AND 要求同一命中既在清单文件内、又匹配夹具
+# 字面模式，同一文件里新增的真实密钥仍会被扫出（gitleaks 8.30 实测）。
+#
+# 维护约定：新增夹具时优先在运行时拼接假凭据（见 CONTRIBUTING）；确需字面量的，把
+# 文件加进 paths、把该字面量加进 regexes，并在同一个提交里验证 `gitleaks dir`。
 [extend]
 useDefault = true
 
 [[allowlists]]
-description = "synthetic secret fixtures in secret-scan / redaction tests and their history"
+description = "synthetic credential fixtures in secret-scan / redaction / token tests"
 condition = "AND"
 paths = [
-  '''^internal/source/source\.go$''',
+  '''^internal/source/secretscan_diff_test\.go$''',
   '''^internal/source/source_test\.go$''',
   '''^internal/source/secret_matrix_test\.go$''',
   '''^internal/archive/redact_test\.go$''',
-  '''^docs/superpowers/plans/.*\.md$''',
+  '''^internal/archive/upid_redact_test\.go$''',
+  '''^cmd/pve-ci/client_token_test\.go$''',
 ]
 regexes = [
-  '''(?i)-----begin (openssh |rsa |ec |dsa |encrypted |pgp )?private key''',
-  '''AKIAABCDEFGHIJKLMNOP''',
-  '''PVE_CI_TOKEN=abcd1234efgh5678''',
+  '''(?i)-----begin (openssh|rsa|ec|dsa|encrypted|pgp) private key''',
+  '''A[KS]IAABCDEFGHIJKLMNOP''',
+  '''Ab3Cd4Ef5Gh6Ij7Kl8''',
+  '''abc123456789def''',
   '''abcd1234efgh5678''',
-  '''0123456789abcdef0123456789abcdef''',
-  '''"env-tok": "PVE_CI_TOKEN=''',
+  '''pvepat_live_ABCDEF0123456789''',
 ]

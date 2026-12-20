@@ -61,8 +61,15 @@ verb=${SSH_ORIGINAL_COMMAND:-}
 case " $VERBS " in *" $verb "*) ;; *) die "unknown verb: $verb" 65 ;; esac
 
 read_line() {
-	local __v=$1
-	IFS= read -r "$__v" || die "missing parameter" 65
+	local __v=$1 line
+	# read 在「最后一行没有换行」时返回 1 但已经把内容读进变量：只看退出码会把
+	# 合法参数报成 missing parameter（与 expect_eof 的判定口径一致）。
+	if IFS= read -r line; then
+		:
+	elif [ -z "$line" ]; then
+		die "missing parameter" 65
+	fi
+	printf -v "$__v" '%s' "$line"
 }
 
 # Reject a payload with more lines than the tuple allows.

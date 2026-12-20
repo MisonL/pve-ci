@@ -10,6 +10,14 @@ deploy/pve-host/pve-ci-host text eol=lf
 *.json text eol=lf
 # 版本文件必须 LF：Makefile 校验 VERSION 的字符集，CRLF 会让校验失败。
 VERSION text eol=lf
+# 部署文件与门禁配置（sudoers、authorized_keys 示例、crontab、Makefile、审计词表）必须 LF：
+# sudoers/cron 被工具按行解析，CRLF 会计入行尾；Makefile 的 tab/续行同样怕 \r。
+deploy/pve-host/sudoers.pve-ci text eol=lf
+deploy/pve-host/authorized_keys.example text eol=lf
+deploy/scheduler/crontab.example text eol=lf
+Makefile text eol=lf
+scripts/audit-allowlist.txt text eol=lf
+scripts/audit-local.txt text eol=lf
 # 部署配置（systemd 单元、launchd 模板、CI workflow、gitleaks 配置）同样必须 LF：
 # CRLF 会让 systemd 解析时带上 \r，也会让 YAML/TOML 解析器在 CI 上行为不同。
 *.service text eol=lf

@@ -4,8 +4,10 @@
 package archive
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"regexp"
@@ -525,4 +527,61 @@ func (r *RedactingWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// StreamRedact 把 r 的内容按行脱敏后写到 w，内存占用与行长度成正比：
+// 供日志/归档出口服务大文件（最大 500MiB）时用，避免整份读进内存。
+// 语义与 redactLines 对齐（单行合法 JSON 结构化重写、其余走文本规则），
+// 跨行 PEM 私钥块整体缓冲替换；BEGIN 后找不到 END 的缓冲上限为 pemBlockCap。
+func StreamRedact(w io.Writer, r io.Reader) error {
+	const pemBlockCap = 1 << 20
+	br := bufio.NewReaderSize(r, 64<<10)
+	var pend []byte // 未闭合的 PEM 块缓冲
+	inPEM := false
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			hasNL := line[len(line)-1] == '\n'
+			body := line
+			if hasNL {
+				body = line[:len(line)-1]
+			}
+			if inPEM || bytes.Contains(body, []byte("-----BEGIN ")) {
+				pend = append(pend, body...)
+				if hasNL {
+					pend = append(pend, '\n')
+				}
+				if bytes.Contains(pend, []byte("-----END ")) || len(pend) > pemBlockCap {
+					if _, werr := w.Write(redactPEM(pend)); werr != nil {
+						return werr
+					}
+					pend = pend[:0]
+					inPEM = false
+				} else {
+					inPEM = true
+				}
+			} else {
+				if _, werr := w.Write(redactLine(body)); werr != nil {
+					return werr
+				}
+				if hasNL {
+					if _, werr := w.Write([]byte{'\n'}); werr != nil {
+						return werr
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+	}
+	if len(pend) > 0 {
+		if _, werr := w.Write(redactPEM(pend)); werr != nil {
+			return werr
+		}
+	}
+	return nil
 }

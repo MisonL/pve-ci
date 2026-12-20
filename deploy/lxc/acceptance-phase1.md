@@ -102,8 +102,8 @@ P0–P3 未清或回滚不可用时，不开 go/no-go。
 | 构建机不可达 | `20261217T044223-hellowin-04f6` | `build_infra_failed` / 20 | 3 次 attempt（重试 ≤2），无 `clone_started` |
 | 队列超时 | `20261217T043856-hellowin-127b` | `queue_refused` / 22 | 未占 VM，`retryable=false` |
 | 配置非法 | `20261217T042812-hellowin-2af4` | `config_invalid` / 30 | 无 VM 事件，`retryable=false` |
-| 编译失败（真语法错，平铺快照） | `20261217T134139-hellowin-5306` | `build_failed` / —（客户端 wait 不映码） | verdict errorKind 含编译诊断 `.\main.go:3:13: syntax error`（stderr 进 verdict，§6.6-2），无 `clone_started`，不重试 |
-| 步骤超时（ping 120s，timeout 60s） | `20261217T133647-hellowin-cf01` | `test_timeout` / —（客户端 wait 不映码） | step state=timeout、durationMs≈64s、`wrapped process exited via taskkill`（taskkill /PID 修复后真机终止证据成立），`retryable=false`，cleanup destroyed+isoDeleted |
+| 编译失败（真语法错，平铺快照） | `20261217T134139-hellowin-5306` | `build_failed` / 10（`run wait` 按 verdict 映码） | verdict errorKind 含编译诊断 `.\main.go:3:13: syntax error`（stderr 进 verdict，§6.6-2），无 `clone_started`，不重试 |
+| 步骤超时（ping 120s，timeout 60s） | `20261217T133647-hellowin-cf01` | `test_timeout` / 10（`run wait` 按 verdict 映码） | step state=timeout、durationMs≈64s、`wrapped process exited via taskkill`（taskkill /PID 修复后真机终止证据成立），`retryable=false`，cleanup destroyed+isoDeleted |
 | VM 出站（自动化变体） | `20261217T161951-hellowin-00f2` | `passed` | `net-gateway` ping 网关 exit 0（DHCP/内网正常）；`egress-blocked` ping TEST-NET-3 经网关 forward exit 1（断言 [1] 成立，forward policy drop 生效）；`run-exe` 照常通过；无需 keep-on-failure（变体替代原手工方案） |
 | worker kill（步骤运行中 kill -9） | `20261217T163334-hellowin-7113` | `aborted` / 20 | `run-exe` 步骤运行中 kill -9，systemd 自动重启；`clone_started` 仍 1（不重派），run 停 `running` 至租约过期（drop-in 把 run-deadline 缩到 10m）；reconcile 接管：epoch 2 事件 `destroy_issued{by:reconcile}`→`destroyed`→`iso_delete_issued`→`iso_deleted`，verdict `aborted`、err `lost: owner died after VM existed; adopted teardown`、cleanup 双 true |
 | candidate 后崩溃 | `20261217T050536-hellowin-e1a5`（修复前）/ `20261217T062304-hellowin-a15a`（修复后） | `aborted` / 20 | 单次 `clone_started`（vmid 901），无二次 clone；接管后 `destroy_issued{by:reconcile}`→`destroyed`→`iso_delete_issued`→`iso_deleted` |
@@ -148,7 +148,7 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 
 负向矩阵里「步骤超时」与「编译失败」两行在首轮验收未跑到；补跑时各暴露一个真缺陷、
 外加一个证据缺口（服务端本地模式 `pve-ci run` 的退出码映射本身有测试，未受影响；
-客户端 `run wait` 以 JSON verdict 为准、不映码，属设计）。
+`run wait` 也按 verdict 的 `failureClass` 映码，见 README 退出码表）。
 
 1. **taskkill 参数用错，超时全被误判 poisoned**（commit `7694817`）。
    `killAndVerify` 发的是 `taskkill /T /F <pid>`——裸位置参数不是 taskkill 的语法

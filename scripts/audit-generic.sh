@@ -9,6 +9,7 @@ ALLOW="scripts/audit-allowlist.txt"
 SKIP_AUDIT_RULES=(
   'scripts/audit-generic.sh'
   'scripts/audit-local.txt'
+  'scripts/audit-allowlist.txt'
 )
 
 grep_args=(
@@ -41,13 +42,20 @@ fi
 
 file_list=$(mktemp "${TMPDIR:-/tmp}/audit-generic.XXXXXX")
 trap 'rm -f "$file_list"' EXIT
-find internal cmd deploy scripts examples web skill docs -type f -print0 > "$file_list"
+# 扫描范围是全部纳入版本控制的文件：此前只列 internal cmd deploy scripts examples web skill docs，
+# 仓库根（README/SECURITY/CONTRIBUTING/Makefile/VERSION/.gitleaks.toml…）与 .github/ 成了盲区。
+# .superpowers/ 是本地 SDD scratch（git-ignored），不进版本控制也就不在审计范围内。
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git ls-files -z > "$file_list"
+else
+  find . -type f -not -path './.git/*' -print0 > "$file_list"
+fi
 
 hits=0
 files_scanned=0
 while IFS= read -r -d '' f; do
   case "$f" in
-    "${SKIP_AUDIT_RULES[0]}"|"${SKIP_AUDIT_RULES[1]}") continue ;;
+    "${SKIP_AUDIT_RULES[0]}"|"${SKIP_AUDIT_RULES[1]}"|"${SKIP_AUDIT_RULES[2]}") continue ;;
   esac
   if [ -f "$ALLOW" ] && grep -qxF "$f" "$ALLOW"; then
     continue

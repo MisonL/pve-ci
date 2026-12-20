@@ -1,6 +1,9 @@
 #!/bin/sh
 # 扫描 durable alert 文件并投递。投递通道由环境决定：macOS 用 osascript 通知，
-# 其它环境可设 PVE_CI_ALERT_CMD='curl -fsS -X POST ...' 或邮件命令。
+# 其它环境可设 PVE_CI_ALERT_CMD 或邮件命令。投递命令的 stdin 是告警 JSON 文件内容
+# （`sh -c "$PVE_CI_ALERT_CMD" < alert.json`），命令必须读 stdin 才算真投递：
+#   PVE_CI_ALERT_CMD='curl -fsS -X POST -H "Content-Type: application/json" --data-binary @- https://ops.example.test/alert'
+# 只写 `curl -fsS -X POST URL`（不读 stdin）会投出空正文、仍以 exit 0 记成 delivered。
 # 只有投递成功的文件才记入 .delivered；没有可用通道或投递失败时保留待投递。
 # 没有通道的提示按文件记录在 .no-channel，每个文件只提示一次。
 # PVE_CI_ALERT_RETAIN_COUNT/PVE_CI_ALERT_RETAIN_DAYS 控制已投递告警的清理上限，默认 200 个 / 14 天；
