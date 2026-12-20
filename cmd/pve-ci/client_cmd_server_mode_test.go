@@ -244,8 +244,8 @@ func TestRunStatusServerModeHintPreservesJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("runStatus exit=%d, want 0", code)
 	}
-	if strings.TrimSpace(stdout) != `{"runs":null}` {
-		t.Fatalf("stdout = %q, want {\"runs\":null}", stdout)
+	if strings.TrimSpace(stdout) != `{"runs":[]}` {
+		t.Fatalf("stdout = %q, want {\"runs\":[]}", stdout)
 	}
 	if !strings.Contains(stderr, "当前看起来是 v3 server 模式") {
 		t.Fatalf("stderr = %q, want server mode hint", stderr)

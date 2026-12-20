@@ -197,6 +197,11 @@ func TestRunIDIsPathEscaped(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.EscapedPath())
+		if strings.HasSuffix(r.URL.Path, "/events") {
+			// events 接口返回数组（客户端会跟分页游标合并）。
+			_ = json.NewEncoder(w).Encode([]any{})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"ok": "1"})
 	}))
 	defer srv.Close()
