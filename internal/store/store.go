@@ -412,6 +412,7 @@ func (s *Store) SealRun(ctx context.Context, id string, epoch int, preKey, fullK
 // AttachRun marks follower as attached to the root leader.
 func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) error {
 	root := leaderID
+	seen := map[string]bool{root: true}
 	for {
 		var next string
 		err := s.db.QueryRowContext(ctx, `SELECT attached_to FROM runs WHERE id=?`, root).Scan(&next)
@@ -421,7 +422,15 @@ func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) erro
 		if next == "" {
 			break
 		}
+		if seen[next] {
+			return fmt.Errorf("store: attached_to cycle at run %s", next)
+		}
+		seen[next] = true
 		root = next
+	}
+	// follower 在 leader 的链上（含 leader==follower）：挂上就把链闭成环。
+	if seen[followerID] {
+		return ErrStateConflict
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to=''
 		AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state IN ('queued','running') AND attached_to='')`, root, followerID, root)
