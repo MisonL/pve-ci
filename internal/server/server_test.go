@@ -1369,6 +1369,20 @@ func TestSubmitBadProjectNoRawError(t *testing.T) {
 	}
 }
 
+// flags 是外部输入：未知键/坏 JSON 是客户端错误（422），不能折成 500 submit_failed，
+// 也不能把 worker 的原始错误文本回显。
+func TestSubmitBadFlagsIs422(t *testing.T) {
+	fx := newServerFx(t)
+	admin := fx.adminPAT()
+	rec := fx.do("POST", "/v1/runs", "", admin, "k-bad-flags", `{"project":"p1","tarSha":"tar1","configSha":"cfg1","flags":{"norestart":true}}`)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"bad_flags"`) {
+		t.Fatalf("bad flags: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "worker:") {
+		t.Fatalf("internal worker text leaked: %s", rec.Body.String())
+	}
+}
+
 // 重名用户必须 409 user_exists，不泄露 SQLite 约束文本。
 func TestDuplicateUserNoSchemaLeak(t *testing.T) {
 	fx := newServerFx(t)

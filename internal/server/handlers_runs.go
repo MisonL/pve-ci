@@ -88,6 +88,9 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, worker.ErrSnapshotForbidden):
 		writeErr(w, http.StatusForbidden, "forbidden", "snapshot belongs to another actor")
 		return
+	case errors.Is(err, worker.ErrBadFlags):
+		writeErr(w, http.StatusUnprocessableEntity, "bad_flags", "flags must be an object with known boolean keys")
+		return
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusUnprocessableEntity, "unknown_snapshot_or_config", "snapshot or ci config not found")
 		return

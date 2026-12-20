@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -17,6 +19,9 @@ import (
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/version"
 )
+
+// ErrBadFlags：flags 不是合法对象或含未知键。属于客户端输入错误（服务端映射 4xx）。
+var ErrBadFlags = errors.New("worker: invalid flags")
 
 type SubmitParams struct {
 	Project        string
@@ -40,6 +45,10 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	}
 	if p.Actor == "" || p.IdempotencyKey == "" || p.RequestHash == "" {
 		return nil, false, errors.New("worker: actor/idempotency/request hash required")
+	}
+	flagsJSON, err := canonicalFlagsJSON(p.FlagsJSON)
+	if err != nil {
+		return nil, false, err
 	}
 	snap, err := w.d.Store.GetSnapshot(ctx, p.Project, p.TarSHA)
 	if err != nil {
@@ -76,7 +85,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 		run, created, err = w.d.Store.CreateRun(ctx, store.CreateRunParams{
 			ID: newID(), Project: p.Project, Actor: p.Actor, Cluster: w.cfg.Cluster,
 			PreKey: preKey, TarSHA: p.TarSHA, ContentSHA: snap.ContentSHA, ConfigSHA: p.ConfigSHA,
-			FlagsJSON: p.FlagsJSON, IdempotencyKey: p.IdempotencyKey, RequestHash: p.RequestHash,
+			FlagsJSON: flagsJSON, IdempotencyKey: p.IdempotencyKey, RequestHash: p.RequestHash,
 			Priority: p.Priority, Deadline: deadline, Auth: p.Auth,
 		})
 		if !errors.Is(err, store.ErrDuplicateRun) {
@@ -86,8 +95,8 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	if created && coalesceWanted(p.FlagsJSON) {
-		run, err = w.attachToLeader(ctx, p.Project, preKey, p.FlagsJSON, run.ID)
+	if created && coalesceWanted(flagsJSON) {
+		run, err = w.attachToLeader(ctx, p.Project, preKey, flagsJSON, run.ID)
 		if err != nil {
 			return nil, true, err
 		}
@@ -156,4 +165,38 @@ func randHex(n int) string {
 		return fmt.Sprintf("%04x", time.Now().UnixNano()&0xffff)
 	}
 	return hex.EncodeToString(b)
+}
+
+// canonicalFlagsJSON 归一化提交的 flags：语义等价（缺省值、字段序、空白）落到同一个
+// 字符串。flags_json 同时是合并键（ActiveRunByKey 精确匹配），不归一化时
+// `{}`、`{"force":false}`、`{"coalesce":true}` 互不相等，本应合并的重复提交不会合并。
+// 未知键与坏 JSON 拒绝：拼错的旗标静默当成没传，等于让用户以为旗标生效了。
+func canonicalFlagsJSON(raw string) (string, error) {
+	var in struct {
+		Coalesce      *bool `json:"coalesce"`
+		Force         bool  `json:"force"`
+		KeepOnFailure bool  `json:"keepOnFailure"`
+		NoDestroy     bool  `json:"noDestroy"`
+	}
+	if raw != "" {
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrBadFlags, err)
+		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("%w: trailing data", ErrBadFlags)
+		}
+	}
+	out := struct {
+		Coalesce      bool `json:"coalesce"`
+		Force         bool `json:"force"`
+		KeepOnFailure bool `json:"keepOnFailure"`
+		NoDestroy     bool `json:"noDestroy"`
+	}{Coalesce: in.Coalesce == nil || *in.Coalesce, Force: in.Force, KeepOnFailure: in.KeepOnFailure, NoDestroy: in.NoDestroy}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrBadFlags, err)
+	}
+	return string(b), nil
 }
