@@ -54,6 +54,8 @@ fi
 hits=0
 files_scanned=0
 while IFS= read -r -d '' f; do
+  # 索引里的路径可能已从工作区删除（未 git rm），也可能是子模块目录：跳过而非报错。
+  [ -f "$f" ] || continue
   case "$f" in
     "${SKIP_AUDIT_RULES[0]}"|"${SKIP_AUDIT_RULES[1]}"|"${SKIP_AUDIT_RULES[2]}") continue ;;
   esac

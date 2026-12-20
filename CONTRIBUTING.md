@@ -26,7 +26,8 @@ allowlist 是按标记类放行的（历史夹具无法改写），所以**不�
   `gitleaks git --log-opts "--no-merges --first-parent main..HEAD"`：
 
   ```sh
-  tmp=$(mktemp -d) && git archive HEAD | tar -x -C "$tmp" && gitleaks dir "$tmp" && rm -rf "$tmp"
+  tmp=$(mktemp -d) && git archive HEAD | tar -x -C "$tmp" \
+    && (cd "$tmp" && gitleaks dir . --config .gitleaks.toml) && rm -rf "$tmp"
   gitleaks git --log-opts "--no-merges --first-parent main..HEAD"
   ```
 
