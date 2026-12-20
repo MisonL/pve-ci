@@ -67,6 +67,18 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 				return gone, err
 			}
 			gone = append(gone, e.name)
+			// 水位压力下按需回收：回收一份就重新看水位，够了就停。
+			// 此前 pressure 只在循环前算一次 → 可用空间只差 0.1GiB 也会把保留期内的
+			// 成功归档一次性全删光，证据不可恢复。
+			if pressure {
+				free, ferr := diskFree()
+				if ferr != nil {
+					return gone, ferr
+				}
+				if free >= minFree {
+					pressure = false
+				}
+			}
 			continue
 		}
 		if now.Sub(e.mod) <= retain {
@@ -79,6 +91,11 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 				return gone, err
 			}
 			gone = append(gone, e.name)
+			if free, ferr := diskFree(); ferr != nil {
+				return gone, ferr
+			} else if free >= minFree {
+				pressure = false
+			}
 		}
 	}
 	return gone, nil

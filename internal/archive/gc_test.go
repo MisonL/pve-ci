@@ -112,6 +112,38 @@ func TestGCRespectsReferenced(t *testing.T) {
 	}
 }
 
+// 水位压力下要「按需回收」：删到够用就停。此前 pressure 只在循环前算一次，
+// 可用空间只差 0.1GiB 也会把保留期内的成功归档一次性全删——证据不可恢复。
+func TestGCPressureStopsOnceFreeSpaceIsRestored(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	// 三份新鲜的成功归档（都在保留期内），mtime 依次更新。
+	names := []string{"ok-1", "ok-2", "ok-3"}
+	for i, name := range names {
+		mkArchive(t, dir, name, now.Add(-time.Duration(len(names)-i)*time.Hour), false)
+	}
+	calls := 0
+	free := func() (int64, error) {
+		calls++
+		if calls == 1 {
+			return 1 << 20, nil // 低于水位 → 触发压力
+		}
+		return 1 << 30, nil // 回收一份就够了
+	}
+	gone, err := Collect(dir, 30*24*time.Hour, now, map[string]bool{}, free, 1<<28)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 {
+		t.Fatalf("pressure reclaim must stop once free space is restored: gone=%v", gone)
+	}
+	for _, name := range names[1:] {
+		if _, err := os.Stat(archPath(dir, name)); err != nil {
+			t.Fatalf("archive %s must survive: %v", name, err)
+		}
+	}
+}
+
 // verdict 缺失/损坏 = 未知状态：绝不能按成功归档整份删除；水位压力下只回收非 steps 文件。
 func TestGCKeepsUnknownVerdictArchives(t *testing.T) {
 	dir := t.TempDir()
