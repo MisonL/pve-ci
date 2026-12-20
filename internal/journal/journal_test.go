@@ -2,6 +2,7 @@ package journal
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,37 @@ func TestLedgerAdapterRoundTrip(t *testing.T) {
 	}
 	if evs[0].Data["identity"] != "id1" {
 		t.Fatalf("data = %+v", evs[0].Data)
+	}
+}
+
+// v1 账本路径与 v3 同口径：写入前统一脱敏（spec §5.6-J）。
+// 此前 ledgerView.Append 原样落盘，凭据进了 JSONL 账本。
+func TestLedgerAdapterRedactsBeforeWrite(t *testing.T) {
+	path := t.TempDir() + "/ledger.jsonl"
+	l, err := ledger.Open(path, epochOne{}, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	v := NewLedger(l)
+	if err := v.Append(context.Background(), ledger.TypeEvidence, map[string]any{
+		"log": "PVEAPIToken=root@pam!ci=secret 172.16.84.19",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "172.16.84.19") {
+		t.Fatalf("secret leaked into ledger file: %s", raw)
+	}
+	evs, err := v.Events()
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("events = %+v %v", evs, err)
+	}
+	if got, _ := evs[0].Data["log"].(string); !strings.Contains(got, "REDACTED") {
+		t.Fatalf("event data not redacted: %+v", evs[0].Data)
 	}
 }
 

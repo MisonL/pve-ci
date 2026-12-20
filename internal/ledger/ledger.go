@@ -6,6 +6,8 @@ package ledger
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,6 +74,7 @@ var ErrFenced = lock.ErrFenced
 
 type Event struct {
 	Seq        uint64         `json:"seq"`
+	Prev       string         `json:"prev,omitempty"`
 	TS         time.Time      `json:"ts"`
 	MonoNS     int64          `json:"monoNs"`
 	Type       string         `json:"type"`
@@ -82,12 +85,14 @@ type Event struct {
 }
 
 type Ledger struct {
-	mu      sync.Mutex
-	path    string
-	f       *os.File
-	epoch   EpochSource
-	clock   clock.Clock
-	lastSeq uint64
+	mu       sync.Mutex
+	path     string
+	f        *os.File
+	epoch    EpochSource
+	clock    clock.Clock
+	lastSeq  uint64
+	lastHash string // 最后一条可解析事件行的 sha256（哈希链尾）
+	chained  bool   // 已有事件带 prev：此后每条都必须接链
 }
 
 func Open(path string, ep EpochSource, clk clock.Clock) (*Ledger, error) {
@@ -95,15 +100,14 @@ func Open(path string, ep EpochSource, clk clock.Clock) (*Ledger, error) {
 		return nil, fmt.Errorf("ledger: mkdir: %w", err)
 	}
 	l := &Ledger{path: path, epoch: ep, clock: clk}
-	// 扫描已有内容：确定 lastSeq（半行/坏行容错）
-	events, _, err := l.scan()
-	if err != nil {
-		return nil, err
-	}
-	for _, ev := range events {
+	// 扫描已有内容：确定 lastSeq/lastHash（半行/坏行容错）；扫描同时校验哈希链与 seq 单调。
+	if _, err := l.scan(func(ev *Event) error {
 		if ev.Seq > l.lastSeq {
 			l.lastSeq = ev.Seq
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	if err != nil {
@@ -140,10 +144,13 @@ func (l *Ledger) Append(ev Event) error {
 	ev.Seq = l.lastSeq + 1
 	ev.TS = l.clock.Now().UTC()
 	ev.MonoNS = l.clock.MonoNS()
+	// 哈希链：每条事件带上一行的摘要，读路径据此发现历史被改。
+	ev.Prev = l.lastHash
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
+	sum := sha256.Sum256(b)
 	// 崩溃可能留下无换行的残行：先补换行，避免新事件粘进残行。
 	if ok, err := l.endsWithNewline(); err != nil {
 		return fmt.Errorf("ledger: stat: %w", err)
@@ -158,21 +165,36 @@ func (l *Ledger) Append(ev Event) error {
 		return fmt.Errorf("ledger: sync: %w", err)
 	}
 	l.lastSeq = ev.Seq
+	l.lastHash = hex.EncodeToString(sum[:])
+	if ev.Prev != "" {
+		l.chained = true
+	}
 	return nil
 }
 
-// scan 解析全部能解析的行；返回事件与坏行数（坏行含结尾半行）。
-func (l *Ledger) scan() ([]Event, int, error) {
-	b, err := os.ReadFile(l.path)
+// scan 流式解析全部能解析的行（不把整个文件读进内存）；坏行（含结尾半行）跳过并计数。
+// 同时校验两条账本不变量，违反即失败关闭：
+//   - seq 严格递增：seq 由进程内分配，两个写者或手工拼接会写出重复/回退的 seq，
+//     静默接受时 View 里后一条会覆盖前一条；
+//   - 哈希链：新写的事件带 prev（上一行的 sha256）；出现带链事件之后，每条都必须接链。
+//     旧文件（全部不带 prev）保持可读，从下一次追加开始接链。
+func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
+	f, err := os.Open(l.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, 0, nil
+		return 0, nil
 	}
 	if err != nil {
-		return nil, 0, fmt.Errorf("ledger: read: %w", err)
+		return 0, fmt.Errorf("ledger: read: %w", err)
 	}
-	var events []Event
-	bad := 0
-	sc := bufio.NewScanner(bytes.NewReader(b))
+	defer f.Close()
+	var (
+		bad      int
+		lastSeq  uint64
+		lastHash string
+		chained  bool
+		first    = true
+	)
+	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -186,9 +208,36 @@ func (l *Ledger) scan() ([]Event, int, error) {
 			bad++
 			continue
 		}
-		events = append(events, ev)
+		if !first && ev.Seq <= lastSeq {
+			return bad, fmt.Errorf("ledger: seq not increasing at seq %d (%s)", ev.Seq, ev.Type)
+		}
+		if ev.Prev != "" {
+			if ev.Prev != lastHash {
+				return bad, fmt.Errorf("ledger: hash chain broken at seq %d (%s)", ev.Seq, ev.Type)
+			}
+			chained = true
+		} else if chained {
+			return bad, fmt.Errorf("ledger: unchained event seq %d (%s) after chained events", ev.Seq, ev.Type)
+		}
+		sum := sha256.Sum256(line)
+		lastHash = hex.EncodeToString(sum[:])
+		first = false
+		if ev.Seq > lastSeq {
+			lastSeq = ev.Seq
+		}
+		if fn != nil {
+			if err := fn(&ev); err != nil {
+				return bad, err
+			}
+		}
 	}
-	return events, bad, nil
+	if err := sc.Err(); err != nil {
+		// 超长行/读错误：不能当成「文件到此为止」静默截断。
+		return bad, fmt.Errorf("ledger: scan: %w", err)
+	}
+	// 链尾同步回账本对象：Open 之后的下一次 Append 要接在这条链上。
+	l.lastHash, l.chained = lastHash, chained
+	return bad, nil
 }
 
 type RunState struct {
@@ -278,7 +327,11 @@ func dataInt(ev *Event, key string) (int, bool) {
 func (l *Ledger) Events() ([]Event, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	evs, _, err := l.scan()
+	var evs []Event
+	_, err := l.scan(func(ev *Event) error {
+		evs = append(evs, *ev)
+		return nil
+	})
 	return evs, err
 }
 
@@ -290,13 +343,8 @@ func (l *Ledger) View() (*View, error) {
 }
 
 func (l *Ledger) viewLocked() (*View, error) {
-	events, _, err := l.scan()
-	if err != nil {
-		return nil, err
-	}
 	v := &View{Runs: map[string]*RunState{}, VMIDsAllocated: map[int]string{}}
-	for i := range events {
-		ev := &events[i]
+	if _, err := l.scan(func(ev *Event) error {
 		if ev.RunID != "" {
 			rs := v.Runs[ev.RunID]
 			if rs == nil {
@@ -343,6 +391,9 @@ func (l *Ledger) viewLocked() (*View, error) {
 		case TypeReapEvent:
 			v.ReapEvents = append(v.ReapEvents, *ev)
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return v, nil
 }

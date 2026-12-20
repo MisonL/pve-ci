@@ -1,0 +1,153 @@
+package ledger
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/MisonL/pve-ci/internal/clock"
+)
+
+// 超过 scanner 缓冲上限的行让 Scanner 报 ErrTooLong。此前 scan 不查 sc.Err()：
+// Open 静默截断（lastSeq 只到截断点），之后 Append 会复用已存在的 seq，
+// View 也会把后续事件整段丢掉。
+func TestOpenFailsOnOversizedLineInsteadOfTruncating(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	big := strings.Repeat("x", 9<<20)
+	line := `{"seq":1,"type":"run_created","runId":"r1","ownerEpoch":1,"data":{"blob":"` + big + `"}}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("oversized line must fail Open, not truncate silently")
+	}
+}
+
+// 改一行历史数据必须被识别：每条新事件都带上一行的哈希（prev），读路径校验链。
+func TestHashChainDetectsTamperedEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Event{Type: TypeRunCreated, RunID: "r1", Data: map[string]any{"a": "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Event{Type: TypeBuildStarted, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(b), `"a":"1"`, `"a":"9"`, 1)
+	if tampered == string(b) {
+		t.Fatal("tamper step did not change the ledger")
+	}
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("tampered ledger must fail chain verification")
+	}
+}
+
+// seq 由进程内分配：两个写者（或文件被手工拼接）能写出重复 seq。
+// 读路径必须拒绝，此前重复 seq 被照单全收，View 里后一条静默覆盖前一条。
+func TestScanRejectsNonMonotonicSeq(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	content := `{"seq":1,"type":"run_created","runId":"r1","ownerEpoch":1}
+{"seq":1,"type":"build_started","runId":"r1","ownerEpoch":1}
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("duplicate seq must be rejected")
+	}
+	if err := os.WriteFile(path, []byte(`{"seq":3,"type":"run_created","runId":"r1","ownerEpoch":1}
+{"seq":2,"type":"build_started","runId":"r1","ownerEpoch":1}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("decreasing seq must be rejected")
+	}
+}
+
+// 旧文件（无 prev 链）仍可读；新写入从追加点开始接链，之后篡改可被识别。
+func TestLegacyLedgerStaysReadableAndChainsOnAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	legacy := `{"seq":1,"type":"run_created","runId":"r1","ownerEpoch":1,"data":{"a":"1"}}
+{"seq":2,"type":"build_started","runId":"r1","ownerEpoch":1}
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatalf("legacy ledger must stay readable: %v", err)
+	}
+	if err := l.Append(Event{Type: TypeBuildDone, RunID: "r1"}); err != nil {
+		t.Fatalf("append to legacy ledger: %v", err)
+	}
+	if err := l.Append(Event{Type: TypeVerdictFinal, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err != nil {
+		t.Fatalf("chained extension must verify: %v", err)
+	}
+	b, _ := os.ReadFile(path)
+	// 链从追加点开始：第一条带链事件链接的是它前面那一行（旧的 build_started 行）。
+	tampered := strings.Replace(string(b), `"type":"build_started"`, `"type":"build_done"`, 1)
+	if tampered == string(b) {
+		t.Fatal("tamper step did not change the ledger")
+	}
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, nil, clock.System()); err == nil {
+		t.Fatal("tampering with a line that is linked by a later chained event must be detected")
+	}
+}
+
+// 损坏的尾行（崩溃半行）不破坏链：后续追加照常可读。
+func TestTornTailDoesNotBreakChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Event{Type: TypeRunCreated, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"seq":9,"type":"verdict_fi`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := l.Append(Event{Type: TypeBuildStarted, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatalf("torn tail must not break reopen: %v", err)
+	}
+	evs, err := reopened.Events()
+	if err != nil || len(evs) != 2 {
+		t.Fatalf("events = %d, %v (want 2)", len(evs), err)
+	}
+}

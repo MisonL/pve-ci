@@ -66,6 +66,18 @@ func (v *ledgerView) Append(_ context.Context, typ string, data any) error {
 	if err != nil {
 		return err
 	}
+	// 与 storeView 同口径：写入前统一脱敏（spec §5.6-J），凭据不得进 JSONL 账本。
+	if m != nil {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		var redacted map[string]any
+		if err := json.Unmarshal(archive.Redact(raw), &redacted); err != nil {
+			return err
+		}
+		m = redacted
+	}
 	return v.l.Append(ledger.Event{Type: typ, RunID: v.runID, OwnerEpoch: v.l.CurrentEpoch(), Data: m})
 }
 
