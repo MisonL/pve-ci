@@ -147,9 +147,10 @@ pve-ci run get --run-id <id>
   `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）清理旧备份集。
 - 时点语义：先取 DB、再镜像文件，两次操作之间不是原子的。DB 是权威视图，文件镜像只会比 DB 新
   （多出的归档/账本记录是无引用残留，GC 会收）；因此恢复后的 DB 不会引用"文件镜像里不存在"的归档。
-- 备份集除状态目录外还收录（存在且可读时）`/etc/pve-ci/`（配置、TLS 证书/私钥、backup.env）与
-  运行账户的 `~/.ssh/known_hosts`：恢复时缺这些会起不来或首次连 PVE 因陌生主机键失败。它们与
-  备份同样敏感（含私钥），备份集的访问控制按最高密级处理。
+- 备份集除状态目录外还收录（存在且可读时）`/etc/pve-ci/`（配置、TLS 证书/私钥、backup.env、
+  `known_hosts`）：恢复时缺这些会起不来或首次连 PVE 因陌生主机键失败。它们与备份同样敏感
+  （含私钥），备份集的访问控制按最高密级处理。恢复演练只在 `/etc/pve-ci` 不存在（全新容器）
+  时自动复位它；已存在的机器不覆盖，人工比对备份集 `state/etc-pve-ci/` 后自行安装。
 - 加密：备份侧只需要**公钥收件人**；把 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...` 写进 `/etc/pve-ci/backup.env`（0600，属主 pve-ci），
   `pve-ci-backup.service` 通过 `EnvironmentFile` 读取；加密模式备份集里只有 `backup.tar.gz.age`。
   收件人已配置但 `age` 未安装时备份直接失败，不会静默退回明文。
@@ -261,24 +262,21 @@ rsync -a "$SET/state/" "$tmp/new/" --exclude 'ci.db' --exclude 'ci.db-*' --exclu
 install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" "$tmp/new/ci.db" ||
   { echo "restore: db install failed" >&2; exit 1; }
 chown -R pve-ci:pve-ci "$tmp/new" || { echo "restore: chown failed" >&2; exit 1; }
-# 备份集里带了 /etc/pve-ci（配置、TLS 证书/私钥、backup.env）时一并复位：全新容器的
-# ExecStart 读 /etc/pve-ci/default.json，缺了它服务起不来。known_hosts 若在集里也放回配置路径。
-if [ -d "$tmp/new/etc-pve-ci" ]; then
+# 3) 在临时副本上跑 migrate 验证：校验 schema 与 key 可读，并打印 key 指纹。
+#    与备份时记录的 hmacFingerprint 人工核对（密钥必须来自同一个备份集）。
+#    以上全部只读备份集、只写临时目录（唯一的例外见下方：/etc/pve-ci 不存在时在校验通过后
+#    才从备份集复位）；校验失败时线上服务仍在跑、/var/lib/pve-ci 与 /etc/pve-ci 未动。
+sudo -u pve-ci PVE_CI_STATE_DIR="$tmp/new" pve-ci server migrate || { echo "restore: migrate check failed" >&2; exit 1; }
+sqlite3 "$tmp/new/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: post-migrate check failed" >&2; exit 1; }
+# 全新容器还没有 /etc/pve-ci：校验通过后从备份集复位配置/TLS/known_hosts（缺了 default.json
+# 服务起不来）。已存在时**不覆盖**——那是真机或复用容器，覆盖线上配置不是本脚本的职责；
+# 需要的文件在备份集 `state/etc-pve-ci/` 里，人工比对后自行安装。
+if [ ! -d /etc/pve-ci ] && [ -d "$tmp/new/etc-pve-ci" ]; then
   install -d -o pve-ci -g pve-ci -m 0700 /etc/pve-ci
   rsync -a "$tmp/new/etc-pve-ci/" /etc/pve-ci/ || { echo "restore: /etc/pve-ci restore failed" >&2; exit 1; }
   chown -R pve-ci:pve-ci /etc/pve-ci
-  rm -rf "$tmp/new/etc-pve-ci"
 fi
-if [ -f "$tmp/new/known_hosts" ]; then
-  install -d -o pve-ci -g pve-ci -m 0700 /etc/pve-ci
-  install -o pve-ci -g pve-ci -m 0600 "$tmp/new/known_hosts" /etc/pve-ci/known_hosts || true
-  rm -f "$tmp/new/known_hosts"
-fi
-# 3) 在临时副本上跑 migrate 验证：校验 schema 与 key 可读，并打印 key 指纹。
-#    与备份时记录的 hmacFingerprint 人工核对（密钥必须来自同一个备份集）。
-#    以上全部只读备份集、只写临时目录；校验失败时线上服务仍在跑、/var/lib/pve-ci 未动。
-sudo -u pve-ci PVE_CI_STATE_DIR="$tmp/new" pve-ci server migrate || { echo "restore: migrate check failed" >&2; exit 1; }
-sqlite3 "$tmp/new/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: post-migrate check failed" >&2; exit 1; }
+rm -rf "$tmp/new/etc-pve-ci" "$tmp/new/known_hosts" 2>/dev/null || true
 # 就绪探测：systemctl start 对 Type=simple 只代表进程拉起，不代表服务已可用。
 # --resolve 把证书主机名指到 HEALTH_CONNECT_IP，同时仍验证证书链。
 wait_ready() {

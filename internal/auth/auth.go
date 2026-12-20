@@ -254,9 +254,8 @@ func (a *Authenticator) rateOK(ip string) bool {
 func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (token, csrf string, err error) {
 	now := a.now()
 	key := failKey(name, ip)
-	// 锁检查与失败记录不再处于同一临界区（PBKDF2 移出锁的代价）：并发请求可能同时
-	// 通过这里的检查，锁定实际在 maxFailures 附近被放大约一个并发窗口。每 IP 每分钟
-	// rateMax 次的上限与跨 IP 的递增延迟把这个窗口压得很小。
+	// 锁检查与失败记录不在同一临界区（PBKDF2 移出锁的代价），放大窗口由 inflight
+	// 计数补上：在途尝试计入 maxFailures 阈值，并发请求不会让锁定延后。
 	a.mu.Lock()
 	if until, ok := a.lockedAt[key]; ok {
 		if now.Before(until) {

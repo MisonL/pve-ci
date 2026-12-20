@@ -229,3 +229,24 @@ func TestVerifyNeverSeesPartialReseal(t *testing.T) {
 		}
 	}
 }
+
+// logs --pin 在封存后追加 .pinned、随后归档被重封：清单不该收录 .pinned，
+// 否则 Verify 的反向缺件检查会把它报成 integrity broken（/artifacts 永久 409）。
+func TestPinnedMarkerSurvivesReseal(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "steps", "a.log"), "log")
+	if err := Seal(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".pinned"), []byte("pinned\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSealed(dir, func() error {
+		return os.WriteFile(filepath.Join(dir, "verdict.json"), []byte(`{"status":"failed"}`), 0o600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(dir); err != nil {
+		t.Fatalf("pinned archive after reseal must verify: %v", err)
+	}
+}

@@ -556,24 +556,40 @@ func runRemoteRun(args []string) int {
 			return serverErrorExit(err)
 		}
 		defer rc.Close()
+		h := sha256.New()
+		var f *os.File
+		var dst io.Writer = h
 		if *outFile == "-" {
-			if _, cerr := io.Copy(os.Stdout, rc); cerr != nil {
-				eprintln("run artifacts: stream:", cerr)
-				return 20
-			}
+			dst = io.MultiWriter(os.Stdout, h)
 		} else {
-			f, ferr := os.OpenFile(*outFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-			if ferr != nil {
-				eprintln("run artifacts:", ferr)
+			f, err = os.OpenFile(*outFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+			if err != nil {
+				eprintln("run artifacts:", err)
 				return 30
 			}
-			if _, cerr := io.Copy(f, rc); cerr != nil {
-				_ = f.Close()
-				eprintln("run artifacts: stream:", cerr)
-				return 20
+			dst = io.MultiWriter(f, h)
+		}
+		_, cerr := io.Copy(dst, rc)
+		if f != nil {
+			if ferr := f.Close(); cerr == nil {
+				cerr = ferr
 			}
-			if cerr := f.Close(); cerr != nil {
-				eprintln("run artifacts:", cerr)
+			if cerr != nil {
+				_ = os.Remove(*outFile) // 半份归档不是证据：删掉，别留下看起来可用的 tar
+			}
+		}
+		if cerr != nil {
+			eprintln("run artifacts: stream:", cerr)
+			return 20
+		}
+		// 下载内容必须与响应头的 X-Archive-SHA256 一致：中断/代理改写都要在这里现形。
+		if sha != "" {
+			got := hex.EncodeToString(h.Sum(nil))
+			if got != sha {
+				if f != nil {
+					_ = os.Remove(*outFile)
+				}
+				eprintf("run artifacts: sha mismatch (got %s, want %s)\n", got, sha)
 				return 20
 			}
 		}

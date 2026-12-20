@@ -183,14 +183,34 @@ func (l *Ledger) Append(ev Event) error {
 // headPath 是账本链尾锚点文件。
 func headPath(ledgerPath string) string { return ledgerPath + ".head" }
 
-// writeHead 原子更新链尾锚点（tmp + rename）。
+// writeHead 原子更新链尾锚点（tmp 写出并 fsync → rename → fsync 目录）。
+// 不 fsync 的话掉电后锚点可能停在旧事件上；读路径把"锚点落后"当良性，见 scan。
 func writeHead(ledgerPath string, seq uint64, hash string) error {
 	p := headPath(ledgerPath)
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %s\n", seq, hash)), 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if _, werr := fmt.Fprintf(f, "%d %s\n", seq, hash); werr != nil {
+		f.Close()
+		return werr
+	}
+	if serr := f.Sync(); serr != nil {
+		f.Close()
+		return serr
+	}
+	if cerr := f.Close(); cerr != nil {
+		return cerr
+	}
+	if rerr := os.Rename(tmp, p); rerr != nil {
+		return rerr
+	}
+	if d, derr := os.Open(filepath.Dir(p)); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // scan 流式解析全部能解析的行（不把整个文件读进内存）；坏行（含结尾半行）跳过并计数。
@@ -265,8 +285,17 @@ func (l *Ledger) scan(fn func(ev *Event) error) (int, error) {
 			return bad, fmt.Errorf("ledger: malformed head anchor %s", headPath(l.path))
 		}
 		wantSeq, serr := strconv.ParseUint(fields[0], 10, 64)
-		if serr != nil || wantSeq != lastSeq || fields[1] != lastHash {
-			return bad, fmt.Errorf("ledger: head anchor mismatch (last event modified or truncated: anchor seq %s, file seq %d)", fields[0], lastSeq)
+		switch {
+		case serr != nil:
+			return bad, fmt.Errorf("ledger: malformed head anchor seq %q", fields[0])
+		case wantSeq > lastSeq:
+			return bad, fmt.Errorf("ledger: head anchor is ahead of the file (anchor seq %d, file seq %d)", wantSeq, lastSeq)
+		case wantSeq == lastSeq && fields[1] != lastHash:
+			return bad, fmt.Errorf("ledger: head anchor mismatch (last event modified: anchor seq %d)", wantSeq)
+		case wantSeq < lastSeq:
+			// 锚点落后是良性窗口（事件已 fsync、锚点 rename/fsync 尚未完成，或掉电丢锚点）：
+			// 失败关闭会让账本永久打不开。这里接受并顺手把锚点修到当前链尾。
+			_ = writeHead(l.path, lastSeq, lastHash)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return bad, fmt.Errorf("ledger: read head anchor: %w", err)

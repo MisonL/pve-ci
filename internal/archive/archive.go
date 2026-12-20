@@ -84,6 +84,8 @@ func sealLocked(dir string) error {
 
 // UpdateSealed 在写锁内先执行 mutate（例如重写 verdict.json），再整体重算清单与封存标记：
 // 读路径不会观察到「新 verdict + 旧清单」的中间态。
+// mutate 内不得调用本包的加锁函数（Seal/UpdateSealed/Verify/ReadSealed/OpenSealed），
+// Go 的 RWMutex 不可重入，会静默自死锁。
 func UpdateSealed(dir string, mutate func() error) error {
 	verifyMu.Lock()
 	defer verifyMu.Unlock()
@@ -110,7 +112,9 @@ func writeChecksums(dir string) error {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if rel == checksumsName || rel == sealedName {
+		// .pinned 是封存之后由 logs --pin 追加的人工标记：不进清单，否则重封后
+		// 「清单列出但读路径跳过」会让 Verify 永远报缺件。
+		if rel == checksumsName || rel == sealedName || rel == ".pinned" {
 			return nil
 		}
 		files = append(files, rel)
@@ -238,6 +242,9 @@ func Verify(dir string) error {
 	}
 	// 反方向也要查：清单里列出、磁盘上已不存在 = 缺件（删掉不利证据正是清单要防的篡改形态）。
 	for rel := range listed {
+		if rel == checksumsName || rel == sealedName || rel == ".pinned" {
+			continue
+		}
 		if !seen[rel] {
 			return fmt.Errorf("%w: %s listed but missing", ErrIntegrity, rel)
 		}

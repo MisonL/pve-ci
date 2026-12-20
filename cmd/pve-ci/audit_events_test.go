@@ -97,6 +97,11 @@ func TestAuditEventsCloseUnreachableRun(t *testing.T) {
 	if _, err := st.TransitionRun(ctx, run.ID, "running", "unreachable", cur.Epoch); err != nil {
 		t.Fatal(err)
 	}
+	// unreachable 不写 finished_at：闭窗应取该 run 最后一条事件的时间，而不是创建时刻。
+	lastEvent := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	if _, err := st.AppendEvent(ctx, store.Event{RunID: run.ID, Epoch: cur.Epoch, Type: "teardown_started", At: lastEvent, Data: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
 	_ = st.Close()
 
 	events, err := auditEvents(ctx, dir)
@@ -107,6 +112,9 @@ func TestAuditEventsCloseUnreachableRun(t *testing.T) {
 	for _, ev := range events {
 		if ev.Type == "verdict_final" && ev.RunID == run.ID {
 			closed = true
+			if !ev.TS.Equal(lastEvent) {
+				t.Fatalf("window closed at %v, want last event time %v", ev.TS, lastEvent)
+			}
 		}
 	}
 	if !closed {
@@ -116,6 +124,7 @@ func TestAuditEventsCloseUnreachableRun(t *testing.T) {
 
 // ci.db 存在但没迁移（server 起过、还没 migrate）：退回账本，而不是报 no such table。
 func TestAuditEventsFallBackWhenStoreUnmigrated(t *testing.T) {
+	t.Setenv("PVE_CI_STATE_DIR", t.TempDir()) // 回退路径会打开本地账本：别碰真实 HOME
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
 	if err != nil {

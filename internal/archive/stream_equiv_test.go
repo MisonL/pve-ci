@@ -74,3 +74,34 @@ func TestStreamRedactSplitKeyValue(t *testing.T) {
 		t.Fatalf("differs from Redact:\n redact=%q\n stream=%q", want, got)
 	}
 }
+
+// split-key 的边界：非字符串值、同一行后续字段、连续键、结构行。
+func TestStreamRedactSplitKeyEdgeCases(t *testing.T) {
+	cases := []struct {
+		name, in string
+		leaks    []string
+		keeps    []string
+	}{
+		{"numeric value", "{\n  \"password\":\n    12345,\n  \"safe\": \"ok\"\n}\n", []string{"12345"}, []string{`"safe": "ok"`}},
+		{"value plus next field", "{\n  \"password\":\n    \"hunter2\", \"note\": \"ok\"\n}\n", []string{"hunter2"}, []string{`"note": "ok"`}},
+		{"consecutive sensitive keys", "{\n  \"password\":\n    \"password\": \"hunter2\"\n}\n", []string{"hunter2"}, []string{"}"}},
+		{"escaped quote inside value", "{\n  \"password\":\n    \"a\\\"b\", \"note\": \"ok\"\n}\n", []string{"a\\\"b"}, []string{`"note": "ok"`}},
+	}
+	for _, c := range cases {
+		var out bytes.Buffer
+		if err := StreamRedact(&out, strings.NewReader(c.in)); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		got := out.String()
+		for _, leak := range c.leaks {
+			if strings.Contains(got, leak) {
+				t.Fatalf("%s leaked %q: %q", c.name, leak, got)
+			}
+		}
+		for _, keep := range c.keeps {
+			if !strings.Contains(got, keep) {
+				t.Fatalf("%s damaged %q: %q", c.name, keep, got)
+			}
+		}
+	}
+}

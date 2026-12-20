@@ -373,3 +373,21 @@ func TestStreamErrorCarriesCode(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// 错误体超过读取上限时，*Error 的消息不能是空串（原因要带出去）。
+func TestStreamErrorOversizeBodyKeepsReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 100<<10))
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = c.StreamArtifact(context.Background(), "20261216T010101-p1-abcd")
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.Message == "" {
+		t.Fatalf("err = %v, want non-empty message", err)
+	}
+}

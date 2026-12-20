@@ -63,7 +63,11 @@ func Collect(dir string, retain time.Duration, now time.Time, referenced map[str
 		}
 		state := classifyArchive(e.path)
 		if state == archivePassed && (now.Sub(e.mod) > retain || pressure) {
-			if err := os.RemoveAll(e.path); err != nil {
+			// 整份删除与读路径（Verify/打包）互斥：否则读端可能看到半棵目录。
+			verifyMu.Lock()
+			rerr := os.RemoveAll(e.path)
+			verifyMu.Unlock()
+			if err := rerr; err != nil {
 				return gone, err
 			}
 			gone = append(gone, e.name)

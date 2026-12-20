@@ -4,7 +4,7 @@
 #   __NIGHTLY_SH__=/path/to/pve-ci/deploy/scheduler/nightly.sh \
 #   __PVE_CI_BIN__=/path/to/pve-ci __CI_FILE__=/path/to/project/ci.json \
 #   __PROJECT_DIR__=/path/to/project __PATH__="$PATH" __HOME__="$HOME" \
-#   __SSH_KEY__=/path/to/key __PVE_CI_SSH_PASSPHRASE_FILE__=/path/to/pass \
+#   __SSH_KEY__=/path/to/key __SSH_PASSPHRASE_FILE__=/path/to/pass \
 #     ./render-plist.sh dev.pve-ci-nightly.plist.tmpl > ~/Library/LaunchAgents/dev.pve-ci.nightly.plist
 # 装好日志父目录（launchd 不会替 StandardOutPath 建目录）：
 #   mkdir -p "$HOME/.local/state/pve-ci"

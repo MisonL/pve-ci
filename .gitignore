@@ -1,5 +1,7 @@
 bin/
 dist/
+# go build ./cmd/pve-ci 在仓库根直接产出同名二进制：别让它进提交。
+/pve-ci
 *.iso
 .superpowers/
 ci.local.json

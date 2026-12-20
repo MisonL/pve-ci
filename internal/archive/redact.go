@@ -26,6 +26,10 @@ var pemRe = regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE
 // splitKeyRe 匹配「敏感键的冒号在行尾、值在下一行」的 JSON 排版（pretty-print）。
 var splitKeyRe = regexp.MustCompile(`(?i)"[A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `"\s*:\s*$`)
 
+// keyLineRe 匹配「敏感键 + 冒号 + 值在同一行」：这种行本身就是键行（值已由文本规则
+// 处理），不能被上一行的 pending 状态当成值替掉。
+var keyLineRe = regexp.MustCompile(`(?i)^"[A-Za-z0-9_]*` + credential.SensitiveKeyPattern + `"\s*:`)
+
 // pemBeginRe 只认私钥块的 BEGIN 行：CERTIFICATE 之类不是凭据，不能触发跨行缓冲
 // （否则该行及其后续内容会绕过文本脱敏）。
 var pemBeginRe = regexp.MustCompile(`-----BEGIN (?:[A-Z ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----`)
@@ -555,6 +559,8 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 				body = line[:len(line)-1]
 			}
 			if inPEM || pemBeginRe.Match(body) {
+				// PEM 缓冲与 split-key 状态互斥：块内行不是普通值。
+				pendingSensitiveValue = false
 				pend = append(pend, body...)
 				if hasNL {
 					pend = append(pend, '\n')
@@ -574,9 +580,10 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 				out := redactLine(body)
 				if pendingSensitiveValue {
 					// 结构化 Redact 会替换这里的值；逐行路径没有 JSON 结构，靠上一行的
-					// 「敏感键:」提示把下一行的字符串值整段替换。
-					out = redactSplitValue(out)
-					pendingSensitiveValue = false
+					// 「敏感键:」提示把下一行的值整段替换。键行（另一个敏感键）不消费该状态。
+					var consumed bool
+					out, consumed = redactSplitValue(out)
+					pendingSensitiveValue = !consumed
 				}
 				if splitKeyRe.Match(bytes.TrimRight(out, " \t\r")) {
 					pendingSensitiveValue = true
@@ -606,19 +613,79 @@ func StreamRedact(w io.Writer, r io.Reader) error {
 	return nil
 }
 
-// redactSplitValue 把一行里的第一个字符串字面量替换成 "[REDACTED]"（保留缩进与行尾逗号）。
-func redactSplitValue(line []byte) []byte {
-	start := bytes.IndexByte(line, '"')
-	if start < 0 {
-		return line
+// isPunctOnly 判断一行是否只有结构标点（} ] , : 与空白）。
+func isPunctOnly(b []byte) bool {
+	for _, c := range b {
+		switch c {
+		case '}', ']', ',', ':', ' ', '\t', '\r':
+		default:
+			return false
+		}
 	}
-	end := bytes.LastIndexByte(line, '"')
-	if end <= start {
-		return line
+	return true
+}
+
+// redactSplitValue 把一行作为「上一行敏感键的值」处理：
+//   - 整行是另一个键行（敏感键 + 冒号）→ 不消费，留给它的下一行；
+//   - 行首（跳过缩进）是字符串 → 只替换这一个字符串字面量（处理转义引号），
+//     同一行后面的其他字段原样保留；
+//   - 其余（数字/对象/true 等）→ 把该值段整体替换成 "[REDACTED]"。
+//
+// 返回 consumed=false 表示这一行不是值（调用方保留 pending 状态）。
+func redactSplitValue(line []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(line)
+	// 空行/纯括号：不是值（键下面没有值的残缺 JSON），原样保留并结束 pending，
+	// 否则会把结构行替换成 "[REDACTED]" 打坏输出。
+	if len(trimmed) == 0 || isPunctOnly(trimmed) {
+		return line, true
 	}
+	if keyLineRe.Match(trimmed) {
+		return line, false
+	}
+	lead := 0
+	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t' || line[lead] == '\r') {
+		lead++
+	}
+	rest := line[lead:]
+	if len(rest) > 0 && rest[0] == '"' {
+		end := -1
+		escaped := false
+		for i := 1; i < len(rest); i++ {
+			c := rest[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			return line, true
+		}
+		out := make([]byte, 0, len(line))
+		out = append(out, line[:lead]...)
+		out = append(out, []byte(`"[REDACTED]"`)...)
+		out = append(out, rest[end+1:]...)
+		return out, true
+	}
+	// 非字符串值：保留行尾逗号/空白，其余值段替换。
+	valueEnd := len(rest)
+	for valueEnd > 0 && (rest[valueEnd-1] == ' ' || rest[valueEnd-1] == '\t' || rest[valueEnd-1] == '\r') {
+		valueEnd--
+	}
+	if valueEnd > 0 && rest[valueEnd-1] == ',' {
+		valueEnd--
+	}
+	tail := rest[valueEnd:]
 	out := make([]byte, 0, len(line))
-	out = append(out, line[:start]...)
+	out = append(out, line[:lead]...)
 	out = append(out, []byte(`"[REDACTED]"`)...)
-	out = append(out, line[end+1:]...)
-	return out
+	out = append(out, tail...)
+	return out, true
 }

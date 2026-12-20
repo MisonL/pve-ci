@@ -132,8 +132,14 @@ func findDeployFile(rel string) string {
 const auditRunWindowLimit = 10000
 
 func auditEvents(ctx context.Context, stateDir string) ([]ledger.Event, error) {
-	if events, ok := auditEventsFromStore(ctx, filepath.Join(stateDir, "ci.db")); ok {
-		return events, nil
+	dbPath := filepath.Join(stateDir, "ci.db")
+	if _, err := os.Stat(dbPath); err == nil {
+		if events, ok := auditEventsFromStore(ctx, dbPath); ok {
+			return events, nil
+		}
+		// 有 ci.db 却用不了（未迁移/版本更新/打不开）：退回账本，但必须让人看见，
+		// 否则输出只剩"unledgered=全部"，没人知道窗口来源变了。
+		eprintf("audit: %s is unusable (not migrated or newer schema); falling back to the local ledger\n", dbPath)
 	}
 	// 没有可读的 v3 库（未建/未迁移/打不开）时退回本地账本，别让 audit 在过渡期直接失败。
 	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
@@ -169,8 +175,15 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 			continue
 		}
 		// 除 running 外都要闭窗：unreachable 等收不了口的 run 若保持 open，之后所有
-		// root 会话都会被算成"已覆盖"，audit 从此静默失效。没有 finished_at 的用创建时刻。
+		// root 会话都会被算成"已覆盖"，audit 从此静默失效。
+		// 收口时刻：finished_at → 该 run 最后一条事件的时间 → 创建时刻。unreachable 在
+		// 终态前不写 finished_at，用创建时刻会把窗口塌成零宽，把该 run 期间的合法会话全误报。
 		end := r.FinishedAt
+		if end.IsZero() {
+			if t, ok, lerr := st.LastEventAt(ctx, r.ID); lerr == nil && ok {
+				end = t
+			}
+		}
 		if end.IsZero() {
 			end = r.CreatedAt
 		}

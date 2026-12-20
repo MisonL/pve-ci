@@ -451,8 +451,12 @@ func (c *Client) StreamArtifact(ctx context.Context, id string) (io.ReadCloser, 
 	}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
-		body, _ := readCapped(resp.Body, 64<<10)
-		ce := &Error{Status: resp.StatusCode, Code: "http_error", Message: strings.TrimSpace(string(body))}
+		body, rerr := readCapped(resp.Body, 64<<10)
+		msg := strings.TrimSpace(string(body))
+		if msg == "" && rerr != nil {
+			msg = rerr.Error() // 超上限的错误体：至少把原因带出去，别给空消息
+		}
+		ce := &Error{Status: resp.StatusCode, Code: "http_error", Message: msg}
 		var e struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
@@ -479,8 +483,12 @@ func (c *Client) streamGet(ctx context.Context, path string) (io.ReadCloser, err
 		return resp.Body, nil
 	}
 	defer resp.Body.Close()
-	body, _ := readCapped(resp.Body, 64<<10)
-	ce := &Error{Status: resp.StatusCode, Code: "http_error", Message: strings.TrimSpace(string(body))}
+	body, rerr := readCapped(resp.Body, 64<<10)
+	msg := strings.TrimSpace(string(body))
+	if msg == "" && rerr != nil {
+		msg = rerr.Error()
+	}
+	ce := &Error{Status: resp.StatusCode, Code: "http_error", Message: msg}
 	var e struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`

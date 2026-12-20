@@ -201,3 +201,38 @@ func TestHeadAnchorDetectsTailTamperAndTruncation(t *testing.T) {
 		t.Fatalf("without anchor the ledger must stay readable: %v", err)
 	}
 }
+
+// 锚点落后（事件已 fsync、锚点 rename 未完成或掉电丢掉一次更新）是良性窗口：
+// 必须可读并把锚点修到当前链尾；否则一次并发/掉电就让账本永久打不开。
+func TestHeadAnchorLagIsBenignAndRecovers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Event{Type: TypeRunCreated, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟「第一条事件写了锚点，第二条事件写盘后进程崩在 rename 之前」。
+	first, err := os.ReadFile(path + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Event{Type: TypeBuildStarted, RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".head", first, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := Open(path, nil, clock.System())
+	if err != nil {
+		t.Fatalf("stale anchor must not brick the ledger: %v", err)
+	}
+	if err := l2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 读取时顺手修复：再开一次应当链尾一致。
+	if _, err := Open(path, nil, clock.System()); err != nil {
+		t.Fatalf("anchor was not healed: %v", err)
+	}
+}

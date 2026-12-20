@@ -740,6 +740,19 @@ func (s *Store) EventsAfter(ctx context.Context, runID string, afterEpoch, after
 		runID, afterEpoch, afterEpoch, afterSeq)
 }
 
+// LastEventAt 返回该 run 最新事件的时间（没有事件时 ok=false）：审计窗口用它给
+// 非 done 终态（如 unreachable，终态前不写 finished_at）收口，避免用创建时刻塌成零宽。
+func (s *Store) LastEventAt(ctx context.Context, runID string) (time.Time, bool, error) {
+	var at sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT max(at) FROM event WHERE run_id=?`, runID).Scan(&at); err != nil {
+		return time.Time{}, false, err
+	}
+	if !at.Valid {
+		return time.Time{}, false, nil
+	}
+	return dbToTime(at.Int64), true, nil
+}
+
 // EventsPage / EventsAfterPage 是带 LIMIT 的读法（HTTP 出口用）：event 表按 run 增长，
 // 无上限的读会把整段事件流一次读进内存。
 func (s *Store) EventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]Event, error) {
