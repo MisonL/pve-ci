@@ -549,6 +549,9 @@ func (s *Store) RequestCancel(ctx context.Context, id string) error {
 }
 
 func (s *Store) CancelRequested(ctx context.Context, id string) (bool, error) {
+	if faults.Enabled("cancel_check_fail") {
+		return false, errors.New("store: injected cancel check failure")
+	}
 	var v int
 	err := s.db.QueryRowContext(ctx, `SELECT cancel_requested FROM runs WHERE id=?`, id).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {

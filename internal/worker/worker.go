@@ -276,7 +276,12 @@ func (w *Worker) watchLease(ctx context.Context, runID string, cancel context.Ca
 }
 
 func (w *Worker) execute(ctx context.Context, run *store.Run) (Outcome, error) {
-	if !w.cancelRequested(ctx, run.ID) {
+	req, err := w.cancelRequested(ctx, run.ID)
+	if err != nil {
+		// 取消状态读不到：不启动构建（失败关闭）。run 留在 running，由租约到期后的收敛路径收口。
+		return Outcome{}, fmt.Errorf("cancel check: %w", err)
+	}
+	if !req {
 		return w.runAttempts(ctx, run)
 	}
 	// 构建前安全点：已经要求取消 → 直接终态，不占 VM。
@@ -355,7 +360,11 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 			break
 		}
 		// 用户取消优先于重试：sleep 前后都重查，避免取消后还跑一轮构建。
-		if ctx.Err() != nil || w.cancelRequested(ctx, run.ID) {
+		creq, cerr := w.cancelRequested(ctx, run.ID)
+		if cerr != nil && ctx.Err() == nil {
+			return Outcome{}, fmt.Errorf("cancel check: %w", cerr)
+		}
+		if ctx.Err() != nil || creq {
 			class = verdict.FCCancelled
 			outcomeRaw = classVerdict(class, "cancel requested during build retry")
 			break
@@ -370,7 +379,11 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 			outcomeRaw = classVerdict(class, "cancel during build retry backoff")
 			break
 		}
-		if w.cancelRequested(ctx, run.ID) {
+		creq, cerr = w.cancelRequested(ctx, run.ID)
+		if cerr != nil && ctx.Err() == nil {
+			return Outcome{}, fmt.Errorf("cancel check: %w", cerr)
+		}
+		if creq || ctx.Err() != nil {
 			class = verdict.FCCancelled
 			outcomeRaw = classVerdict(class, "cancel requested during build retry")
 			break
@@ -446,7 +459,16 @@ func (w *Worker) watchCancel(ctx context.Context, runID string, cancel context.C
 			case <-done:
 				return
 			case <-t.C:
-				if w.cancelRequested(ctx, runID) {
+				req, err := w.cancelRequested(ctx, runID)
+				if err != nil {
+					// 轮询出错不取消（瞬时存储抖动不该砍掉健康的构建），但必须留痕；
+					// 持续读不到时由 watchLease 的租约过期路径兜底取消。
+					if ctx.Err() == nil {
+						w.logf("cancel check failed for %s: %v", runID, err)
+					}
+					continue
+				}
+				if req {
 					cancel()
 					return
 				}
@@ -456,9 +478,14 @@ func (w *Worker) watchCancel(ctx context.Context, runID string, cancel context.C
 	return func() { close(done) }
 }
 
-func (w *Worker) cancelRequested(ctx context.Context, runID string) bool {
+// cancelRequested 查询取消标志。err != nil 表示无法确认取消状态——
+// 调用方必须按失败关闭处置，不能把读失败当成「未取消」。
+func (w *Worker) cancelRequested(ctx context.Context, runID string) (bool, error) {
 	req, err := w.d.Store.CancelRequested(ctx, runID)
-	return err == nil && req
+	if err != nil {
+		return false, err
+	}
+	return req, nil
 }
 
 // prepareSource 返回构建用 tar 路径与解包目录（无 source store 时为空，便于纯 worker 单测）。
