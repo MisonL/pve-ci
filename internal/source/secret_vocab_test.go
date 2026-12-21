@@ -39,7 +39,7 @@ func TestSecretScanIgnoresProseAndOrdinaryCode(t *testing.T) {
 
 // 收紧不能放走真凭据：赋值型规则仍要拦下真值。
 func TestSecretScanStillCatchesRealCredentialValues(t *testing.T) {
-	value := "Ab3Cd4Ef5Gh6Ij7Kl8Mn9"
+	value := fakeCredential() + "Mn9"
 	cases := map[string]string{
 		"bearer-token":         "Authorization: Bearer " + value + "\n",
 		"token-assignment":     `access_token = "` + value + `"` + "\n",

@@ -21,6 +21,9 @@ go test ./...
   非 PEM 字面量（云 AK、token 形态）在同一文件里新增的真实密钥仍会被扫出；PEM 私钥的
 allowlist 是按标记类放行的（历史夹具无法改写），所以**不要**在列出的夹具文件里粘贴真实私钥。
 按文件整体放行、按行 `audit:allow` 都不是 gitleaks 的豁免手段。
+GitGuardian 对连续出现的合成凭据同样会报 "Generic High Entropy Secret" / "Bearer Token"
+（2026-12-21 对历史夹具报过 3 条误报），所以**新夹具一律运行时拼接**，不要指望第三方平台
+认得 `.gitleaks.toml` 的 allowlist。
   提交夹具或本文件后验证：`gitleaks dir` 会扫工作区（包括 `.superpowers/` 等 git-ignored
   scratch），要在 `git archive` 导出的树副本上跑；要覆盖历史提交用
   `gitleaks git --log-opts "--no-merges --first-parent main..HEAD"`：

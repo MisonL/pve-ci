@@ -242,7 +242,7 @@ func TestSaveScansSecretsAndAudits(t *testing.T) {
 		"pem-enc": pemFixture("ENCRYPTED PRIVATE KEY-----", "AAA"),
 		"pem-pgp": pemFixture("PGP PRIVATE KEY BLOCK-----", "AAA"),
 		"pve":     "PVEAPIToken=root@pam!ci=A1b2C3d4E5f6\n",
-		"bearer":  "Authorization: Bearer " + "Ab3Cd4Ef5Gh6Ij7Kl8" + "\n",
+		"bearer":  "Authorization: Bearer " + fakeCredential() + "\n",
 		"akia":    "AKIA" + "ABCDEFGHIJKLMNOP\n",
 		"github":  "token: ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789\n",
 		"env-tok": "PVE_CI_TOKEN=" + "abcd1234efgh5678\n",
@@ -313,7 +313,7 @@ func TestScanSecretsAcrossChunkBoundary(t *testing.T) {
 	s := openSource(t)
 	// 让 "bearer " 正好跨过 1MiB 扫描块边界（tar 头 512 字节）。
 	idx := (1 << 20) - 512 - 3
-	body := strings.Repeat("x", idx) + "bearer " + "Ab3Cd4Ef5Gh6Ij7Kl8" + "\n"
+	body := strings.Repeat("x", idx) + "bearer " + fakeCredential() + "\n"
 	f, err := os.Open(testutil.MkTarBody(t, "s", body))
 	if err != nil {
 		t.Fatal(err)
