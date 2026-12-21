@@ -22,12 +22,17 @@ dist/pve-ci run --ci-file examples/hello-win/ci.json
 ```sh
 pve-ci project create --id hello-win --name hello-win
 pve-ci config publish --project hello-win --file examples/hello-win/ci.json
-tar -C . -cf /tmp/src.tar examples/hello-win
+tar -C examples/hello-win -cf /tmp/src.tar .
 pve-ci snapshot upload --project hello-win --file /tmp/src.tar
 pve-ci run submit --project hello-win --tar-sha <upload 输出的 tarSha> \
   --config-sha <publish 输出的 sha> --force
 pve-ci run wait --run-id <id> --timeout 15m
 ```
+
+快照 tar 的根目录就是被测项目目录：`windows-ci` 构建后端把 tar 解到
+`C:\ci\runs\<runId>\src` 并从 tar 根执行 build 步骤（`build.cwd` 相对它），
+不应用 `ci.json` 里的 `repoDir`；`repoDir` 只在 v1 本地流程
+（`dist/pve-ci run --ci-file examples/hello-win/ci.json`）里生效。
 
 `ci.json` 里的 `stage.from` 指构建机回传的产物名；server 会把产物放进 ISO 的 stage 区，
 guest 侧按 `to` 路径读取。

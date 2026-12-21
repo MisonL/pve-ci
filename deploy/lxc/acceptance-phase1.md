@@ -16,7 +16,7 @@
 pve-ci project create --id hello-win --name hello-win
 pve-ci cluster add --id c1 --node <pve-node>
 pve-ci config publish --project hello-win --file examples/hello-win/ci.json   # 记 config_sha
-tar -C . -cf /tmp/src.tar examples/hello-win
+tar -C examples/hello-win -cf /tmp/src.tar .                                  # 以项目目录为 tar 根
 pve-ci snapshot upload --project hello-win --file /tmp/src.tar               # 记 tarSha
 ```
 
@@ -177,9 +177,10 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 
 ### 6.5 源码快照校验缺陷（commit 570e8f2）
 
-文档里给的打包命令 `tar -C . -cf src.tar examples/hello-win` 打出来的 tar 带
+当时文档里给的打包命令 `tar -C . -cf src.tar examples/hello-win` 打出来的 tar 带
 `./` 前缀和目录项（`./examples/`、`./examples/hello-win/`），上传时被
-`internal/source` validator 拒为 `unsupported_entry`。两处缺陷：
+`internal/source` validator 拒为 `unsupported_entry`（该命令后来发现还放错了
+根目录——v3 构建后端从 tar 根执行，不应用 `repoDir`，文档已更正为项目根 tar）。两处缺陷：
 
 - `cleanPath` 不认 `.` 段，`./examples/x` 被判非法路径；
 - 文件/目录冲突检查把目录项和文件混在同一个 `seen` 集合里，任何递归 tar 都
@@ -230,3 +231,23 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
   构建临时目录、`/usr/local/lib/pve-ci/pve-ci.prev`（后续部署重新产生的旧二进制副本）、
   `/var/backups/pve-ci/pre-acc-*.db`（建临时管理员前的安全备份，账号已删除故不再需要）。
   脱敏前的私有历史 bundle 不在控制器上，本机保留未动。
+
+### 6.8 2026-12-22 手工复跑（v3 按需触发）与快照根目录缺陷
+
+v1 的 launchd nightly/reap 按割接步骤停用后，按文档在控制机手工走了一遍 v3 按需链路
+（安装 0.1.0 CLI、`--cacert` 固定服务端证书、`login` 建会话）。首次照文档打包上传后
+构建失败，暴露文档缺陷：
+
+- 照 `examples/README.md` 的 `tar -C . -cf /tmp/src.tar examples/hello-win` 打包
+  （repo 根 tar，tarSha `fddcddab…`）→ run `20261221T175950-hellowin-41490ce7`
+  → `build_failed`（exit 10），构建机报 `go: go.mod file not found`。
+  原因：v3 的 `windows-ci` 构建后端把 tar 解到 `C:\ci\runs\<runId>\src` 后直接从
+  tar 根执行 build 步骤，不应用 `ci.json` 的 `repoDir`（只有 v1 本地流程用 `repoDir`）。
+- 改以项目目录为根：`tar -C examples/hello-win -cf /tmp/src.tar .`
+  （tarSha `3ca6c81c…`，contentSha `5bfc6abf…` 与验收正向 run
+  `20261217T040310-hellowin-2fa1` 的 `verdict.source.sha` 相同）→ run
+  `20261221T190310-hellowin-f730874a` → `passed`、`cachedFromRunId=null`。
+
+修复：`examples/README.md`、`deploy/lxc/install.md`、本文件 §1 的打包命令改为项目根
+tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-ci run --ci-file`）
+不受影响。

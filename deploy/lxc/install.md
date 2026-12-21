@@ -97,7 +97,9 @@ sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci \
 
 ## 4. 启动与客户端
 
-源码 tar 必须从被测项目仓库根目录生成，下面的 `tar -C .` 中 `.` 指该根目录。
+源码 tar 的根目录必须是被测项目目录（tar 解包后 build 步骤从根执行，
+`ci.json` 的 `repoDir` 在 server 模式不生效，只作用于 v1 本地流程），
+下面的 `tar -C examples/hello-win -cf … .` 即以项目目录为根。
 
 ```sh
 systemctl daemon-reload
@@ -110,7 +112,7 @@ pve-ci login --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt --n
 pve-ci project create --id hello-win --name hello-win
 pve-ci cluster add --id c1 --node pve-node-a
 pve-ci config publish --project hello-win --file examples/hello-win/ci.json
-tar -C . -cf /tmp/src.tar examples/hello-win
+tar -C examples/hello-win -cf /tmp/src.tar .
 pve-ci snapshot upload --project hello-win --file /tmp/src.tar
 pve-ci run submit --project hello-win --tar-sha <sha> --config-sha <sha> --force
 pve-ci run wait --run-id <id> --timeout 15m
