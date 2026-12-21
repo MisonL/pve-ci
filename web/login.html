@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pve-ci · 登录</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f4ee;
+    --fg: #2b2823;
+    --muted: #7a756b;
+    --line: #e5dfd2;
+    --card: #fffdf9;
+    --accent: #b85a3d;
+    --accent-hover: #a04e34;
+    --danger: #b4472f;
+    --ring: rgba(184, 90, 61, .28);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #171614; --fg: #efe9df; --muted: #a19a8d; --line: #34302a;
+      --card: #1f1d1a; --accent: #d98264; --accent-hover: #e0947a;
+      --danger: #e08a74; --ring: rgba(217, 130, 100, .35);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; background: var(--bg); color: var(--fg);
+    display: grid; place-items: center; padding: 1.5rem;
+  }
+  main { width: 100%; max-width: 352px; }
+  .eyebrow {
+    margin: 0 0 .35rem; font-family: ui-serif, Georgia, "Songti SC", serif;
+    font-size: .8rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted);
+  }
+  h1 { margin: 0 0 .35rem; font-family: ui-serif, Georgia, "Songti SC", serif; font-size: 1.75rem; font-weight: 600; letter-spacing: .01em; }
+  .sub { margin: 0 0 1.75rem; color: var(--muted); font-size: .85rem; line-height: 1.5; }
+  form { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1.5rem 1.4rem; }
+  label { display: block; margin: 0 0 .35rem; font-size: .8rem; color: var(--muted); }
+  input {
+    width: 100%; margin: 0 0 1rem; padding: .62rem .75rem; font: inherit; font-size: 16px;
+    color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 8px;
+  }
+  input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+  button {
+    width: 100%; margin: .25rem 0 0; padding: .68rem 1rem; font: inherit; font-weight: 600;
+    color: #fffdf9; background: var(--accent); border: 0; border-radius: 8px; cursor: pointer;
+  }
+  button:hover { background: var(--accent-hover); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: .72; cursor: default; }
+  .err { margin: .9rem 0 0; color: var(--danger); font-size: .82rem; }
+  @media (prefers-reduced-motion: no-preference) { button { transition: background-color .15s ease; } }
+  @media (max-width: 420px) { main { max-width: none; } body { padding: 1rem; } }
+</style>
+</head>
+<body>
+<main>
+  <p class="eyebrow">pve-ci</p>
+  <h1>登录</h1>
+  <p class="sub">PVE 一次性 Windows VM 回归 · 只读控制台</p>
+  <form id="f" novalidate>
+    <label for="name">账号</label>
+    <input id="name" name="name" autocomplete="username" autocapitalize="off" spellcheck="false" autofocus required>
+    <label for="password">口令</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <p id="err" class="err" role="alert" hidden></p>
+    <button type="submit">登录</button>
+  </form>
+</main>
+<script>
+const f = document.querySelector('#f');
+const err = document.querySelector('#err');
+const btn = f.querySelector('button');
+f.addEventListener('submit', async e => {
+  e.preventDefault();
+  err.hidden = true;
+  btn.disabled = true;
+  btn.textContent = '登录中…';
+  try {
+    const res = await fetch('/v1/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ name: f.name.value.trim(), password: f.password.value }),
+    });
+    if (res.ok) { location.href = '/'; return; }
+    err.textContent = (res.status === 401 || res.status === 403)
+      ? '账号或口令不对。'
+      : '登录失败（HTTP ' + res.status + '）。';
+    err.hidden = false;
+    f.password.select();
+  } catch {
+    err.textContent = '网络异常，请重试。';
+    err.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '登录';
+  }
+});
+</script>
+</body>
+</html>

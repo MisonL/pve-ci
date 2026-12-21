@@ -544,6 +544,28 @@ func TestUIRequiresSessionAndShowsRuns(t *testing.T) {
 	}
 }
 
+// 登录页是自包含静态页：带样式、有可聚焦表单、不依赖会话；未登录访问必须 200。
+// 它不能再退化成裸表单（2026-12-21 之前就是一个没有样式的 <form>）。
+func TestLoginPageIsSelfContained(t *testing.T) {
+	fx := newServerFx(t)
+	rec := fx.do("GET", "/login", "", "", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login page: %d %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("login content type = %q", ct)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`<style>`, `id="f"`, `type="password"`, `autocomplete="username"`, `role="alert"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("login page missing %q", want)
+		}
+	}
+	if strings.Contains(body, sessionCookie) {
+		t.Fatal("login page must not mention the session cookie")
+	}
+}
+
 // 组织级 PAT 必须受签发角色上限约束：签发者即使是 admin，viewer token 也只能只读。
 func TestOrgPATRoleCeiling(t *testing.T) {
 	fx := newServerFx(t)

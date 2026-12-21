@@ -3,5 +3,5 @@ package web
 
 import "embed"
 
-//go:embed index.html static/app.css
+//go:embed index.html login.html static/app.css
 var FS embed.FS

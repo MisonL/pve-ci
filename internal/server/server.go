@@ -677,10 +677,13 @@ func isUIPath(p string) bool {
 
 func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/login" {
+		b, err := web.FS.ReadFile("login.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>pve-ci login</title>
-<form id="f"><input name="name" placeholder="name"><input name="password" type="password" placeholder="password"><button>login</button></form>
-<script>document.querySelector('#f').onsubmit=async e=>{e.preventDefault();const b=await fetch('/v1/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:f.name.value,password:f.password.value})});if(b.ok)location.href='/';else alert('login failed');};</script></html>`))
+		_, _ = w.Write(b)
 		return
 	}
 	if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/static/") {

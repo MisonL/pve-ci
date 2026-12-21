@@ -3,39 +3,70 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>pve-ci runs</title>
+  <title>pve-ci · 运行</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <main>
-  <h1>pve-ci</h1>
-  <p class="sub">最近运行（只读视图）</p>
+  <header>
+    <p class="eyebrow">pve-ci</p>
+    <h1>运行记录</h1>
+    <p class="sub">只读视图 · 最近 50 条</p>
+  </header>
   <table id="runs">
     <thead><tr><th>run</th><th>project</th><th>state</th><th>result</th><th>started</th></tr></thead>
     <tbody></tbody>
   </table>
-  <p id="empty" hidden>暂无运行记录。</p>
+  <p id="empty" class="empty" hidden>暂无运行记录。</p>
 </main>
 <script>
 (async () => {
-  const projects = await (await fetch('/v1/projects', {credentials:'same-origin'})).json();
-  const rows = [];
-  for (const p of projects) {
-    const runs = await (await fetch('/v1/runs?project=' + encodeURIComponent(p.id), {credentials:'same-origin'})).json();
-    for (const r of runs) rows.push(r);
-  }
-  rows.sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  const tb = document.querySelector('#runs tbody');
-  for (const r of rows) {
-    const tr = document.createElement('tr');
-    for (const v of [r.runId, r.project, r.state, r.verdict?.status || '-', r.createdAt || '-']) {
-      const td = document.createElement('td');
-      td.textContent = String(v);
-      tr.appendChild(td);
+  try {
+    const projects = await (await fetch('/v1/projects', {credentials:'same-origin'})).json();
+    const rows = [];
+    for (const p of projects) {
+      const runs = await (await fetch('/v1/runs?project=' + encodeURIComponent(p.id), {credentials:'same-origin'})).json();
+      for (const r of runs) rows.push(r);
     }
-    tb.appendChild(tr);
+    rows.sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const tb = document.querySelector('#runs tbody');
+    tb.replaceChildren();
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      const runTd = document.createElement('td');
+      runTd.className = 'mono';
+      runTd.textContent = String(r.runId ?? '-');
+      tr.appendChild(runTd);
+      const projTd = document.createElement('td');
+      projTd.textContent = String(r.project ?? '-');
+      tr.appendChild(projTd);
+      const stateTd = document.createElement('td');
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.dataset.state = String(r.state || '');
+      badge.textContent = String(r.state || '-');
+      stateTd.appendChild(badge);
+      tr.appendChild(stateTd);
+      const resTd = document.createElement('td');
+      const status = String(r.verdict?.status || '-');
+      const res = document.createElement('span');
+      res.className = 'result';
+      res.dataset.result = status;
+      res.textContent = status;
+      resTd.appendChild(res);
+      tr.appendChild(resTd);
+      const timeTd = document.createElement('td');
+      timeTd.className = 'time';
+      timeTd.textContent = r.createdAt ? new Date(r.createdAt).toLocaleString('zh-CN', {hour12: false}) : '-';
+      tr.appendChild(timeTd);
+      tb.appendChild(tr);
+    }
+    if (!rows.length) document.querySelector('#empty').hidden = false;
+  } catch {
+    const empty = document.querySelector('#empty');
+    empty.textContent = '读取运行记录失败，请刷新重试。';
+    empty.hidden = false;
   }
-  if (!rows.length) document.querySelector('#empty').hidden = false;
 })();
 </script>
 </body>
