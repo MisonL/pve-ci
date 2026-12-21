@@ -30,4 +30,7 @@ regexes = [
   '''abc123456789def''',
   '''abcd1234efgh5678''',
   '''pvepat_live_ABCDEF0123456789''',
+  # 历史夹具：d8ef47e 之前 redact_test.go 用字面量假 reap token 写在这里，
+  # 之后改成运行时 strings.Repeat。当前树已不含该字面量，这条只为让历史扫描放行。
+  '''0123456789abcdef0123456789abcdef''',
 ]
