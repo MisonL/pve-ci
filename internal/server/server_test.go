@@ -1144,6 +1144,16 @@ func TestArchiveEndpointsVerifyChecksums(t *testing.T) {
 	}
 }
 
+// 请求一个归档里从未写过的步骤日志是 404，不是 409：把"没找到"报成"归档损坏"
+// 会让排障的人去查篡改，方向完全错了。
+func TestMissingLogStepIsNotFound(t *testing.T) {
+	fx := newServerFx(t)
+	r := fx.completedRunWithArchive("hello")
+	if rec := fx.do("GET", "/v1/runs/"+r+"/logs/nosuch", "", fx.adminPAT(), "", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing log step must be 404, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // 500 响应不得回显存储层/文件系统原始错误文本（路径、权限、SQL 片段等实现细节）。
 func TestInternalErrorDoesNotLeakStoreDetails(t *testing.T) {
 	fx := newServerFx(t)

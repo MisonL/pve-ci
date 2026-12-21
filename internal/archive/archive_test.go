@@ -2,6 +2,7 @@ package archive
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -51,6 +52,24 @@ func TestChecksumMismatchBreaksIntegrity(t *testing.T) {
 	write(t, filepath.Join(dir, "steps", "a.log"), "tampered")
 	if _, err := ReadSealed(dir, "steps/a.log"); err == nil || !strings.Contains(err.Error(), "integrity") {
 		t.Fatalf("tampered read err = %v, want integrity error", err)
+	}
+}
+
+// 封存归档里根本没有的路径（例如某个 run 从未写过的步骤日志）是"没找到"，
+// 不是"归档损坏"：后者只应出现在清单与磁盘不一致（缺件或封存后塞入）时。
+func TestOpenSealedMissingPathIsNotFound(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "steps", "a.log"), "ok")
+	if err := Seal(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSealed(dir, "steps/nosuch.log"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing path err = %v, want fs.ErrNotExist", err)
+	}
+	// 封存后塞进来的文件（磁盘上有、清单里没有）才是完整性损坏。
+	write(t, filepath.Join(dir, "steps", "injected.log"), "x")
+	if _, err := OpenSealed(dir, "steps/injected.log"); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("unlisted file err = %v, want ErrIntegrity", err)
 	}
 }
 

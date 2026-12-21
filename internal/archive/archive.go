@@ -279,6 +279,11 @@ func checksumOf(dir, rel string) (string, error) {
 			return f[0], nil
 		}
 	}
+	// 清单里没有这个路径：磁盘上也没有就是"不存在"（调用方映射成 404）；磁盘上有
+	// 说明是封存后塞进来的文件，按完整性损坏处理（与 Verify 的正向检查同口径）。
+	if _, statErr := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); errors.Is(statErr, fs.ErrNotExist) {
+		return "", fmt.Errorf("%w: %s", fs.ErrNotExist, rel)
+	}
 	return "", fmt.Errorf("%w: %s not in checksums", ErrIntegrity, rel)
 }
 
