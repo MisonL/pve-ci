@@ -47,6 +47,10 @@
   通过 `ssh-agent.sh` 用口令文件载入密钥；此前最小 PATH 与空 agent 会让 precheck 或 reap 在后台失败。
 - verdict 的 `timings.boot`（`qm start` → QGA 就绪）与 `timings.teardown`（`teardown_started` →
   销毁证明，含重试前清理）不再恒为 0。
+- v1 JSONL 账本明确**不做轮转**（账本是 View 全量重放的唯一来源，删历史即删事实），
+  改为让增长可见：`ledger.Open` 遇到超过 16 MiB 的账本会往 stderr 报一次路径与阈值，
+  提示核对写入量与保留策略，而不是原地删行。server 模式不受影响（状态在 SQLite `ci.db`，
+  本就不写这个文件）。
 
 ### Fixed
 
