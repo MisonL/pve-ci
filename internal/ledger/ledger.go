@@ -1,6 +1,13 @@
 // Package ledger 是 append-only JSONL 写前账本（spec §5.4）：
 // 每次 Append 前校验 owner epoch（旧 epoch 一律 ErrFenced 拒写）、写后 fdatasync；
 // View 全量重放并容错半行；时间为墙钟 + 进程内单调双轨，deadline 判定只看单调。
+//
+// 轮转是有意不做的，不是漏掉：账本是 View 全量重放的唯一来源，删历史 = 删事实，
+// 重放会给出错误的 run 状态；server 模式（v3）不用这个文件，状态在 SQLite ci.db，
+// 只有本地 `pve-ci run` 还在写，实测增速约 20 KiB/run（2026-12-21 本地账本两周累计
+// 292 KiB），而 scan 已是流式、峰值内存 = 单行。真要瘦身只能"分段 + 跨段重放"，
+// 即在 Open 时按顺序读 ledger.jsonl.<n> 旧段并保留链尾，绝不能在原地删行。
+// 为了让增长不静默，Open 遇到超过 ledgerSizeWarnThreshold 的账本会往 stderr 告警。
 package ledger
 
 import (
@@ -11,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -78,6 +86,13 @@ var seamBeforeHeadCheck func(path string)
 
 var ErrFenced = lock.ErrFenced
 
+// ledgerSizeWarnThreshold 是「账本大到该有人看一眼」的告警线，默认 16 MiB
+// （约 80 万行；本地账本实测两周 292 KiB，触发即说明写入侧或保留策略异常）。
+var ledgerSizeWarnThreshold int64 = 16 << 20
+
+// ledgerWarnOut 是告警出口（测试可替换）。
+var ledgerWarnOut io.Writer = os.Stderr
+
 type Event struct {
 	Seq        uint64         `json:"seq"`
 	Prev       string         `json:"prev,omitempty"`
@@ -106,6 +121,11 @@ func Open(path string, ep EpochSource, clk clock.Clock) (*Ledger, error) {
 		return nil, fmt.Errorf("ledger: mkdir: %w", err)
 	}
 	l := &Ledger{path: path, epoch: ep, clock: clk}
+	// 账本不做轮转（见包注释），所以增长要可见：越过阈值就在 stderr 说一次。
+	if fi, err := os.Stat(path); err == nil && fi.Size() >= ledgerSizeWarnThreshold {
+		fmt.Fprintf(ledgerWarnOut, "ledger: %s 已达 %d KiB，超过告警线 %d KiB；账本按设计不轮转（历史是 View 重放的唯一来源，不要原地删行），请核对写入量与保留策略\n",
+			path, fi.Size()>>10, ledgerSizeWarnThreshold>>10)
+	}
 	// 扫描已有内容：确定 lastSeq/lastHash（半行/坏行容错）；扫描同时校验哈希链与 seq 单调。
 	if _, err := l.scan(func(ev *Event) error {
 		if ev.Seq > l.lastSeq {
