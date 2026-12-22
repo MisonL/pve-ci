@@ -102,6 +102,10 @@ func TestValidateMatrix(t *testing.T) {
 		{"../evil", tar.TypeReg, ErrPathEscape}, {"/abs", tar.TypeReg, ErrPathEscape},
 		{"a\\..\\..\\x", tar.TypeReg, ErrPathEscape}, {"a/../../x", tar.TypeReg, ErrPathEscape},
 		{".. ", tar.TypeReg, ErrPathEscape}, {"dir/x. ", tar.TypeReg, ErrUnsupportedEntry},
+		// SRC-P2-2：Win32 会剥掉尾随的空格与点，所以「尾随空格」和「尾随点」是同一类别名，
+		// 只拒点等于让 "x " 落盘成 x；保留名也要按剥完的样子比，否则 "CON "/"NUL..." 绕过。
+		{"x ", tar.TypeReg, ErrUnsupportedEntry}, {"dir/y ", tar.TypeReg, ErrUnsupportedEntry},
+		{"CON ", tar.TypeReg, ErrUnsupportedEntry}, {"NUL...", tar.TypeReg, ErrUnsupportedEntry},
 		{"CON", tar.TypeReg, ErrUnsupportedEntry}, {"CON.txt", tar.TypeReg, ErrUnsupportedEntry},
 		{"dir/NUL/x", tar.TypeReg, ErrUnsupportedEntry}, {"a\x01b", tar.TypeReg, ErrUnsupportedEntry},
 		{"C:x", tar.TypeReg, ErrUnsupportedEntry}, {"a<b", tar.TypeReg, ErrUnsupportedEntry},

@@ -331,7 +331,21 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusGone, "no_archive", "archive unavailable")
 		return
 	}
-	if err := archive.Verify(dir); err != nil {
+	// 校验与打包必须在同一把读锁里（archive.VerifyThen）：分两次取锁时 GC 可以在中间
+	// 挪走归档或删掉非 steps 文件，客户端会拿到 500 或一份静默缺件的 tar。
+	tmp, err := os.CreateTemp("", "pveci-artifact-*.tar")
+	if err != nil {
+		s.internalErr(w, r, "getArtifact", err)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	var sha string
+	if err := archive.VerifyThen(dir, func() error {
+		var perr error
+		sha, perr = writeArchiveTar(dir, tmp)
+		return perr
+	}); err != nil {
 		if errors.Is(err, archive.ErrIntegrity) {
 			s.writeErr(w, http.StatusConflict, "integrity_broken", "archive integrity check failed")
 		} else {
@@ -339,24 +353,10 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	tmp, err := os.CreateTemp("", "pveci-artifact-*.tar")
-	if err != nil {
-		s.internalErr(w, r, "getArtifact", err)
-		return
-	}
-	defer os.Remove(tmp.Name())
-	sha, err := writeArchiveTar(dir, tmp)
-	if err != nil {
-		_ = tmp.Close()
-		s.internalErr(w, r, "getArtifact", err)
-		return
-	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		_ = tmp.Close()
 		s.internalErr(w, r, "getArtifact", err)
 		return
 	}
-	defer tmp.Close()
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("X-Archive-SHA256", sha)
 	_, _ = io.Copy(w, tmp)

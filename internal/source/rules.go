@@ -92,14 +92,17 @@ func cleanPath(name string) ([]string, error) {
 		if seg == ".." {
 			return nil, ErrPathEscape
 		}
-		// Win32 strips trailing spaces and dots, so a segment that trims to
-		// ".." is still a traversal, and any other trailing dot or space
-		// would alias a different name.
-		trimmed := strings.TrimRight(seg, " ")
-		if trimmed == ".." {
+		// Win32 strips trailing spaces AND dots, so a segment that trims to
+		// ".." is still a traversal, and any segment with a trailing dot or
+		// space aliases a different name ("x " lands as "x", "CON " lands as
+		// the device CON). Trimming only spaces let the alias through.
+		// 先判穿越再判别名：`.. ` 剥掉尾随空格就是 `..`，若先按「剥完点与空格」比较，
+		// 它会退化成空串而被归成 unsupported entry，把目录穿越报成普通坏名字。
+		if strings.TrimRight(seg, " ") == ".." {
 			return nil, ErrPathEscape
 		}
-		if trimmed == "" || strings.HasSuffix(trimmed, ".") {
+		trimmed := strings.TrimRight(seg, " .")
+		if trimmed == "" || trimmed != seg {
 			return nil, ErrUnsupportedEntry
 		}
 		if len(seg) > 255 {
@@ -113,7 +116,8 @@ func cleanPath(name string) ([]string, error) {
 				return nil, ErrUnsupportedEntry
 			}
 		}
-		base := seg
+		// 保留名按剥完尾随点/空格的样子比：Win32 认为 "CON "、"NUL..." 与 CON/NUL 同名。
+		base := trimmed
 		if i := strings.IndexByte(base, '.'); i >= 0 {
 			base = base[:i]
 		}

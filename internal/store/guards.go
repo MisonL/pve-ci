@@ -217,7 +217,8 @@ func (s *Store) PutSnapshotChecked(ctx context.Context, p SnapshotRow, a Project
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO source_snapshots(project, tar_sha, content_sha, actor, size, created_at)
 		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO NOTHING`,
-		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size, s.timeToDB(p.CreatedAt)); err != nil {
+		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size,
+		s.timeToDB(s.snapshotCreatedAt(p.CreatedAt))); err != nil {
 		return err
 	}
 	return tx.Commit()

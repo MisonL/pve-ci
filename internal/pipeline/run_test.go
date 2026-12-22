@@ -1427,3 +1427,48 @@ func TestBuildConfigInvalidClassification(t *testing.T) {
 		t.Fatal("config_invalid must not reach any VM")
 	}
 }
+
+func classOf(v *verdict.Verdict) string {
+	if v.FailureClass == nil {
+		return "<nil>"
+	}
+	return *v.FailureClass
+}
+
+// WRK-P2-1 的后半：工具链指纹探测失败此前被 runner 吞掉（buildEnv 落成空串进缓存键），
+// 修好上抛之后它落在 identity 分支，一律归 infra_failed —— 而一期重试预算只覆盖
+// build_infra_failed，构建机瞬断就此变成一次即终的失败。探测走的是 SSH 到构建机，
+// 语义就是 build infra，必须按可重试类归。
+func TestIdentityBuildInfraErrorIsRetryable(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.IdentityFn = func(context.Context) (IdentityResult, error) {
+		return IdentityResult{}, fmt.Errorf("%w: %w: build env fingerprint: dial tcp: connection refused",
+			buildbackend.ErrBuildInfra, buildbackend.ErrBuildInfraTransient)
+	}
+	v, _ := fx.run(t, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCBuildInfraFailed {
+		t.Fatalf("class = %s, want build_infra_failed", classOf(v))
+	}
+	if !v.Retryable {
+		t.Fatal("a transient build-host probe failure must be covered by the retry budget")
+	}
+	if fx.w.index("clone") >= 0 {
+		t.Fatal("identity failure must not reach any VM")
+	}
+}
+
+// 但 identity 分支不能整体改判：模板配置读不到、pvesh 不可达属于控制器侧 infra，
+// 一期不在构建重试预算内（改了会把每次 PVE API 故障塞进构建重试循环）。
+func TestIdentityNonBuildErrorStaysInfraFailed(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.IdentityFn = func(context.Context) (IdentityResult, error) {
+		return IdentityResult{}, fmt.Errorf("template digest: exit status 255")
+	}
+	v, _ := fx.run(t, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCInfraFailed {
+		t.Fatalf("class = %s, want infra_failed", classOf(v))
+	}
+	if v.Retryable {
+		t.Fatal("controller-side identity failure is not covered by the build retry budget in v1")
+	}
+}

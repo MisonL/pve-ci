@@ -973,13 +973,18 @@ func (s *Store) AllocationOf(ctx context.Context, cluster string, vmid int) (*Al
 	return &a, err
 }
 
-func (s *Store) PutSnapshot(ctx context.Context, p SnapshotRow) error {
-	// CreatedAt 没填就用当前时间：登记行的 created_at 是「这份快照什么时候被登记」的
-	// 唯一依据（回收时按它判断登记是否还有效），落成 0 会让所有登记看起来都是陈旧的。
-	at := p.CreatedAt
+// snapshotCreatedAt 是两条登记路径（PutSnapshot / PutSnapshotChecked）共用的缺省：
+// created_at 是「这份快照什么时候被登记」的唯一依据，SnapshotFreshRefs 按它判断登记是否
+// 仍然有效。落成 0 会让一条刚写入的登记看起来永远陈旧，GC 于是删掉在用的 tar。
+func (s *Store) snapshotCreatedAt(at time.Time) time.Time {
 	if at.IsZero() {
-		at = s.now()
+		return s.now()
 	}
+	return at
+}
+
+func (s *Store) PutSnapshot(ctx context.Context, p SnapshotRow) error {
+	at := s.snapshotCreatedAt(p.CreatedAt)
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO source_snapshots(project, tar_sha, content_sha, actor, size, created_at)
 		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO NOTHING`,

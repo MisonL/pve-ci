@@ -195,9 +195,28 @@ func ReadSealed(dir, rel string) ([]byte, error) {
 // Verify 按清单核对整个归档目录：目录已封存、清单里每个文件存在且摘要一致，
 // 目录里也没有清单外的普通文件（清单/封存标记与 .pinned 元数据除外）。
 // HTTP 的 /artifacts 出口在打包前用它，与 CLI logs 的逐文件校验同口径。
+// VerifyThen 在同一把读锁内先校验封存完整性，再执行 fn（通常是把目录打成 tar 往外写）。
+// 分两次取锁会留下窗口：removeNonSteps 与归档 rename 都持写锁，读完清单到打包之间文件可以
+// 被换掉或移走 —— 表现是 500（ENOENT）或一份静默缺件的 tar，而账本里 verdict 已经封存。
+//
+// fn 内不得调用本包任何加锁函数（Seal/UpdateSealed/Verify/ReadSealed/VerifyThen）：
+// Go 的 RWMutex 不可重入，会静默自死锁。
+func VerifyThen(dir string, fn func() error) error {
+	verifyMu.RLock()
+	defer verifyMu.RUnlock()
+	if err := verifyLocked(dir); err != nil {
+		return err
+	}
+	return fn()
+}
+
 func Verify(dir string) error {
 	verifyMu.RLock()
 	defer verifyMu.RUnlock()
+	return verifyLocked(dir)
+}
+
+func verifyLocked(dir string) error {
 	if !Sealed(dir) {
 		return fmt.Errorf("archive %s not sealed", dir)
 	}

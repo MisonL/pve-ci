@@ -113,3 +113,73 @@ func TestPruneSnapshotsCountsActiveRunsNotRegistryRows(t *testing.T) {
 		}
 	}
 }
+
+// SRC-P2-1：HTTP 上传的登记走 PutSnapshotChecked，而它不像 PutSnapshot 那样给零值
+// created_at 补当前时间。登记行落成 0 之后 SnapshotFreshRefs 永远数不到它：同一份内容
+// 第二次上传时文件 mtime 仍是旧的（ON CONFLICT DO NOTHING 不改磁盘），过了保留窗口
+// PruneSnapshots 就把用户刚上传的 tar 删掉，并按 tarSHA 清掉**所有项目**的登记行——
+// 别的项目的引用就此失去登记，下一轮 GC 连带回收。
+func TestPutSnapshotCheckedBackfillsCreatedAt(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "ci.db"), store.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateProject(ctx, "p1", "P1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateUserRow(ctx, "u1", "u1", "hash", "runner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddMember(ctx, "p1", "u1", "runner"); err != nil {
+		t.Fatal(err)
+	}
+	sourcesDir := filepath.Join(root, "sources")
+	if err := os.MkdirAll(sourcesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sha := testutil.Hex64("reuploaded-snapshot")
+	p := filepath.Join(sourcesDir, sha+".tar")
+	if err := os.WriteFile(p, []byte("snapshot"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// 今天上传：调用方不填 CreatedAt，由 store 补。
+	if err := st.PutSnapshotChecked(ctx,
+		store.SnapshotRow{Project: "p1", TarSHA: sha, ContentSHA: "c", Actor: "u1"},
+		store.ProjectActor{ProjectID: "p1", ActorID: "u1"}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := st.GetSnapshot(ctx, "p1", sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.CreatedAt.IsZero() {
+		t.Fatal("PutSnapshotChecked must backfill created_at, like PutSnapshot")
+	}
+	if !row.CreatedAt.Equal(now) {
+		t.Fatalf("created_at = %v, want the store clock %v", row.CreatedAt, now)
+	}
+	// 真实后果：这份刚上传的快照不能被回收。
+	removed, err := PruneSnapshots(ctx, root, st, SnapshotRetentionWindow, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range removed {
+		if got == sha {
+			t.Fatal("a snapshot registered today must survive pruning regardless of file mtime")
+		}
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("snapshot file must still be on disk: %v", err)
+	}
+}

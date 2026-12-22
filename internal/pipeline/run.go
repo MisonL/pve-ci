@@ -407,7 +407,15 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	// 3. 身份
 	idr, err := d.IdentityFn(ctx)
 	if err != nil {
+		// 工具链指纹探测走的是到构建机的 SSH：那是 build infra，一期重试预算只覆盖
+		// build_infra_failed，一律归 infra_failed 会让构建机瞬断变成一次即终的失败。
+		// 其余 identity 错误（模板配置、pvesh）仍属控制器侧 infra，不进构建重试循环。
 		class = verdict.FCInfraFailed
+		if errors.Is(err, buildbackend.ErrBuildInfra) {
+			class = verdict.FCBuildInfraFailed
+			// 与构建阶段同口径：只有 SSH/传输/超时类才进重试预算（spec §25.5）。
+			buildTransient = errors.Is(err, buildbackend.ErrBuildInfraTransient)
+		}
 		v.ErrorKind = strp("identity")
 		return finalize()
 	}

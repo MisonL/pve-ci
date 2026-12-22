@@ -65,6 +65,9 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusBadRequest, "path_escape", err.Error())
 		return
 	case errors.Is(err, source.ErrUnsupportedEntry):
+		// 与 path_escape 同口径留痕：换一种坏名字不该绕开拒绝类审计（spec §25.4）。
+		// 详情只记原因，不记条目名 —— 那是上传方控制的原文。
+		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "unsupported_entry"})
 		s.writeErr(w, http.StatusBadRequest, "unsupported_entry", err.Error())
 		return
 	case errors.Is(err, source.ErrSecretDetected):

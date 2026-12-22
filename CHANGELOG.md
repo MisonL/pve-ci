@@ -118,6 +118,22 @@
 - v1 本地 `run` 不再忽略 `buildGuards.root`（WIN-P3-14）：未知值现在报错而不是悄悄走默认分支；
   显式写了 `root` 时提示本地只有一棵树（`repoDir` 既是源码也是产物），远端 worker 才分开两棵 ——
   否则同一份配置本地与远端按不同语义求值，表现为查不到的「本地绿、远端红」。
+- 快照登记的 `created_at` 由两条路径共同缺省（SRC-P2-1）：`PutSnapshotChecked`（HTTP 上传走的就是
+  这条）不像 `PutSnapshot` 那样给零值补当前时间，登记行落成 0 → `SnapshotFreshRefs` 永远数不到它。
+  同一份内容第二次上传时磁盘 mtime 仍是旧的（`ON CONFLICT DO NOTHING` 不改文件），过了保留窗口
+  GC 就删掉用户刚上传的 tar，并按 tarSHA 清掉**所有项目**的登记行。
+- 源码快照的路径名不再留下 Windows 别名（SRC-P2-2）：`cleanPath` 只剥尾随空格、按「是否以点结尾」
+  判断，于是 `x ` 能落盘成 `x`、`CON `/`NUL...` 绕过保留名表。现在按 Win32 的归一规则比较
+  （尾随的点与空格都算别名），穿越判定排在别名判定之前（`.. ` 仍报 `path_escape` 而不是普通坏名）。
+- 上传被拒都要留痕（SRC-P3-4）：`unsupported_entry` 此前只回 400 不写审计，换个坏名字就能探测
+  上传校验边界而不留记录；现在与 `path_escape`/`too_large` 同口径写 `snapshot_upload denied`。
+- 证据归档的校验与打包在同一把读锁内完成（SRC-P3-3）：`/artifacts` 此前先 `Verify`（放锁）再遍历
+  目录打 tar，两次取锁之间 GC 可以挪走归档或回收非 steps 文件 —— 客户端拿到 500（ENOENT）或一份
+  静默缺件的 tar，而账本里 verdict 已封存。新增 `archive.VerifyThen`，读路径改用它。
+- identity 阶段的构建机故障按可重试类归因（WRK-P2-1）：工具链指纹探测走 SSH 到构建机，失败此前
+  一律归 `infra_failed`（一期重试预算不覆盖），构建机瞬断就是一次即终的失败。现在带
+  `build_infra` 标记的探测失败归 `build_infra_failed` 并按预算重试；控制器侧的 identity 错误
+  （模板配置、pvesh）仍按 `infra_failed`，不把 PVE API 故障塞进构建重试循环。
 
 - 客户端会话串发（CLI-P1-1/P2-3）：`--server` 或 `PVE_CI_SERVER` 指向另一台主机时，
   保存在 `~/.config/pve-ci/client.json` 的会话 cookie/CSRF（以及登录时记下的 CA）不再被发出去，
