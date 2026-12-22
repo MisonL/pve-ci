@@ -1,0 +1,226 @@
+package buildbackend
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// 构建输出与产物 tar 都没有上限：整段进内存会让一次啰嗦的构建把控制器打爆（WIN-P1-1）。
+// 生产路径必须把 stdout 流给调用方，只把有上限的 stderr 尾部留在内存里。
+func TestDefaultExecStreamStreamsStdoutAndBoundsStderr(t *testing.T) {
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		t.Skip("/bin/sh unavailable")
+	}
+	var out bytes.Buffer
+	stderr, err := defaultExecStream(context.Background(), []string{"/bin/sh", "-c",
+		"head -c 300000 /dev/zero | tr '\\0' 'x'; head -c 3000000 /dev/zero | tr '\\0' 'e' >&2; echo BOOM-AT-END >&2"}, nil, &out)
+	if err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if out.Len() != 300000 {
+		t.Fatalf("streamed stdout = %d bytes, want 300000 (nothing may be dropped)", out.Len())
+	}
+	if len(stderr) > (1<<20)+256 {
+		t.Fatalf("stderr = %d bytes, must be capped at the tail buffer size", len(stderr))
+	}
+	if !strings.Contains(string(stderr), "BOOM-AT-END") {
+		t.Fatalf("stderr tail lost: %q", stderr[:80])
+	}
+}
+
+func TestDefaultExecStreamMapsExitCode(t *testing.T) {
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		t.Skip("/bin/sh unavailable")
+	}
+	_, err := defaultExecStream(context.Background(), []string{"/bin/sh", "-c", "echo oops >&2; exit 7"}, nil, io.Discard)
+	var coder interface{ ExitCode() int }
+	if !errors.As(err, &coder) || coder.ExitCode() != 7 {
+		t.Fatalf("err = %v (%T), want exitError code 7", err, err)
+	}
+}
+
+// markerSink 必须一条协议行都不漏（判定与 manifest 都靠它们），同时把无上限的噪声
+// 压成有限尾部。
+func TestMarkerSinkKeepsProtocolLinesAndBoundsTail(t *testing.T) {
+	const nonce = "0123456789abcdef0123456789abcdef"
+	sink := newMarkerSink(nonce)
+	var noise strings.Builder
+	for i := 0; i < 5000; i++ {
+		noise.WriteString("compiling something noisy " + strings.Repeat("x", 40) + "\n")
+	}
+	// 分块写入，并故意把一条协议行切成两块，验证跨块的行不会被漏掉。
+	full := "PVECI-" + nonce + " SHA deadbeef\n" + noise.String() +
+		"PVECI-" + nonce + " MANIFEST " + strings.Repeat("a", 64) + "  bin/app.exe\n" +
+		"PVECI-" + nonce + " DONE\n"
+	first := full[:200]
+	for _, chunk := range []string{first, full[200:260], full[260:]} {
+		if _, err := sink.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := string(sink.stdout())
+	for _, want := range []string{"SHA deadbeef", "MANIFEST", "DONE"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("marker %q missing from collected stdout:\n%s", want, got)
+		}
+	}
+	if lines := strings.Count(got, "\n"); lines > 45 {
+		t.Fatalf("collected stdout has %d lines; the noise tail is unbounded", lines)
+	}
+}
+
+func TestTailBufferMarksDroppedBytes(t *testing.T) {
+	tb := newTailBuffer(10)
+	_, _ = tb.Write([]byte("0123456789abcdefghij"))
+	got := string(tb.Bytes())
+	if !strings.HasSuffix(got, "bcdefghij") {
+		t.Fatalf("tail = %q, want the last 10 bytes", got)
+	}
+	if !strings.Contains(got, "dropped") {
+		t.Fatalf("tail = %q, must state that bytes were dropped", got)
+	}
+}
+
+// 传输断掉（SSH 255）时远端可能还在跑：没有 DONE 就必须回收，不能只处理超时。
+func TestWindowsBuildKillsRemoteWhenTransportDiesWithoutDone(t *testing.T) {
+	var mu sync.Mutex
+	var argvs []string
+	var nonce string
+	req := okRequest(t)
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		text := decodeEncodedCommands(argv)
+		mu.Lock()
+		argvs = append(argvs, strings.Join(argv, " ")+"\n"+text)
+		mu.Unlock()
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			nonce = securityNonce(text)
+			// 只回了 SHA，连接就断了：没有 DONE。
+			sha, err := fileSHA(req.SourceTar)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return fakeStep{stdout: "PVECI-" + nonce + " SHA " + sha + "\n",
+				err: exitError{code: 255}}
+		case 2:
+			return fakeStep{stdout: nonce + " 4242\n"} // run.pid：nonce 绑定
+		case 3:
+			return fakeStep{stdout: ""} // 身份核验通过（命令行仍指向本 run 目录）
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	_, err := b.Build(context.Background(), req)
+	if !errors.Is(err, ErrBuildInfra) {
+		t.Fatalf("err = %v, want ErrBuildInfra", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(argvs, "\n")
+	if !strings.Contains(joined, "Get-CimInstance") {
+		t.Fatalf("kill issued without verifying the process identity:\n%s", joined)
+	}
+	if !strings.Contains(joined, "taskkill /T /F /PID 4242") {
+		t.Fatalf("no taskkill although the remote build never reported DONE:\n%s", joined)
+	}
+}
+
+// PID 会被复用：身份核验不匹配时绝不能下 taskkill（那是在杀别人的进程）。
+func TestWindowsBuildNoKillWhenProcessIdentityMismatch(t *testing.T) {
+	var mu sync.Mutex
+	var argvs []string
+	var nonce string
+	req := okRequest(t)
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		text := decodeEncodedCommands(argv)
+		mu.Lock()
+		argvs = append(argvs, strings.Join(argv, " ")+"\n"+text)
+		mu.Unlock()
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			nonce = securityNonce(text)
+			return fakeStep{stdout: "PVECI-" + nonce + " SHA deadbeef\n", err: exitError{code: 255}}
+		case 2:
+			return fakeStep{stdout: nonce + " 4242\n"}
+		case 3:
+			return fakeStep{stdout: "PVECI-KILL-MISMATCH\n"}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	if _, err := b.Build(context.Background(), req); !errors.Is(err, ErrBuildInfra) {
+		t.Fatalf("err = %v, want ErrBuildInfra", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, a := range argvs {
+		if strings.Contains(a, "taskkill /T /F /PID") {
+			t.Fatalf("taskkill issued for a process that no longer belongs to the run:\n%s", a)
+		}
+	}
+}
+
+// rd 失败此前是静默的：泄漏的远端工作目录既占磁盘，下一轮又会在同名目录里读到残渣。
+func TestWindowsBuildCleanupResidueFailsBuild(t *testing.T) {
+	req := okRequest(t)
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, "")}
+		case 3:
+			return fakeStep{stdout: "PVECI-CLEANUP-RESIDUE\n"}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	_, err := b.Build(context.Background(), req)
+	if !errors.Is(err, ErrBuildInfra) {
+		t.Fatalf("err = %v, want ErrBuildInfra when the remote work dir survives", err)
+	}
+	if !strings.Contains(err.Error(), "still present") {
+		t.Fatalf("err = %v, want the residue named", err)
+	}
+}
+
+// 验收矩阵要求「连不上构建机」按重试预算跑 3 次 attempt：注入的故障必须带 transient 标记，
+// 否则重试逻辑根本不覆盖它。
+func TestBuildUnreachableFaultIsTransient(t *testing.T) {
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "build_unreachable")
+	ex := &fakeExec{stepFn: func(int, []string) fakeStep { return fakeStep{} }}
+	b := newWindowsCI(okConfig(), ex.fn)
+	_, err := b.Build(context.Background(), okRequest(t))
+	if !errors.Is(err, ErrBuildInfra) || !errors.Is(err, ErrBuildInfraTransient) {
+		t.Fatalf("err = %v, want ErrBuildInfra + ErrBuildInfraTransient", err)
+	}
+}
+
+// 清理远端进程用的是「已取消的构建 ctx」：kill 必须能在父 ctx 取消后继续发出请求，
+// 否则超时路径只会留下一个跑不完的构建。
+func TestKillSurvivesCancelledParentContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ex := &fakeExec{stepFn: func(int, []string) fakeStep { return fakeStep{stdout: "not-bound\n"} }}
+	w := newWindowsCI(okConfig(), ex.fn).(*windowsCI)
+	if err := w.killRun(context.WithoutCancel(ctx), "20261216T010203-demo-abcd", strings.Repeat("a", 32)); err == nil {
+		t.Fatal("err = nil, want the nonce-binding error")
+	}
+	if ex.calls != 1 {
+		t.Fatalf("calls = %d, want the detached context to reach the host once", ex.calls)
+	}
+}

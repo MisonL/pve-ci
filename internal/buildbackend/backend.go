@@ -49,3 +49,9 @@ var (
 
 // ExecFn runs one process. stdout/stderr are captured whole.
 type ExecFn func(ctx context.Context, argv []string, stdin io.Reader) (stdout, stderr []byte, err error)
+
+// ExecStreamFn runs one process with stdout streamed into out instead of being
+// captured whole: build logs and the product tar have no upper bound, so
+// buffering them is how a verbose build turns into an OOM on the controller.
+// stderr stays bounded (the diagnostics worth keeping are at the tail).
+type ExecStreamFn func(ctx context.Context, argv []string, stdin io.Reader, out io.Writer) (stderr []byte, err error)

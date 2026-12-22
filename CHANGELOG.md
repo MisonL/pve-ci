@@ -76,6 +76,17 @@
 
 ### Fixed
 
+- 构建后端不再把远端输出整段吃进内存（WIN-P1-1）：`build.sh` 的 stdout 直接流进 `build.log`，
+  内存里只留协议行（`PVECI-<nonce> …`）与有限尾部；stderr 收进 1 MiB 尾部缓冲并标注丢弃量；
+  产物 tar 由 `io.Pipe` 流式解包（解包提前返回时先关读端，不挂死写侧 goroutine）。
+  一次啰嗦的构建或一份接近上限的产物包，此前都能把控制器内存打满。
+- 远端进程与工作目录的清理不再静默（WIN-P2-3/P3-8）：只要没拿到 `DONE`（含 SSH 断开、脚本崩溃，
+  不只是超时）就回收构建进程树；`taskkill` 前必须核验该 PID 的命令行仍指向本 run 的工作目录
+  （PID 会被复用），核验或 `taskkill` 失败会把原因并进构建错误；`rd /s /q` 之后用
+  `Test-Path` 复核，目录仍在就把这次构建判为 infra 失败，而不是留着残渣继续报绿。
+- 注入的 `build_unreachable` 故障补上 transient 标记（WIN-P3-7）：此前只有 `ErrBuildInfra`，
+  重试预算不覆盖，验收矩阵里的「3 次 attempt」永远走不到。
+
 - 客户端会话串发（CLI-P1-1/P2-3）：`--server` 或 `PVE_CI_SERVER` 指向另一台主机时，
   保存在 `~/.config/pve-ci/client.json` 的会话 cookie/CSRF（以及登录时记下的 CA）不再被发出去，
   并在 stderr 说明如何重新登录；会话文件改为原子写（临时文件 + rename）、目录/文件权限收紧，

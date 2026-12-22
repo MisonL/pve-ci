@@ -47,9 +47,15 @@ type WindowsCIConfig struct {
 }
 
 // NewWindowsCI builds the production backend.
-func NewWindowsCI(cfg WindowsCIConfig) Backend { return newWindowsCI(cfg, defaultExec) }
+func NewWindowsCI(cfg WindowsCIConfig) Backend {
+	return newWindowsCIStream(cfg, defaultExec, defaultExecStream)
+}
 
 func newWindowsCI(cfg WindowsCIConfig, exec ExecFn) Backend {
+	return newWindowsCIStream(cfg, exec, streamFromExec(exec))
+}
+
+func newWindowsCIStream(cfg WindowsCIConfig, exec ExecFn, execStream ExecStreamFn) Backend {
 	if cfg.Port == 0 {
 		cfg.Port = 22
 	}
@@ -70,13 +76,17 @@ func newWindowsCI(cfg WindowsCIConfig, exec ExecFn) Backend {
 		dir = `C:\Program Files\Git`
 	}
 	cfg.GitBashDir = dir
-	return &windowsCI{cfg: cfg, exec: exec, sem: make(chan struct{}, 1)}
+	if execStream == nil {
+		execStream = streamFromExec(exec)
+	}
+	return &windowsCI{cfg: cfg, exec: exec, execStream: execStream, sem: make(chan struct{}, 1)}
 }
 
 type windowsCI struct {
-	cfg  WindowsCIConfig
-	exec ExecFn
-	sem  chan struct{}
+	cfg        WindowsCIConfig
+	exec       ExecFn
+	execStream ExecStreamFn
+	sem        chan struct{}
 }
 
 func (w *windowsCI) Name() string { return "windows-ci" }
@@ -95,6 +105,129 @@ func defaultExec(ctx context.Context, argv []string, stdin io.Reader) ([]byte, [
 		}
 	}
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// tailBuffer 只保留最后 max 字节的写入：远端诊断有价值的部分在末尾（编译错误、
+// 最后一条 marker），而输出量没有上限。丢弃的字节数会显式标注，不把「被截断的输出」
+// 当成完整输出。
+type tailBuffer struct {
+	max     int
+	buf     []byte
+	dropped int
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	if max <= 0 {
+		max = 1 << 20
+	}
+	return &tailBuffer{max: max}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.dropped += len(t.buf) - t.max
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-t.max:]...)
+	}
+	return n, nil
+}
+
+func (t *tailBuffer) Bytes() []byte {
+	if t.dropped == 0 {
+		return t.buf
+	}
+	return append([]byte(fmt.Sprintf("[... %d bytes dropped] ", t.dropped)), t.buf...)
+}
+
+// markerSink 从流式的构建输出里挑出协议行（"PVECI-<nonce> ..."）并保留有限尾部行。
+// 后端判定只依赖协议行与日志尾部，整段 stdout 不再进内存（WIN-P1-1）。
+type markerSink struct {
+	prefix  string
+	carried []byte
+	tail    [][]byte
+	maxTail int
+	partial []byte
+}
+
+func newMarkerSink(nonce string) *markerSink {
+	return &markerSink{prefix: protocolPrefix(nonce), maxTail: 40}
+}
+
+func (m *markerSink) Write(p []byte) (int, error) {
+	m.partial = append(m.partial, p...)
+	for {
+		i := bytes.IndexByte(m.partial, '\n')
+		if i < 0 {
+			break
+		}
+		line := append([]byte(nil), m.partial[:i]...)
+		m.partial = m.partial[i+1:]
+		m.consume(line)
+	}
+	if len(m.partial) > 1<<16 {
+		// 没有换行的超长输出（进度条刷同一行）也要落进尾部，不能让 partial 无界增长。
+		m.consume(append([]byte(nil), m.partial...))
+		m.partial = m.partial[:0]
+	}
+	return len(p), nil
+}
+
+func (m *markerSink) consume(line []byte) {
+	trimmed := bytes.TrimRight(line, "\r")
+	if strings.HasPrefix(string(bytes.TrimSpace(trimmed)), m.prefix) {
+		m.carried = append(m.carried, trimmed...)
+		m.carried = append(m.carried, '\n')
+		return
+	}
+	if len(bytes.TrimSpace(trimmed)) == 0 {
+		return
+	}
+	m.tail = append(m.tail, trimmed)
+	if len(m.tail) > m.maxTail {
+		m.tail = m.tail[len(m.tail)-m.maxTail:]
+	}
+}
+
+// stdout 是后端判定的输入：协议行 + 有限尾部（诊断证据）。
+func (m *markerSink) stdout() []byte {
+	var out []byte
+	out = append(out, m.carried...)
+	for _, l := range m.tail {
+		out = append(out, l...)
+		out = append(out, '\n')
+	}
+	return out
+}
+
+// defaultExecStream 是生产用的流式执行：stdout 直接写进 out，stderr 收进有上限的尾部缓冲。
+func defaultExecStream(ctx context.Context, argv []string, stdin io.Reader, out io.Writer) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdin = stdin
+	stderr := newTailBuffer(1 << 20)
+	cmd.Stdout = out
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return stderr.Bytes(), exitError{code: exitErr.ExitCode()}
+		}
+	}
+	return stderr.Bytes(), err
+}
+
+// streamFromExec 让注入的 ExecFn 满足流式调用：测试替身仍整段返回。
+func streamFromExec(fn ExecFn) ExecStreamFn {
+	return func(ctx context.Context, argv []string, stdin io.Reader, out io.Writer) ([]byte, error) {
+		stdout, errOut, err := fn(ctx, argv, stdin)
+		if len(stdout) > 0 {
+			if _, werr := out.Write(stdout); werr != nil && err == nil {
+				return errOut, werr
+			}
+		}
+		return errOut, err
+	}
 }
 
 // exitError carries the remote exit code across the fake/real boundary.
@@ -345,7 +478,7 @@ func hasProtocolMarker(stdout []byte, nonce, kind string) bool {
 	return ok
 }
 
-func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
+func (w *windowsCI) Build(ctx context.Context, req Request) (res Result, err error) {
 	if !schema.ValidRunID(req.RunID) {
 		return Result{}, fmt.Errorf("buildbackend: invalid run id %q", req.RunID)
 	}
@@ -356,7 +489,9 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("buildbackend: source tar rejected: %w", err)
 	}
 	if faults.Enabled("build_unreachable") {
-		return Result{}, fmt.Errorf("%w: fault build_unreachable", ErrBuildInfra)
+		// 注入的是「连不上构建机」：属于传输类故障，必须带 transient 标记，
+		// 否则重试预算不覆盖，验收矩阵里的「3 次 attempt」永远走不到。
+		return Result{}, fmt.Errorf("%w: %w: fault build_unreachable", ErrBuildInfra, ErrBuildInfraTransient)
 	}
 	var doc ciDoc
 	if len(req.CIJSON) > 0 {
@@ -387,7 +522,16 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 	}
 
 	runDir := w.runDir(req.RunID)
-	defer w.cleanup(context.WithoutCancel(ctx), runDir, req.RunID)
+	// 远端工作目录必须核验真的删掉了：rd 失败在此前是静默的，泄漏的目录既占构建机磁盘，
+	// 也会让下一轮复用同名目录时读到上一轮的残渣。核验失败就失败关闭（err == nil 时）。
+	defer func() {
+		if cerr := w.cleanup(context.WithoutCancel(ctx), runDir); cerr != nil && err == nil {
+			if res.RootDir != "" {
+				_ = os.RemoveAll(res.RootDir)
+			}
+			err = fmt.Errorf("%w: %v", ErrBuildInfra, cerr)
+		}
+	}()
 
 	fingerprint, err := w.EnvFingerprint(ctx)
 	if err != nil {
@@ -406,7 +550,7 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 			_ = os.RemoveAll(resultDir)
 		}
 	}()
-	res := Result{
+	res = Result{
 		RootDir:        resultDir,
 		ProductsDir:    filepath.Join(resultDir, "products"),
 		ManifestPath:   filepath.Join(resultDir, "manifest.sha256"),
@@ -430,16 +574,24 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stdout, stderr, err := w.exec(bctx, w.sshArgv(w.mainScript(runDir, script, prod, nonce)...), tarFile)
-	logBytes := append(append([]byte{}, stdout...), stderr...)
-	_ = os.WriteFile(res.LogPath, logBytes, 0o600)
+	// 构建输出直接写进日志文件；内存里只留协议行与有限尾部（WIN-P1-1）。
+	sink := newMarkerSink(nonce)
+	logFile, lerr := os.OpenFile(res.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if lerr != nil {
+		return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, lerr)
+	}
+	defer logFile.Close()
+	stderr, err := w.execStream(bctx, w.sshArgv(w.mainScript(runDir, script, prod, nonce)...), tarFile,
+		io.MultiWriter(logFile, sink))
+	_, _ = logFile.Write(stderr)
+	stdout := sink.stdout()
 	if err != nil {
-		if bctx.Err() != nil {
-			w.killRun(context.WithoutCancel(ctx), req.RunID, nonce)
-		}
+		// 没拿到 DONE 就意味着远端可能还在跑：不只是超时，SSH 断开、脚本崩溃都会留下
+		// 一个占着工作目录与 CPU 的构建。此前只在 ctx 超时时 kill。
+		killNote := w.killUnfinished(context.WithoutCancel(ctx), req.RunID, nonce, stdout)
 		// 必须用构建自己的 ctx 分类：BuildTimeout 杀 ssh 得到的是 ExitError(-1)，
 		// 用父 ctx 分类会把超时误判成 build_failed（不可重试）。
-		return Result{}, w.classify(bctx, err, stdout, stderr, nonce)
+		return Result{}, withNote(w.classify(bctx, err, stdout, stderr, nonce), killNote)
 	}
 	if hasProtocolMarker(stdout, nonce, "INFRA") {
 		return Result{}, fmt.Errorf("%w: %w: %s", ErrBuildInfra, ErrBuildInfraTransient, tailText(stdout, 400))
@@ -460,7 +612,8 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %w: source sha mismatch remote=%s local=%s", ErrBuildInfra, ErrBuildInfraTransient, sha, want)
 	}
 	if !hasProtocolMarker(stdout, nonce, "DONE") {
-		return Result{}, fmt.Errorf("%w: missing trusted completion marker", ErrBuildInfra)
+		return Result{}, withNote(fmt.Errorf("%w: missing trusted completion marker", ErrBuildInfra),
+			w.killUnfinished(context.WithoutCancel(ctx), req.RunID, nonce, stdout))
 	}
 	manifestData, err := parseManifest(stdout, nonce)
 	if err != nil {
@@ -473,12 +626,31 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %v", ErrBuildInfra, err)
 	}
 	if len(prod) > 0 {
-		if err := w.downloadProducts(bctx, runDir, manifestData, res.ProductsDir); err != nil {
-			return Result{}, err
+		if derr := w.downloadProducts(bctx, runDir, manifestData, res.ProductsDir); derr != nil {
+			return Result{}, derr
 		}
 	}
 	buildOK = true
 	return res, nil
+}
+
+// withNote 把清理失败的原因挂到已分类的错误后面，同时保留 sentinel 可判定。
+func withNote(err error, note string) error {
+	if note == "" {
+		return err
+	}
+	return fmt.Errorf("%w; %s", err, note)
+}
+
+// killUnfinished 在没有 DONE 的情况下回收远端构建；返回可读的失败原因（空串表示成功/无需）。
+func (w *windowsCI) killUnfinished(ctx context.Context, runID, nonce string, stdout []byte) string {
+	if hasProtocolMarker(stdout, nonce, "DONE") {
+		return ""
+	}
+	if kerr := w.killRun(ctx, runID, nonce); kerr != nil {
+		return "remote process cleanup: " + kerr.Error()
+	}
+	return ""
 }
 
 // mainScript builds the remote PowerShell script for one run: receive tar,
@@ -538,43 +710,100 @@ func (w *windowsCI) downloadProducts(ctx context.Context, runDir string, manifes
 		}
 		quoted = append(quoted, `"`+n+`"`)
 	}
-	stdout, stderr, err := w.exec(ctx, w.sshArgv(quoted...), nil)
-	if err != nil {
-		return w.classify(ctx, err, stdout, stderr, "")
+	// 产物 tar 直接流进解包器：整包驻留内存等于把构建产物的体积压进控制器
+	// （上限就是 source 的 MaxTotalBytes）。
+	pr, pw := io.Pipe()
+	execErr := make(chan error, 1)
+	go func() {
+		_, serr := w.execStream(ctx, w.sshArgv(quoted...), nil, pw)
+		if serr != nil {
+			_ = pw.CloseWithError(serr)
+			execErr <- serr
+			return
+		}
+		_ = pw.Close()
+		execErr <- nil
+	}()
+	xerr := extractProducts(pr, manifestData, dir)
+	// 解包提前返回（sha 不符、超限）时必须先关掉读端，否则还在写管道的 exec
+	// goroutine 会永远阻塞，<-execErr 就把整个构建挂死。
+	_ = pr.Close()
+	cerr := <-execErr
+	if xerr != nil {
+		return xerr
 	}
-	return extractProducts(stdout, manifestData, dir)
+	if cerr != nil {
+		return w.classify(ctx, cerr, nil, nil, "")
+	}
+	return nil
 }
 
 // killRun 超时后杀远端构建进程树：脚本把 nonce 和自身 PID 写进 run.pid，
 // 只有同时匹配控制器下发 nonce 的记录才允许进入 taskkill。
-func (w *windowsCI) killRun(ctx context.Context, runID, nonce string) {
+// killRun 超时/失败后回收远端构建进程树。
+// 两道身份核验：run.pid 里的记录必须带本次 nonce；而且该 PID 现在的命令行必须仍指向
+// 这个 run 的工作目录——PID 会被复用，光凭 pid+nonce 就能把别人的进程杀了。
+func (w *windowsCI) killRun(ctx context.Context, runID, nonce string) error {
 	if !protocolNonceRE.MatchString(nonce) {
-		return
+		return errors.New("kill: invalid protocol nonce")
 	}
 	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	pidPath := w.runDir(runID) + `\run.pid`
+	runDir := w.runDir(runID)
+	pidPath := runDir + `\run.pid`
 	script := "$ErrorActionPreference = 'Stop'\n" +
+		"if (-not (Test-Path -LiteralPath '" + psQuote(pidPath) + "')) { exit 0 }\n" +
 		"Get-Content -LiteralPath '" + psQuote(pidPath) + "'\n"
 	out, _, err := w.exec(kctx, w.sshArgv(psCommand(script)...), nil)
 	if err != nil {
-		return
+		return fmt.Errorf("kill: read run.pid: %w", err)
 	}
 	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) == 0 {
+		return nil // 目录或记录已不在：没有 owned 进程可杀
+	}
 	if len(fields) != 2 || fields[0] != nonce {
-		return
+		return fmt.Errorf("kill: run.pid record is not nonce-bound")
 	}
 	pid, perr := strconv.Atoi(fields[1])
 	if perr != nil || pid <= 0 {
-		return
+		return fmt.Errorf("kill: bad pid %q", fields[1])
 	}
-	_, _, _ = w.exec(kctx, w.sshArgv("taskkill /T /F /PID "+strconv.Itoa(pid)), nil)
+	// 身份核验：命令行必须引用本 run 的工作目录。
+	check := "$ErrorActionPreference = 'Stop'\n" +
+		"$p = Get-CimInstance Win32_Process -Filter 'ProcessId=" + strconv.Itoa(pid) + "'\n" +
+		"if (-not $p) { exit 0 }\n" +
+		"if ($p.CommandLine -notlike '*" + psQuote(runDir) + "*') { Write-Output 'PVECI-KILL-MISMATCH' }\n"
+	cout, _, cerr := w.exec(kctx, w.sshArgv(psCommand(check)...), nil)
+	if cerr != nil {
+		return fmt.Errorf("kill: verify pid %d: %w", pid, cerr)
+	}
+	if strings.Contains(string(cout), "PVECI-KILL-MISMATCH") {
+		return fmt.Errorf("kill: pid %d no longer belongs to %s", pid, runDir)
+	}
+	if _, _, terr := w.exec(kctx, w.sshArgv("taskkill /T /F /PID "+strconv.Itoa(pid)), nil); terr != nil {
+		return fmt.Errorf("kill: taskkill %d: %v", pid, terr)
+	}
+	return nil
 }
 
-func (w *windowsCI) cleanup(ctx context.Context, runDir, runID string) {
+// cleanup 删除远端工作目录并核验结果：rd 失败此前是静默的。
+func (w *windowsCI) cleanup(ctx context.Context, runDir string) error {
 	kctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_, _, _ = w.exec(kctx, w.sshArgv(`rd /s /q "`+runDir+`"`), nil)
+	if _, _, err := w.exec(kctx, w.sshArgv(`rd /s /q "`+runDir+`"`), nil); err != nil {
+		return fmt.Errorf("cleanup: %w", err)
+	}
+	script := "$ErrorActionPreference = 'Stop'\n" +
+		"if (Test-Path -LiteralPath '" + psQuote(runDir) + "') { Write-Output 'PVECI-CLEANUP-RESIDUE' }\n"
+	out, _, err := w.exec(kctx, w.sshArgv(psCommand(script)...), nil)
+	if err != nil {
+		return fmt.Errorf("cleanup: verify: %w", err)
+	}
+	if strings.Contains(string(out), "PVECI-CLEANUP-RESIDUE") {
+		return fmt.Errorf("cleanup: %s still present after removal", runDir)
+	}
+	return nil
 }
 
 func shaLine(stdout []byte, nonce string) (string, bool) {
@@ -627,7 +856,7 @@ func manifestNames(manifest []byte) ([]string, error) {
 
 // extractProducts unpacks the downloaded tar into dir and verifies every file
 // against the build-host manifest.
-func extractProducts(stream, manifestData []byte, dir string) error {
+func extractProducts(stream io.Reader, manifestData []byte, dir string) error {
 	want := map[string]string{}
 	for _, line := range strings.Split(string(manifestData), "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -643,7 +872,7 @@ func extractProducts(stream, manifestData []byte, dir string) error {
 		want[m[2]] = m[1]
 	}
 	got := map[string]bool{}
-	tr := tar.NewReader(bytes.NewReader(stream))
+	tr := tar.NewReader(stream)
 	var total int64
 	for {
 		hdr, err := tr.Next()
