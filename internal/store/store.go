@@ -216,7 +216,7 @@ func sqlMigration(version int, file string) migration {
 // SchemaTargetVersion 是本二进制认识的最新 schema 版本。
 // 加 schema 变更的做法：在 schemaMigrations 末尾追加一条（版本 = 上一条 + 1），
 // 并把这里 +1；已发布的迁移文件不再改动（v1 = schema.sql 基线，v2 = 热路径索引）。
-const SchemaTargetVersion = 5
+const SchemaTargetVersion = 6
 
 var schemaMigrations = []migration{
 	sqlMigration(1, "schema.sql"),
@@ -224,6 +224,23 @@ var schemaMigrations = []migration{
 	{version: 3, apply: backfillLegacySnapshotCreatedAt},
 	sqlMigration(4, "migration_v4.sql"),
 	sqlMigration(5, "migration_v5.sql"),
+	{version: 6, apply: addTokenLastUsed},
+}
+
+// addTokenLastUsed 给 tokens 补 last_used（spec §25.3：回收孤儿凭据要靠它区分「仍在用」
+// 与「半年没用」）。SQLite 没有 ADD COLUMN IF NOT EXISTS，而 Migrate 的契约是幂等
+// （版本号被重置或半截迁移重跑时必须能再走一遍），所以先查表结构再决定是否 ALTER。
+func addTokenLastUsed(ctx context.Context, tx *sql.Tx) error {
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT count(*) FROM pragma_table_info('tokens') WHERE name='last_used'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `ALTER TABLE tokens ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0`)
+	return err
 }
 
 // backfillLegacySnapshotCreatedAt：旧版本 PutSnapshot 不填 created_at，存量登记行落成 0，
@@ -1288,6 +1305,20 @@ func (s *Store) CreateCluster(ctx context.Context, id, node string) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO clusters(id, node) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET node=excluded.node`, id, node)
 	return err
+}
+
+// GetCluster 取单个集群登记（ErrNotFound 表示未注册）。CreateCluster 是 UPSERT：
+// 同 id 可以直接把集群指到另一个节点，调用方要靠这里拿到改之前的节点才能留痕。
+func (s *Store) GetCluster(ctx context.Context, id string) (*Cluster, error) {
+	var c Cluster
+	err := s.db.QueryRowContext(ctx, `SELECT id, node FROM clusters WHERE id=?`, id).Scan(&c.ID, &c.Node)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 func (s *Store) ListClusters(ctx context.Context) ([]Cluster, error) {

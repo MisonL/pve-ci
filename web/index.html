@@ -57,7 +57,9 @@
       tr.appendChild(resTd);
       const timeTd = document.createElement('td');
       timeTd.className = 'time';
-      timeTd.textContent = r.createdAt ? new Date(r.createdAt).toLocaleString('zh-CN', {hour12: false}) : '-';
+      // 表头写的是 started：取 startedAt，不是 createdAt（排队中的 run 只有 createdAt，
+      // 把它当开始时间显示会让人以为构建已经开始了）。
+      timeTd.textContent = r.startedAt ? new Date(r.startedAt).toLocaleString('zh-CN', {hour12: false}) : '-';
       tr.appendChild(timeTd);
       tb.appendChild(tr);
     }

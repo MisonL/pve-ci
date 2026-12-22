@@ -13,7 +13,7 @@ import (
 func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "create_user", "users", "org admin required")
 		return
 	}
 	var body struct {
@@ -72,7 +72,7 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminDisableUser(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "disable_user", r.PathValue("id"), "org admin required")
 		return
 	}
 	id := r.PathValue("id")
@@ -105,7 +105,7 @@ func (s *Server) adminDisableUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "change_password", r.PathValue("id"), "org admin required")
 		return
 	}
 	id := r.PathValue("id")

@@ -12,11 +12,13 @@ import (
 	"html"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -153,7 +155,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.health(w, r)
 		return
 	}
-	if !s.rateAllowed(clientIP(r)) {
+	if ok, retry := s.rateAllowed(clientIP(r)); !ok {
+		// spec §25.4/§限流：429 要带 Retry-After，否则客户端只能盲等重试；并要留痕。
+		secs := int(math.Ceil(retry.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		s.auditAnonDenied(r, "rate_limited")
 		s.writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
 	}
@@ -276,28 +285,37 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// auditAuthFailure 给认证失败留痕，但按 IP 限频（每分钟至多一行）：
-// 匿名流量不能无限撑大审计表，同时失败尝试仍可追溯。
-func (s *Server) auditAuthFailure(r *http.Request) {
+// auditAnonDenied 给「没有主体的拒绝」（认证失败、限流、跨源登录）留痕，
+// 按 action+IP 限频（每分钟至多一行）：这三类都是匿名流量就能触发的，不限频的话
+// 拒绝本身会变成灌审计表的入口，同时失败尝试仍可追溯。
+func (s *Server) auditAnonDenied(r *http.Request, action string) {
 	ip := clientIP(r)
+	key := action + "|" + ip
 	now := s.now()
 	s.mu.Lock()
 	if s.authFailAt == nil {
 		s.authFailAt = map[string]time.Time{}
 	}
-	if last, ok := s.authFailAt[ip]; ok && now.Sub(last) < time.Minute {
+	if last, ok := s.authFailAt[key]; ok && now.Sub(last) < time.Minute {
 		s.mu.Unlock()
 		return
 	}
 	if len(s.authFailAt) > 4096 {
 		s.authFailAt = map[string]time.Time{}
 	}
-	s.authFailAt[ip] = now
+	s.authFailAt[key] = now
 	s.mu.Unlock()
-	_ = s.cfg.Store.AppendAudit(r.Context(), "", "authenticate", ip, "denied", nil)
+	_ = s.cfg.Store.AppendAudit(r.Context(), "", action, ip, "denied", nil)
 }
 
-func (s *Server) rateAllowed(ip string) bool {
+// auditAuthFailure 给认证失败留痕（按 IP 限频，见 auditAnonDenied）。
+func (s *Server) auditAuthFailure(r *http.Request) {
+	s.auditAnonDenied(r, "authenticate")
+}
+
+// rateAllowed 报告该 IP 是否放行；拒绝时第二个返回值是「最早那条记录出窗还需多久」，
+// 供 Retry-After 使用（返回整分钟会让客户端多等近一倍）。
+func (s *Server) rateAllowed(ip string) (bool, time.Duration) {
 	limit := s.cfg.RateLimit
 	if limit <= 0 {
 		limit = ratePerMinute
@@ -332,10 +350,10 @@ func (s *Server) rateAllowed(ip string) bool {
 	}
 	if len(kept) >= limit {
 		s.rates[ip] = kept
-		return false
+		return false, time.Minute - now.Sub(kept[0])
 	}
 	s.rates[ip] = append(kept, now)
-	return true
+	return true, 0
 }
 
 // projectRole 返回主体在项目上的有效角色：PAT 只在自己的项目内生效。
@@ -485,12 +503,22 @@ func (s *Server) readJSON(w http.ResponseWriter, r *http.Request, dst any) bool 
 	return true
 }
 
+// deny 把「权限不足」的两个动作绑在一起：留 denied 审计 + 回 403。
+// 此前每个 handler 手写这两步，漏掉审计的分支就是越权探测的空白区（spec §25.4）。
+func (s *Server) deny(w http.ResponseWriter, r *http.Request, actor, action, target, msg string) {
+	s.auditDenied(r, actor, action, target)
+	s.writeErr(w, http.StatusForbidden, "forbidden", msg)
+}
+
 func (s *Server) auditDenied(r *http.Request, actor, action, target string) {
 	_ = s.cfg.Store.AppendAudit(r.Context(), actor, action, target, "denied", map[string]any{"path": r.URL.Path})
 }
 
-func (s *Server) audit(ctx context.Context, actor, action, target, result string, detail map[string]any) {
-	_ = s.cfg.Store.AppendAudit(ctx, actor, action, target, result, detail)
+// audit 写一条审计并返回存储错误。调用方可以忽略返回值（多数读路径无所谓），
+// 但「已经发生的副作用」那类事件（铸凭据、改拓扑、删项目）必须检查：审计写失败一次，
+// 该事件在追责视图里就不存在了。
+func (s *Server) audit(ctx context.Context, actor, action, target, result string, detail map[string]any) error {
+	return s.cfg.Store.AppendAudit(ctx, actor, action, target, result, detail)
 }
 
 // ---------- health ----------
@@ -516,6 +544,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !loginOriginAllowed(r) {
+		// 跨源登录没有主体（认证之前），所以不走 deny()：按 action+IP 限频留痕后回 403。
+		s.auditAnonDenied(r, "login_origin_denied")
 		s.writeErr(w, http.StatusForbidden, "forbidden", "cross-origin login rejected")
 		return
 	}

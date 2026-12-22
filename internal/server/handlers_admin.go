@@ -41,7 +41,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "create_project", "projects", "org admin required")
 		return
 	}
 	var body struct{ ID, Name string }
@@ -73,7 +73,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "delete_project", r.PathValue("id"), "org admin required")
 		return
 	}
 	id := r.PathValue("id")
@@ -122,7 +122,7 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageMembers) && !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		s.deny(w, r, sub.ID, "list_members", id, "manage_members required")
 		return
 	}
 	members, err := s.cfg.Store.ListMembers(r.Context(), id)
@@ -140,7 +140,7 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageMembers) && !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		s.deny(w, r, sub.ID, "add_member", id, "manage_members required")
 		return
 	}
 	var body struct{ UserID, Role string }
@@ -184,7 +184,7 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageMembers) && !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_members required")
+		s.deny(w, r, sub.ID, "remove_member", id, "manage_members required")
 		return
 	}
 	uid := r.PathValue("uid")
@@ -341,7 +341,7 @@ func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		s.deny(w, r, sub.ID, "create_token", id, "manage_tokens required")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
@@ -377,20 +377,29 @@ func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tid, plain, err := s.cfg.Auth.CreateToken(r.Context(), sub, id, body.Role, 90*24*time.Hour)
 	if err != nil {
-		_ = s.cfg.Store.AbortTokenIssue(r.Context(), sub.ID, id, key)
+		// 断开时也要回滚占位：pending 留着的话同一 idempotency key 一小时内只能拿到
+		// 「仍在进行」，而那枚令牌其实从没发出去。
+		_ = s.cfg.Store.AbortTokenIssue(context.WithoutCancel(r.Context()), sub.ID, id, key)
 		if errors.Is(err, auth.ErrForbidden) {
-			s.writeErr(w, http.StatusForbidden, "forbidden", "token role exceeds issuer role")
+			s.deny(w, r, sub.ID, "create_token", id, "token role exceeds issuer role")
 			return
 		}
 		s.internalErr(w, r, "createProjectToken", err)
 		return
 	}
-	if cerr := s.cfg.Store.CompleteTokenIssue(r.Context(), sub.ID, id, key, tid); cerr != nil {
+	if cerr := s.cfg.Store.CompleteTokenIssue(context.WithoutCancel(r.Context()), sub.ID, id, key, tid); cerr != nil {
 		// 令牌已铸出但幂等记录没补上：记录错误即可（同一 key 的后续重放会拿到 409），
 		// 不回滚凭据——回滚会丢一枚已经发给调用方的 token。
 		s.logf("createProjectToken: complete issue record: %v", cerr)
 	}
-	s.audit(r.Context(), sub.ID, "create_token", id, "ok", map[string]any{"role": body.Role})
+	// 授权事件（谁在项目上铸了凭据）与凭据事件（auth 侧的 token_created）分两条：target
+	// 不同（项目 / 令牌），这里带上 tokenId 让两条能对上。写失败不能静默——令牌已经发出去了，
+	// 没有这条记录它就只存在于调用方机器上。ctx 用 WithoutCancel：客户端在响应到达前断开时
+	// 这条审计仍然要落库。
+	if aerr := s.audit(context.WithoutCancel(r.Context()), sub.ID, "create_token", id, "ok",
+		map[string]any{"role": body.Role, "tokenId": tid}); aerr != nil {
+		s.logf("createProjectToken audit %s/%s: %v", id, tid, aerr)
+	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"id": tid, "token": plain, "role": body.Role})
 }
 
@@ -398,7 +407,7 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		s.deny(w, r, sub.ID, "list_tokens", id, "manage_tokens required")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
@@ -413,31 +422,66 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, r, "listProjectTokens", err)
 		return
 	}
-	if toks == nil {
-		toks = []store.Token{}
+	s.writeJSON(w, http.StatusOK, tokenViews(toks))
+}
+
+// tokenViews 把 store 行转成对外视图：omitempty 对 time.Time 无效（结构体永远「非零」），
+// 未吊销的令牌会带着 "revokedAt":"0001-01-01T00:00:00Z" 出门，读的人分不清「没吊销」和
+// 「公元 1 年吊销」；不设过期时间的令牌同理。零值一律省略。
+func tokenViews(toks []store.Token) []map[string]any {
+	out := make([]map[string]any, 0, len(toks))
+	for _, t := range toks {
+		row := map[string]any{
+			"id": t.ID, "projectId": t.ProjectID, "subject": t.Subject,
+			"role": t.Role, "createdAt": t.CreatedAt,
+		}
+		if !t.ExpiresAt.IsZero() {
+			row["expiresAt"] = t.ExpiresAt
+		}
+		if !t.RevokedAt.IsZero() {
+			row["revokedAt"] = t.RevokedAt
+		}
+		if !t.LastUsed.IsZero() {
+			row["lastUsed"] = t.LastUsed
+		}
+		out = append(out, row)
 	}
-	s.writeJSON(w, http.StatusOK, toks)
+	return out
+}
+
+// tokenWriteStatus 把令牌写操作的存储错误映射成 HTTP 码：只有「确实找不到」才是 404。
+// 此前一律 404，DB 抖动会被读成「这枚令牌不存在」，运维据此放弃回收孤儿凭据。
+func tokenWriteStatus(err error) int {
+	if errors.Is(err, store.ErrNotFound) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
 }
 
 func (s *Server) revokeProjectToken(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "manage_tokens required")
+		s.deny(w, r, sub.ID, "revoke_token", id, "manage_tokens required")
 		return
 	}
-	if err := s.cfg.Store.RevokeToken(r.Context(), id, r.PathValue("tid")); err != nil {
-		s.writeErr(w, http.StatusNotFound, "not_found", "token not found")
+	tid := r.PathValue("tid")
+	if err := s.cfg.Store.RevokeToken(r.Context(), id, tid); err != nil {
+		// 只有「确实找不到」才是 404：存储故障报成不存在，会让人以为令牌本来就没有而放弃回收。
+		s.writeErr(w, tokenWriteStatus(err), "not_found", "token not found")
 		return
 	}
-	s.audit(r.Context(), sub.ID, "revoke_token", id, "ok", nil)
+	if aerr := s.audit(context.WithoutCancel(r.Context()), sub.ID, "revoke_token", id, "ok",
+		map[string]any{"tokenId": tid}); aerr != nil {
+		s.logf("revokeProjectToken audit %s/%s: %v", id, tid, aerr)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) adminAddCluster(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "add_cluster", "clusters", "org admin required")
 		return
 	}
 	var body struct{ ID, Node string }
@@ -448,9 +492,23 @@ func (s *Server) adminAddCluster(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusUnprocessableEntity, "bad_cluster", "invalid cluster id or node")
 		return
 	}
+	// UPSERT：同 id 换 node 是「改指向」而不是新建。不记下被替换的节点，事后就无法回答
+	// 「c1 是什么时候被挪到另一个节点上的、谁挪的」——这是拓扑级变更（spec §25.4）。
+	prev, gerr := s.cfg.Store.GetCluster(r.Context(), body.ID)
+	if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+		s.logf("adminAddCluster lookup %s: %v", body.ID, gerr)
+	}
 	if err := s.cfg.Store.CreateCluster(r.Context(), body.ID, body.Node); err != nil {
 		s.internalErr(w, r, "adminAddCluster", err)
 		return
+	}
+	detail := map[string]any{"node": body.Node}
+	if prev != nil && prev.Node != body.Node {
+		detail["previousNode"] = prev.Node
+		detail["replaced"] = true
+	}
+	if aerr := s.audit(context.WithoutCancel(r.Context()), sub.ID, "add_cluster", body.ID, "ok", detail); aerr != nil {
+		s.logf("adminAddCluster audit %s: %v", body.ID, aerr)
 	}
 	s.writeJSON(w, http.StatusCreated, store.Cluster{ID: body.ID, Node: body.Node})
 }
@@ -458,7 +516,7 @@ func (s *Server) adminAddCluster(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminListTokens(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "list_tokens", "tokens", "org admin required")
 		return
 	}
 	toks, err := s.cfg.Store.ListTokens(r.Context(), "")
@@ -466,16 +524,13 @@ func (s *Server) adminListTokens(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, r, "adminListTokens", err)
 		return
 	}
-	if toks == nil {
-		toks = []store.Token{}
-	}
-	s.writeJSON(w, http.StatusOK, toks)
+	s.writeJSON(w, http.StatusOK, tokenViews(toks))
 }
 
 func (s *Server) adminReap(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "reap", "host", "org admin required")
 		return
 	}
 	if s.cfg.Worker == nil {
@@ -496,7 +551,7 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	// 全集群分配视图含各项目 run 信息：只对组织管理员开放。
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "read_capacity", "capacity", "org admin required")
 		return
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
@@ -522,7 +577,7 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	// 全局视图仍是组织管理员专属，项目级 PAT 也不能看全局。
 	if project := r.URL.Query().Get("project"); project != "" {
 		if !s.can(r.Context(), sub, project, auth.ActionReadAudit) {
-			s.writeErr(w, http.StatusForbidden, "forbidden", "read_audit role required")
+			s.deny(w, r, sub.ID, "list_audit", project, "read_audit role required")
 			return
 		}
 		rows, err := s.cfg.Store.ListAuditForProject(r.Context(), project, 200)
@@ -537,7 +592,7 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if effectiveOrgRole(sub) != "admin" || sub.TokenProject != "" {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "list_audit", "audit", "org admin required")
 		return
 	}
 	rows, err := s.cfg.Store.ListAudit(r.Context(), 200)

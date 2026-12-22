@@ -104,7 +104,7 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusConflict, "idempotency_conflict", "same key with a different request body")
 		return
 	case errors.Is(err, worker.ErrSnapshotForbidden):
-		s.writeErr(w, http.StatusForbidden, "forbidden", "snapshot belongs to another actor")
+		s.deny(w, r, sub.ID, "submit_run", body.TarSHA, "snapshot belongs to another actor")
 		return
 	case errors.Is(err, worker.ErrTemplateMismatch):
 		s.writeErr(w, http.StatusUnprocessableEntity, "config_template_mismatch",
@@ -264,10 +264,9 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.can(r.Context(), sub, run.Project, auth.ActionReadLogs) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "read_logs role required")
-		return
-	}
+	// 没有第二道 read_logs 门：日志授权完全由 runOrErr 的 read_run 决定。角色表里每个有
+	// read_run 的角色都有 read_logs（auth/roles.go），所以原来那道判定永远为假 —— 留着会让
+	// 人以为日志有独立的权限维度（SRV-P3-9）。
 	step := r.PathValue("step")
 	if !validStepName(step) {
 		s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid step name")
@@ -469,7 +468,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 	own := run.Actor == sub.ID && s.can(r.Context(), sub, run.Project, auth.ActionCancelOwn)
 	other := s.can(r.Context(), sub, run.Project, auth.ActionCancelOther)
 	if !own && !other {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "cancel not allowed")
+		s.deny(w, r, sub.ID, "cancel_run", run.ID, "cancel not allowed")
 		return
 	}
 	if run.State == "done" {
@@ -551,7 +550,7 @@ func (s *Server) listClusters(w http.ResponseWriter, r *http.Request) {
 	}
 	// 集群清单是全局基础设施元数据（节点地址），与 capacity 同口径只对组织管理员开放。
 	if !s.isOrgAdmin(sub) {
-		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		s.deny(w, r, sub.ID, "list_clusters", "clusters", "org admin required")
 		return
 	}
 	clusters, err := s.cfg.Store.ListClusters(r.Context())

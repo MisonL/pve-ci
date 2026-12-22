@@ -30,6 +30,9 @@ type Token struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	ExpiresAt  time.Time `json:"expiresAt"`
 	RevokedAt  time.Time `json:"revokedAt,omitempty"`
+	// LastUsed 是这枚 PAT 最近一次通过认证的时间（节流写入，见 TouchToken）。
+	// 0/零值表示从未使用过——对外视图里零值省略，不外发 0001-01-01。
+	LastUsed time.Time `json:"lastUsed,omitempty"`
 }
 
 func (s *Store) CreateUserRow(ctx context.Context, id, name, passwordHash, orgRole string) error {
@@ -165,6 +168,19 @@ func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
 	return err
 }
 
+// TouchTokenInterval 是 last_used 的最小推进间隔。认证是热路径：一发一行 UPDATE 会把
+// SQLite 变成串行瓶颈，而「多久没用」的判断精度到分钟就够了。
+const TouchTokenInterval = 60 * time.Second
+
+// TouchToken 记录令牌被使用的时间，节流放在 SQL 里（只有超过间隔才写），因此既不需要
+// 读改写，也不怕并发重复推进。窗口内被跳过不算错误。
+func (s *Store) TouchToken(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE tokens SET last_used=? WHERE id=? AND last_used <= ?`,
+		s.timeToDB(at), id, s.timeToDB(at.Add(-TouchTokenInterval)))
+	return err
+}
+
 func (s *Store) InsertToken(ctx context.Context, v Token) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO tokens(id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at)
@@ -175,11 +191,11 @@ func (s *Store) InsertToken(ctx context.Context, v Token) error {
 
 func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 	var v Token
-	var created, exp, rev int64
+	var created, exp, rev, used int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at
+		`SELECT id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at, last_used
 		 FROM tokens WHERE secret_hash=?`, hash).
-		Scan(&v.ID, &v.ProjectID, &v.Subject, &v.Role, &v.SecretHash, &created, &exp, &rev)
+		Scan(&v.ID, &v.ProjectID, &v.Subject, &v.Role, &v.SecretHash, &created, &exp, &rev, &used)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -187,6 +203,7 @@ func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 		return nil, err
 	}
 	v.CreatedAt, v.ExpiresAt, v.RevokedAt = dbToTime(created), dbToTime(exp), dbToTime(rev)
+	v.LastUsed = dbToTime(used)
 	return &v, nil
 }
 
@@ -211,7 +228,7 @@ func (s *Store) RevokeTokensForSubject(ctx context.Context, subject string) erro
 
 func (s *Store) ListTokens(ctx context.Context, projectID string) ([]Token, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at
+		`SELECT id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at, last_used
 		 FROM tokens WHERE (?='' OR project_id=?) ORDER BY created_at DESC`, projectID, projectID)
 	if err != nil {
 		return nil, err
@@ -220,11 +237,12 @@ func (s *Store) ListTokens(ctx context.Context, projectID string) ([]Token, erro
 	var out []Token
 	for rows.Next() {
 		var v Token
-		var created, exp, rev int64
-		if err := rows.Scan(&v.ID, &v.ProjectID, &v.Subject, &v.Role, &v.SecretHash, &created, &exp, &rev); err != nil {
+		var created, exp, rev, used int64
+		if err := rows.Scan(&v.ID, &v.ProjectID, &v.Subject, &v.Role, &v.SecretHash, &created, &exp, &rev, &used); err != nil {
 			return nil, err
 		}
 		v.CreatedAt, v.ExpiresAt, v.RevokedAt = dbToTime(created), dbToTime(exp), dbToTime(rev)
+		v.LastUsed = dbToTime(used)
 		out = append(out, v)
 	}
 	return out, rows.Err()

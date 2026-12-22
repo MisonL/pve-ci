@@ -726,7 +726,7 @@ func TestRateLimiterEvictionKeepsActiveBuckets(t *testing.T) {
 	}
 	fx.s.rates["203.0.113.9"] = active
 	fx.s.mu.Unlock()
-	if fx.s.rateAllowed("203.0.113.9") {
+	if ok, _ := fx.s.rateAllowed("203.0.113.9"); ok {
 		t.Fatal("active client's window was wiped by eviction")
 	}
 }

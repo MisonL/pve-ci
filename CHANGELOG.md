@@ -87,6 +87,31 @@
 
 ### Fixed
 
+- 越权探测不再无痕（SRV-P2-2）：22 处只回 403 不写审计的分支统一走 `Server.deny`
+  （审计 + 403 一起发生，动作名与既有 `add_member`/`publish_config` 同源）。此前「谁在访问
+  自己无权访问的项目/令牌/集群/审计接口」在 `audit_log` 里完全看不见，而已经留痕的几处
+  说明这本就是设计意图。
+- 限流响应可行动（SRV-P3-3）：429 现在带 `Retry-After`（按滑动窗口里最早一条记录出窗的
+  剩余秒数，不是谎报整分钟），并按 `action+IP` 每分钟至多一行写审计——匿名流量触发限流
+  也要留痕，但不能让限流本身变成灌审计表的入口。
+- 令牌视图不再发零值时间戳（SRV-P3-1）：`omitempty` 对 `time.Time` 无效，每枚有效 PAT 都带着
+  `"revokedAt":"0001-01-01T00:00:00Z"`，读的人分不清「没吊销」与「公元 1 年吊销」。
+- PAT 记录 `last_used`（SRV-P3-2，spec §25.3）：新增幂等的 schema v6 迁移（SQLite 没有
+  `ADD COLUMN IF NOT EXISTS`，先查 `pragma_table_info` 再 ALTER），认证成功时按分钟节流写入
+  （节流放在 SQL 的 WHERE 里，不做读改写）。轮换密钥时终于能区分「仍在用」与「半年没用」的
+  孤儿凭据；记账写失败只记日志，不把在用集成打挂。
+- 令牌操作可追责（SRV-P3-5/P3-6/P3-7）：`revoke` 只在确实「找不到」时报 404（存储故障报 404
+  会让人以为令牌本就不存在而放弃回收）；审计 target 之外带上 `tokenId`，与 auth 侧的
+  `token_created` 能对上；`audit` 现在返回错误，铸凭据/改拓扑这类已发生的副作用写审计失败
+  会记服务端日志；`AbortTokenIssue`/`CompleteTokenIssue` 与这些审计改用 `WithoutCancel`，
+  客户端在响应到达前断开时不会留下「pending 占位 + 已发出的 PAT」这种审计上看不见的孤儿。
+- 集群注册留痕（SRV-P2-1）：`POST /v1/admin/clusters` 是 UPSERT，同 id 换 node 此前静默改完，
+  事后答不上「c1 是谁在什么时候挪到另一个节点的」。现在成功也写审计，并记录被替换的节点。
+- 删掉 `getLogs` 里永远为假的 `read_logs` 判定（SRV-P3-9）：角色表里每个有 `read_run` 的角色都
+  有 `read_logs`，日志的授权实际只有一道门；留着它像是说有第二道。
+- Web UI 的 `started` 列改取 `startedAt`（SRV-P3-10）：此前显示的是 `createdAt`，排队中还没开始的
+  run 看起来像已经开跑。
+
 - 构建后端不再把远端输出整段吃进内存（WIN-P1-1）：`build.sh` 的 stdout 直接流进 `build.log`，
   内存里只留协议行（`PVECI-<nonce> …`）与有限尾部；stderr 收进 1 MiB 尾部缓冲并标注丢弃量；
   产物 tar 由 `io.Pipe` 流式解包（解包提前返回时先关读端，不挂死写侧 goroutine）。

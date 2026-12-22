@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,8 @@ type Authenticator struct {
 	lockedAt map[string]time.Time
 	rates    map[string][]time.Time
 	auditAt  map[string]time.Time // 登录失败/限流审计按 IP 节流
+	// logs 是运行日志出口（可选，nil 时静默）：非致命的存储错误要能看见，不能被吞掉。
+	logs io.Writer
 	// inflight 记录正在校验中的尝试数（按 failKey）：锁检查与失败记录之间的并发窗口
 	// 会把锁定阈值放大到"maxFailures + 并发数"，这里把在途尝试计入阈值。
 	inflight map[string]int
@@ -90,6 +93,19 @@ func NewLocal(st *store.Store, now func() time.Time) *Authenticator {
 	return &Authenticator{st: st, now: now, verify: VerifyPassword, sleep: time.Sleep,
 		fails: map[string]failRec{}, lockedAt: map[string]time.Time{}, rates: map[string][]time.Time{},
 		globalFails: map[string]failRec{}, inflight: map[string]int{}}
+}
+
+// WithLog 设置运行日志出口（链式，避免改动 NewLocal 签名波及既有调用与测试）。
+func (a *Authenticator) WithLog(w io.Writer) *Authenticator {
+	a.logs = w
+	return a
+}
+
+func (a *Authenticator) logf(format string, args ...any) {
+	if a.logs == nil {
+		return
+	}
+	fmt.Fprintf(a.logs, "auth: "+format+"\n", args...)
 }
 
 func randomHex(n int) (string, error) {
@@ -551,6 +567,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, token, bearer string) 
 		u, err := a.st.GetUserByID(ctx, tok.Subject)
 		if err != nil || u.Status != "active" {
 			return nil, ErrUnauthenticated
+		}
+		// 记录「这枚 PAT 最近被用过」（spec §25.3，节流见 store.TouchToken）。
+		// 写失败不影响认证决定：令牌与账号状态都已经核过了，last_used 只是回收孤儿凭据时
+		// 的依据；为一次记账写失败把在用集成打挂是反的。
+		if terr := a.st.TouchToken(ctx, tok.ID, now); terr != nil {
+			a.logf("touch token %s: %v", tok.ID, terr)
 		}
 		return &Subject{ID: u.ID, Name: u.Name, OrgRole: u.OrgRole, TokenProject: tok.ProjectID, TokenRole: tok.Role}, nil
 	}
