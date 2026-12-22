@@ -195,6 +195,19 @@ func (a *Authenticator) DisableUser(ctx context.Context, id string) error {
 	return a.st.RevokeTokensForSubject(ctx, id)
 }
 
+// EnableUser 重新启用被停用的账号。停用（DisableUser）吊销了该账号的全部会话与 PAT，
+// 所以恢复的只是「可以重新登录」：既有令牌不会回来。账号不存在返回 store.ErrNotFound。
+func (a *Authenticator) EnableUser(ctx context.Context, id string) error {
+	u, err := a.st.GetUserByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if u.Status == "active" {
+		return nil // 幂等：重复启用不报错，便于脚本重试
+	}
+	return a.st.SetUserStatus(ctx, id, "active")
+}
+
 // validateAccount 是建号/改口令共用的口径：名字必须是非空、≤MaxUserNameLen 的串
 // （登录侧对超长名按坏凭据拒绝），口令至少 MinPasswordLen。
 func validateAccount(name, pw string) error {

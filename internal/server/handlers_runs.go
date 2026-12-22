@@ -3,10 +3,12 @@ package server
 
 import (
 	"archive/tar"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"io/fs"
@@ -44,13 +46,24 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
 		return
 	}
+	// 与其余路由同口径拒未知字段（DisallowUnknownFields）：裸 Unmarshal 会把拼错的
+	// tarhash 静默丢掉，提交照样 202，跑出来的却是默认值。
 	var body submitBody
-	if err := json.Unmarshal(raw, &body); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
 		s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
 	if key == "" {
 		s.writeErr(w, http.StatusUnprocessableEntity, "idempotency_required", "Idempotency-Key header is required")
+		return
+	}
+	// 键长上限与令牌侧同一口径（maxIdempotencyKeyLen）：键会进永久表的唯一索引，
+	// 请求哈希对比也按全文算，不限长等于用请求头给库里灌任意大的值。
+	if len(key) > maxIdempotencyKeyLen {
+		s.writeErr(w, http.StatusUnprocessableEntity, "idempotency_required",
+			fmt.Sprintf("Idempotency-Key exceeds %d characters", maxIdempotencyKeyLen))
 		return
 	}
 	if !schema.ValidProjectSlug(body.Project) {
@@ -132,7 +145,17 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusForbidden, "forbidden", "read_run role required")
 		return
 	}
-	runs, err := s.cfg.Store.ListRuns(r.Context(), project, 50)
+	limit := runsDefaultLimit
+	if lstr := r.URL.Query().Get("limit"); lstr != "" {
+		n, perr := strconv.Atoi(lstr)
+		if perr != nil || n <= 0 || n > runsMaxLimit {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args",
+				fmt.Sprintf("limit must be between 1 and %d", runsMaxLimit))
+			return
+		}
+		limit = n
+	}
+	runs, err := s.cfg.Store.ListRuns(r.Context(), project, limit)
 	if err != nil {
 		s.internalErr(w, r, "listRuns", err)
 		return
@@ -147,6 +170,12 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 const (
 	eventsDefaultLimit = 1000
 	eventsMaxLimit     = 5000
+
+	runsDefaultLimit = 50
+	runsMaxLimit     = 200
+
+	// maxIdempotencyKeyLen 是 Idempotency-Key 的统一上限（提交 run 与签发令牌同口径）。
+	maxIdempotencyKeyLen = 200
 )
 
 func runSummary(run *store.Run) map[string]any {
@@ -177,7 +206,17 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	// after 游标解析失败此前静默按 0：客户端游标写错会把整段事件重发一遍，
+	// 看起来像事件流变长，而不是参数写错。
+	after := int64(0)
+	if aStr := r.URL.Query().Get("after"); aStr != "" {
+		n, perr := strconv.ParseInt(aStr, 10, 64)
+		if perr != nil || n < 0 {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "after must be a non-negative integer")
+			return
+		}
+		after = n
+	}
 	// 分页上限：event 表按 run 增长，无上限的读会把整段事件流一次读进内存并原样下发。
 	// 一次多取一条用来判断是否还有下一页（X-Next-After 给出续读游标）。
 	limit := eventsDefaultLimit
@@ -434,7 +473,9 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if run.State == "done" {
-		s.writeErr(w, http.StatusConflict, "run_finished", "run already finished")
+		// spec §取消语义：取消是幂等请求，终态后再取消返回 200 并说明是 no-op。
+		// 409 会让 CLI 退 30（看着像失败），调用方于是重试本来就已经结束的事。
+		s.writeJSON(w, http.StatusOK, map[string]any{"runId": run.ID, "state": run.State, "noop": true})
 		return
 	}
 	if err := s.cfg.Store.RequestCancel(r.Context(), run.ID); err != nil {

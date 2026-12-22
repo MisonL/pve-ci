@@ -542,6 +542,7 @@ func runRemoteRun(args []string) int {
 	idem := fs.String("idempotency-key", "", "idempotency key (default random)")
 	step := fs.String("step", "", "step id for logs")
 	outFile := fs.String("out", "-", "artifact output path")
+	limit := fs.Int("limit", 0, "run list: 只看最近 N 条（服务端上限 200）")
 	timeout := fs.Duration("timeout", defaultWaitTimeout, "总超时：客户端在此时长内轮询 /wait，服务端单次最多等待 2 分钟")
 	fs.Parse(rest)
 	if rejectPositional(fs) {
@@ -597,7 +598,7 @@ func runRemoteRun(args []string) int {
 		b, _ := json.Marshal(ref)
 		return printJSON(b)
 	case "list":
-		b, err := c.ListRuns(ctx, *project)
+		b, err := c.ListRuns(ctx, *project, *limit)
 		if err != nil {
 			eprintln("run list:", err)
 			return serverErrorExit(err)

@@ -354,7 +354,7 @@ func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 	// 建令牌是铸凭据：重试（超时后重投）不能留下多枚有效 PAT。
 	// 必须带 Idempotency-Key；同一 key 1 小时内重放返回 409（明文令牌只发一次，无法重放）。
 	key := r.Header.Get("Idempotency-Key")
-	if key == "" || len(key) > 200 {
+	if key == "" || len(key) > maxIdempotencyKeyLen {
 		s.writeErr(w, http.StatusUnprocessableEntity, "idempotency_required", "Idempotency-Key header is required")
 		return
 	}

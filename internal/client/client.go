@@ -174,7 +174,11 @@ func (c *Client) Login(ctx context.Context, name, password string) (string, stri
 		CSRF  string `json:"csrf"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("login: response is not JSON: %w", err)
+	}
+	if out.Token == "" {
+		// 空 cookie 存进会话后，每个后续请求都以 401 收场，而 CLI 已经说了 "logged in"。
+		return "", "", errors.New("login: server issued an empty session token")
 	}
 	c.token, c.csrf = out.Token, out.CSRF
 	return out.Token, out.CSRF, nil
@@ -273,8 +277,13 @@ func runPath(id string) string { return "/v1/runs/" + url.PathEscape(id) }
 // projectPath 把项目 id 作为一个路径段转义：含 "/" 或 ".." 的项目 id 不转义会改写路由。
 func projectPath(id string) string { return "/v1/projects/" + url.PathEscape(id) }
 
-func (c *Client) ListRuns(ctx context.Context, project string) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, "/v1/runs?project="+url.QueryEscape(project), nil, nil)
+// ListRuns 按项目列 run；limit<=0 时不带参数，由服务端用自己的默认窗口。
+func (c *Client) ListRuns(ctx context.Context, project string, limit int) ([]byte, error) {
+	path := "/v1/runs?project=" + url.QueryEscape(project)
+	if limit > 0 {
+		path += "&limit=" + strconv.Itoa(limit)
+	}
+	return c.json(ctx, http.MethodGet, path, nil, nil)
 }
 
 func (c *Client) GetRun(ctx context.Context, id string) ([]byte, error) {
@@ -392,7 +401,12 @@ func (c *Client) PublishConfig(ctx context.Context, project string, raw []byte) 
 	var out struct {
 		SHA string `json:"sha"`
 	}
-	_ = json.Unmarshal(data, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", fmt.Errorf("config publish: response is not JSON: %w", err)
+	}
+	if out.SHA == "" {
+		return "", errors.New("config publish: server returned no config sha")
+	}
 	return out.SHA, nil
 }
 
@@ -409,7 +423,13 @@ func (c *Client) CreateToken(ctx context.Context, project, role string) (id, tok
 		ID    string `json:"id"`
 		Token string `json:"token"`
 	}
-	_ = json.Unmarshal(data, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", "", fmt.Errorf("token create: response is not JSON: %w", err)
+	}
+	if out.ID == "" || out.Token == "" {
+		// 拿不到明文就当失败：否则会打印 "token=" 并退 0，调用方以为铸出了一枚 PAT。
+		return "", "", errors.New("token create: server returned no token")
+	}
 	return out.ID, out.Token, nil
 }
 
@@ -431,8 +451,36 @@ func (c *Client) AdminCreateUser(ctx context.Context, name, password, role strin
 	var out struct {
 		ID string `json:"id"`
 	}
-	_ = json.Unmarshal(data, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", fmt.Errorf("user add: response is not JSON: %w", err)
+	}
+	if out.ID == "" {
+		return "", errors.New("user add: server returned no user id")
+	}
 	return out.ID, nil
+}
+
+// userPath 把用户 id 作为单个路径段转义：id 来自 CLI 参数，含 "/" 时不转义会改写路由。
+func userPath(id string) string { return "/v1/admin/users/" + url.PathEscape(id) }
+
+// ListUsers 列组织账号（仅组织管理员）。
+func (c *Client) ListUsers(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/admin/users", nil, nil)
+}
+
+// DisableUser 停用账号并吊销其会话与 PAT。
+func (c *Client) DisableUser(ctx context.Context, id string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, userPath(id)+"/disable", nil, nil)
+}
+
+// EnableUser 重新启用被停用的账号（既有会话/PAT 不会恢复，需重新登录）。
+func (c *Client) EnableUser(ctx context.Context, id string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, userPath(id)+"/enable", nil, nil)
+}
+
+// SetUserPassword 由组织管理员重置口令（服务端同时吊销既有凭据）。
+func (c *Client) SetUserPassword(ctx context.Context, id, password string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, userPath(id)+"/password", map[string]string{"password": password}, nil)
 }
 
 func (c *Client) Reap(ctx context.Context, execute bool) ([]byte, error) {
@@ -447,8 +495,13 @@ func (c *Client) Capacity(ctx context.Context) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/capacity", nil, nil)
 }
 
-func (c *Client) Audit(ctx context.Context) ([]byte, error) {
-	return c.json(ctx, http.MethodGet, "/v1/audit", nil, nil)
+// Audit 读审计流水；project 为空取全局视图（仅组织管理员），否则取该项目视图。
+func (c *Client) Audit(ctx context.Context, project string) ([]byte, error) {
+	path := "/v1/audit"
+	if project != "" {
+		path += "?project=" + url.QueryEscape(project)
+	}
+	return c.json(ctx, http.MethodGet, path, nil, nil)
 }
 
 func (c *Client) Clusters(ctx context.Context) ([]byte, error) {

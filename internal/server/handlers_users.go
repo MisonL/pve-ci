@@ -142,3 +142,57 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 	s.audit(r.Context(), sub.ID, "change_password", u.Name, "ok", nil)
 	s.writeJSON(w, http.StatusOK, map[string]string{"id": u.ID})
 }
+
+// adminListUsers 给组织管理员一个查账号的入口：停用与改口令早有路由，列表没有，
+// 排障只能按 install.md 里的说明直连数据库。password_hash 不在查询里（见 store.ListUsers）。
+func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	if !s.isOrgAdmin(sub) {
+		s.auditDenied(r, sub.ID, "list_users", "users")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		return
+	}
+	users, err := s.cfg.Store.ListUsers(r.Context())
+	if err != nil {
+		s.internalErr(w, r, "adminListUsers", err)
+		return
+	}
+	out := make([]map[string]any, 0, len(users))
+	for _, usr := range users {
+		out = append(out, map[string]any{
+			"id": usr.ID, "name": usr.Name, "orgRole": usr.OrgRole,
+			"status": usr.Status, "createdAt": usr.CreatedAt,
+		})
+	}
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+// adminEnableUser 恢复被停用的账号。没有它，disable 就是单向门：停用账号的口令改不了
+// （adminSetPassword 返回 409 user_disabled），只能直连数据库把 status 改回来。
+func (s *Server) adminEnableUser(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	if !s.isOrgAdmin(sub) {
+		s.auditDenied(r, sub.ID, "enable_user", r.PathValue("id"))
+		s.writeErr(w, http.StatusForbidden, "forbidden", "org admin required")
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		s.writeErr(w, http.StatusBadRequest, "bad_request", "user id required")
+		return
+	}
+	u, err := s.cfg.Store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeErr(w, http.StatusNotFound, "not_found", "user not found")
+		return
+	} else if err != nil {
+		s.internalErr(w, r, "adminEnableUser", err)
+		return
+	}
+	if err := s.cfg.Auth.EnableUser(r.Context(), id); err != nil {
+		s.internalErr(w, r, "adminEnableUser", err)
+		return
+	}
+	s.audit(r.Context(), sub.ID, "enable_user", u.Name, "ok", nil)
+	s.writeJSON(w, http.StatusOK, map[string]string{"id": u.ID, "status": "active"})
+}

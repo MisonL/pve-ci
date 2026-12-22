@@ -215,7 +215,9 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("POST /v1/admin/clusters", s.adminAddCluster)
 	s.mux.HandleFunc("POST /v1/admin/users", s.adminCreateUser)
+	s.mux.HandleFunc("GET /v1/admin/users", s.adminListUsers)
 	s.mux.HandleFunc("POST /v1/admin/users/{id}/disable", s.adminDisableUser)
+	s.mux.HandleFunc("POST /v1/admin/users/{id}/enable", s.adminEnableUser)
 	s.mux.HandleFunc("POST /v1/admin/users/{id}/password", s.adminSetPassword)
 	s.mux.HandleFunc("GET /v1/admin/tokens", s.adminListTokens)
 	s.mux.HandleFunc("POST /v1/admin/reap", s.adminReap)

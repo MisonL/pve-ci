@@ -50,6 +50,28 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	return &u, nil
 }
 
+// ListUsers 返回全部本地账号，按名字排序。查询里不选 password_hash：账号列表会进
+// HTTP 响应与 CLI 输出，哈希一旦进了结构体，离泄漏只差一次序列化。
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, org_role, status, created_at FROM users ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		var at int64
+		if err := rows.Scan(&u.ID, &u.Name, &u.OrgRole, &u.Status, &at); err != nil {
+			return nil, err
+		}
+		u.CreatedAt = dbToTime(at)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetUserByName(ctx context.Context, name string) (*User, error) {
 	u, err := scanUser(s.db.QueryRowContext(ctx,
 		`SELECT id, name, password_hash, org_role, status, created_at FROM users WHERE name=?`, name))
