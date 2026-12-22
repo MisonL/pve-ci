@@ -229,7 +229,10 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	epoch := d.L.CurrentEpoch()
 	ev := func(typ string, data map[string]any) error {
 		if d.J != nil {
-			return d.J.Append(ctx, typ, data)
+			// 事件是终局事实，ctx 取消（Ctrl-C、整体超时）后仍要落库：database/sql
+			// 对已取消的 ctx 立即返回 ctx.Err()，沿用它会丢 verdict_final，并把
+			// cancelled 误降级成 internal/exit 50。
+			return d.J.Append(context.WithoutCancel(ctx), typ, data)
 		}
 		return d.L.Append(ledger.Event{Type: typ, RunID: v.RunID, OwnerEpoch: epoch, Data: data})
 	}

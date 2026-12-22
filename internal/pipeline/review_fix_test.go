@@ -18,6 +18,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/journal"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/staging"
+	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/verdict"
 )
 
@@ -279,5 +280,50 @@ func TestStepFailureKeepsPartialLogs(t *testing.T) {
 	}
 	if !strings.Contains(string(b), "partial stdout line") || !strings.Contains(string(b), "partial app line") {
 		t.Fatalf("step log content = %q", b)
+	}
+}
+
+// 取消后终局事件仍必须落库：database/sql 对已取消 ctx 立即返回 ctx.Err()，
+// ev() 若沿用被取消的 ctx，verdict_final 写入失败会把 cancelled 降级成 internal/50。
+func TestCancelPersistsVerdictWithStoreJournal(t *testing.T) {
+	fx := newRunFx(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.d.J = journal.NewStore(st, fx.d.RunID, 1, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(c context.Context, vmid int, spec ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		if spec.ID == "mutex" {
+			cancel()
+			return StepOutcome{}, context.Canceled
+		}
+		return base(c, vmid, spec, wt)
+	}
+	v, code := Run(ctx, fx.d, fx.ci, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCCancelled {
+		t.Fatalf("class = %v, want cancelled (verdict_final must persist after ctx cancel)", v.FailureClass)
+	}
+	if code != 130 {
+		t.Fatalf("code = %d, want 130", code)
+	}
+	evs, err := st.Events(context.Background(), fx.d.RunID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range evs {
+		if e.Type == ledger.TypeVerdictFinal {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("store journal has no %s event (got %d events)", ledger.TypeVerdictFinal, len(evs))
 	}
 }
