@@ -275,6 +275,12 @@ func (a *Authenticator) rateOK(ip string) bool {
 // 登录串行化。锁只覆盖内存表的检查与更新。
 // 锁定按（用户名, IP）计：按用户名全局锁会被用来对任意账号做拒绝服务。
 func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (token, csrf string, err error) {
+	// 用户名来自请求体（最大 4MiB）。超长名字不可能命中任何账号，必须在限流检查、
+	// 失败计数表和本方法的任何审计之前拒绝：否则它会作为 4MiB 的键长期驻留在内存表里，
+	// 并被 !rateOK 分支的审计原样写进永久表 audit_log.actor。
+	if len(name) > MaxUserNameLen {
+		return "", "", ErrBadCredentials
+	}
 	now := a.now()
 	key := failKey(name, ip)
 	// 锁检查与失败记录不在同一临界区（PBKDF2 移出锁的代价），放大窗口由 inflight
@@ -325,11 +331,6 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 	}()
 	if delay > 0 && a.sleep != nil {
 		a.sleep(delay)
-	}
-	// 用户名来自请求体（最大 4MiB）：超长名字不查库、不进内存表，按坏凭据处理。
-	if len(name) > MaxUserNameLen {
-		_ = a.verify(decoyHash, pw)
-		return "", "", ErrBadCredentials
 	}
 	u, err := a.st.GetUserByName(ctx, name)
 	if err != nil || u.Status != "active" {

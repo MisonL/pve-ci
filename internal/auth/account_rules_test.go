@@ -73,3 +73,36 @@ func TestCreateUserAcceptsValidAccount(t *testing.T) {
 		t.Fatalf("valid account rejected: %v", err)
 	}
 }
+
+// 用户名来自请求体（最大 4MiB）。此前长度守卫排在限流分支之后：第 11 次尝试
+// 走 !rateOK → auditLogin，超长名字被原样写进永久表 audit_log.actor。
+// 超长名字在 Login 里根本不可能命中账号，必须在进限流/审计/内存表之前拒绝。
+func TestLoginOversizedNameRejectedBeforeAudit(t *testing.T) {
+	ctx := context.Background()
+	st := openRuleStore(t)
+	a := auth.NewLocal(st, nil)
+	name := strings.Repeat("A", auth.MaxUserNameLen+1)
+	for i := 0; i < 12; i++ {
+		if _, _, err := a.Login(ctx, name, "password-123", "rule-test", "192.0.2.60"); !errors.Is(err, auth.ErrBadCredentials) {
+			t.Fatalf("attempt %d: err = %v, want ErrBadCredentials", i, err)
+		}
+	}
+	rows, err := st.ListAudit(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("audit rows = %d, want 0 (oversized names must not be recorded)", len(rows))
+	}
+	// 守卫不能顺带把正常的失败审计关掉。
+	if _, _, err := a.Login(ctx, "nosuchuser", "password-123", "rule-test", "192.0.2.60"); !errors.Is(err, auth.ErrBadCredentials) {
+		t.Fatalf("normal attempt err = %v, want ErrBadCredentials", err)
+	}
+	rows, err = st.ListAudit(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Action != "login_failed" {
+		t.Fatalf("audit rows = %+v, want one login_failed", rows)
+	}
+}

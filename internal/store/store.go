@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -1301,6 +1302,23 @@ func (s *Store) ListClusters(ctx context.Context) ([]Cluster, error) {
 	return out, rows.Err()
 }
 
+// MaxAuditFieldLen 是 audit_log.actor/target 的硬上限（字节）。这两个字段有来自
+// 未认证输入的调用方（登录用户名、URL 参数），不兜底就能把 MiB 级的行写进永久表，
+// 备份体积与 /v1/audit 的按页组装都会跟着放大。
+const MaxAuditFieldLen = 256
+
+// boundAuditField 截到 max 字节，并回退到 UTF-8 字符边界，不把多字节字符切一半。
+func boundAuditField(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result string, detail map[string]any) error {
 	if faults.Enabled("audit_fail") {
 		return errors.New("store: injected audit write failure")
@@ -1313,7 +1331,8 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result s
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO audit_log(at, actor, action, target, result, detail_json) VALUES(?,?,?,?,?,?)`,
-		s.now().UnixNano(), actor, action, target, result, string(archive.Redact(raw)))
+		s.now().UnixNano(), boundAuditField(actor, MaxAuditFieldLen), action,
+		boundAuditField(target, MaxAuditFieldLen), result, string(archive.Redact(raw)))
 	return err
 }
 
