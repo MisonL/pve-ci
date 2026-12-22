@@ -134,6 +134,18 @@
   一律归 `infra_failed`（一期重试预算不覆盖），构建机瞬断就是一次即终的失败。现在带
   `build_infra` 标记的探测失败归 `build_infra_failed` 并按预算重试；控制器侧的 identity 错误
   （模板配置、pvesh）仍按 `infra_failed`，不把 PVE API 故障塞进构建重试循环。
+- worker 执行路径的存储错误只降级，不再吃掉判定（WRK-P2-2）：attempt 记账、重试期间的取消
+  状态读、身份封存三处此前一律 `return err`，而 `RunOnce` 的错误会终止常驻 worker 循环
+  （`Run` 直接 return）—— 一个已经跑完并拿到 verdict 的 run 停在 `running`、租约还挂着、
+  vmid 预留被 defer 释放而 VM 可能还在，代价只是一条记录没写进去。现在这些都记日志继续收口；
+  取消状态读不到时**不再起下一轮**（仍失败关闭），但这一轮的结果照常封存。
+- 被接管的 run 不再被当成本实例的故障（WRK-P2-2）：`SealRun` 返回 `sealed=false`（epoch 变了）
+  现在带 `worker.ErrTakenOver`，常驻循环按「不是错误」继续收下一单（此前会让队列停摆），
+  且**不释放**自己的 vmid 预留——接管方可能正在用它，释放会让第三个 run 拿到同一个号。
+- 归档判定重封失败不再是绿的（WRK-P2-3）：`refreshArchiveVerdict` 失败此前只补一个 errorKind，
+  status 仍是 passed —— GC 会按 passed 在保留期后回收这份缺证据的归档，结果缓存也记一条
+  passed，下次同 fullKey 直接命中一个拿不出证据的「通过」。现在按 spec §20.5 降级为
+  `infra_failed`（errorKind `evidence:archive-verdict`），退出码非 0，缓存不写绿。
 
 - 客户端会话串发（CLI-P1-1/P2-3）：`--server` 或 `PVE_CI_SERVER` 指向另一台主机时，
   保存在 `~/.config/pve-ci/client.json` 的会话 cookie/CSRF（以及登录时记下的 CA）不再被发出去，

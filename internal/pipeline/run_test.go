@@ -1472,3 +1472,34 @@ func TestIdentityNonBuildErrorStaysInfraFailed(t *testing.T) {
 		t.Fatal("controller-side identity failure is not covered by the build retry budget in v1")
 	}
 }
+
+// WRK-P2-3：归档重封失败时 verdict 仍然绿。spec §20.5 要求「证据没封存成功，整体不绿、
+// 缓存不写」——留着 passed 会让 GC 按 passed 把这份缺证据的归档在保留期一过就回收，
+// 缓存也会记一条 passed，下次同 fullKey 直接命中一个拿不出证据的「通过」。
+func TestArchiveVerdictRefreshFailureIsNotGreen(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.RefreshArchive = func(Deps, *verdict.Verdict) error {
+		return errors.New("seal: no space left on device")
+	}
+	v, code := fx.run(t, RunOptions{})
+	if v.Status != verdict.StatusFailed {
+		t.Fatalf("status = %s, want failed (archive verdict not sealed)", v.Status)
+	}
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCInfraFailed {
+		t.Fatalf("class = %s, want infra_failed", classOf(v))
+	}
+	if v.ErrorKind == nil || *v.ErrorKind != "evidence:archive-verdict" {
+		t.Fatalf("errorKind = %v, want evidence:archive-verdict", v.ErrorKind)
+	}
+	if code == 0 {
+		t.Fatal("a run whose evidence archive is stale must not exit 0")
+	}
+	// 缓存里不能有这条 passed：下一次同 fullKey 会直接命中一个拿不出证据的「通过」。
+	b, err := os.ReadFile(fx.cachePath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"`+`status`+`":"passed"`) {
+		t.Fatalf("cache recorded a passed result without sealed evidence: %s", b)
+	}
+}

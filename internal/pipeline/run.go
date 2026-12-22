@@ -123,6 +123,8 @@ type Deps struct {
 	HMACKey       *secrets.Key
 	Sleep         func(ctx context.Context, d time.Duration)
 	ProductsExist func(productsSHA string) bool
+	// RefreshArchive 是「用最终 verdict 重封归档」的接缝（nil 用默认实现）。
+	RefreshArchive func(d Deps, v *verdict.Verdict) error
 	// AllocVM 只透传外部（store）预留的 vmid；nil 时走内部 spare/空号扫描（v1）。
 	AllocVM func(ctx context.Context) (int, error)
 	// J 是事件写入视界（v3 走 store，v1 走账本）；nil 时回退到 L。
@@ -331,8 +333,19 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		// 归档在 teardown 之前封存（保证日志耐久），但归档里的 verdict 必须反映最终判定：
 		// teardown/保留现场结果确定后重写 verdict.json 并重新封存。
 		if v.Archive != "" {
-			if aerr := refreshArchiveVerdict(d, &v); aerr != nil {
+			refresh := refreshArchiveVerdict
+			if d.RefreshArchive != nil {
+				refresh = d.RefreshArchive
+			}
+			if aerr := refresh(d, &v); aerr != nil {
 				_ = ev(ledger.TypeUnknownOp, map[string]any{"op": "archive_verdict", "err": aerr.Error()})
+				// spec §20.5：归档里的判定没重封成功，这份绿就是无证据的绿。留着 passed 会让
+				// GC 在保留期一过把它当普通通过归档回收，缓存也记一条 passed。
+				if v.Status == verdict.StatusPassed {
+					v.Status = verdict.StatusFailed
+					v.FailureClass = strp(verdict.FCInfraFailed)
+					v.NextAction = strp("inspect-logs")
+				}
 				if v.ErrorKind == nil {
 					v.ErrorKind = strp("evidence:archive-verdict")
 				}

@@ -43,6 +43,12 @@ type Runner interface {
 // Hooks 是测试/演练用的注入点（生产默认为空）。
 type Hooks struct {
 	AfterCandidate func(runID string)
+	// CancelRead / RecordAttempt / SealRun 是执行路径上的存储接缝（nil 时用 store）。
+	// 需要能单独切断某一处记账，才能验证「瞬时存储错误只降级、不吃掉已拿到的判定」：
+	// 关掉整个 DB 会把 finalize 一起打挂，测不出这个区分。
+	CancelRead    func(ctx context.Context, runID string) (bool, error)
+	RecordAttempt func(ctx context.Context, runID, state, errText string) (int, error)
+	SealRun       func(ctx context.Context, runID string, epoch int, preKey, fullKey, envFP, buildEnv string) (bool, error)
 }
 
 type Deps struct {
@@ -117,6 +123,13 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// loopFatal 报告一次 RunOnce 的错误是否该终止常驻循环。
+// ctx 取消是关停；被接管（ErrTakenOver）是并发下的正常结果，两者都不算故障 ——
+// 为此退出会让整条队列停摆，比少收一单严重得多。
+func loopFatal(err error) bool {
+	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrTakenOver)
+}
+
 // Run 是常驻循环：处理队列 + 周期收敛；ctx 取消即返回。
 func (w *Worker) Run(ctx context.Context) error {
 	if w.cfg.Interval <= 0 {
@@ -127,7 +140,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	for {
 		// 收敛由 RunOnce 负责（内部按 ReconcileInterval 节流），这里不再重复调用。
-		if _, err := w.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if _, err := w.RunOnce(ctx); loopFatal(err) {
 			return err
 		}
 		if err := w.d.Sleep(ctx, w.cfg.Interval); err != nil {
@@ -352,8 +365,12 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		if class != "" {
 			errText = class
 		}
-		if _, rerr := w.d.Store.RecordAttempt(context.WithoutCancel(ctx), run.ID, stateOfClass(class), errText); rerr != nil {
-			return Outcome{}, rerr
+		// WRK-P2-2 的几处降级遵循同一判断：这一轮已经拿到判定，记账写失败只是少一条记录；
+		// 上抛会终止 worker 循环（Run 直接 return），run 停在 running、租约还挂着、VM 可能
+		// 还在 —— 拿一次 DB 抖动换一个丢失的判定是净损失。与 Reconcile 的既有契约一致
+		// （见 RunOnce 上方注释：基础设施错误降级，只有 ctx 取消才上抛）。
+		if _, rerr := w.recordAttempt(context.WithoutCancel(ctx), run.ID, stateOfClass(class), errText); rerr != nil {
+			w.logf("record attempt %s: %v", run.ID, rerr)
 		}
 		// 只有构建基础设施失败里可重试的子类（SSH/传输/超时）按预算重试（复用同一 vmid）。
 		retryable := class == verdict.FCBuildInfraFailed && res.Verdict != nil && res.Verdict.Retryable
@@ -363,7 +380,11 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		// 用户取消优先于重试：sleep 前后都重查，避免取消后还跑一轮构建。
 		creq, cerr := w.cancelRequested(ctx, run.ID)
 		if cerr != nil && ctx.Err() == nil {
-			return Outcome{}, fmt.Errorf("cancel check: %w", cerr)
+			// 读不到取消状态就不再起下一轮（保持失败关闭，不给一个可能已被取消的 run 再烧一次
+			// 构建），但这一轮的判定必须留下：上抛会终止 worker 循环，run 停在 running，
+			// vmid 又被 defer 释放而 VM 可能还在。与 Reconcile 同口径降级。
+			w.logf("cancel check during retry for %s: %v; finalizing without another attempt", run.ID, cerr)
+			break
 		}
 		if ctx.Err() != nil || creq {
 			class = verdict.FCCancelled
@@ -382,7 +403,8 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 		}
 		creq, cerr = w.cancelRequested(ctx, run.ID)
 		if cerr != nil && ctx.Err() == nil {
-			return Outcome{}, fmt.Errorf("cancel check: %w", cerr)
+			w.logf("cancel check during retry backoff for %s: %v; finalizing without another attempt", run.ID, cerr)
+			break
 		}
 		if creq || ctx.Err() != nil {
 			class = verdict.FCCancelled
@@ -393,14 +415,17 @@ func (w *Worker) runAttempts(ctx context.Context, run *store.Run) (Outcome, erro
 	if fullKey == "" {
 		fullKey = run.PreKey
 	}
-	sealed, err := w.d.Store.SealRun(context.WithoutCancel(ctx), run.ID, run.Epoch, run.PreKey, fullKey, envFP, buildEnv)
+	sealed, err := w.sealRun(context.WithoutCancel(ctx), run, fullKey, envFP, buildEnv)
 	if err != nil {
-		return Outcome{}, err
-	}
-	if !sealed {
+		// 身份没写进库只是少一次缓存命中；终态照收（同上：不为一次写抖动丢掉判定）。
+		// 写失败不等于被接管，不能走下面的接管分支。
+		w.logf("seal run %s: %v", run.ID, err)
+	} else if !sealed {
 		// run 已终态或已被接管：身份字段不写（写了就是一次从未发生的构建），
-		// 后续收口交给接管者。
-		return Outcome{}, fmt.Errorf("seal run %s: state or epoch changed", run.ID)
+		// 终态由接管方落。这不是本实例的失败，不能终止 worker 循环；但 vmid 预留必须
+		// 留着 —— 接管方可能正在用它，释放会让第三个 run 拿到同一个号。
+		keepAllocation = true
+		return Outcome{}, fmt.Errorf("%w: seal run %s: state or epoch changed", ErrTakenOver, run.ID)
 	}
 	out, err := w.finalizeRunning(context.WithoutCancel(ctx), run, outcomeRaw)
 	if err != nil {
@@ -482,11 +507,28 @@ func (w *Worker) watchCancel(ctx context.Context, runID string, cancel context.C
 // cancelRequested 查询取消标志。err != nil 表示无法确认取消状态——
 // 调用方必须按失败关闭处置，不能把读失败当成「未取消」。
 func (w *Worker) cancelRequested(ctx context.Context, runID string) (bool, error) {
+	if w.d.Hooks.CancelRead != nil {
+		return w.d.Hooks.CancelRead(ctx, runID)
+	}
 	req, err := w.d.Store.CancelRequested(ctx, runID)
 	if err != nil {
 		return false, err
 	}
 	return req, nil
+}
+
+func (w *Worker) recordAttempt(ctx context.Context, runID, state, errText string) (int, error) {
+	if w.d.Hooks.RecordAttempt != nil {
+		return w.d.Hooks.RecordAttempt(ctx, runID, state, errText)
+	}
+	return w.d.Store.RecordAttempt(ctx, runID, state, errText)
+}
+
+func (w *Worker) sealRun(ctx context.Context, run *store.Run, fullKey, envFP, buildEnv string) (bool, error) {
+	if w.d.Hooks.SealRun != nil {
+		return w.d.Hooks.SealRun(ctx, run.ID, run.Epoch, run.PreKey, fullKey, envFP, buildEnv)
+	}
+	return w.d.Store.SealRun(ctx, run.ID, run.Epoch, run.PreKey, fullKey, envFP, buildEnv)
 }
 
 // prepareSource 返回构建用 tar 路径与解包目录（无 source store 时为空，便于纯 worker 单测）。
@@ -711,6 +753,11 @@ func coalesceWanted(raw string) bool {
 	}
 	return f.Coalesce == nil || *f.Coalesce
 }
+
+// ErrTakenOver：本实例在封存身份时发现 run 的 state/epoch 已变（被别的 worker 接管）。
+// 这不是本实例的错误：Run 循环必须继续收下一单，而不是整体退出（那会让队列停摆）；
+// 也不能把自己那份 vmid 预留释放掉——接管方可能正在用它。
+var ErrTakenOver = errors.New("worker: run taken over by another epoch")
 
 // ErrSnapshotForbidden：提交者既不是快照所有者也不是组织管理员。
 var ErrSnapshotForbidden = errors.New("worker: snapshot owned by another actor")

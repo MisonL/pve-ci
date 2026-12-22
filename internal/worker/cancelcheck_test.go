@@ -38,7 +38,11 @@ func TestCancelCheckFailureBlocksStart(t *testing.T) {
 	}
 }
 
-// 重试等待期间取消检查出错 → 不得继续下一轮构建。
+// 重试等待期间取消检查出错 → 不得继续下一轮构建（读不到取消状态就不再起新构建）。
+//
+// 这里原先断言 RunOnce 必须报错。WRK-P2-2 复核后改掉该断言：那次的 error 会把 worker
+// 循环整个终止（Run 直接 return），run 停在 running 且 vmid 预留已被 defer 释放而 VM
+// 可能还在 —— 第一轮拿到的判定也就此丢掉。「停住重试」才是本例要保的语义，收口必须照常。
 func TestCancelCheckFailureStopsRetry(t *testing.T) {
 	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
 	t.Setenv("PVE_CI_FAULT", "")
@@ -49,12 +53,19 @@ func TestCancelCheckFailureStopsRetry(t *testing.T) {
 		os.Setenv("PVE_CI_FAULT", "cancel_check_fail")
 		return classVerdictResult(verdict.FCBuildInfraFailed), nil
 	}
-	fx.submitSameSource("k-retry-cancel-check")
-	if _, err := fx.w.RunOnce(ctx); err == nil {
-		t.Fatal("cancel check failure during retry must stop the run")
+	run := fx.submitSameSource("k-retry-cancel-check")
+	out, err := fx.w.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("a cancel-read failure during retry must degrade, not abort the run: %v", err)
 	}
 	if n := fx.fr.count(); n != 1 {
 		t.Fatalf("runner called %d times, want 1 (no further attempt after failed cancel check)", n)
+	}
+	if out.State != "done" || !strings.Contains(string(out.Verdict), verdict.FCBuildInfraFailed) {
+		t.Fatalf("outcome = %s %s, want done with the first attempt's build_infra_failed", out.State, out.Verdict)
+	}
+	if got, _ := fx.st.GetRun(ctx, run.ID); got.State != "done" {
+		t.Fatalf("run state = %s, want done", got.State)
 	}
 }
 
