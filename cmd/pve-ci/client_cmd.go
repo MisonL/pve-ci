@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -210,6 +211,9 @@ func runLogin(args []string) int {
 	cacert := fs.String("cacert", "", "CA certificate (PEM) for the server")
 	name := fs.String("name", "", "account name")
 	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	if *server == "" || *name == "" {
 		eprintln("login: --server and --name required")
 		return 30
@@ -273,10 +277,119 @@ func checkPassword(s string) (string, error) {
 }
 
 func runUser(args []string) int {
-	if len(args) == 0 || args[0] != "add" {
-		eprintln("usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline | --server <url>]（状态目录用 --state-dir 或 PVE_CI_STATE_DIR）")
+	if len(args) == 0 {
+		eprintln(userUsage)
 		return 30
 	}
+	switch args[0] {
+	case "add":
+		return runUserAdd(args[1:])
+	case "list":
+		return runUserList(args[1:])
+	case "disable":
+		return runUserSetStatus(args[1:], "disable")
+	case "enable":
+		return runUserSetStatus(args[1:], "enable")
+	case "password":
+		return runUserPassword(args[1:])
+	default:
+		eprintf("unknown user subcommand %q\n%s\n", args[0], userUsage)
+		return 30
+	}
+}
+
+const userUsage = "usage: pve-ci user add --name <n> --org <viewer|runner|admin> [--offline | --server <url>]\n" +
+	"       pve-ci user list [--server <url>]\n" +
+	"       pve-ci user disable|enable --id <user-id> [--server <url>]\n" +
+	"       pve-ci user password --id <user-id> [--server <url>]（状态目录用 --state-dir 或 PVE_CI_STATE_DIR）"
+
+func runUserList(args []string) int {
+	fs := flag.NewFlagSet("user list", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("user list:", err)
+		return 30
+	}
+	b, err := c.ListUsers(context.Background())
+	if err != nil {
+		eprintln("user list:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+// runUserSetStatus 停用/启用账号。停用会吊销该账号的会话与 PAT，启用只恢复登录能力。
+func runUserSetStatus(args []string, verb string) int {
+	fs := flag.NewFlagSet("user "+verb, flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	id := fs.String("id", "", "user id（`pve-ci user list` 可查）")
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *id == "" {
+		eprintf("user %s: --id required\n", verb)
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintf("user %s: %v\n", verb, err)
+		return 30
+	}
+	ctx := context.Background()
+	var b []byte
+	if verb == "disable" {
+		b, err = c.DisableUser(ctx, *id)
+	} else {
+		b, err = c.EnableUser(ctx, *id)
+	}
+	if err != nil {
+		eprintf("user %s: %v\n", verb, err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+func runUserPassword(args []string) int {
+	fs := flag.NewFlagSet("user password", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	id := fs.String("id", "", "user id（`pve-ci user list` 可查）")
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *id == "" {
+		eprintln("user password: --id required")
+		return 30
+	}
+	pw, err := readPassword("new password: ")
+	if err != nil {
+		eprintln("user password:", err)
+		return 30
+	}
+	if len(pw) < auth.MinPasswordLen {
+		eprintf("user password: 口令至少 %d 个字符\n", auth.MinPasswordLen)
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("user password:", err)
+		return 30
+	}
+	b, err := c.SetUserPassword(context.Background(), *id, pw)
+	if err != nil {
+		eprintln("user password:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+func runUserAdd(args []string) int {
 	fs := flag.NewFlagSet("user add", flag.ExitOnError)
 	name := fs.String("name", "", "account name")
 	role := fs.String("org", "runner", "org role")
@@ -284,7 +397,7 @@ func runUser(args []string) int {
 	server := fs.String("server", "", "server base URL")
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "CA certificate")
-	fs.Parse(args[1:])
+	fs.Parse(args)
 	if rejectPositional(fs) {
 		return 30
 	}
@@ -512,13 +625,128 @@ func runSnapshotUpload(args []string) int {
 		eprintln(err)
 		return 30
 	}
-	tarSHA, contentSHA, err := c.UploadSnapshot(context.Background(), *project, r)
+	ctx := context.Background()
+	// 上传前先问服务端上限。文件输入靠 Content-Length 就能被服务端预先拒掉，
+	// stdin 没有长度，超限只会表现为半路断开的网络错误——这里都要在本地先给结论。
+	lim, lerr := c.MaxSourceBytes(ctx)
+	if lerr != nil {
+		eprintf("snapshot upload: 未能取到服务端上限（%v），只按服务端返回判断\n", lerr)
+	}
+	if lim > 0 {
+		if *file != "-" {
+			if fi, serr := os.Stat(*file); serr == nil && fi.Mode().IsRegular() && fi.Size() > lim {
+				eprintf("snapshot upload: %s 有 %d 字节，超过服务端上限 %d 字节；未上传\n", *file, fi.Size(), lim)
+				return 30
+			}
+		} else {
+			r = &cappedReader{r: r, allowed: lim + 1}
+		}
+	}
+	tarSHA, contentSHA, err := c.UploadSnapshot(ctx, *project, r)
 	if err != nil {
 		eprintln("snapshot upload:", err)
 		return serverErrorExit(err)
 	}
 	fmt.Printf("tarSha=%s contentSha=%s\n", tarSHA, contentSHA)
 	return 0
+}
+
+// runLogout 吊销服务端会话并清掉本地凭据文件。此前只有客户端方法、没有入口：
+// 退出登录只能等 12 小时过期，或手工删 ~/.config/pve-ci/client.json。
+func runLogout(args []string) int {
+	fs := flag.NewFlagSet("logout", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	c, sess, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("logout:", err)
+		return 30
+	}
+	if err := c.Logout(context.Background()); err != nil {
+		var ce *client.Error
+		gone := errors.As(err, &ce) && (ce.Status == http.StatusUnauthorized || ce.Status == http.StatusNotFound)
+		if !gone {
+			eprintln("logout:", err)
+			return serverErrorExit(err)
+		}
+		// 会话早就过期/被吊销：本地那份也是死凭据，说清楚再清掉。
+		eprintln("logout: 服务端会话已失效，只清理本地凭据")
+	}
+	if sess.Token != "" {
+		if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			eprintln("logout: remove session file:", rerr)
+			return 30
+		}
+	}
+	fmt.Println("logged out")
+	return 0
+}
+
+func runClusters(args []string) int {
+	fs := flag.NewFlagSet("clusters", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("clusters:", err)
+		return 30
+	}
+	b, err := c.Clusters(context.Background())
+	if err != nil {
+		eprintln("clusters:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+func runCapacity(args []string) int {
+	fs := flag.NewFlagSet("capacity", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("capacity:", err)
+		return 30
+	}
+	b, err := c.Capacity(context.Background())
+	if err != nil {
+		eprintln("capacity:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+// runReapRemote 走 server 的回收接口（v3 里唯一有 VM 归属视图的一方）。
+// 破坏性执行的门禁与本地路径同口径：交互终端 + scheduler 角色才允许 --execute --yes。
+func runReapRemote(server, cacert, pat string, execute, yes, dryRun bool) int {
+	if execute && yes && !dryRun {
+		gate := reapExecutionGate{Interactive: reapInteractive(), Role: os.Getenv(reapSchedulerRoleEnv)}
+		if gerr := gate.check(); gerr != nil {
+			eprintf("reap: %v\n", gerr)
+			return cliexit.Infra
+		}
+	}
+	c, _, err := newClient(&server, &cacert, &pat)
+	if err != nil {
+		eprintln("reap:", err)
+		return 30
+	}
+	eprintln("reap: server 模式（POST /v1/admin/reap）")
+	b, err := c.Reap(context.Background(), execute && yes && !dryRun)
+	if err != nil {
+		eprintln("reap:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
 }
 
 func runRemoteRun(args []string) int {
@@ -544,8 +772,18 @@ func runRemoteRun(args []string) int {
 	outFile := fs.String("out", "-", "artifact output path")
 	limit := fs.Int("limit", 0, "run list: 只看最近 N 条（服务端上限 200）")
 	timeout := fs.Duration("timeout", defaultWaitTimeout, "总超时：客户端在此时长内轮询 /wait，服务端单次最多等待 2 分钟")
+	fs.Bool("json", false, "输出 JSON（logs/artifacts 是流式字节，不适用）")
 	fs.Parse(rest)
 	if rejectPositional(fs) {
+		return 30
+	}
+	// 动词自己的旗标白名单：拼到别的动词上的旗标必须报错，不能静默接受。
+	if rejectFlagsNotForVerb(fs, verb) {
+		return 30
+	}
+	// 流式动词没有 JSON 形态：--json 明确拒绝，而不是收下旗标什么也不做。
+	if flagWasSet(fs, "json") && (verb == "logs" || verb == "artifacts") {
+		eprintf("run %s: 输出是流式字节，没有 JSON 形态（--json 不适用）\n", verb)
 		return 30
 	}
 	if verb == "submit" && (*project == "" || *tarSHA == "" || *configSHA == "") {
@@ -639,8 +877,7 @@ func runRemoteRun(args []string) int {
 			eprintln("run events:", err)
 			return serverErrorExit(err)
 		}
-		fmt.Print(string(b))
-		return 0
+		return printJSON(b)
 	case "artifacts":
 		// 流式落盘：与大日志同理，归档 tar 可能远大于内存上限。
 		rc, sha, err := c.StreamArtifact(ctx, *runID)
@@ -679,9 +916,6 @@ func runRemoteRun(args []string) int {
 			return 20
 		}
 		// 下载内容必须与响应头的 X-Archive-SHA256 一致：中断/代理改写都要在这里现形。
-		if sha == "" {
-			eprintln("run artifacts: server did not provide X-Archive-SHA256; skipping integrity check")
-		}
 		if sha != "" {
 			got := hex.EncodeToString(h.Sum(nil))
 			if got != sha {
@@ -704,6 +938,11 @@ func runRemoteRun(args []string) int {
 				return 20
 			}
 		}
+		if sha == "" {
+			// 没有摘要就没有做完整性校验：打印 "(sha )" 会让脚本以为校验通过。
+			eprintf("archive %s: 服务端未提供 X-Archive-SHA256，未做完整性校验\n", *outFile)
+			return 0
+		}
 		eprintf("archive %s (sha %s)\n", *outFile, sha)
 		return 0
 	case "cancel":
@@ -717,6 +956,68 @@ func runRemoteRun(args []string) int {
 		eprintln("unknown run subcommand", verb)
 		return 30
 	}
+}
+
+// remoteRunFlags 是每个 run 远程动词真正接受的旗标。所有旗标注册在同一个 FlagSet 上
+// （共用解析），但设置了本动词不认识的旗标必须报错退出：`run cancel --no-destroy`
+// 以前被静默接受，用户会以为失败现场被保留了。
+var remoteRunFlags = map[string][]string{
+	"submit":    {"server", "token", "cacert", "project", "tar-sha", "config-sha", "force", "keep-on-failure", "no-destroy", "coalesce", "idempotency-key", "json"},
+	"list":      {"server", "token", "cacert", "project", "limit", "json"},
+	"get":       {"server", "token", "cacert", "run-id", "json"},
+	"wait":      {"server", "token", "cacert", "run-id", "timeout", "json"},
+	"logs":      {"server", "token", "cacert", "run-id", "step", "json"},
+	"events":    {"server", "token", "cacert", "run-id", "json"},
+	"artifacts": {"server", "token", "cacert", "run-id", "out", "json"},
+	"cancel":    {"server", "token", "cacert", "run-id", "json"},
+}
+
+// flagWasSet 报告旗标是否被显式设置过（与默认值区分）。
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func rejectFlagsNotForVerb(fs *flag.FlagSet, verb string) bool {
+	allowed := map[string]bool{}
+	for _, n := range remoteRunFlags[verb] {
+		allowed[n] = true
+	}
+	var bad []string
+	fs.Visit(func(f *flag.Flag) {
+		if !allowed[f.Name] {
+			bad = append(bad, "--"+f.Name)
+		}
+	})
+	if len(bad) == 0 {
+		return false
+	}
+	eprintf("run %s: 不支持 %s（本动词可用: %s）\n", verb, strings.Join(bad, " "), strings.Join(remoteRunFlags[verb], " "))
+	return true
+}
+
+// cappedReader 给没有长度的上传流计数：读满 allowed 字节后直接报错停下，
+// 让调用方看到「超过服务端上限」而不是连接错误。
+type cappedReader struct {
+	r       io.Reader
+	allowed int64
+}
+
+func (cr *cappedReader) Read(p []byte) (int, error) {
+	if cr.allowed <= 0 {
+		return 0, errors.New("snapshot exceeds the server upload limit")
+	}
+	if int64(len(p)) > cr.allowed {
+		p = p[:cr.allowed]
+	}
+	n, err := cr.r.Read(p)
+	cr.allowed -= int64(n)
+	return n, err
 }
 
 const defaultWaitTimeout = 15 * time.Minute
@@ -809,6 +1110,14 @@ func runToken(args []string) int {
 		eprintln("unknown token subcommand", verb)
 		return 30
 	}
+}
+
+// remoteFlags 注册远程动词共用的三个旗标，返回顺序是 (server, pat, cacert)。
+func remoteFlags(fs *flag.FlagSet) (server, pat, cacert *string) {
+	server = fs.String("server", "", "server base URL (default: $PVE_CI_SERVER or the saved session)")
+	pat = patFlag(fs)
+	cacert = fs.String("cacert", "", "CA certificate (PEM)")
+	return server, pat, cacert
 }
 
 // patFlag 注册 --token；旗标默认值必须留空。

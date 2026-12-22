@@ -138,3 +138,19 @@ func TestAdminEnableUserRoundTrip(t *testing.T) {
 		t.Fatalf("enable as runner = %d, want 403", rec.Code)
 	}
 }
+
+// CLI 要在上传前知道服务端的快照上限（超限的流式上传在半路被断开时，客户端只会看到
+// 一个网络错误）。上限来自服务端配置，不能写死在客户端，所以给一个认证后可读的入口。
+func TestLimitsEndpointReportsSourceBytes(t *testing.T) {
+	fx := newServerFx(t, func(cfg *Config) { cfg.MaxSourceBytes = 1234 })
+	rec := fx.do("GET", "/v1/limits", "", fx.adminPAT(), "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("limits = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"sourceBytes":1234`) {
+		t.Fatalf("body = %s, want the configured limit", rec.Body.String())
+	}
+	if rec := fx.raw("GET", "/v1/limits", "", "", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated limits = %d, want 401", rec.Code)
+	}
+}

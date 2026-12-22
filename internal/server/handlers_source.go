@@ -12,6 +12,12 @@ import (
 	"github.com/MisonL/pve-ci/internal/store"
 )
 
+// limits 给客户端一个认证后可读的上限视图。CLI 需要在大文件上传前知道服务端会拒到
+// 什么程度：超限的流式上传被服务端中途断开时，客户端只会看到一个网络错误，看不出原因。
+func (s *Server) limits(w http.ResponseWriter, r *http.Request) {
+	s.writeJSON(w, http.StatusOK, map[string]any{"sourceBytes": s.cfg.MaxSourceBytes})
+}
+
 func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	project := r.Header.Get("X-Project")

@@ -153,3 +153,40 @@ func TestLoginKeepsCredentialsOnlyWhenIssued(t *testing.T) {
 		t.Fatalf("tok=%q csrf=%q seen=%v", tok, csrf, seen)
 	}
 }
+
+// 客户端读取服务端的上传上限（CLI 用它做上传前预校验）。
+func TestLimitsReturnsSourceBytes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/limits" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"sourceBytes":4096}`))
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := c.MaxSourceBytes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 4096 {
+		t.Fatalf("MaxSourceBytes = %d, want 4096", n)
+	}
+}
+
+// 响应形状不对时必须报错，不能退回 0（0 会被调用方理解成「不限」）。
+func TestLimitsRejectsGarbage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html>proxy</html>`))
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.MaxSourceBytes(context.Background()); err == nil {
+		t.Fatal("err = nil, want failure on unparsable limits")
+	}
+}

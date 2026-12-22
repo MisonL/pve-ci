@@ -190,6 +190,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/logout", s.logout)
 	s.mux.HandleFunc("POST /v1/source-snapshots", s.uploadSnapshot)
+	s.mux.HandleFunc("GET /v1/limits", s.limits)
 
 	s.mux.HandleFunc("POST /v1/runs", s.submitRun)
 	s.mux.HandleFunc("GET /v1/runs", s.listRuns)

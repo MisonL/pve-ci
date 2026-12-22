@@ -32,7 +32,7 @@ func main() {
 	os.Args = stripStateDirFlag(os.Args)
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit | skill install|where|check | server | login | user add | project create|delete | cluster add | config publish | snapshot upload | token create|revoke|list\n")
+		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap [--server <url>|--local] | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit [--server <url>] | skill install|where|check | server [migrate] | login | logout | user add|list|disable|enable|password | project create|delete | cluster add | clusters | capacity | config publish | snapshot upload | token create|revoke|list\n")
 	}
 	flag.Parse()
 
@@ -64,6 +64,12 @@ func main() {
 		os.Exit(runServer(args[1:]))
 	case len(args) >= 1 && args[0] == "login":
 		os.Exit(runLogin(args[1:]))
+	case len(args) >= 1 && args[0] == "logout":
+		os.Exit(runLogout(args[1:]))
+	case len(args) >= 1 && args[0] == "clusters":
+		os.Exit(runClusters(args[1:]))
+	case len(args) >= 1 && args[0] == "capacity":
+		os.Exit(runCapacity(args[1:]))
 	case len(args) >= 1 && args[0] == "user":
 		os.Exit(runUser(args[1:]))
 	case len(args) >= 1 && args[0] == "project":
@@ -122,7 +128,9 @@ func runStatus(args []string) int {
 	runIDFilter := fs.String("run-id", "", "only this run")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
-	printServerModeLedgerHint("status")
+	if refuseV1VerbInServerMode("status", "`pve-ci run list --project <p>` 或 `pve-ci run get --run-id <id>`") {
+		return 30
+	}
 
 	var epoch ledger.EpochSource
 	var tok *lock.Token
@@ -213,20 +221,38 @@ func statusJSONFrame(rep *pipeline.Report, runs any) map[string]any {
 	return out
 }
 
+// serverModeDetected 报告当前状态目录是否属于 v3 server 部署：ci.db 与 logs/server.log
+// 同时存在。一枚 ci.db 不足为凭——v1 状态目录里也可能留着以前跑过 server 的残留；
+// server 一定会在自己的状态目录写 logs/server.log。
+func serverModeDetected() bool {
+	db, err := os.Stat(filepath.Join(paths.StateDir(), "ci.db"))
+	if err != nil || !db.Mode().IsRegular() {
+		return false
+	}
+	logFile, lerr := os.Stat(filepath.Join(paths.StateDir(), "logs", "server.log"))
+	return lerr == nil && logFile.Mode().IsRegular()
+}
+
+// printServerModeLedgerHint 给「在 server 模式下仍能跑、但读的是本地/宿主状态」的诊断
+// 动词（preflight、template verify、spare status）提示：这里的结论不代表 server 的队列。
+// 本地留着旧 ledger 更要提示——那份账本比空账本更容易被人当成现状。
 func printServerModeLedgerHint(command string) {
-	if _, err := os.Stat(paths.LedgerPath()); err == nil || !os.IsNotExist(err) {
+	if !serverModeDetected() {
 		return
 	}
-	info, err := os.Stat(filepath.Join(paths.StateDir(), "ci.db"))
-	if err != nil || !info.Mode().IsRegular() {
-		return
+	eprintf("%s: 当前是 v3 server 模式，本命令看的是本机/宿主直连状态，不代表 server 的队列与账本；"+
+		"run 视图请用 `pve-ci run list`/`run get` 或登录后看 Web UI（`/`）\n", command)
+}
+
+// refuseV1VerbInServerMode 让已退休的 v1 动词在 server 模式下失败关闭：它们读的是本地
+// ledger，而 server 模式的事实来源在 SQLite（继续跑只会给出「空账本」的假结论）；销毁类
+// 动词还会绕过 server 的归属视图直接动 PVE。返回 true 表示已拒绝，调用方直接返回退出码。
+func refuseV1VerbInServerMode(command, replacement string) bool {
+	if !serverModeDetected() {
+		return false
 	}
-	// 一枚 ci.db 不足为凭：v1 状态目录里也可能留着以前跑过 server 的残留。
-	// server 一定会在自己的状态目录写 logs/server.log，两个都在才提示。
-	if _, lerr := os.Stat(filepath.Join(paths.StateDir(), "logs", "server.log")); lerr != nil {
-		return
-	}
-	eprintf("%s: 本地 ledger 为空/不存在，当前看起来是 v3 server 模式；server 模式请用 `pve-ci run list` 或登录后看 Web UI（`/`）\n", command)
+	eprintf("%s: v3 server 模式下不可用（本地 ledger 已退休）；请改用 %s\n", command, replacement)
+	return true
 }
 
 func runTemplateVerify(args []string) int {
@@ -234,6 +260,7 @@ func runTemplateVerify(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	printServerModeLedgerHint("template verify")
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
@@ -277,7 +304,26 @@ func runReap(args []string) int {
 	yes := fs.Bool("yes", false, "confirm execution")
 	dryRunFlag := fs.Bool("dry-run", false, "explicit preview (default behavior; accepted for skill/scheduler compatibility)")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	server, pat, cacert := remoteFlags(fs)
+	local := fs.Bool("local", false, "强制走已退休的 v1 本地路径（直连 PVE + 本地 ledger）")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	// 回收目标必须显式选择：本地保存过某个 server 的会话不该让 `reap` 突然改打远程，
+	// 反之在 server 部署的机器上按已退休的本地 ledger 销毁会误删正在跑的 CI 机。
+	if *local && *server != "" {
+		eprintln("reap: --local 与 --server 互斥（前者走 v1 本地路径，后者走 server）")
+		return 30
+	}
+	if *server != "" {
+		return runReapRemote(*server, *cacert, *pat, *execute, *yes, *dryRunFlag)
+	}
+	if !*local && serverModeDetected() {
+		eprintln("reap: 当前是 v3 server 模式，本地 ledger 已退休。请用 `pve-ci reap --server <url>`；" +
+			"确认要走 v1 本地路径才加 --local")
+		return 30
+	}
 
 	// 破坏性路径先过角色门禁，且必须在读配置/连 PVE 之前（拒绝路径不产生任何外部副作用）。
 	if *execute && *yes && !*dryRunFlag {
@@ -436,6 +482,9 @@ func runVMDestroy(args []string) int {
 	yes := fs.Bool("yes", false, "confirm destroy")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if refuseV1VerbInServerMode("vm destroy", "`pve-ci reap --server <url>`（server 按归属与租约回收）") {
+		return 30
+	}
 	if *vmid == 0 {
 		// 没给 --vmid 时打 usage：只说 "vmid 0 outside 900-999" 让人不知道缺哪个旗标。
 		fs.Usage()
@@ -529,6 +578,7 @@ func runPreflight(args []string) int {
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json path")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	printServerModeLedgerHint("preflight")
 	switch *phase {
 	case "bootstrap", "pre-build", "pre-run":
 	default:

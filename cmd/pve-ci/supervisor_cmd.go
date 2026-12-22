@@ -208,13 +208,44 @@ func auditEventsFromStore(ctx context.Context, dbPath string) ([]ledger.Event, b
 	return events, true
 }
 
+// runAuditRemote 读 server 的审计流水（GET /v1/audit）。输出与其余远程动词一致：
+// 统一 JSON，交给 jq 而不是让 CLI 摆一列列宽。
+func runAuditRemote(server, cacert, pat, project string) int {
+	c, _, err := newClient(&server, &cacert, &pat)
+	if err != nil {
+		eprintln("audit:", err)
+		return 30
+	}
+	b, err := c.Audit(context.Background(), project)
+	if err != nil {
+		eprintln("audit:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
 // runAudit：拉 SSH 会话时间线 vs 账本窗口。
 func runAudit(args []string) int {
 	fs := flag.NewFlagSet("audit", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	since := fs.String("since", "7 days ago", "journalctl --since")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	server, pat, cacert := remoteFlags(fs)
+	project := fs.String("project", "", "server 审计：只看该项目的流水")
+	local := fs.Bool("local", false, "强制本地核对（SSH 会话 vs 账本），即使有 server 目标")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *local && *server != "" {
+		eprintln("audit: --local 与 --server 互斥")
+		return 30
+	}
+	// 显式 --server 才读 server 的审计流水：v3 的写操作留痕都在 server 库里，
+	// 本地那份「SSH 会话 vs 账本」核对看不到它们。
+	if *server != "" {
+		return runAuditRemote(*server, *cacert, *pat, *project)
+	}
 	printServerModeLedgerHint("audit")
 
 	cfg, err := loadConfig(*cfgPath)

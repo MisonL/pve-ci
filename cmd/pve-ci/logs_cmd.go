@@ -23,6 +23,9 @@ func runLogs(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	redacted := fs.Bool("redacted", true, "redact sensitive fields (default); --redacted=false only for local terminal")
 	_ = fs.Parse(args)
+	if refuseV1VerbInServerMode("logs", "`pve-ci run logs --run-id <id> --step <s>`（server 侧归档）") {
+		return 30
+	}
 
 	findArchive := func(id string) (string, error) {
 		// run id 直接进 glob 模式：含通配符/路径分隔符的值会匹配到别的归档

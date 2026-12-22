@@ -6,6 +6,12 @@
 
 ### Added
 
+- 账号与运维的 CLI 入口（一期缺口：只有 HTTP 路由，运维只能按 install.md 直连数据库）：
+  `pve-ci user list|disable|enable|password`、`pve-ci clusters`、`pve-ci capacity`、`pve-ci logout`、
+  `pve-ci reap --server <url>`、`pve-ci audit --server <url> [--project <p>]`、`pve-ci run list --limit N`。
+  服务端配套新增 `GET /v1/admin/users`（列表查询不带 `password_hash`）、
+  `POST /v1/admin/users/{id}/enable`（`disable` 此前是单向门：停用账号连口令都改不了，409 user_disabled）、
+  `GET /v1/limits`（认证后可读的上传上限，供客户端预校验）。
 - pve-ci v3 一期（server 模式）：SQLite 状态库（WAL）、本地账号/会话/PAT、项目角色与 CSRF，
   HTTP API（快照上传、run 提交/幂等重放/取消/等待、事件/日志/归档、项目/成员/配置/令牌/审计），
   内嵌只读 UI。
@@ -33,6 +39,22 @@
 
 ### Changed
 
+- v1 动词在 v3 server 部署的状态目录里失败关闭（P2-H）：`status`、`logs`、`vm destroy`、
+  `spare provision` 直接退 30 并给出替代动词（它们读的本地 ledger 已退休，空列表看起来像
+  「没有 run」；销毁类动词还会绕过 server 的归属视图直接动 PVE）；`preflight`、`template verify`、
+  `spare status`、`audit` 仍可跑，但会提示结论只代表本机/宿主。提示条件只看 server 部署标记
+  （`ci.db` + `logs/server.log`），本地留着旧 ledger 时同样提示。
+  `reap`/`audit` 的远程目标必须显式给（`--server`，与 `--local` 互斥）——机器上留着一个 server
+  的会话不该让这两个动词突然改打远程。
+- CLI 输出与参数收口：`run` 的每个动词只接受自己那组旗标（`run cancel --no-destroy` 退 30，
+  不再静默接受）；`run events` 改为缩进 JSON 并带换行；`run logs`/`run artifacts` 带 `--json`
+  明确报错（流式字节没有 JSON 形态）；`run artifacts` 在服务端未给摘要时说「未做完整性校验」，
+  不再打印 `(sha )`。
+- 服务端契约收口：`POST /v1/runs` 与其余路由同口径拒未知字段（`DisallowUnknownFields`），
+  `Idempotency-Key` 限 200 字符（与签发令牌一致）；`/events?after=` 的非整数/负数由静默按 0
+  改为 400；`/v1/runs?limit=`（1..200，越界 400）；取消已终态的 run 返回 200 + `noop:true`
+  而不是 409（spec：取消是幂等请求，409 会被 CLI 映成 exit 30，看起来像取消失败）。
+
 - ci.json 的 guest 路径接受集收紧（行为收紧，旧配置需改名）：`logPath`/`stdoutLog`、
   `assert.fileExists`/`fileAbsent`/`recordProbe`/`powershell.script` 与 guest 读路径统一为严格
   ASCII 段白名单 `[A-Za-z0-9._+-]`。含非 ASCII、空格、冒号（Win32 备用数据流）或空段的路径
@@ -53,6 +75,30 @@
   本就不写这个文件）。
 
 ### Fixed
+
+- 客户端会话串发（CLI-P1-1/P2-3）：`--server` 或 `PVE_CI_SERVER` 指向另一台主机时，
+  保存在 `~/.config/pve-ci/client.json` 的会话 cookie/CSRF（以及登录时记下的 CA）不再被发出去，
+  并在 stderr 说明如何重新登录；会话文件改为原子写（临时文件 + rename）、目录/文件权限收紧，
+  损坏的 JSON 显式报错并提示删除重登，不再静默当成「未登录」。
+- 客户端超时（CLI-P2-2）：HTTP transport 补齐连接/TLS 握手/响应头超时（响应头 180s，
+  大于服务端 `/wait` 单次最长 120s 挂起），`http.Client.Timeout` 保持 0 以放行长日志与产物流；
+  `WaitRun` 的每次请求按总预算裁剪，`--timeout` 真正生效（此前服务端挂住时无限等待）。
+- 账号策略只有一个出处（CLI-P2-4/SRV-P3-4）：`auth.CreateUser`/`ChangePassword` 统一要求
+  口令 ≥8 字符、账号名非空且 ≤256 字节，HTTP 入口、`user add --offline`（install.md 的首个
+  管理员引导命令）与 CLI 都继承同一口径；此前只有在线路径的 handler 校验，离线能建出弱口令账号。
+- 取消路径的终态事实不再丢失（WRK-P1-1）：`database/sql` 对已取消的 context 立即返回
+  `ctx.Err()`，server 模式下 ctx 被取消（Ctrl-C、整体超时、租约丢失、关停）时 `verdict_final`
+  等终态事件写不进 store journal，`cancelled` 会被误降级成 `internal`（exit 50）。事件写入改用
+  `context.WithoutCancel`，真正的存储故障仍然降级并报错。
+- 审计不再被未认证输入灌库（SRV-P1-1）：登录的限流分支此前排在用户名长度守卫之前，
+  4MiB 的用户名会被原样写进永久表 `audit_log.actor` 并作为内存表键长期驻留。长度守卫提到
+  `Login` 最前，`AppendAudit` 另对 actor/target 兜底截断到 256 字节（按 UTF-8 边界）。
+- 客户端不再把空响应当成功（CLI-P3-9/P3-10）：`login` 拿到空 token、`config publish`/
+  `token create`/`user add` 拿到非 JSON 或空字段时返回错误，不再打印 `id=`/`token=`/`(local )` 并退 0。
+- 快照上传的超限有明确结论（CLI-P3-7）：上传前读 `GET /v1/limits`，文件超上限时在本地就拒绝；
+  stdin 用计数读按上限截停；取不到上限时说明并交给服务端判定，不再把超限拖成半路断开的网络错误。
+- 仓库里的 `cmd/pve-ci/skill` 是指向自身的软链（一次 `skill install --target-dir` 误操作的产物，
+  解析即 ELOOP），已删除；`skillInstallReplaceable` 的源目录保护由该路径的守卫测试继续覆盖。
 
 - 文档里 v3 快照打包命令与构建后端不一致：`examples/README.md`、`deploy/lxc/install.md`、
   `deploy/lxc/acceptance-phase1.md` §1 都写 `tar -C . -cf /tmp/src.tar examples/hello-win`

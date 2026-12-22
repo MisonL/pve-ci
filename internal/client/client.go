@@ -189,6 +189,25 @@ func (c *Client) Logout(ctx context.Context) error {
 	return err
 }
 
+// MaxSourceBytes 读服务端的快照上传上限。取不到就报错：调用方不能把 0 理解成「不限」，
+// 那会让它照旧把超限文件整份传上去。
+func (c *Client) MaxSourceBytes(ctx context.Context) (int64, error) {
+	data, err := c.json(ctx, http.MethodGet, "/v1/limits", nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		SourceBytes int64 `json:"sourceBytes"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return 0, fmt.Errorf("limits: response is not JSON: %w", err)
+	}
+	if out.SourceBytes <= 0 {
+		return 0, errors.New("limits: server reported no source byte limit")
+	}
+	return out.SourceBytes, nil
+}
+
 // UploadSnapshot 流式上传 tar；返回 (tarSha, contentSha)。
 func (c *Client) UploadSnapshot(ctx context.Context, project string, r io.Reader) (string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/source-snapshots", r)

@@ -209,29 +209,34 @@ func writeServerStateDir(t *testing.T, dir string) {
 	}
 }
 
-func TestServerModeLedgerHintRequiresCiDBWithoutLedger(t *testing.T) {
+func TestServerModeLedgerHintInServerStateDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PVE_CI_STATE_DIR", dir)
 	writeServerStateDir(t, dir)
 
-	for _, command := range []string{"status", "audit"} {
+	for _, command := range []string{"preflight", "audit", "spare status"} {
 		t.Run(command, func(t *testing.T) {
 			stderr := captureStderr(t, func() { printServerModeLedgerHint(command) })
-			if !strings.Contains(stderr, "本地 ledger 为空/不存在") || !strings.Contains(stderr, "pve-ci run list") || !strings.Contains(stderr, "Web UI（`/`）") {
+			if !strings.Contains(stderr, "v3 server 模式") || !strings.Contains(stderr, "pve-ci run list") || !strings.Contains(stderr, "Web UI（`/`）") {
 				t.Fatalf("stderr = %q, want server mode guidance", stderr)
 			}
 		})
 	}
 
+	// 本地留着旧 ledger 时更要提示：那份过期账本比空账本更容易被当成现状，
+	// 所以提示条件只看 server 部署标记，不看 ledger 存不存在。
 	if err := os.WriteFile(filepath.Join(dir, "ledger.jsonl"), []byte{}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := captureStderr(t, func() { printServerModeLedgerHint("status") }); got != "" {
-		t.Fatalf("hint with existing ledger = %q, want empty", got)
+	if got := captureStderr(t, func() { printServerModeLedgerHint("preflight") }); !strings.Contains(got, "v3 server 模式") {
+		t.Fatalf("hint with stale ledger = %q, want the notice to stay", got)
 	}
 }
 
-func TestRunStatusServerModeHintPreservesJSON(t *testing.T) {
+// server 部署的状态目录里 `pve-ci status` 必须失败关闭而不是打印空列表：
+// 空列表看起来像「没有 run」，而真实队列在 server 的数据库里。
+// 拒绝时也不能吐出 JSON 帧，否则 --json 的消费者会把空结果当成有效现状。
+func TestRunStatusRefusedInServerMode(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PVE_CI_STATE_DIR", dir)
 	writeServerStateDir(t, dir)
@@ -241,14 +246,14 @@ func TestRunStatusServerModeHintPreservesJSON(t *testing.T) {
 	stderr := captureStderr(t, func() {
 		stdout = captureStdout(t, func() { code = runStatus([]string{"--json"}) })
 	})
-	if code != 0 {
-		t.Fatalf("runStatus exit=%d, want 0", code)
+	if code != 30 {
+		t.Fatalf("runStatus exit=%d, want 30", code)
 	}
-	if strings.TrimSpace(stdout) != `{"runs":[]}` {
-		t.Fatalf("stdout = %q, want {\"runs\":[]}", stdout)
+	if strings.TrimSpace(stdout) != "" {
+		t.Fatalf("stdout = %q, want nothing on refusal", stdout)
 	}
-	if !strings.Contains(stderr, "当前看起来是 v3 server 模式") {
-		t.Fatalf("stderr = %q, want server mode hint", stderr)
+	if !strings.Contains(stderr, "v3 server 模式") || !strings.Contains(stderr, "pve-ci run list") {
+		t.Fatalf("stderr = %q, want the refusal and the replacement verb", stderr)
 	}
 }
 
@@ -264,7 +269,7 @@ func TestRunAuditServerModeHint(t *testing.T) {
 	if code != 40 {
 		t.Fatalf("runAudit exit=%d, want existing missing-config exit 40", code)
 	}
-	if !strings.Contains(stderr, "当前看起来是 v3 server 模式") {
+	if !strings.Contains(stderr, "v3 server 模式") {
 		t.Fatalf("stderr = %q, want server mode hint", stderr)
 	}
 }

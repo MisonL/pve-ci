@@ -1,25 +1,485 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// P3-I：`run list --limit` 此前直接退 2（flag provided but not defined），
-// 而服务端 /v1/runs 支持 limit 后 CLI 仍拿不到「只看最近几条」。
-func TestRunListSendsLimit(t *testing.T) {
-	var query string
-	srv := newIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query = r.URL.RawQuery
+type recServer struct {
+	mu      sync.Mutex
+	reqs    []string
+	bodies  []string
+	handler func(w http.ResponseWriter, r *http.Request)
+	srv     *httptest.Server
+}
+
+func (rs *recServer) url() string { return rs.srv.URL }
+
+func (rs *recServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body string
+	if r.ContentLength > 0 {
+		buf := make([]byte, r.ContentLength)
+		n, _ := r.Body.Read(buf)
+		body = string(buf[:n])
+	}
+	path := r.Method + " " + r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	rs.mu.Lock()
+	rs.reqs = append(rs.reqs, path)
+	rs.bodies = append(rs.bodies, body)
+	rs.mu.Unlock()
+	if rs.handler != nil {
+		rs.handler(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func (rs *recServer) seen(prefix string) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	for _, r := range rs.reqs {
+		if strings.HasPrefix(r, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rs *recServer) requests() []string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return append([]string(nil), rs.reqs...)
+}
+
+func startRec(t *testing.T, h func(http.ResponseWriter, *http.Request)) *recServer {
+	t.Helper()
+	rs := &recServer{handler: h}
+	rs.srv = newIPv4TestServer(t, rs)
+	t.Cleanup(rs.srv.Close)
+	return rs
+}
+
+func jsonHandler(body string) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	defer srv.Close()
-	if code := runRemoteRun([]string{"list", "--server", srv.URL, "--project", "p1", "--limit", "3"}); code != 0 {
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+func isolateClientEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PVE_CI_SERVER", "")
+	t.Setenv("PVE_CI_TOKEN", "")
+}
+
+// P3-I：`run list --limit` 此前直接退 2（flag provided but not defined）。
+func TestRunListSendsLimit(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[]`))
+	captureStdout(t, func() {
+		if code := runRemoteRun([]string{"list", "--server", rs.url(), "--project", "p1", "--limit", "3"}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/runs?project=p1&limit=3") {
+		t.Fatalf("requests = %v, want limit=3", rs.requests())
+	}
+}
+
+// P2-J：user list/disable/enable/password 此前只有服务端路由、没有 CLI 入口，
+// 运维只能按 install.md 直连数据库。
+func TestUserListCallsAdminEndpoint(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[{"id":"u1","name":"admin"}]`))
+	stdout := captureStdout(t, func() {
+		if code := runUser([]string{"list", "--server", rs.url()}); code != 0 {
+			t.Errorf("user list exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/admin/users") {
+		t.Fatalf("requests = %v, want GET /v1/admin/users", rs.requests())
+	}
+	if !strings.Contains(stdout, `"name": "admin"`) {
+		t.Fatalf("stdout = %q, want pretty JSON", stdout)
+	}
+}
+
+func TestUserDisableEnablePaths(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"id":"u1","status":"disabled"}`))
+	if code := runUser([]string{"disable", "--server", rs.url(), "--id", "u 1"}); code != 0 {
+		t.Fatalf("user disable exit = %d", code)
+	}
+	if code := runUser([]string{"enable", "--server", rs.url(), "--id", "u1"}); code != 0 {
+		t.Fatalf("user enable exit = %d", code)
+	}
+	if !rs.seen("POST /v1/admin/users/u%201/disable") {
+		t.Fatalf("requests = %v, want escaped disable path", rs.requests())
+	}
+	if !rs.seen("POST /v1/admin/users/u1/enable") {
+		t.Fatalf("requests = %v, want enable path", rs.requests())
+	}
+}
+
+func TestUserDisableRequiresID(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, nil)
+	captureStderr(t, func() {
+		if code := runUser([]string{"disable", "--server", rs.url()}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none before --id is validated", rs.requests())
+	}
+}
+
+func TestUserPasswordReadsStdin(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"id":"u1"}`))
+	feedStdin(t, "new-password-123\n")
+	if code := runUser([]string{"password", "--server", rs.url(), "--id", "u1"}); code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
-	if !strings.Contains(query, "limit=3") {
-		t.Fatalf("query = %q, want limit=3", query)
+	if !rs.seen("POST /v1/admin/users/u1/password") {
+		t.Fatalf("requests = %v", rs.requests())
+	}
+	rs.mu.Lock()
+	body := rs.bodies[0]
+	rs.mu.Unlock()
+	if !strings.Contains(body, "new-password-123") {
+		t.Fatalf("body = %q, want password", body)
+	}
+}
+
+// 弱口令在客户端就拦下：省一次往返，也让操作者在敲错时立刻看到原因。
+func TestUserPasswordRejectsWeakLocally(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, nil)
+	feedStdin(t, "short\n")
+	stderr := captureStderr(t, func() {
+		if code := runUser([]string{"password", "--server", rs.url(), "--id", "u1"}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if !strings.Contains(stderr, "8") {
+		t.Fatalf("stderr = %q, want the minimum length stated", stderr)
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
+// CLI-P3-8：logout 此前只有客户端方法。会话文件必须一起清掉，否则后续每个命令
+// 都带着一个已吊销的 cookie 去撞 401。
+func TestLogoutClearsSessionFile(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{}`))
+	if err := saveSession(sessionFile{Server: rs.url(), Token: "sess-1", CSRF: "csrf-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if code := runLogout([]string{"--server", rs.url()}); code != 0 {
+		t.Fatalf("logout exit = %d, want 0", code)
+	}
+	if !rs.seen("POST /v1/logout") {
+		t.Fatalf("requests = %v, want POST /v1/logout", rs.requests())
+	}
+	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("session file still present after logout (err = %v)", err)
+	}
+}
+
+func TestLogoutKeepsSessionFileWhenServerFails(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"internal","message":"store busy"}`))
+	})
+	if err := saveSession(sessionFile{Server: rs.url(), Token: "sess-1", CSRF: "csrf-1"}); err != nil {
+		t.Fatal(err)
+	}
+	captureStderr(t, func() {
+		if code := runLogout([]string{"--server", rs.url()}); code == 0 {
+			t.Errorf("logout exit = 0, want non-zero when the server rejects")
+		}
+	})
+	if _, err := os.Stat(sessionPath()); err != nil {
+		t.Fatalf("session file removed although logout failed: %v", err)
+	}
+}
+
+func TestClustersAndCapacityVerbs(t *testing.T) {
+	isolateClientEnv(t)
+	cases := []struct {
+		call func(string) int
+		want string
+	}{
+		{func(u string) int { return runClusters([]string{"--server", u}) }, "GET /v1/clusters"},
+		{func(u string) int { return runCapacity([]string{"--server", u}) }, "GET /v1/capacity"},
+	}
+	for _, tc := range cases {
+		rs := startRec(t, jsonHandler(`[]`))
+		captureStdout(t, func() {
+			if code := tc.call(rs.url()); code != 0 {
+				t.Errorf("exit = %d, want 0", code)
+			}
+		})
+		if !rs.seen(tc.want) {
+			t.Fatalf("requests = %v, want %s", rs.requests(), tc.want)
+		}
+	}
+}
+
+// CLI-P3-6：run 的动词共用一个 FlagSet，此前 `run cancel --no-destroy` 会被静默接受，
+// 用户以为失败现场被保留了。
+func TestRunVerbRejectsForeignFlags(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, nil)
+	stderr := captureStderr(t, func() {
+		if code := runRemoteRun([]string{"cancel", "--server", rs.url(), "--run-id", "r1", "--no-destroy"}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if !strings.Contains(stderr, "--no-destroy") {
+		t.Fatalf("stderr = %q, want the rejected flag named", stderr)
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
+// CLI-P3-5：events 此前 fmt.Print 原样吐响应体（无换行、无缩进），
+// 终端上会与下一条提示符粘在一起。
+func TestRunEventsPrintsPrettyJSON(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[{"type":"run_created"},{"type":"verdict_final"}]`))
+	stdout := captureStdout(t, func() {
+		if code := runRemoteRun([]string{"events", "--server", rs.url(), "--run-id", "r1"}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !strings.HasSuffix(stdout, "\n") {
+		t.Fatalf("stdout = %q, want trailing newline", stdout)
+	}
+	if !strings.Contains(stdout, "\n  {\n") {
+		t.Fatalf("stdout = %q, want indented JSON", stdout)
+	}
+}
+
+// logs/artifacts 的输出是流式字节，没有 JSON 形态：--json 要明说，不能默默忽略。
+func TestRunStreamVerbsRejectJSONFlag(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("log line\n"))
+	})
+	stderr := captureStderr(t, func() {
+		if code := runRemoteRun([]string{"logs", "--server", rs.url(), "--run-id", "r1", "--step", "build", "--json"}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if !strings.Contains(stderr, "JSON") {
+		t.Fatalf("stderr = %q, want the reason stated", stderr)
+	}
+}
+
+// CLI-P3-11：服务端没给摘要时此前打印 "(sha )"，看起来像校验过空摘要。
+func TestRunArtifactsStatesMissingChecksum(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-tar")
+		_, _ = w.Write([]byte("tarbytes"))
+	})
+	out := filepath.Join(t.TempDir(), "artifacts.tar")
+	stderr := captureStderr(t, func() {
+		if code := runRemoteRun([]string{"artifacts", "--server", rs.url(), "--run-id", "r1", "--out", out}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if strings.Contains(stderr, "(sha )") {
+		t.Fatalf("stderr = %q, want no empty sha", stderr)
+	}
+	if !strings.Contains(stderr, "未做完整性校验") {
+		t.Fatalf("stderr = %q, want the missing-checksum case named", stderr)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "tarbytes" {
+		t.Fatalf("payload = %q", b)
+	}
+}
+
+// P2-H：server 部署的状态目录里，v1 动词读的是已退休的本地 ledger。
+// 只提示不够——`status` 会安静地打印空列表，看起来像「没有 run」。
+func TestV1VerbsRefuseInServerMode(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	t.Setenv("HOME", t.TempDir())
+	writeServerStateDir(t, dir)
+
+	cases := []struct {
+		name string
+		call func() int
+	}{
+		{"status", func() int { return runStatus([]string{"--json"}) }},
+		{"logs", func() int { return runLogs([]string{"--run-id", "20261216T010101-p1-aaaa"}) }},
+		{"reap", func() int { return runReap([]string{"--dry-run", "--config", "/nonexistent-for-test.json"}) }},
+		{"vm destroy", func() int { return runVMDestroy([]string{"--vmid", "950"}) }},
+		{"spare provision", func() int { return runSpareProvision([]string{}) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr := captureStderr(t, func() {
+				if code := tc.call(); code != 30 {
+					t.Errorf("exit = %d, want 30", code)
+				}
+			})
+			if !strings.Contains(stderr, "v3 server 模式") {
+				t.Fatalf("stderr = %q, want the server-mode refusal", stderr)
+			}
+		})
+	}
+}
+
+// 机器上留着一个 server 的会话，不该让 `reap`/`audit` 突然改打远程：
+// 目标必须显式给出。
+func TestReapAndAuditNeedExplicitServerTarget(t *testing.T) {
+	isolateClientEnv(t)
+	t.Setenv("PVE_CI_STATE_DIR", t.TempDir())
+	if err := saveSession(sessionFile{Server: "https://leftover.example.com", Token: "t", CSRF: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	rs := startRec(t, nil)
+	captureStderr(t, func() {
+		runReap([]string{"--dry-run", "--config", "/nonexistent-for-test.json"})
+	})
+	captureStderr(t, func() {
+		runAudit([]string{"--config", "/nonexistent-for-test.json"})
+	})
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none: 残留会话不能让 v1 动词改打远程", rs.requests())
+	}
+}
+
+// CLI-P3-8：server 的回收与审计流水要能从 CLI 读到（此前客户端方法没有入口）。
+func TestReapRemoteCallsAdminReap(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"dryRun":true,"actions":[]}`))
+	stdout := captureStdout(t, func() {
+		if code := runReap([]string{"--server", rs.url(), "--dry-run"}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("POST /v1/admin/reap") {
+		t.Fatalf("requests = %v, want POST /v1/admin/reap", rs.requests())
+	}
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(stdout), &frame); err != nil {
+		t.Fatalf("stdout = %q: %v", stdout, err)
+	}
+	if frame["dryRun"] != true {
+		t.Fatalf("frame = %v, want dryRun echoed", frame)
+	}
+}
+
+func TestReapLocalAndServerAreExclusive(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, nil)
+	stderr := captureStderr(t, func() {
+		if code := runReap([]string{"--server", rs.url(), "--local"}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if !strings.Contains(stderr, "互斥") {
+		t.Fatalf("stderr = %q, want the conflict named", stderr)
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
+func TestAuditRemoteCallsAuditLog(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[{"actor":"u_admin","action":"submit_run","target":"r1","result":"ok"}]`))
+	captureStdout(t, func() {
+		if code := runAudit([]string{"--server", rs.url(), "--project", "p1"}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/audit?project=p1") {
+		t.Fatalf("requests = %v, want GET /v1/audit?project=p1", rs.requests())
+	}
+}
+
+// CLI-P3-7：超限的 tar 直接开传时，服务端在半路断开，客户端只会看到一个网络错误，
+// 看不出是「文件太大」。上传前先问上限。
+func TestSnapshotUploadPrechecksFileSize(t *testing.T) {
+	isolateClientEnv(t)
+	var uploaded bool
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/limits" {
+			_, _ = w.Write([]byte(`{"sourceBytes":8}`))
+			return
+		}
+		uploaded = true
+		_, _ = w.Write([]byte(`{"tarSha":"a","contentSha":"b"}`))
+	})
+	path := filepath.Join(t.TempDir(), "big.tar")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 40)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr := captureStderr(t, func() {
+		if code := runSnapshotUpload([]string{"--server", rs.url(), "--project", "p1", "--file", path}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if uploaded {
+		t.Fatal("超限文件仍然被上传了")
+	}
+	if !strings.Contains(stderr, "8") {
+		t.Fatalf("stderr = %q, want the server limit stated", stderr)
+	}
+}
+
+// 取不到上限（旧服务端、路径未实现）不能变成「不上传」：说清楚依据缺失，继续按服务端为准。
+func TestSnapshotUploadContinuesWhenLimitsUnknown(t *testing.T) {
+	isolateClientEnv(t)
+	var uploaded bool
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/limits" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","message":"no limits"}`))
+			return
+		}
+		uploaded = true
+		_, _ = w.Write([]byte(`{"tarSha":"a","contentSha":"b"}`))
+	})
+	path := filepath.Join(t.TempDir(), "small.tar")
+	if err := os.WriteFile(path, []byte("tar"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr := captureStderr(t, func() {
+		if code := runSnapshotUpload([]string{"--server", rs.url(), "--project", "p1", "--file", path}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !uploaded {
+		t.Fatalf("requests = %v, want the upload to proceed with a warning", rs.requests())
+	}
+	if !strings.Contains(stderr, "上限") {
+		t.Fatalf("stderr = %q, want the missing-limit fallback stated", stderr)
 	}
 }
