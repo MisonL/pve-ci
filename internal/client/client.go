@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +48,16 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s: %s (HTTP %d)", e.Code, e.Message, e.Status)
 }
 
+// 传输层超时：连接与 TLS 握手兜底读超时；响应头超时必须大于服务端 /wait 的
+// 最长挂起（120s），否则正常的 wait 会被自己掐断。http.Client.Timeout 保持 0——
+// 它管整个请求（含读 body），会把长日志/产物流和 256MiB 上传拦腰截断。
+// 声明成变量只为测试能缩短它们验证行为。
+var (
+	dialTimeout           = 10 * time.Second
+	tlsHandshakeTimeout   = 10 * time.Second
+	responseHeaderTimeout = 180 * time.Second
+)
+
 func New(cfg Config) (*Client, error) {
 	u, err := url.Parse(cfg.BaseURL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -64,7 +75,12 @@ func New(cfg Config) (*Client, error) {
 		}
 		tlsCfg.RootCAs = pool
 	}
-	tr := &http.Transport{TLSClientConfig: tlsCfg}
+	tr := &http.Transport{
+		TLSClientConfig:       tlsCfg,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+	}
 	return &Client{
 		base:  strings.TrimSuffix(cfg.BaseURL, "/"),
 		hc:    &http.Client{Transport: tr},
@@ -283,7 +299,16 @@ func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) 
 		if secs > 120 {
 			secs = 120
 		}
-		b, err := c.json(ctx, http.MethodGet, fmt.Sprintf("%s/wait?timeout=%d", runPath(id), secs), nil, nil)
+		// 单次请求不能超出调用方给的总预算：否则服务端挂住时这里会无限等，
+		// 总超时只在两次请求之间被检查。留 30s 余量给服务端 120s 挂起 + 响应传输。
+		budget := time.Duration(secs)*time.Second + 30*time.Second
+		if remain < budget {
+			budget = remain
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, budget)
+		b, err := c.json(reqCtx, http.MethodGet, fmt.Sprintf("%s/wait?timeout=%d", runPath(id), secs), nil, nil)
+		timedOut := err != nil && time.Until(deadline) <= 0
+		cancel()
 		if err == nil {
 			return b, nil
 		}
@@ -294,6 +319,16 @@ func (c *Client) WaitRun(ctx context.Context, id string, timeout time.Duration) 
 				return nil, ctx.Err()
 			case <-time.After(500 * time.Millisecond):
 			}
+			continue
+		}
+		if timedOut {
+			return nil, fmt.Errorf("wait: run still in progress after %s", timeout)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// 单次请求超时（服务端挂住超过 120s+30s）但总预算还在：继续下一轮。
+		if errors.Is(err, context.DeadlineExceeded) {
 			continue
 		}
 		return nil, err
