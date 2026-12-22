@@ -298,9 +298,17 @@ func runUser(args []string) int {
 		eprintf("user add: --org 只接受 viewer|runner|admin（收到 %q）\n", *role)
 		return 30
 	}
+	if len(*name) > auth.MaxUserNameLen {
+		eprintf("user add: --name 最长 %d 字节\n", auth.MaxUserNameLen)
+		return 30
+	}
 	pw, err := readPassword("password: ")
 	if err != nil {
 		eprintln("user add:", err)
+		return 30
+	}
+	if len(pw) < auth.MinPasswordLen {
+		eprintf("user add: 口令至少 %d 个字符\n", auth.MinPasswordLen)
 		return 30
 	}
 	if *offline {

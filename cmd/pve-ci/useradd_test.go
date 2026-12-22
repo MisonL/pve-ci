@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/store"
 )
 
@@ -53,5 +55,82 @@ func TestUserAddOfflineUsesEnvStateDir(t *testing.T) {
 	u, err := st2.GetUserByName(ctx, "admin")
 	if err != nil || u.OrgRole != "admin" {
 		t.Fatalf("admin not created: %v %+v", err, u)
+	}
+}
+
+func feedStdin(t *testing.T, s string) {
+	t.Helper()
+	pw, err := os.CreateTemp(t.TempDir(), "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.WriteString(s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdin
+	os.Stdin = pw
+	t.Cleanup(func() { os.Stdin = old; _ = pw.Close() })
+}
+
+// `user add --offline` 是首装管理员引导路径，此前不做口令长度校验（server HTTP 入口
+// 有 8 位下限，离线路径没有）：弱口令账号能直接写进库。规则与 server 同源（auth.MinPasswordLen）。
+func TestUserAddOfflineRejectsWeakPassword(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	feedStdin(t, "short\n")
+	var code int
+	out := captureStderr(t, func() {
+		code = runUser([]string{"add", "--offline", "--name", "admin", "--org", "admin"})
+	})
+	if code != 30 {
+		t.Fatalf("weak password exit=%d, want 30 (stderr=%s)", code, out)
+	}
+	if !strings.Contains(out, "8") {
+		t.Fatalf("stderr must state the minimum length: %s", out)
+	}
+	st2, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if _, err := st2.GetUserByName(ctx, "admin"); err == nil {
+		t.Fatal("weak-password account was created")
+	}
+}
+
+// 与登录侧同口径：超过 auth.MaxUserNameLen 的账号名建出来永远登不上，必须本地拒。
+func TestUserAddOfflineRejectsOverlongName(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	feedStdin(t, "pw-admin-123\n")
+	var code int
+	out := captureStderr(t, func() {
+		code = runUser([]string{"add", "--offline", "--name", strings.Repeat("n", auth.MaxUserNameLen+1), "--org", "admin"})
+	})
+	if code == 0 {
+		t.Fatalf("overlong name accepted; stderr=%s", out)
 	}
 }

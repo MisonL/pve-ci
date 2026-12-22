@@ -3,6 +3,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/MisonL/pve-ci/internal/auth"
@@ -27,8 +28,12 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusUnprocessableEntity, "bad_name", "name is required")
 		return
 	}
-	if len(body.Password) < 8 {
-		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", "password must be at least 8 characters")
+	if len(body.Name) > auth.MaxUserNameLen {
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_name", "name is too long")
+		return
+	}
+	if len(body.Password) < auth.MinPasswordLen {
+		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
 		return
 	}
 	switch body.OrgRole {
@@ -46,11 +51,16 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := s.cfg.Auth.CreateUser(r.Context(), body.Name, body.Password, body.OrgRole)
 	if err != nil {
-		if errors.Is(err, auth.ErrForbidden) {
+		switch {
+		case errors.Is(err, auth.ErrForbidden):
 			s.writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
-			return
+		case errors.Is(err, auth.ErrBadUserName):
+			s.writeErr(w, http.StatusUnprocessableEntity, "bad_name", "invalid name")
+		case errors.Is(err, auth.ErrWeakPassword):
+			s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
+		default:
+			s.internalErr(w, r, "adminCreateUser", err)
 		}
-		s.internalErr(w, r, "adminCreateUser", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "create_user", body.Name, "ok", map[string]any{"orgRole": body.OrgRole})
@@ -105,8 +115,8 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &body) {
 		return
 	}
-	if len(body.Password) < 8 {
-		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", "password must be at least 8 characters")
+	if len(body.Password) < auth.MinPasswordLen {
+		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
 		return
 	}
 	u, err := s.cfg.Store.GetUserByID(r.Context(), id)
@@ -118,8 +128,12 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.cfg.Auth.ChangePassword(r.Context(), id, body.Password); err != nil {
-		if errors.Is(err, auth.ErrForbidden) {
+		switch {
+		case errors.Is(err, auth.ErrForbidden):
 			s.writeErr(w, http.StatusConflict, "user_disabled", "user is disabled")
+			return
+		case errors.Is(err, auth.ErrWeakPassword):
+			s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
 			return
 		}
 		s.internalErr(w, r, "adminSetPassword", err)

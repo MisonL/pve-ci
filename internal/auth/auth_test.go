@@ -33,7 +33,7 @@ func newAuthStore(t *testing.T) (*auth.Authenticator, *store.Store, *testClock) 
 	t.Cleanup(func() { _ = st.Close() })
 	clk := &testClock{t: time.Unix(1781000000, 0)}
 	a := auth.NewLocal(st, clk.now)
-	if _, err := a.CreateUser(ctx, "admin", "pw", "admin"); err != nil {
+	if _, err := a.CreateUser(ctx, "admin", "pw-admin-12", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	return a, st, clk
@@ -54,7 +54,7 @@ func TestCreateUserRejectsProjectOnlyRole(t *testing.T) {
 func TestSessionRevocationPaths(t *testing.T) {
 	a, clk := newAuth(t)
 	ctx := context.Background()
-	adminTok, csrf, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	adminTok, csrf, err := a.Login(ctx, "admin", "pw-admin-12", "ua", "192.0.2.5")
 	if err != nil || csrf == "" {
 		t.Fatalf("%v %v", csrf, err)
 	}
@@ -65,17 +65,17 @@ func TestSessionRevocationPaths(t *testing.T) {
 	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
 		t.Fatalf("idle expiry: %v", err)
 	}
-	adminTok, _, _ = a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	adminTok, _, _ = a.Login(ctx, "admin", "pw-admin-12", "ua", "192.0.2.5")
 	clk.Advance(13 * time.Hour)
 	if _, err := a.Authenticate(ctx, adminTok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
 		t.Fatalf("absolute expiry: %v", err)
 	}
-	adminTok, _, _ = a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
-	bobID, err := a.CreateUser(ctx, "bob", "pw2", "runner")
+	adminTok, _, _ = a.Login(ctx, "admin", "pw-admin-12", "ua", "192.0.2.5")
+	bobID, err := a.CreateUser(ctx, "bob", "pw-bob-1234", "runner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobTok, _, err := a.Login(ctx, "bob", "pw2", "ua", "192.0.2.6")
+	bobTok, _, err := a.Login(ctx, "bob", "pw-bob-1234", "ua", "192.0.2.6")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestSessionRevocationPaths(t *testing.T) {
 	if _, err := a.Authenticate(ctx, adminTok, ""); err != nil {
 		t.Fatal("admin must stay logged in")
 	}
-	if err := a.ChangePassword(ctx, bobID, "pw3"); !errors.Is(err, auth.ErrForbidden) {
+	if err := a.ChangePassword(ctx, bobID, "pw-bob-5678"); !errors.Is(err, auth.ErrForbidden) {
 		t.Fatalf("disabled user cannot change password: %v", err)
 	}
 	if err := a.Logout(ctx, adminTok); err != nil {
@@ -117,15 +117,15 @@ func TestPATCeilingDisableAndDualCreds(t *testing.T) {
 	if _, err := a.Authenticate(ctx, "sess", plain); !errors.Is(err, auth.ErrAmbiguousCredentials) {
 		t.Fatalf("dual creds: %v", err)
 	}
-	uid, err := a.CreateUser(ctx, "carol", "pw", "runner")
+	uid, err := a.CreateUser(ctx, "carol", "pw-carol-12", "runner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctok, _, err := a.Login(ctx, "carol", "pw", "ua", "192.0.2.7")
+	ctok, _, err := a.Login(ctx, "carol", "pw-carol-12", "ua", "192.0.2.7")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ChangePassword(ctx, uid, "pw2"); err != nil {
+	if err := a.ChangePassword(ctx, uid, "pw-carol-34"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Authenticate(ctx, ctok, ""); !errors.Is(err, auth.ErrUnauthenticated) {
@@ -164,7 +164,7 @@ func TestExpiredPATTreatedUnauthenticated(t *testing.T) {
 func TestCheckCSRFMatchesSession(t *testing.T) {
 	a, _ := newAuth(t)
 	ctx := context.Background()
-	tok, csrf, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.5")
+	tok, csrf, err := a.Login(ctx, "admin", "pw-admin-12", "ua", "192.0.2.5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,11 +263,11 @@ func TestLockoutIsPerNameAndIP(t *testing.T) {
 			t.Fatalf("failure %d: %v", i, err)
 		}
 	}
-	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrLocked) {
+	if _, _, err := a.Login(ctx, "admin", "pw-admin-12", "ua", "192.0.2.9"); !errors.Is(err, auth.ErrLocked) {
 		t.Fatalf("same IP must stay locked, got %v", err)
 	}
 	// 另一个 IP 的正确登录不受影响。
-	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "192.0.2.10"); err != nil {
+	if _, _, err := a.Login(ctx, "admin", "pw-admin-12", "ua", "192.0.2.10"); err != nil {
 		t.Fatalf("other IP must not inherit the lockout: %v", err)
 	}
 }

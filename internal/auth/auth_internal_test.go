@@ -216,7 +216,7 @@ func newAuthInternal(t *testing.T) (*Authenticator, *store.Store) {
 		t.Fatal(err)
 	}
 	a := NewLocal(st, nil)
-	if _, err := a.CreateUser(ctx, "admin", "pw", "admin"); err != nil {
+	if _, err := a.CreateUser(ctx, "admin", "pw-admin-12", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	return a, st
@@ -238,7 +238,7 @@ func TestGlobalFailuresSlowLogin(t *testing.T) {
 		t.Fatalf("below threshold must not delay, slept=%v", slept)
 	}
 	slept = 0
-	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "198.51.100.99"); err != nil {
+	if _, _, err := a.Login(ctx, "admin", "pw-admin-12", "ua", "198.51.100.99"); err != nil {
 		t.Fatalf("correct login after distributed failures: %v", err)
 	}
 	if slept < 250*time.Millisecond {
@@ -246,7 +246,7 @@ func TestGlobalFailuresSlowLogin(t *testing.T) {
 	}
 	// 成功登录清零计数：下一次不再延迟。
 	slept = 0
-	if _, _, err := a.Login(ctx, "admin", "pw", "ua", "198.51.100.98"); err != nil {
+	if _, _, err := a.Login(ctx, "admin", "pw-admin-12", "ua", "198.51.100.98"); err != nil {
 		t.Fatal(err)
 	}
 	if slept != 0 {

@@ -25,6 +25,8 @@ var (
 	ErrLocked               = errors.New("auth: locked")
 	ErrBadCredentials       = errors.New("auth: bad credentials")
 	ErrAmbiguousCredentials = errors.New("auth: cookie and bearer both present")
+	ErrWeakPassword         = errors.New("auth: weak password")
+	ErrBadUserName          = errors.New("auth: invalid user name")
 )
 
 const (
@@ -35,8 +37,11 @@ const (
 	maxFailures   = 5
 	// globalSlowThreshold：同一用户名跨 IP 的失败次数达到它后开始递增延迟。
 	globalSlowThreshold = 10
-	// maxUserNameLen：账号名长度上限（与建号侧一致，防超长键撑爆内存表）。
-	maxUserNameLen = 256
+	// MaxUserNameLen：账号名长度上限（登录侧按坏凭据拒绝，建号侧必须同口径拒绝，
+	// 否则建得出来但永远登不上；同时防超长键撑爆内存表）。
+	MaxUserNameLen = 256
+	// MinPasswordLen：口令长度下限，建号与改口令共用（server HTTP 与离线 CLI 同源）。
+	MinPasswordLen = 8
 	rateWindow     = time.Minute
 	rateMax        = 10
 	pbkdf2Iter     = 600000
@@ -165,6 +170,9 @@ func (a *Authenticator) CreateUser(ctx context.Context, name, pw, orgRole string
 	if !isOrgRole(orgRole) {
 		return "", ErrForbidden
 	}
+	if err := validateAccount(name, pw); err != nil {
+		return "", err
+	}
 	hash, err := HashPassword(pw)
 	if err != nil {
 		return "", err
@@ -187,8 +195,23 @@ func (a *Authenticator) DisableUser(ctx context.Context, id string) error {
 	return a.st.RevokeTokensForSubject(ctx, id)
 }
 
+// validateAccount 是建号/改口令共用的口径：名字必须是非空、≤MaxUserNameLen 的串
+// （登录侧对超长名按坏凭据拒绝），口令至少 MinPasswordLen。
+func validateAccount(name, pw string) error {
+	if name == "" || len(name) > MaxUserNameLen {
+		return ErrBadUserName
+	}
+	if len(pw) < MinPasswordLen {
+		return ErrWeakPassword
+	}
+	return nil
+}
+
 // ChangePassword rotates a password and revokes existing credentials.
 func (a *Authenticator) ChangePassword(ctx context.Context, id, pw string) error {
+	if len(pw) < MinPasswordLen {
+		return ErrWeakPassword
+	}
 	u, err := a.st.GetUserByID(ctx, id)
 	if err != nil {
 		return err
@@ -304,7 +327,7 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 		a.sleep(delay)
 	}
 	// 用户名来自请求体（最大 4MiB）：超长名字不查库、不进内存表，按坏凭据处理。
-	if len(name) > maxUserNameLen {
+	if len(name) > MaxUserNameLen {
 		_ = a.verify(decoyHash, pw)
 		return "", "", ErrBadCredentials
 	}
