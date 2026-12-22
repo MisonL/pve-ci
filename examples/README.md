@@ -35,4 +35,9 @@ pve-ci run wait --run-id <id> --timeout 15m
 （`dist/pve-ci run --ci-file examples/hello-win/ci.json`）里生效。
 
 `ci.json` 里的 `stage.from` 指构建机回传的产物名；server 会把产物放进 ISO 的 stage 区，
-guest 侧按 `to` 路径读取。
+guest 侧按 `to` 路径读取。两个字段都在 ci.json 解析时就按构建后端的口径校验（同一个
+谓词，见 `internal/prodpath`）：`from` 必须是仓库相对的**文件**路径，段内可以有空格、
+`$`、反引号与前导点（`..foo.dll`），但不能有 `%`、`\`、`:`、`| < > ? * "`、控制字符或
+尾随点/空格；`to` 只能在 `C:\ci\` 下、且不能含前导或连续空格（`manifest.sha256` 用两个
+空格分隔摘要与路径）。写成目录或上述名字会在提交时就被拒（`config_invalid`，不重试），
+而不是跑完构建再以 infra 失败收场。

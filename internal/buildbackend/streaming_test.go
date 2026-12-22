@@ -1,8 +1,10 @@
 package buildbackend
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os/exec"
@@ -222,5 +224,98 @@ func TestKillSurvivesCancelledParentContext(t *testing.T) {
 	}
 	if ex.calls != 1 {
 		t.Fatalf("calls = %d, want the detached context to reach the host once", ex.calls)
+	}
+}
+
+// TestBuildScriptPerStepTimeout 固定住「ci.json 的 build[].timeout 真的进脚本」这件事：
+// 此前后端解析了这个字段却从不使用，配置里的超时是假的。
+func TestBuildScriptWrapsStepWithItsOwnTimeout(t *testing.T) {
+	var doc ciDoc
+	if err := json.Unmarshal([]byte(`{"build":[{"id":"compile","cmd":"go build ./...","timeout":"90s"}]}`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	script, err := buildScript(&doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"sleep 90", "kill -TERM $_step", "wait $_step || _rc=$?", "exit $_rc"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+func TestBuildScriptWithoutTimeoutStaysPlain(t *testing.T) {
+	var doc ciDoc
+	if err := json.Unmarshal([]byte(`{"build":[{"id":"compile","cmd":"go build"}]}`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	script, err := buildScript(&doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(script, "sleep ") {
+		t.Fatalf("unspecified timeout must not add a watchdog:\n%s", script)
+	}
+}
+
+// 解析不了的/非正的超时值必须报错（按配置问题归类），不能退回「不限」。
+func TestBuildScriptRejectsBadTimeout(t *testing.T) {
+	for _, raw := range []string{"0s", "-5m", "twelve"} {
+		var doc ciDoc
+		if err := json.Unmarshal([]byte(`{"build":[{"id":"compile","cmd":"go build","timeout":"`+raw+`"}]}`), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildScript(&doc); !errors.Is(err, ErrConfigInvalid) {
+			t.Fatalf("timeout %q: err = %v, want ErrConfigInvalid", raw, err)
+		}
+	}
+}
+
+// 调用方已经带了指纹（身份阶段探过）就不该再探一次：每次 attempt 两次 SSH 往返
+// 只是把构建机的负载翻倍。
+func TestBuildReusesCallerFingerprint(t *testing.T) {
+	req := okRequest(t)
+	req.EnvFingerprint = strings.Repeat("f", 64)
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: trustedSecurityOutput(t, argv, req, true, true, "")}
+		default:
+			return fakeStep{}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	res, err := b.Build(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.EnvFingerprint != strings.Repeat("f", 64) {
+		t.Fatalf("fingerprint = %q, want the caller-provided one", res.EnvFingerprint)
+	}
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	for _, argv := range ex.sshArgvs {
+		if strings.Contains(decodeEncodedCommands(argv), "go version") {
+			t.Fatalf("re-probed the toolchain although the caller supplied the fingerprint: %v", argv)
+		}
+	}
+	if ex.calls != 3 {
+		t.Fatalf("calls = %d, want build + rd + cleanup verify only", ex.calls)
+	}
+}
+
+func TestDownloadProductsReportsEarlyReaderClose(t *testing.T) {
+	// manifest 与 tar 内容不一致：解包必须在校验处报错，而不是等整包传完。
+	manifest := shaOf("payload") + "  app.exe\n"
+	buf := &bytes.Buffer{}
+	tw := tar.NewWriter(buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "app.exe", Mode: 0o600, Size: int64(len("other"))})
+	_, _ = tw.Write([]byte("other"))
+	_ = tw.Close()
+	dir := t.TempDir()
+	err := extractProducts(bytes.NewReader(buf.Bytes()), []byte(manifest), dir)
+	if err == nil || !strings.Contains(err.Error(), "sha mismatch") {
+		t.Fatalf("err = %v, want sha mismatch", err)
 	}
 }

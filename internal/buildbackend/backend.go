@@ -17,6 +17,8 @@ type Request struct {
 	SourceTar string
 	CIJSON    []byte
 	Timeout   time.Duration
+	// EnvFingerprint 是调用方已探到的工具链指纹（身份阶段探过就别再探一次）；留空表示后端自己探。
+	EnvFingerprint string
 }
 
 // Result points at the downloaded products and their evidence.
@@ -40,6 +42,9 @@ type Backend interface {
 var (
 	// ErrBuildFailed marks a project-caused build failure (no retry).
 	ErrBuildFailed = errors.New("buildbackend: build failed")
+	// ErrConfigInvalid marks a ci.json the backend cannot honour as written
+	// (bad build[].timeout): a project problem, never retried as infra.
+	ErrConfigInvalid = errors.New("buildbackend: invalid ci.json build settings")
 	// ErrBuildInfra marks a host/transport failure (retryable as infra).
 	ErrBuildInfra = errors.New("buildbackend: build infrastructure failure")
 	// ErrBuildInfraTransient additionally marks SSH/transport/timeout failures

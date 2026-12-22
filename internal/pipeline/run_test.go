@@ -1405,3 +1405,25 @@ func TestVerdictFinalJournalFailureIsNotSwallowed(t *testing.T) {
 		t.Fatal("journal failure must not be retryable")
 	}
 }
+
+// 后端按 ci.json 执行不了（非法 build[].timeout 等）必须归 config_invalid：
+// 既不能当编译失败（用户会去查代码），也不能当 infra（会被重试预算反复重跑）。
+func TestBuildConfigInvalidClassification(t *testing.T) {
+	fx := newRunFx(t)
+	fx.d.BuildFn = func(context.Context) (string, error) {
+		return "", fmt.Errorf("%w: build step timeout \"0s\" must be positive", buildbackend.ErrConfigInvalid)
+	}
+	v, code := fx.run(t, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCConfigInvalid {
+		t.Fatalf("class = %v, want config_invalid", v.FailureClass)
+	}
+	if v.Retryable {
+		t.Fatal("config_invalid must not be retryable")
+	}
+	if code != 30 {
+		t.Fatalf("code = %d, want 30", code)
+	}
+	if fx.w.index("clone") >= 0 {
+		t.Fatal("config_invalid must not reach any VM")
+	}
+}

@@ -270,3 +270,51 @@ func TestStageTargetMustBeUnderCICi(t *testing.T) {
 		t.Fatal("nested stage target must be rejected by the same rule")
 	}
 }
+
+// WIN-P2-5：stage.from 的配置期口径此前只查「绝对路径 + .. 段」，比远端构建后端宽得多。
+// 反斜杠、%、尾随点/空格、`<>|*?` 这些能过 ci.json，一路走到远端才失败，并被归成可重试
+// 的 infra_failed（确定性配置错误被反复重试，verdict 还指不到 ci.json）。
+func TestParseRejectsStageFromBeyondBackendPredicate(t *testing.T) {
+	// 每一项都是 ci.json 里的 JSON 字面量原文（含引号）。
+	bad := []string{`"bin\\app.exe"`, `"bin/%TEMP%.exe"`, `"bin/a p.exe."`, `"bin/a<p>.exe"`,
+		`"bin\\..\\a.exe"`, `"C:/Windows/a.exe"`}
+	for _, lit := range bad {
+		raw := strings.Replace(validJSON, `"from": "bin/a.exe"`, `"from": `+lit, 1)
+		if _, err := Parse([]byte(raw), "test"); err == nil {
+			t.Errorf("stage.from %s must be rejected at config time", lit)
+		} else if !strings.Contains(err.Error(), "stage.from") {
+			t.Errorf("stage.from %s rejected for the wrong reason: %v", lit, err)
+		}
+	}
+}
+
+// WIN-P2-4：只差大小写的 stage.to 在 Windows 上是同一个文件，互相覆盖。
+// 此前只在 AssembleTree 里查，配置期放行 → 到组装 ISO 才失败 → infra_failed。
+func TestParseRejectsCaseCollidingStageTargets(t *testing.T) {
+	raw := strings.Replace(validJSON,
+		`{ "from": "bin/a.exe", "to": "C:\\ci\\a.exe" }`,
+		`{ "from": "bin/a.exe", "to": "C:\\ci\\a.exe" }, { "from": "bin/a.exe", "to": "C:\\ci\\A.EXE" }`, 1)
+	if _, err := Parse([]byte(raw), "test"); err == nil {
+		t.Fatal("case-only differing stage.to must be rejected at config time")
+	} else if !strings.Contains(err.Error(), "collide") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// 合法目标不能顺手被拒
+	if _, err := Parse([]byte(validJSON), "test"); err != nil {
+		t.Fatalf("valid stage must parse: %v", err)
+	}
+}
+
+// WIN-P2-4 的另一半：manifest 行用两个空格分隔摘要与路径，guest 侧 stage-verify.ps1 按
+// `-split "  "` 且要求恰好两段。名字里写连续空格会让那一行变三段 → exit 3（读成「缺
+// manifest」）。前导空格同理。配置期就要拒掉。
+func TestParseRejectsSpaceShapesInStageTarget(t *testing.T) {
+	for _, to := range []string{`C:\\ci\\my  app.exe`, `C:\\ci\\ app.exe`} {
+		raw := strings.Replace(validJSON, `"to": "C:\\ci\\a.exe"`, `"to": "`+to+`"`, 1)
+		if _, err := Parse([]byte(raw), "test"); err == nil {
+			t.Errorf("stage.to %s must be rejected at config time", to)
+		} else if !strings.Contains(err.Error(), "space") {
+			t.Errorf("stage.to %s rejected for the wrong reason: %v", to, err)
+		}
+	}
+}

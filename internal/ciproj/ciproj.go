@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/MisonL/pve-ci/internal/assert"
 	"github.com/MisonL/pve-ci/internal/guestpath"
+	"github.com/MisonL/pve-ci/internal/prodpath"
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/staging"
 )
@@ -190,16 +190,6 @@ func (p PolicySpec) RetainHardTTLDuration() time.Duration {
 var reStepID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 var reEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// hasDotDotSegment：只把 ".." 作为完整路径段拒绝（a..b.exe 合法）。
-func hasDotDotSegment(p string) bool {
-	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
 func Load(path string) (*Project, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -337,17 +327,30 @@ func Parse(raw []byte, source string) (*Project, error) {
 		}
 		seen[st.ID] = i
 	}
+	seenTarget := map[string]string{}
 	for _, se := range p.Stage {
 		if se.From == "" || se.To == "" {
 			return nil, fmt.Errorf("stage entry incomplete: %+v", se)
 		}
-		if filepath.IsAbs(se.From) || hasDotDotSegment(se.From) {
-			return nil, fmt.Errorf("stage.from %q must be a repo-relative path (no absolute/..)", se.From)
+		// stage.from 与远端构建后端、ISO 组装层共用 prodpath 谓词：宽窄不一致时，配置期
+		// 放行的写法要一路走到远端才失败，并被归成可重试的 infra_failed。
+		if err := prodpath.ValidateRepoRel(se.From); err != nil {
+			return nil, fmt.Errorf("stage.from: %v", err)
 		}
 		// stage.to 与 ISO 组装用同一套规则：C:\ci\ 之外的目标在配置期就拒绝。
 		if err := staging.ValidStageTarget(se.To); err != nil {
 			return nil, fmt.Errorf("stage.to: %v", err)
 		}
+		// 大小写碰撞也在配置期查：Windows 上 C:\ci\App.exe 与 C:\ci\app.exe 是同一个文件，
+		// 放到组装 ISO 时才发现就变成一次可重试的 infra 失败。
+		key, kerr := staging.CanonicalStageTarget(se.To)
+		if kerr != nil {
+			return nil, fmt.Errorf("stage.to: %v", kerr)
+		}
+		if prev, dup := seenTarget[key]; dup {
+			return nil, fmt.Errorf("stage.to %q collides with %q on Windows (case-insensitive)", se.To, prev)
+		}
+		seenTarget[key] = se.To
 	}
 	for _, g := range p.BuildGuards {
 		switch g.Root {

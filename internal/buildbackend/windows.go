@@ -23,6 +23,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/MisonL/pve-ci/internal/faults"
+	"github.com/MisonL/pve-ci/internal/prodpath"
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/source"
 )
@@ -402,10 +403,56 @@ func buildScript(doc *ciDoc) (string, error) {
 			}
 			envPrefix += "export " + k + "=" + shQuote(st.Env[k]) + "; "
 		}
-		b.WriteString("# step " + st.ID + "\n")
-		b.WriteString("( cd " + shQuote(cwd) + " || exit 90; " + envPrefix + st.Cmd + " )\n")
+		b.WriteString("# step " + sanitizeStepID(st.ID) + "\n")
+		step := "( cd " + shQuote(cwd) + " || exit 90; " + envPrefix + st.Cmd + " )"
+		if st.Timeout == "" {
+			b.WriteString(step + "\n")
+			continue
+		}
+		secs, terr := stepTimeoutSeconds(st.Timeout)
+		if terr != nil {
+			return "", terr
+		}
+		// 每步自己的预算必须真的生效：此前 ci.json 的 build[].timeout 被静默忽略，
+		// 一条卡住的步骤会一路拖到宿主的整次构建超时（20 分钟起），前面几步的时间也白烧。
+		// 监视器只 kill 子 shell；步骤自己派生的进程由随后的会话关闭（PowerShell 退出、
+		// ssh 通道断开）回收——那是 Windows/Git Bash 上唯一可靠的一层。
+		b.WriteString(step + " &\n")
+		b.WriteString("_step=$!\n")
+		b.WriteString("( sleep " + strconv.Itoa(secs) +
+			"; kill -TERM $_step 2>/dev/null; sleep 5; kill -KILL $_step 2>/dev/null ) &\n")
+		b.WriteString("_watch=$!\n")
+		b.WriteString("_rc=0\n")
+		b.WriteString("wait $_step || _rc=$?\n")
+		b.WriteString("kill -KILL $_watch 2>/dev/null\n")
+		b.WriteString("if [ $_rc -eq 0 ]; then :; else exit $_rc; fi\n")
 	}
 	return b.String(), nil
+}
+
+// sanitizeStepID 把 build[].id 变成可以安全写进 bash 注释的串：id 此前原样落进
+// build.sh，含换行的 id 就能往受信的构建脚本里注入任意一行，绕开 steps 的超时、日志与
+// 断言体系。注释本身没有语义，这里只保证它不跨越那一行。
+var stepIDUnsafeRE = regexp.MustCompile(`[^A-Za-z0-9._ +/\-]`)
+
+func sanitizeStepID(id string) string {
+	if id == "" {
+		return "(unnamed)"
+	}
+	return strings.TrimRight(stepIDUnsafeRE.ReplaceAllString(id, "_"), " ")
+}
+
+// stepTimeoutSeconds 把 ci.json 的 build[].timeout 换算成脚本里的秒数。
+// 非正数或解析不了的写法一律按配置错误拒绝：静默忽略等于给用户一个假的超时保证。
+func stepTimeoutSeconds(raw string) (int, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%w: build step timeout %q: %v", ErrConfigInvalid, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%w: build step timeout %q must be positive", ErrConfigInvalid, raw)
+	}
+	return int(d.Seconds()), nil
 }
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -427,7 +474,6 @@ func products(doc *ciDoc) []string {
 var (
 	manifestLineRE  = regexp.MustCompile(`^([0-9a-f]{64})  (.+)$`)
 	winRootRE       = regexp.MustCompile(`^[A-Za-z]:\\[^\\/:*?"<>|\r\n]+(\\[^\\/:*?"<>|\r\n]+)*$`)
-	productSegRE    = regexp.MustCompile(`^[^"|<>?*\x00-\x1f\x7f\\:]+$`)
 	protocolNonceRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
@@ -441,19 +487,11 @@ func newProtocolNonce() (string, error) {
 
 func protocolPrefix(nonce string) string { return "PVECI-" + nonce + " " }
 
-// validProductName 接受 stage.from 的 repo 相对路径（形如 bin/hello-win.exe），
-// 与 ciproj 的 stage.from 谓词同宽：拒绝空段、"."/".." 段、绝对路径，以及会破坏
-// 远端 argv/manifest 的引号、通配符、控制字符、反斜杠与冒号（盘符/ADS）。
+// validProductName 接受 stage.from 的 repo 相对路径（形如 bin/hello-win.exe）。
+// 谓词本体在 staging.ValidStageSourceShape：配置层、ISO 组装层与这里必须同一口径，
+// 三份各写一遍时配置期放行的写法会一路走到远端才失败（并被归成可重试的 infra_failed）。
 func validProductName(name string) bool {
-	if name == "" || strings.HasPrefix(name, "/") {
-		return false
-	}
-	for _, seg := range strings.Split(name, "/") {
-		if seg == "." || seg == ".." || !productSegRE.MatchString(seg) {
-			return false
-		}
-	}
-	return true
+	return prodpath.ValidRepoRel(name)
 }
 
 func protocolMarker(stdout []byte, nonce, kind string) (string, bool) {
@@ -533,9 +571,14 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (res Result, err err
 		}
 	}()
 
-	fingerprint, err := w.EnvFingerprint(ctx)
-	if err != nil {
-		return Result{}, err
+	// 调用方（runner 的身份阶段）已经探过工具链指纹时不再重探：每次 attempt 两次 SSH
+	// 往返只是把构建机的负载翻倍。
+	fingerprint := req.EnvFingerprint
+	if fingerprint == "" {
+		fingerprint, err = w.EnvFingerprint(ctx)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 
 	resultDir, err := os.MkdirTemp("", "pve-ci-build-"+req.RunID+"-")
@@ -684,7 +727,9 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string, nonce strin
 	fmt.Fprintf(&b, "if ($LASTEXITCODE -ne 0) { Write-Output 'PVECI-%s BUILDFAIL build step failed'; exit 3 }\n", nonce)
 	for _, f := range prod {
 		fmt.Fprintf(&b, "$p = Join-Path $src '%s'\n", q(f))
-		fmt.Fprintf(&b, "if (-not (Test-Path -LiteralPath $p)) { Write-Output 'PVECI-%s MISSING %s'; exit 3 }\n", nonce, q(f))
+		// -PathType Leaf：目录也「存在」。缺了这个限定，一个指向目录的 stage.from 会走到
+		// 后面的 Get-FileHash 抛错，配置笔误就被读成构建机故障（可重试的 infra 失败）。
+		fmt.Fprintf(&b, "if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Write-Output 'PVECI-%s MISSING %s'; exit 3 }\n", nonce, q(f))
 		b.WriteString("$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()\n")
 		// 产品名可能含 $ 与反引号（validProductName 允许），必须放在单引号字面量里：
 		// 双引号字符串会让构建机把 `bin/$(x).exe` 当子表达式执行。

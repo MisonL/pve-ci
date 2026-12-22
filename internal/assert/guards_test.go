@@ -133,3 +133,64 @@ func TestUnknownGuardTypeFails(t *testing.T) {
 		t.Fatal("unknown guard type must fail (exit 30 upstream)")
 	}
 }
+
+// WIN-P2-6：safeJoin 用 HasPrefix(back, "..") 判越界，把仓库里合法的 `..foo.exe`
+// 这类文件一并误拒；shasumCheck 用 strings.Fields 解析，含空格的文件名被拆成三段而
+// 误判坏行，二进制标记 `*` 也被当成文件名的一部分。两者都让「能构建成功的产物」在
+// 守卫阶段红掉。
+func TestSafeJoinKeepsDotPrefixedNames(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "..foo.exe"), "x")
+	write(t, filepath.Join(dir, "bin/..secret.dll"), "x")
+	write(t, filepath.Join(dir, ".../readme"), "x")
+	spec := GuardSpec{Type: "filesExist", Paths: []string{"..foo.exe", "bin/..secret.dll", ".../readme"}}
+	if err := Check(spec, dir); err != nil {
+		t.Fatalf("dot-prefixed names are inside the repo, not an escape: %v", err)
+	}
+	for _, rel := range []string{"..", "../outside", "bin/../../outside", "/etc/passwd"} {
+		if _, err := safeJoin(dir, rel); err == nil {
+			t.Fatalf("path %q must be rejected as an escape", rel)
+		}
+	}
+}
+
+func TestShasumCheckAcceptsShasumFormats(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("fresh build")
+	write(t, filepath.Join(dir, "bin/my app.exe"), string(data))
+	sum := sha(data)
+	// 文本模式（双空格）与二进制模式（`*`）都是 `shasum -a 256 -b` 的真实输出。
+	for _, line := range []string{sum + "  my app.exe\n", sum + " *my app.exe\n"} {
+		write(t, filepath.Join(dir, "bin/SHA-256SUMS.txt"), line)
+		spec := GuardSpec{Type: "shasumCheck", Manifest: "bin/SHA-256SUMS.txt"}
+		if err := Check(spec, dir); err != nil {
+			t.Fatalf("line %q: %v", line, err)
+		}
+	}
+	// 含空格的文件名篡改后仍要失败（不能被拆词后当成别的文件）
+	write(t, filepath.Join(dir, "bin/SHA-256SUMS.txt"), sum+"  my app.exe\n")
+	write(t, filepath.Join(dir, "bin/my app.exe"), "tampered")
+	spec := GuardSpec{Type: "shasumCheck", Manifest: "bin/SHA-256SUMS.txt"}
+	if err := Check(spec, dir); err == nil {
+		t.Fatal("tampered spaced filename must fail shasumCheck")
+	}
+}
+
+func TestShasumCheckStillRejectsMalformedLines(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "bin/a.exe"), "x")
+	bad := []string{
+		"a.exe\n",                           // 没有摘要
+		sha([]byte("x")) + "a.exe\n",        // 摘要与名字之间没有分隔
+		sha([]byte("x"))[:63] + "  a.exe\n", // 摘要长度不足
+		sha([]byte("x")) + "  \n",           // 只有摘要没有文件名
+		sha([]byte("x")) + " X a.exe\n",     // 模式标记不是空格或 *
+	}
+	for _, line := range bad {
+		write(t, filepath.Join(dir, "bin/SHA-256SUMS.txt"), line)
+		spec := GuardSpec{Type: "shasumCheck", Manifest: "bin/SHA-256SUMS.txt"}
+		if err := Check(spec, dir); err == nil {
+			t.Fatalf("malformed line %q must be rejected", line)
+		}
+	}
+}

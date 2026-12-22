@@ -39,11 +39,18 @@ func safeJoin(repoDir, rel string) (string, error) {
 	}
 	p := filepath.Join(repoDir, rel)
 	back, err := filepath.Rel(repoDir, p)
-	if err != nil || strings.HasPrefix(back, "..") {
+	// 只有「正好是 ..」或以「../」开头才是越界。HasPrefix(back, "..") 会把仓库里的
+	// `..foo.exe`、`..bar/` 这类合法文件名一并误拒（Windows 上这类名字很常见）。
+	if err != nil || back == ".." || strings.HasPrefix(back, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("guard path %q escapes repo", rel)
 	}
 	return p, nil
 }
+
+// shasumLineRE 是 `shasum -c` / `sha256sum` 的行格式：摘要、一个空格、模式标记
+// （文本是空格、二进制是 *）、其后整行都是文件名。用 strings.Fields 解析会把含空格
+// 的文件名拆成三段并误判「坏行」，也把二进制标记当成文件名的一部分。
+var shasumLineRE = regexp.MustCompile(`^([0-9a-fA-F]{64}) ([ *])(.+)$`)
 
 func Check(spec GuardSpec, repoDir string) error {
 	switch spec.Type {
@@ -79,12 +86,12 @@ func Check(spec GuardSpec, repoDir string) error {
 			if line == "" {
 				continue
 			}
-			f := strings.Fields(line)
-			if len(f) != 2 {
+			m := shasumLineRE.FindStringSubmatch(line)
+			if m == nil {
 				return fmt.Errorf("shasumCheck: bad manifest line %q", line)
 			}
-			want := strings.ToLower(f[0])
-			rel := strings.TrimPrefix(f[1], "*")
+			want := strings.ToLower(m[1])
+			rel := m[3]
 			fp, err := safeJoin(manifestDir, rel)
 			if err != nil {
 				return err

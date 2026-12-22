@@ -428,6 +428,11 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			// 用户取消优先于任何构建分类；否则取消会被当成可重试 infra 再跑一轮。
 			class = verdict.FCCancelled
+		case errors.Is(err, buildbackend.ErrConfigInvalid):
+			// ci.json 写了后端无法满足的设置（例如非法的 build[].timeout）：
+			// 这是配置问题，重试不会变好，也不能算编译失败。
+			class = verdict.FCConfigInvalid
+			v.Retryable = false
 		case errors.Is(err, buildbackend.ErrBuildFailed):
 			class = verdict.FCBuildFailed
 		case errors.Is(err, buildbackend.ErrBuildInfra):

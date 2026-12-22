@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/pve-ci/internal/prodpath"
 	"github.com/MisonL/pve-ci/internal/pvetransport"
 	"github.com/MisonL/pve-ci/internal/schema"
 )
@@ -155,12 +156,29 @@ func guestRelLayout(to string) (string, error) {
 		if base != strings.TrimRight(base, " .") || strings.ContainsAny(base, `:*?"<>|[]`) {
 			return "", fmt.Errorf("stage target %q rejected: trailing dot/space or unsupported char (: * ? \" < > | [ ] not allowed)", to)
 		}
+		// manifest.sha256 用两个空格分隔摘要与路径，guest 侧 stage-verify.ps1 按
+		// `$line -split "  "` 且要求恰好两段：名字里的连续空格把那一行切成三段，配置笔误
+		// 会以 exit 3（「缺 manifest」）收场；前导空格同样破坏 Join-Path 之后的比对。
+		if strings.HasPrefix(base, " ") || strings.Contains(base, "  ") {
+			return "", fmt.Errorf("stage target %q rejected: leading or consecutive spaces break the two-space manifest format", to)
+		}
 		if reservedGuestCIPaths[strings.ToLower(base)] {
 			return "", fmt.Errorf("stage target %q conflicts with trusted guest harness", to)
 		}
 		return "/layout/ci/" + base, nil
 	}
 	return "", fmt.Errorf("stage target %q must be under C:\\ci\\", to)
+}
+
+// CanonicalStageTarget 返回 stage.to 的规范键（ISO 内布局路径，小写）。
+// Windows 文件系统大小写不敏感：两个只差大小写的目标会互相覆盖，配置层与组装层必须
+// 用同一个键判断，否则「配置说可以、组装时才发现」又回到 infra_failed 的老路。
+func CanonicalStageTarget(to string) (string, error) {
+	rel, err := guestRelLayout(to)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(rel), nil
 }
 
 // ValidStageTarget 是配置期校验入口：规则与 guestRelLayout 完全一致（单一事实来源）。
@@ -206,7 +224,7 @@ func copyFile(src, dst string) error {
 
 // AssembleTree 生成 staging 目录与 manifest（不含 ISO 打包）。
 // 目录名前缀带 runID：owner 崩溃后本地残留无从归属，Reconcile 就无法安全清理。
-func AssembleTree(req BuildRequest) (*StagingTree, error) {
+func AssembleTree(req BuildRequest) (tree *StagingTree, err error) {
 	prefix := "staging-"
 	if schema.ValidRunID(req.RunID) {
 		prefix = "staging-" + req.RunID + "-"
@@ -215,6 +233,14 @@ func AssembleTree(req BuildRequest) (*StagingTree, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 中途失败必须连树一起删掉：调用方只在成功时拿到 TempDir，此前每个失败路径都在
+	// OutDir 里留下一整份 staging 树（含源码副本），跑一整晚能把临时盘写满。
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			tree = nil
+		}
+	}()
 	manifestLines := map[string]string{} // isoRel -> local file
 
 	// guest 脚本注入 /guest/
@@ -245,22 +271,34 @@ func AssembleTree(req BuildRequest) (*StagingTree, error) {
 	}
 
 	// stage 文件
-	seenLower := map[string]string{}
+	seenTarget := map[string]string{}
 	for _, se := range req.StageEntries {
+		if verr := prodpath.ValidateRepoRel(se.From); verr != nil {
+			return nil, verr
+		}
 		local := filepath.Join(req.RepoDir, se.From)
-		if _, err := os.Stat(local); err != nil {
-			return nil, fmt.Errorf("stage source %q: %w", se.From, err)
+		info, serr := os.Stat(local)
+		if serr != nil {
+			return nil, fmt.Errorf("stage source %q: %w", se.From, serr)
+		}
+		// 目录不是产物：它会在 ISO 里落成一个空目录、不进 manifest，guest 侧对目录执行
+		// Get-FileHash 抛错 —— 一次配置写错被读成镜像损坏。
+		if info.IsDir() {
+			return nil, fmt.Errorf("stage source %q is a directory, not a file", se.From)
 		}
 		isoRel, err := guestRelLayout(se.To)
 		if err != nil {
 			return nil, err
 		}
-		// Windows 文件系统大小写不敏感：两个目标仅大小写不同会互相覆盖，必须在组装期拒绝。
-		lk := strings.ToLower(isoRel)
-		if prev, dup := seenLower[lk]; dup {
+		// 与配置层同一个键（CanonicalStageTarget）：只差大小写的目标在 Windows 上会互相覆盖。
+		key, kerr := CanonicalStageTarget(se.To)
+		if kerr != nil {
+			return nil, kerr
+		}
+		if prev, dup := seenTarget[key]; dup {
 			return nil, fmt.Errorf("stage targets %q and %q collide on Windows (case-insensitive)", prev, se.To)
 		}
-		seenLower[lk] = se.To
+		seenTarget[key] = se.To
 		dst := filepath.Join(dir, strings.TrimPrefix(isoRel, "/"))
 		if err := copyFile(local, dst); err != nil {
 			return nil, err
@@ -345,7 +383,7 @@ func CheckInvariant(tree *StagingTree) error {
 }
 
 // Build 组装 + 打包 ISO；builder 为 nil 时用平台默认实现。返回 ISO 的 SHA-256 与大小。
-func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
+func Build(req BuildRequest, builder ISOBuilder) (info ISOInfo, err error) {
 	if builder == nil {
 		builder = DefaultBuilder()
 	}
@@ -353,6 +391,14 @@ func Build(req BuildRequest, builder ISOBuilder) (ISOInfo, error) {
 	if err != nil {
 		return ISOInfo{}, err
 	}
+	// AssembleTree 之后还有三向不变量与打包：任一步失败都要把树删掉，调用方拿不到
+	// TempDir，就没有人来清。
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(tree.Dir)
+			info = ISOInfo{}
+		}
+	}()
 	if err := CheckInvariant(tree); err != nil {
 		return ISOInfo{}, fmt.Errorf("staging invariant: %w", err)
 	}

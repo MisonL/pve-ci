@@ -172,9 +172,7 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 		if r.d.Backend == nil {
 			return "", fmt.Errorf("%w: no build backend", buildbackend.ErrBuildInfra)
 		}
-		res, err := r.d.Backend.Build(ctx, buildbackend.Request{
-			RunID: req.RunID, Project: req.Project, SourceTar: req.SourceTar, CIJSON: req.CIConfig,
-		})
+		res, err := r.d.Backend.Build(ctx, buildRequest(req, ci, idIn))
 		if err != nil {
 			return "", err
 		}
@@ -240,6 +238,28 @@ func (r *Runner) Run(ctx context.Context, req Request) (Result, error) {
 	return res, nil
 }
 
+// buildBudget 汇总 ci.json 声明的每步构建预算，作为整次构建的传输上限：
+// 后端只会把它和自己配置的超时取较小值，所以这里给的是「项目愿意花多久」。
+func buildBudget(ci *ciproj.Project) time.Duration {
+	if ci == nil {
+		return 0
+	}
+	var total time.Duration
+	for _, b := range ci.Build {
+		total += b.TimeoutDuration()
+	}
+	return total
+}
+
+// buildRequest 组装给构建后端的请求。此前 runner 既不传 Timeout 也不传已探到的
+// 工具链指纹：ci.json 的每步预算到不了后端，身份阶段探过一次、构建阶段又探一次。
+func buildRequest(req Request, ci *ciproj.Project, idIn pipeline.IdentityInputs) buildbackend.Request {
+	return buildbackend.Request{
+		RunID: req.RunID, Project: req.Project, SourceTar: req.SourceTar, CIJSON: req.CIConfig,
+		Timeout: buildBudget(ci), EnvFingerprint: idIn.BuildEnvSHA,
+	}
+}
+
 func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Request) (pipeline.IdentityInputs, error) {
 	srcSHA := req.ContentSHA
 	if srcSHA == "" {
@@ -272,11 +292,15 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 		vmCfg, _ := json.Marshal(ci.VM)
 		vmSum = sha256.Sum256(vmCfg)
 	}
+	// 工具链指纹探测失败必须上抛：吞掉它会让 buildEnv 落成空串进 fullKey/identity/账本，
+	// 缓存键就此失去工具链维度（换了 Go/bash 也算同一身份，命中旧结论）。
 	buildEnv := ""
 	if r.d.Backend != nil {
-		if fp, ferr := r.d.Backend.EnvFingerprint(ctx); ferr == nil {
-			buildEnv = fp
+		fp, ferr := r.d.Backend.EnvFingerprint(ctx)
+		if ferr != nil {
+			return pipeline.IdentityInputs{}, fmt.Errorf("build env fingerprint: %w", ferr)
 		}
+		buildEnv = fp
 	}
 	guestSHA, err := GuestAssetsSHA()
 	if err != nil {

@@ -379,7 +379,33 @@ func guestScriptSHA() (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// localGuardRootCheck 校验 v1 本地路径的 buildGuards root，并在 root 真的被写出来时
+// 返回一句提示。本地只有一棵树（repoDir 既是源码也是产物），远端 worker 才会把
+// products 与 source 分开：静默按同一棵树求值会得到「本地绿、远端红」这种最难查的结果，
+// 所以要说出来；拼错的 root 也不能走默认分支悄悄放过。
+func localGuardRootCheck(guards []assert.GuardSpec) (string, error) {
+	var note string
+	for _, g := range guards {
+		switch g.Root {
+		case "":
+		case "products", "source":
+			note = "build guard root=" + g.Root + ": v1 本地构建只有一棵树（repoDir 既是源码也是产物），" +
+				"root 不改变本地求值对象；远端 worker 才分开两棵树。"
+		default:
+			return "", fmt.Errorf("build guard %s: unknown root %q (want products or source)", g.Type, g.Root)
+		}
+	}
+	return note, nil
+}
+
 func runBuild(ctx context.Context, ci *ciproj.Project) (string, error) {
+	note, gerr := localGuardRootCheck(ci.BuildGuards)
+	if gerr != nil {
+		return "", gerr
+	}
+	if note != "" {
+		eprintln(note)
+	}
 	var steps []pipeline.BuildStep
 	for _, b := range ci.Build {
 		steps = append(steps, pipeline.BuildStep{ID: b.ID, Cmd: b.Cmd, Cwd: b.Cwd, Shell: b.Shell,

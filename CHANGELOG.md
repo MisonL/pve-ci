@@ -50,6 +50,17 @@
   不再静默接受）；`run events` 改为缩进 JSON 并带换行；`run logs`/`run artifacts` 带 `--json`
   明确报错（流式字节没有 JSON 形态）；`run artifacts` 在服务端未给摘要时说「未做完整性校验」，
   不再打印 `(sha )`。
+- `stage.from`/`stage.to` 的校验口径三处合一（WIN-P2-4/P2-5/P3-11/P3-12，**行为收紧：旧配置
+  可能要改名**）：新增叶子包 `internal/prodpath` 持有唯一的「仓库相对产物名」谓词，
+  `ciproj`（ci.json 解析/发布）、`staging.AssembleTree` 与 `buildbackend` 的产物名检查都指它。
+  此前三份宽窄不一：配置期放行的写法一路走到远端才失败，并被归成可重试的 `infra_failed`
+  （确定性配置错误被按预算反复重试，verdict 也指不到 ci.json）。收紧掉的名字：`%`
+  （`cmd /c tar.exe …` 会先展开 `%VAR%`，等于让一个文件名去读构建机环境变量）、反斜杠、
+  盘符冒号与 ADS、`| < > ? * "`、控制字符、空段、尾随点/空格（Win32 会归一成同一个文件）。
+  `stage.from` 指向目录现在在组装期就拒（远端产物检查同时加 `-PathType Leaf`），此前它在
+  guest 侧让 `Get-FileHash` 抛错。`stage.to` 的两个形状问题移到配置期：含前导/连续空格
+  （manifest 用两个空格分隔摘要与路径，guest 侧 `stage-verify.ps1` 按 `-split "  "` 要求恰好
+  两段，否则 exit 3 被读成「缺 manifest」），以及只差大小写的碰撞（Windows 上互相覆盖）。
 - 服务端契约收口：`POST /v1/runs` 与其余路由同口径拒未知字段（`DisallowUnknownFields`），
   `Idempotency-Key` 限 200 字符（与签发令牌一致）；`/events?after=` 的非整数/负数由静默按 0
   改为 400；`/v1/runs?limit=`（1..200，越界 400）；取消已终态的 run 返回 200 + `noop:true`
@@ -86,6 +97,27 @@
   `Test-Path` 复核，目录仍在就把这次构建判为 infra 失败，而不是留着残渣继续报绿。
 - 注入的 `build_unreachable` 故障补上 transient 标记（WIN-P3-7）：此前只有 `ErrBuildInfra`，
   重试预算不覆盖，验收矩阵里的「3 次 attempt」永远走不到。
+- `ci.json` 的 `build[].timeout` 现在真的生效（WIN-P2-2）：windows-ci 后端解析了这个字段却
+  从不使用，runner 也没把预算传给后端，构建挂死只能等整体 run deadline。现在每一步在
+  Git Bash 里带自己的 watchdog（`TERM`，5 秒后 `KILL`），runner 把 Σ `build[].timeout` 作为
+  整次构建的传输上限传下去；无法解析或非正的超时值报 `config_invalid`（不重试），
+  不再退回「不限」。
+- 构建身份不再静默丢工具链指纹（WIN-P3-10）：`identityInputs` 此前吞掉 `EnvFingerprint`
+  的错误，探测失败会把 `buildEnv` 落成空串进 `fullKey`/identity/账本 —— 缓存键就此失去
+  工具链维度，换了 Go/bash 也算同一身份、命中旧结论。现在探测失败直接上抛，并且一次
+  attempt 只探一次（身份阶段探过的指纹随请求传给后端，不再在构建阶段重探）。
+- 构建守卫的两个校验改对（WIN-P2-6）：`filesExist`/`shasumCheck` 的越界判定此前用
+  `HasPrefix(rel, "..")`，把仓库里合法的 `..foo.exe`、`bin/..secret.dll` 一并误拒；manifest
+  行改用 `shasum` 的行格式解析，含空格的文件名不再被当成坏行，二进制标记 `*` 也不再被
+  并进文件名。两处都是「产物没问题、守卫先红」。
+- staging 失败不再留垃圾（WIN-P3-9）：`AssembleTree` 建出临时树之后的任何一步失败
+  （不变量检查、hdiutil/mkisofs）都会把整棵树删掉。此前调用方拿不到 `TempDir`，没人清理，
+  每次 infra 重试在 `OutDir` 留一整份源码副本，跑一整晚能把临时盘写满。
+- `build[].id` 写进 `build.sh` 前先消毒（WIN-P3-13）：id 此前原样落进 `# step <id>` 注释，
+  含换行的 id 等于往受信的构建脚本里注入一行命令，绕开 steps 的超时、日志与断言体系。
+- v1 本地 `run` 不再忽略 `buildGuards.root`（WIN-P3-14）：未知值现在报错而不是悄悄走默认分支；
+  显式写了 `root` 时提示本地只有一棵树（`repoDir` 既是源码也是产物），远端 worker 才分开两棵 ——
+  否则同一份配置本地与远端按不同语义求值，表现为查不到的「本地绿、远端红」。
 
 - 客户端会话串发（CLI-P1-1/P2-3）：`--server` 或 `PVE_CI_SERVER` 指向另一台主机时，
   保存在 `~/.config/pve-ci/client.json` 的会话 cookie/CSRF（以及登录时记下的 CA）不再被发出去，

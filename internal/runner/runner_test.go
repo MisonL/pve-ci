@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -231,5 +232,56 @@ func TestBuildCleanupPathPrefersRootDir(t *testing.T) {
 	}
 	if got := buildCleanupPath(buildbackend.Result{ProductsDir: "/tmp/p"}); got != "/tmp/p" {
 		t.Fatalf("fallback cleanup path = %q, want ProductsDir", got)
+	}
+}
+
+type fingerprintFailBackend struct{}
+
+func (fingerprintFailBackend) Name() string { return "fake" }
+func (fingerprintFailBackend) Build(context.Context, buildbackend.Request) (buildbackend.Result, error) {
+	return buildbackend.Result{}, nil
+}
+func (fingerprintFailBackend) EnvFingerprint(context.Context) (string, error) {
+	return "", fmt.Errorf("%w: build host down", buildbackend.ErrBuildInfra)
+}
+
+// 构建机探测失败此前被吞掉：buildEnv 落空串进 fullKey/identity/账本，缓存键失去工具链
+// 维度，换了工具链也会命中旧结论。错误必须原样上抛，由 pipeline 归到 infra。
+func TestIdentityInputsPropagatesEnvFingerprintError(t *testing.T) {
+	tr := pvetransport.NewFake().
+		On("QmConfig", []byte("name: tpl\n"), nil).
+		On("PveshGet", []byte(`{"pveversion":"pve-manager/8.2.7/test","cpuinfo":{"model":"M"}}`), nil)
+	cfg := &config.Config{}
+	cfg.VMID.Template = 899
+	r := New(Deps{T: tr, Cfg: cfg, Backend: fingerprintFailBackend{}})
+	_, err := r.identityInputs(context.Background(), &ciproj.Project{}, Request{RunID: "r1", ContentSHA: "src1"})
+	if !errors.Is(err, buildbackend.ErrBuildInfra) {
+		t.Fatalf("err = %v, want the backend infra error to reach the caller", err)
+	}
+	if !strings.Contains(err.Error(), "build env fingerprint") {
+		t.Fatalf("err = %v, want the failing step named", err)
+	}
+}
+
+// runner 必须把 ci.json 的构建预算与身份阶段已探到的指纹带给后端。
+func TestBuildRequestCarriesBudgetAndFingerprint(t *testing.T) {
+	ci := &ciproj.Project{Build: []ciproj.BuildSpec{
+		{ID: "compile", Cmd: "go build", TimeoutStr: "10m"},
+		{ID: "package", Cmd: "go vet", TimeoutStr: "5m"},
+		{ID: "none", Cmd: "echo"},
+	}}
+	got := buildRequest(Request{RunID: "r1", Project: "p", SourceTar: "/tmp/s.tar", CIConfig: []byte("{}")},
+		ci, pipeline.IdentityInputs{BuildEnvSHA: strings.Repeat("a", 64)})
+	if got.Timeout != 15*time.Minute {
+		t.Fatalf("Timeout = %v, want the sum of declared step budgets", got.Timeout)
+	}
+	if got.EnvFingerprint != strings.Repeat("a", 64) {
+		t.Fatalf("EnvFingerprint = %q, want the probe result from the identity stage", got.EnvFingerprint)
+	}
+	if got.RunID != "r1" || got.SourceTar != "/tmp/s.tar" {
+		t.Fatalf("request = %+v", got)
+	}
+	if buildBudget(nil) != 0 {
+		t.Fatal("no ci.json must mean no budget, not a made-up one")
 	}
 }
