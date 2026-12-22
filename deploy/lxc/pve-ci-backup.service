@@ -15,3 +15,15 @@ EnvironmentFile=-/etc/pve-ci/backup.env
 ExecStart=/usr/local/lib/pve-ci/backup.sh /var/lib/pve-ci /var/backups/pve-ci
 NoNewPrivileges=yes
 PrivateTmp=yes
+# 一期评审 P3-5：
+#   - UMask=0077：备份集里含 TLS 私钥与 reap HMAC 密钥，默认 022 会把它们落成 0644。
+#   - 状态目录必须在 ReadWritePaths 里：sqlite3 打开 WAL 库要把 -shm 映射成可写，
+#     只给读权限会让备份静默失败（比多给一处写权限贵得多）。
+#   - 其余文件系统按只读看：备份只写 /var/backups/pve-ci。
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pve-ci /var/backups/pve-ci
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes

@@ -1,11 +1,14 @@
 # 可选适配器：Orca automations
 
 核心不依赖 Orca（见设计 §5.10）。若所在环境使用 Orca，可用其 automations 实现夜间调度与投递；
-以下为参考实现（原方案），语义承诺以原生 cron/launchd 文档为准：
+以下为参考实现（原方案），语义承诺以原生 cron/launchd 文档为准。
+触发日必须与原生调度一致：cron 的 0=周日，`0-4` 即「周日到周四夜里」，与
+`deploy/scheduler/crontab.example`、launchd 模板里的 Weekday 0-4 同义；写成 `2-6`
+会少跑周日与周一、多跑周六，看起来「偶尔没跑」而没人查得出原因。
 
 ```
 orca automations create --name "pve-ci 夜间回归" \
-  --trigger "30 2 * * 2-6" --timezone Asia/Shanghai \
+  --trigger "30 2 * * 0-4" --timezone Asia/Shanghai \
   --provider claude --workspace-mode new-per-run --repo <pve-ci 仓库选择器> --setup run \
   --missed-run-grace-minutes 120 \
   --precheck "pve-ci precheck-wrapper --json" --precheck-timeout 180 \

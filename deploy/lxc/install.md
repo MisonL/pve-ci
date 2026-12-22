@@ -11,6 +11,21 @@
 不会因此失败（`mirrorEvidence` 只追加 `log_mirror` 事件），但证据镜像会静默缺失——启动探针会在
 `server.log` 与审计里报出一次镜像不可用，日常要靠 `pve-ci run events` 里的 `log_mirror` 发现。
 
+`mirrorRoot` **不是**任意目录：它是 `config.example.json` 里 `storage.iso`（示例 `hdd`）这块 PVE 存储的
+**挂载点路径**——宿主上现成的规范位置是 `/mnt/pve/<storage-id>`（`pvesm status` 能看到 storage 名）。
+镜像写入经宿主 wrapper 落在这块存储上，运维在 PVE 界面里能直接看到并清理；指到 tmpfs、根盘或别的卷上
+会绕开存储配额，也可能在重挂载后消失。
+
+各侧需要预建的目录（不存在时 wrapper 与备份都以"目录不存在"失败，不会自动创建）：
+
+| 位置 | 路径 | 属主/权限 |
+| --- | --- | --- |
+| 控制器 LXC | `/var/lib/pve-ci`、`/etc/pve-ci`、`/var/backups/pve-ci` | `pve-ci:pve-ci 0700`（见 §1） |
+| 控制器 LXC | `/usr/local/lib/pve-ci` | `root:root 0755`（见 §1） |
+| PVE 宿主 | `<mirrorRoot>`（即 `/mnt/pve/<storage-id>` 下的子目录） | 由存储插件建好；`pve-ci` 账号需可写 |
+| PVE 宿主 | `<mirrorRoot>/logs` | 同上，`ci-log-*.jsonl` 落在这里 |
+| 构建机 | `remoteRoot`（示例 `C:\ci\runs`） | `svc-ci` 可写，见 `deploy/pve-host/` |
+
 LXC 内需要的命令（最小化 Debian 模板不全有）：
 
 | 命令 | 用途 | 安装 |
@@ -19,7 +34,7 @@ LXC 内需要的命令（最小化 Debian 模板不全有）：
 | `rsync` | 备份状态镜像、恢复演练 | `apt-get install -y rsync` |
 | `curl` | 恢复演练就绪探针 | `apt-get install -y curl` |
 | `age` | 仅加密备份集需要（`PVE_CI_BACKUP_AGE_RECIPIENT`） | `apt-get install -y age` |
-| `openssh-client` | 备份/恢复的远端复制、宿主 wrapper 的 ssh | `apt-get install -y openssh-client` |
+| `openssh-client` | 控制器直连 PVE 宿主/构建机（注入 wrapper 与 sshd），备份与恢复本身不做远端复制 | `apt-get install -y openssh-client` |
 | `ca-certificates` | 系统证书链（访问外部服务时） | 模板通常自带 |
 | `sudo` | 部署/恢复演练里的 `sudo -u pve-ci` | `apt-get install -y sudo`（最小模板不一定带） |
 
@@ -123,6 +138,14 @@ pve-ci run get --run-id <id>
 ```
 
 `config.example.json` 里的 `node` 是运行期 pvetransport 实际使用的节点名，集群记录应与它保持一致。
+
+`backupWindow` **不是** pve-ci 自己的备份计划，别和 `pve-ci-backup.timer` 混读：它是**宿主机 vzdump
+的窗口**，`pve-ci preflight` 用它来判断「现在正撞上主机全盘备份，跑 CI 会抢 IO」，落在窗口内就把
+run 判为不就绪。pve-ci 的状态备份由 systemd timer 决定（见下面「备份」一节），两者时间可以重叠，
+但语义完全不同。填写方法：查 `pvesh get /cluster/backup/jobs` 里各任务的 `schedule`，把它们的
+时间段列进来（逗号分隔）；没有 vzdump 任务就留空（留空 = 不限制）。示例配置里留空就是
+这个意思——别照抄一个跟宿主 vzdump 无关的时间段。这个字段只被 v1 CLI 的 `pve-ci preflight` 读取，
+v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
 恢复演练中 `HEALTH_HOST` 保留证书的主机名，`curl --resolve` 只把该名字指向 `HEALTH_CONNECT_IP`，这样既能连接指定地址，又继续校验证书主机名。
 
 ### 4.1 LXC 上的告警与失败可见性
@@ -136,7 +159,8 @@ pve-ci run get --run-id <id>
 
 ## 5. 备份与恢复
 
-- 备份落点必须在独立卷/远端：`pve-ci-backup.timer` 每天 03:30 触发 `backup.service`；
+- 备份落点必须在独立卷/远端：`pve-ci-backup.timer` 每天 03:30 触发 `backup.service`
+  （这一行说的是**本项目的状态备份**；配置里的 `backupWindow` 是宿主 vzdump 窗口，与它无关）；
   服务失败由 `OnFailure=pve-ci-alert@pve-ci-backup.service` 记入 journal（`OnFailure=` 必须写在
   `[Unit]` 段——systemd 忽略其他段里的这个键）。
 - 独立卷的 LXC 做法：在 PVE 宿主上给 CT 挂一个宿主目录作 mp（备份随宿主存储走，
@@ -199,220 +223,40 @@ pve-ci run get --run-id <id>
   加密备份集另需 `age`；最小化 Debian 模板通常自带 sqlite3/rsync，但常常没有 curl，
   演练前先确认（`command -v curl sqlite3 rsync`），缺 curl 时执行 `apt-get install -y curl`。
 
+脚本正文不在这里：`deploy/lxc/restore-drill.sh`（唯一出处，契约由
+`internal/config/deploy_test.go` 固定）。把它拷进隔离 LXC 后用 root 执行：
+
 ```sh
-#!/bin/bash
-# 写成文件后用 bash 执行（整段粘进交互式 root shell 时 set -e/trap 会接管你的会话）。
-# 用法：bash restore-drill.sh <备份集目录>
-# 在隔离 LXC 上以 root 运行；脚本顶部的 HEALTH_* / READY_TIMEOUT / AGE_KEY 可在环境里覆盖。
-set -euo pipefail
-# 就绪探测目标：必须与 /etc/pve-ci/default.json 的 addr 和 tlsCert（及证书 CN，默认 hostname -f）
-# 一致；addr 改了端口或证书换了路径时，用对应环境变量覆盖后再跑。
-HEALTH_SCHEME=${HEALTH_SCHEME:-https}
-HEALTH_HOST=${HEALTH_HOST:-$(hostname -f 2>/dev/null || hostname)}
-HEALTH_PORT=${HEALTH_PORT:-8165}
-HEALTH_CONNECT_IP=${HEALTH_CONNECT_IP:-127.0.0.1}
-HEALTH_CACERT=${HEALTH_CACERT:-/etc/pve-ci/server.crt}
-# /readyz 总等待上限（秒）；单次探测受剩余时间约束，整体不会超过这个时限。
-READY_TIMEOUT=${READY_TIMEOUT:-60}
-# age 私钥（仅加密备份集需要；0600、root only，不随备份集存放）。
-AGE_KEY=${AGE_KEY:-/root/keys/pve-ci-backup.age}
-SET=${1:?usage: restore-drill.sh <backup-set-dir>}
-[ "$READY_TIMEOUT" -gt 0 ] 2>/dev/null || { echo "restore: READY_TIMEOUT must be a positive integer" >&2; exit 1; }
-# 就绪探针依赖 curl；缺了就明说，别把"命令不存在"当成"服务不健康"而触发无谓回滚。
-command -v curl >/dev/null 2>&1 || { echo "restore: curl is required for the readiness probe (apt-get install -y curl)" >&2; exit 1; }
-# 演练还要 sqlite3（完整性校验）和 rsync（状态目录同步）：缺任一都要在动手前说清楚，
-# 别把"命令不存在"当成"校验失败/同步失败"。
-for bin in sqlite3 rsync; do
-  command -v "$bin" >/dev/null 2>&1 || { echo "restore: $bin is required by the restore drill (apt-get install -y $bin)" >&2; exit 1; }
-done
-HEALTH_URL="$HEALTH_SCHEME://$HEALTH_HOST:$HEALTH_PORT/readyz"
-PREV_DIR=""
-tmp=$(mktemp -d /var/lib/.pve-ci-restore.XXXXXX) || { echo "restore: mktemp failed" >&2; exit 1; }
-# 临时目录里会解开包含 reap-hmac.key 与 ci.db 的备份集：默认 0700，不让同机其他
-# 用户穿越目录读明文（mktemp 本身已是 0700，显式写在这里防止以后被"方便调试"改掉）。
-# 711：pve-ci（非 root）要能穿过 $tmp 进入 $tmp/new 跑 migrate 校验，但既不能列目录
-# 也不能读其它同级内容（$tmp/new 自身是 pve-ci 所有、0700）。700 会让迁移校验直接 EACCES。
-chmod 711 "$tmp"
-# 信号只清理临时目录并以非零退出：不能让被中断的脚本继续走完替换步骤。
-trap 'rm -rf -- "$tmp"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-[ -d "$SET" ] || { echo "restore: backup set dir not found: $SET" >&2; exit 1; }
-if [ -f "$SET/backup.tar.gz.age" ]; then
-  # 加密集：先单独解密并核对退出码，再单独解包（pipeline 只看最后一条命令的退出码，
-  # `age | tar` 会把 age 失败吞成 0）。
-  command -v age >/dev/null 2>&1 || { echo "restore: encrypted set but age is not installed" >&2; exit 1; }
-  if [ ! -f "$AGE_KEY" ] || [ ! -r "$AGE_KEY" ]; then
-    echo "restore: age identity $AGE_KEY missing or unreadable (expected 0600 root-only; override with AGE_KEY)" >&2
-    exit 1
-  fi
-  # 光"能读"不够：私钥被别的用户可读（0644 等）说明存放不合规，拒绝在这种前提下解密。
-  keyperm=$(stat -c '%a %u' "$AGE_KEY" 2>/dev/null) || { echo "restore: could not stat $AGE_KEY" >&2; exit 1; }
-  [ "$keyperm" = "600 0" ] || { echo "restore: age identity $AGE_KEY must be mode 0600 and owned by root (found $keyperm)" >&2; exit 1; }
-  mkdir "$tmp/set" || { echo "restore: mkdir failed" >&2; exit 1; }
-  age -d -i "$AGE_KEY" -o "$tmp/backup.tar.gz" "$SET/backup.tar.gz.age" ||
-    { echo "restore: age decrypt failed" >&2; exit 1; }
-  tar -xzf "$tmp/backup.tar.gz" -C "$tmp/set" || { echo "restore: unpack failed" >&2; exit 1; }
-  SET="$tmp/set"
-fi
-# 1) 验证备份集完整：DB、配套 state（含 HMAC key）必须同时存在。
-[ -s "$SET/ci.db" ] && [ -s "$SET/state/reap-hmac.key" ] || { echo "restore: incomplete set" >&2; exit 1; }
-# set -o pipefail：sqlite3 失败（磁盘错/损坏）时 grep 无输入返回 1，两者都会触发中止。
-sqlite3 "$SET/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: integrity_check failed" >&2; exit 1; }
-# 2) 在临时目录组装新状态目录（DB 与 state 只来自同一个备份集）：
-#    state 镜像不得带 ci.db-*（WAL/SHM/旧 DB），避免残留 WAL 被回放到恢复后的 DB 上。
-#    --exclude 的匹配串一律加引号，防止在别的当前目录执行时被 shell 当作 glob 展开。
-mkdir "$tmp/new" || { echo "restore: mkdir failed" >&2; exit 1; }
-rsync -a "$SET/state/" "$tmp/new/" --exclude 'ci.db' --exclude 'ci.db-*' --exclude 'work/' --exclude 'logs/' ||
-  { echo "restore: state copy failed" >&2; exit 1; }
-install -o pve-ci -g pve-ci -m 0600 "$SET/ci.db" "$tmp/new/ci.db" ||
-  { echo "restore: db install failed" >&2; exit 1; }
-chown -R pve-ci:pve-ci "$tmp/new" || { echo "restore: chown failed" >&2; exit 1; }
-# 3) 在临时副本上跑 migrate 验证：校验 schema 与 key 可读，并打印 key 指纹。
-#    与备份时记录的 hmacFingerprint 人工核对（密钥必须来自同一个备份集）。
-#    以上全部只读备份集、只写临时目录（唯一的例外见下方：/etc/pve-ci 不存在时在校验通过后
-#    才从备份集复位）；校验失败时线上服务仍在跑、/var/lib/pve-ci 与 /etc/pve-ci 未动。
-sudo -u pve-ci PVE_CI_STATE_DIR="$tmp/new" pve-ci server migrate || { echo "restore: migrate check failed" >&2; exit 1; }
-sqlite3 "$tmp/new/ci.db" "PRAGMA integrity_check;" | grep -qx ok || { echo "restore: post-migrate check failed" >&2; exit 1; }
-# 全新容器还没有 /etc/pve-ci：校验通过后从备份集复位配置/TLS/known_hosts（缺了 default.json
-# 服务起不来）。已存在时**不覆盖**——那是真机或复用容器，覆盖线上配置不是本脚本的职责；
-# 需要的文件在备份集 `state/etc-pve-ci/` 里，人工比对后自行安装。
-if [ ! -d /etc/pve-ci ] && [ -d "$tmp/new/etc-pve-ci" ]; then
-  install -d -o pve-ci -g pve-ci -m 0700 /etc/pve-ci
-  if ! rsync -a "$tmp/new/etc-pve-ci/" /etc/pve-ci/; then
-    # 刚创建的目标目录在失败时删掉：否则下次演练会因"已存在"跳过复位，留下半份配置。
-    rm -rf /etc/pve-ci
-    echo "restore: /etc/pve-ci restore failed" >&2
-    exit 1
-  fi
-  chown -R pve-ci:pve-ci /etc/pve-ci
-fi
-rm -rf "$tmp/new/etc-pve-ci" "$tmp/new/known_hosts" 2>/dev/null || true
-# 就绪探测：systemctl start 对 Type=simple 只代表进程拉起，不代表服务已可用。
-# --resolve 把证书主机名指到 HEALTH_CONNECT_IP，同时仍验证证书链。
-wait_ready() {
-  local deadline left mt
-  deadline=$((SECONDS + READY_TIMEOUT))
-  while :; do
-    left=$((deadline - SECONDS))
-    [ "$left" -gt 0 ] || return 1
-    mt=$left
-    [ "$mt" -le 3 ] || mt=3
-    if curl -fsS --max-time "$mt" --cacert "$HEALTH_CACERT" \
-        --resolve "$HEALTH_HOST:$HEALTH_PORT:$HEALTH_CONNECT_IP" "$HEALTH_URL" >/dev/null 2>&1; then
-      return 0
-    fi
-    left=$((deadline - SECONDS))
-    [ "$left" -gt 0 ] || return 1
-    sleep 1
-  done
-}
-# 切换后的任何失败都回滚：先停服务（readiness 超时时新进程仍开着状态目录，不先停就挪目录
-# 会让进程继续写已移走的路径，且 systemctl start 对 active 单元是 no-op），再把新目录挪开
-# 留证、旧现场复位并拉起旧实例、同样做就绪探测。
-rollback() {
-  if ! systemctl stop pve-ci.service; then
-    echo "restore: ROLLBACK ABORTED: could not stop pve-ci.service; unverified state left at /var/lib/pve-ci${PREV_DIR:+; previous state at $PREV_DIR}" >&2
-    echo "  manual recovery: systemctl stop pve-ci.service; if /var/lib/pve-ci exists move it aside first" >&2
-    echo "  (mv /var/lib/pve-ci /var/lib/pve-ci.manual-$(date -u +%Y%m%dT%H%M%SZ)) — never mv onto an existing directory —" >&2
-    echo "  then ${PREV_DIR:+mv $PREV_DIR /var/lib/pve-ci && }systemctl start pve-ci.service" >&2
-    return 1
-  fi
-  local failed kept="no new state dir was present"
-  failed="/var/lib/pve-ci.failed-restore-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  if [ -e /var/lib/pve-ci ]; then
-    if [ -e "$failed" ] || ! mv /var/lib/pve-ci "$failed" 2>/dev/null || [ -e /var/lib/pve-ci ]; then
-      echo "restore: ROLLBACK ABORTED: could not move the failed state dir aside." >&2
-      echo "  /var/lib/pve-ci 仍是未验证的新状态；旧现场在 ${PREV_DIR:-（无）}。" >&2
-      echo "  手工处置：确认服务已停；先把 /var/lib/pve-ci 挪到一边（mv /var/lib/pve-ci /var/lib/pve-ci.manual-$(date -u +%Y%m%dT%H%M%SZ)），" >&2
-      echo "  再把旧现场换回（mv ${PREV_DIR:-<旧现场>} /var/lib/pve-ci）——不能 mv 到已存在的目录，否则会嵌套成 /var/lib/pve-ci/<旧现场名>，" >&2
-      echo "  服务启动后看到的仍是未验证状态。" >&2
-      return 1
-    fi
-    kept="failed attempt kept at $failed"
-  fi
-  if [ -z "$PREV_DIR" ]; then
-    echo "restore: rolled back ($kept); no previous state dir existed; service is stopped" >&2
-    echo "  manual recovery: confirm the failed attempt, then mv $failed /var/lib/pve-ci and systemctl start pve-ci.service" >&2
-    return 0
-  fi
-  if ! mv "$PREV_DIR" /var/lib/pve-ci; then
-    echo "restore: ROLLBACK FAILED: could not move $PREV_DIR back to /var/lib/pve-ci ($kept)" >&2
-    echo "  manual recovery: check whether /var/lib/pve-ci still exists; if so move it aside first" >&2
-    echo "  (mv /var/lib/pve-ci /var/lib/pve-ci.manual-$(date -u +%Y%m%dT%H%M%SZ)), then mv $PREV_DIR /var/lib/pve-ci" >&2
-    echo "  and systemctl start pve-ci.service" >&2
-    return 1
-  fi
-  if systemctl start pve-ci.service && wait_ready; then
-    echo "restore: rolled back to previous state ($kept)" >&2
-    return 0
-  fi
-  echo "restore: ROLLBACK INCOMPLETE: previous state restored at /var/lib/pve-ci, but pve-ci.service did not become ready at $HEALTH_URL within ${READY_TIMEOUT}s ($kept)" >&2
-  echo "  manual recovery: journalctl -u pve-ci.service; fix the cause, then systemctl start pve-ci.service and check $HEALTH_URL" >&2
-  return 1
-}
-# 4) 全部校验通过后才停服务并切换；停服务失败必须中止（服务还在写状态目录时替换会撕裂 DB 与 state）。
-if [ -e /var/lib/pve-ci ]; then
-  PREV_DIR="/var/lib/pve-ci.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  # mv 到已存在的目录会变成嵌套；先确认目标名字未被占用（此时服务仍在跑，中止不影响线上）。
-  [ ! -e "$PREV_DIR" ] || { echo "restore: $PREV_DIR already exists; move it away first (service not stopped), aborting" >&2; exit 1; }
-fi
-systemctl stop pve-ci.service || { echo "restore: stop failed (service still running), aborting" >&2; exit 1; }
-if [ -n "$PREV_DIR" ]; then
-  mv /var/lib/pve-ci "$PREV_DIR" || {
-    echo "restore: could not move aside the current state dir; restarting the untouched previous service" >&2
-    systemctl start pve-ci.service || echo "restore: also failed to restart pve-ci.service; run: systemctl start pve-ci.service" >&2
-    exit 1
-  }
-  if ! mv "$tmp/new" /var/lib/pve-ci; then
-    # 切换第二步失败：交给 rollback 挪开可能残留的半成品、复位旧现场并拉起旧实例。
-    echo "restore: swap-in failed, rolling back to $PREV_DIR" >&2
-    if ! rollback; then
-      echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
-    fi
-    exit 1
-  fi
-else
-  # 全新容器（没有旧状态目录）：直接放入，无旧现场可回滚。
-  mv "$tmp/new" /var/lib/pve-ci || { echo "restore: swap-in failed (no previous state)" >&2; exit 1; }
-fi
-if ! chown -R pve-ci:pve-ci /var/lib/pve-ci; then
-  echo "restore: chown after swap failed, rolling back" >&2
-  if ! rollback; then
-    echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
-  fi
-  exit 1
-fi
-if ! systemctl start pve-ci.service; then
-  echo "restore: service failed to start, rolling back" >&2
-  if ! rollback; then
-    echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
-  fi
-  exit 1
-fi
-if ! wait_ready; then
-  echo "restore: service did not become ready at $HEALTH_URL (connect $HEALTH_CONNECT_IP:$HEALTH_PORT, cacert $HEALTH_CACERT) within ${READY_TIMEOUT}s, rolling back" >&2
-  if ! rollback; then
-    echo "restore: ROLLBACK NOT CLEAN; follow the manual recovery steps above before using this host" >&2
-  fi
-  exit 1
-fi
-# 观察健康后手工清理旧现场与失败现场（PREV_DIR 为空则跳过）：
-#   rm -rf -- "$PREV_DIR" /var/lib/pve-ci.failed-restore-*
-# 被 kill -9 等异常中断时可能残留 /var/lib/.pve-ci-restore.* 暂存目录，确认无进程使用后手工删除。
+sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
+# 加密集需要身份：AGE_KEY=/root/keys/pve-ci-backup.age sudo -E bash restore-drill.sh <集>
 ```
+
+注意：脚本默认 umask 077（解出来的是 TLS 私钥与 HMAC 密钥，不能落盘成 0644），
+解密出的明文整包 tar 在解包后立即删除；临时目录用 `chmod 711` 而不是 700 ——
+其中的 `pve-ci server migrate` 要以 `sudo -u pve-ci`  traverse 进去读状态，
+700 会让演练在迁移校验那一步假失败。
 
 ## 6. 升级与回滚
 
-1. 停服务前先确认没有运行中的 run（`pve-ci run wait` / `status`）。
+1. 升级前排空：`pve-ci run list --project <id>` 看到没有 `running`/`queued` 的 run 再动手
+   （`status`、`capacity` 是 v1 本地流程的动词，server 模式不适用；`stop-grace` 收尾语义见 §4.1）。
 2. 升级顺序：停服务 → 打 LXC 快照 → 新版本二进制 + `server migrate` → 启动。
+   - 打快照在 PVE 宿主上做：`pct snapshot <ctid> pre-upgrade-<版本>`（时间点前的整机状态，含状态目录与 `/etc/pve-ci`）；
+     若 LXC 没有可快照的存储，退化为 `tar -C /var/lib -cf /var/backups/pve-ci/ci-premigrate-<UTC>.tar pve-ci`
+     并把 `/etc/pve-ci` 一起打进去——**`/var/backups/pve-ci/ci-premigrate-*.db` 这类裸 DB 副本不够，
+     它不含 TLS 私钥与 `reap-hmac.key`，回滚后会起不来或账本对不上**。
+   - 旧二进制先留一份：`cp -p /usr/local/bin/pve-ci /usr/local/bin/pve-ci.prev`（回滚直接换回）。
+   - `server migrate` 必须带状态目录，且以 `pve-ci` 身份跑（服务已停，离线路径持写锁）：
+     `sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci pve-ci server migrate`
+     （漏了 `PVE_CI_STATE_DIR` 会去啃 `pve-ci` 用户的 `~/.local/state/pve-ci`，结果是一个空库迁移成功，
+     接着启动时再报版本落后——看起来像"迁移没生效"）。
    `server migrate` 是版本化迁移（幂等）：`schema_version` 记录已应用到哪一版，只执行
    落后版本的步骤，每条步骤连同版本号在同一事务提交；迁移文件只追加、按 expand 兼容
    变更写，已发布的步骤不再修改。启动只校验版本，不做隐式迁移：落后提示先跑 migrate，
    超前（库比二进制新）直接拒绝启动。
-3. 回滚：本次升级若没跑新的结构迁移，换回上一版二进制即可。一旦 `server migrate` 抬高了
-   schema 版本，旧二进制会因「库版本比本二进制新」拒绝启动——此时回滚必须先用第 2 步的
-   LXC 快照（或 §4 的恢复流程）把数据库恢复到升级前，再换回上一版二进制。
+3. 回滚：本次升级若没跑新的结构迁移，把 `pve-ci.prev` 换回 `/usr/local/bin/pve-ci` 重新启动即可。
+   一旦 `server migrate` 抬高了 schema 版本，旧二进制会因「库版本比本二进制新」拒绝启动——
+   此时回滚必须先恢复第 2 步的快照（或按 §5 从升级前的备份集恢复），再换回上一版二进制。
 4. macOS 上的 v1 launchd/scheduler 仅服务旧 CLI 流程，与 LXC server 无关；
    两者不要共用状态目录。
 
@@ -420,7 +264,13 @@ fi
 
 - `pve-ci-host` wrapper + sudoers `env_keep SSH_ORIGINAL_COMMAND`；客户端不得绕过 CLI 直接 ssh/qm/pvesh。
 - 构建机 `lan` 模式下防火墙按 `deploy/pve-host` 说明放行；共享网络上残余风险见 SECURITY。
-- 密钥 `<stateDir>/reap-hmac.key` 0600、属主 pve-ci；`server migrate` 会打印指纹，备份对账用。
+- 密钥 `<stateDir>/reap-hmac.key` 0600、属主 pve-ci。`pve-ci server migrate` 会在 stdout 打出
+  `schema=<n> stateDir=<dir> hmacFingerprint=<64 hex>`，其中指纹是 key 文件字节的 sha256
+  （与 `secrets.Key.Fingerprint` 同一算法，不泄露密钥本身）——这就是对账用的数据源。
+- 备份集里同时存一份 `hmacFingerprint`（backup.sh 用 `sha256sum` 现算，0600）：恢复演练把
+  `migrate` 打印的值与它对账，不一致直接中止（说明恢复出的 key 不是备份时那把）；旧备份集
+  缺这个文件时只告警，人工用备份集里 `state/reap-hmac.key` 的 `sha256sum` 比对。
+  手工核对时也走同一套：`sha256sum <备份集>/state/reap-hmac.key` 与当前 `server migrate` 的输出比较。
 
 ## 8. 卸载与凭据处置
 
@@ -441,3 +291,58 @@ rm -f /usr/local/bin/pve-ci
   `authorized_keys` 里的 pve-ci 公钥、构建机 SSH key、`/etc/pve-ci/backup.env` 的 age 收件人、
   age 私钥——按各自文档撤销/删除；age 私钥只影响旧备份能否解密，若备份集还留着就先别删。
 - LXC 本身若不再用于 pve-ci，按 PVE 常规流程销毁；销毁前确认备份集已迁出或不再需要。
+
+## 9. CI 测试网络（vmbr-ci、网关 CT、控制器路由）
+
+一期拓扑（占位地址与 `config.example.json`、`deploy/pve-host/` 一致）：
+
+```
+控制器 LXC ── eth0 ── vmbr0 ── 网关 CT eth0 ──(NAT masquerade)── 管理网
+    │                              │
+    └─ 静态路由 198.51.100.0/24    └─ eth1 198.51.100.1/24
+       via 192.0.2.11                └── vmbr-ci（PVE 宿主，无上行）
+                                          └── CI 测试 VM（DHCP 198.51.100.100-200）
+```
+
+- 地址：控制器 `192.0.2.10`、网关管理口 `192.0.2.11`、PVE 宿主 `192.0.2.251`、vmbr0 网关 `192.0.2.254`；
+  测试网 `198.51.100.0/24`，网关测试口 `198.51.100.1`，DHCP 池 `198.51.100.100-200`（12h 租期）。
+- `vmbr-ci` **无上行**（`bridge-ports none`）：测试 VM 与办公网二层隔离，出站只能经网关 CT。
+- 网关 CT（unprivileged，1 vCPU / 512 MiB 足够 dnsmasq+nft）：`eth0` 接 `vmbr0` 走管理网，`eth1` 接 `vmbr-ci`。
+- 转发策略：`forward` 默认 **drop**；只放行「控制器 `192.0.2.10`、PVE 宿主 `192.0.2.251` → 测试网」
+  以及已建立连接的回包。测试网主动出站默认被丢（一期 hello-win 无需出站；需要出站的项目按目的地址
+  在网关规则里放行）。回程 NAT 在 `eth0` 上做 masquerade。
+- 控制器到测试网的路由由 `pve-ci-route.service` 注入（`ip route replace 198.51.100.0/24 via 192.0.2.11`）。
+
+仓库资产（唯一出处，契约由 `internal/config/deploy_test.go` 固定）：
+
+| 仓库文件 | 安装位置 | 说明 |
+| --- | --- | --- |
+| `deploy/network/vmbr-ci.interfaces` | PVE 宿主 `/etc/network/interfaces` 末尾 | 建 `vmbr-ci` 网桥片段（`ifup vmbr-ci` 生效） |
+| `deploy/network/gateway/nftables.conf` | 网关 CT `/etc/nftables.conf` | 默认拒绝转发 + masquerade |
+| `deploy/network/gateway/dnsmasq-pve-ci.conf` | 网关 CT `/etc/dnsmasq.d/pve-ci.conf` | `interface=eth1` + `bind-interfaces`，只服务测试口 |
+| `deploy/network/gateway/99-pve-ci.conf` | 网关 CT `/etc/sysctl.d/99-pve-ci.conf` | `net.ipv4.ip_forward=1` |
+| `deploy/network/lxc/pve-ci-route.service` | 控制器 LXC `/etc/systemd/system/pve-ci-route.service` | 静态路由 oneshot |
+
+安装顺序（每步都可单独验证）：
+
+1. PVE 宿主：把 `vmbr-ci.interfaces` 片段追加进 `/etc/network/interfaces`，`ifup vmbr-ci`，`ip -br link show vmbr-ci`。
+2. 建网关 CT（两网卡：`eth0` 接 `vmbr0` 静态 `192.0.2.11/23`，`eth1` 接 `vmbr-ci` 静态 `198.51.100.1/24`），
+   装 `nftables`、`dnsmasq`；把三份 gateway 配置拷到对应路径；
+   `sysctl --system`、`systemctl enable --now nftables dnsmasq`。
+3. 控制器 LXC：装 `pve-ci-route.service`，`systemctl enable --now pve-ci-route.service`。
+
+验证：
+
+```sh
+# 网关 CT 内
+nft list ruleset | grep -A3 'chain forward'      # policy drop 且只有两条放行
+sysctl net.ipv4.ip_forward                        # = 1
+ss -lunp | grep :67                               # dnsmasq 只监听 198.51.100.1:67，不在 eth0 上
+# 控制器内
+ip route get 198.51.100.100                       # via 192.0.2.11
+# 从测试 VM：能拿到 198.51.100.x 租约；ping 网关通；访问管理网被丢（默认无出站）
+```
+
+安全注意：`dnsmasq` 的 `interface=eth1` 与 `bind-interfaces` 两个都要有——只写 `interface` 在某些
+发行版上仍会监听全部地址，等于把 DHCP 暴露到管理网。`forward` 的 `policy drop` 是默认拒绝的落点，
+新增放行规则要连同 `ct state established,related accept` 一起看，别顺手把 `policy` 改成 `accept`。

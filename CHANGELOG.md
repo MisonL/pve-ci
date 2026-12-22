@@ -39,6 +39,54 @@
 
 ### Changed
 
+- CI 测试网络拓扑进仓库（P1-B/P2-1）：新增 `deploy/network/`——PVE 宿主的 `vmbr-ci.interfaces`
+  片段、网关 CT 的 `nftables.conf`（`forward` 默认 drop，只放行控制器/PVE 宿主 → 测试网 + 回包，
+  `eth0` 上 masquerade）、`dnsmasq-pve-ci.conf`（`interface=eth1` + `bind-interfaces`，DHCP/DNS 只在
+  测试口）、`99-pve-ci.conf`（`ip_forward`），以及控制器上的 `pve-ci-route.service`（到测试网的
+  静态路由）；全部用 RFC 5737 占位地址，install.md 新增 §9 给拓扑、安装顺序与验证命令。此前
+  这套默认拒绝的转发规则、网关 CT 配置和路由只存在于生产机和文档口述里，公开仓库中无从审阅、
+  重建环境也靠记忆重敲；契约测试钉住关键指令并禁止私有网段回到仓库。
+- 恢复演练脚本抽成 `deploy/lxc/restore-drill.sh`（P2-2）：install.md 只留指针与判读，脚本正文
+  唯一出处由 `deploy_test.go` 固定（可执行位、`bash -n`、依赖检查、`umask 077`、明文整包即删、
+  先校验后停服务、失败自动回滚、加密集分支）。此前 install.md 代码块里一份、真机演练另一份，
+  文档那份没有测试看过，真机演练跑的是旧脚本。
+- 备份集记录 HMAC key 指纹并对账（P3-11）：`backup.sh` 把 `sha256(reap-hmac.key)` 写进备份集
+  `hmacFingerprint`（0600），`restore-drill.sh` 拿 `server migrate` 打印的 `hmacFingerprint=` 自动
+  比对、不一致直接中止（服务仍在跑）；旧备份集缺该文件时告警并给出手工对账方法。
+- 备份保留天数动手前校验（P3-1）：`PVE_CI_BACKUP_RETAIN_DAYS` 非正整数（`abc`/`0`/`-5`/`30d`）在
+  任何写入前报错退出——此前 `abc` 会在新备份集已就位后让 `find -mtime +-1` 报错退出，`0` 会
+  把全部备份集删光。
+- systemd 单元补加固（P3-5）：`pve-ci.service` 加空 `CapabilityBoundingSet=`（8165 不是特权端口）、
+  `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`、`ProtectKernelTunables/Modules`
+  /`ControlGroups`、`RestrictNamespaces`、`RestrictRealtime`、`RestrictSUIDSGID`、
+  `SystemCallArchitectures=native`、`LockPersonality`、`UMask=0077`；`pve-ci-backup.service` 加
+  `ProtectSystem=strict`、`ProtectHome=yes`、`ReadWritePaths=/var/lib/pve-ci /var/backups/pve-ci`
+  （WAL `-shm` 需要可写）、`CapabilityBoundingSet=`、`UMask=0077`、`LockPersonality`。
+- 调度资产标注 v1-only 并修掉吞错（P3-7）：`crontab.example` 头部写明这是 v1 单机流程，v3 server
+  模式不得照抄 cron reap；`ssh-agent.sh` 载入失败时说明原因、停 agent 并返回非零，
+  `nightly.sh`/`reap.sh` 失败即退出；`deploy/adapters/orca.md` 触发日 `2-6` 改 `0-4`（与 cron/launchd
+  同义：cron 0=周日）；reap「重试」的注释改成与实现一致（不重试，等下一整点）。
+- `config.example.json` 的 `backupWindow` 留空并在 install.md 写明语义（P3-6）：它是**宿主 vzdump
+  窗口**（`preflight` 据此判不就绪），不是 pve-ci 自己的备份计划，与 03:30 的 `pve-ci-backup.timer`
+  无关；只被 v1 preflight 读取，server 模式不消费。
+- install.md 升级 runbook 补全（P3-3）：升级前排空看 `run list`（`status`/`capacity` 是 v1 动词）、
+  LXC 快照或整目录+`/etc/pve-ci` 备份（裸 `ci-premigrate-*.db` 不含私钥/HMAC key，回滚起不来）、
+  旧二进制留存 `pve-ci.prev`、`server migrate` 带 `PVE_CI_STATE_DIR` 以 `pve-ci` 身份跑；§0 补
+  `MIRROR_ROOT` 与 ISO 存储挂载点绑定及各侧预建目录（P3-9）；`openssh-client` 用途更正为接通
+  控制器到宿主/构建机（备份与恢复不做远端复制，P3-10）。
+- `supervisor install` 嵌入 launchd 模板（P3-12）：新增 `deploy/embed.go`（`go:embed`），二进制装在
+  `/usr/local/bin` 不在仓库内时也能取到模板；磁盘上的 `deploy/` 目录仍优先于内嵌副本。
+- 宿主自检脚本不再抄死部署常量（P3-4）：`deploy/pve-host/selftest.sh` 从已安装的
+  `/usr/local/sbin/pve-ci-host` 现读 `TEMPLATE_VMID`/`ISO_STORAGE`/`MIRROR_ROOT`，`[vmid]` 参数
+  真正被使用并校验落在 900-999，并新增一条走 `sudoers` 的用例（`runuser -u pve-ci -- env
+  SSH_ORIGINAL_COMMAND=qm-list sudo -n pve-ci-host`）验证 `env_keep SSH_ORIGINAL_COMMAND` 生效——
+  此前直接调 wrapper 绕开了这一环，env_keep 丢了也只有到真机才报 missing verb。
+- 模板构建 runbook（P3-8）：新增 `scripts/guestbuild/README.md`——`ci-answer.xml` / provision ISO
+  / `pre-sysprep.ps1`（Step 6） / `finalize.ps1`（Step 5） / `fw.ps1` / `wu.ps1` 各自干什么、
+  构建步骤、必须替换的占位（`wu.ps1` 的代理 `203.0.113.20:7890`、`finalize.ps1` 的 NTP
+  `192.0.2.254`、`fw.ps1` 出站阻断的 `192.0.2.0/24`、`ci-answer.xml` 的镜像索引 4、`CI_PASS`），
+  并注明 `hostbuild/*.sh` 用 `hdiutil` 仅 macOS 可跑。
+
 - v1 动词在 v3 server 部署的状态目录里失败关闭（P2-H）：`status`、`logs`、`vm destroy`、
   `spare provision` 直接退 30 并给出替代动词（它们读的本地 ledger 已退休，空列表看起来像
   「没有 run」；销毁类动词还会绕过 server 的归属视图直接动 PVE）；`preflight`、`template verify`、
@@ -87,6 +135,8 @@
 
 ### Fixed
 
+- 恢复演练脚本全程 `umask 077`（P3-2）：解出的 TLS 私钥、`id_ed25519`、`reap-hmac.key` 不再以默认
+  0644 落盘；临时目录 `chmod 711` 是有意的（`pve-ci` 需穿过它跑 migrate 校验，700 会假失败）。
 - 越权探测不再无痕（SRV-P2-2）：22 处只回 403 不写审计的分支统一走 `Server.deny`
   （审计 + 403 一起发生，动作名与既有 `add_member`/`publish_config` 同源）。此前「谁在访问
   自己无权访问的项目/令牌/集群/审计接口」在 `audit_log` 里完全看不见，而已经留痕的几处

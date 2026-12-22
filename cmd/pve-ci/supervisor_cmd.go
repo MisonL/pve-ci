@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/pve-ci/deploy"
 	"github.com/MisonL/pve-ci/internal/clock"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/paths"
@@ -71,7 +72,7 @@ func runSupervisor(args []string) int {
 			eprintln("supervisor install: HOME is unset; launchd agents need a home directory")
 			return 20
 		}
-		tmpl, err := os.ReadFile(findDeployFile("launchd/dev.pve-ci-supervisor.plist.tmpl"))
+		tmpl, err := deployFile("launchd/dev.pve-ci-supervisor.plist.tmpl")
 		if err != nil {
 			eprintln("supervisor install:", err)
 			return 20
@@ -111,6 +112,17 @@ func runSupervisor(args []string) int {
 	}
 	eprintln("supervisor: unknown subcommand", args[0])
 	return 30
+}
+
+// deployFile 先读仓库里的 deploy/（开发时改模板不用重新编译），读不到就退回内嵌副本 ——
+// 装到 /usr/local/bin 的二进制没有 ../deploy，此前 supervisor install 在那里直接 exit 20。
+func deployFile(rel string) ([]byte, error) {
+	if p := findDeployFile(rel); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			return b, nil
+		}
+	}
+	return deploy.FS.ReadFile(rel)
 }
 
 func findDeployFile(rel string) string {

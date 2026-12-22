@@ -5,9 +5,27 @@
 # must exit 0; negative cases must exit 65/66. Uses only validation paths and
 # throwaway ci-* mirror/ISO files; never touches real VMs.
 set -u
-VMID=${1:-950}
 NODE=$(hostname -s)
 HOST=/usr/local/sbin/pve-ci-host
+# 部署常量从已安装的 wrapper 里读：TEMPLATE_VMID / ISO_STORAGE / MIRROR_ROOT 都是安装时按
+# 环境改的常量，selftest 再抄一份就会在换模板 id / 换 ISO 存储后测错对象（评审 P3-4）。
+TEMPLATE_VMID=$(sed -n 's/^TEMPLATE_VMID=\([0-9][0-9]*\).*/\1/p' "$HOST" 2>/dev/null)
+ISO_STORAGE=$(sed -n 's/^ISO_STORAGE=\([A-Za-z0-9_-][A-Za-z0-9_-]*\).*/\1/p' "$HOST" 2>/dev/null)
+WRAPPER_MIRROR_ROOT=$(sed -n 's/^MIRROR_ROOT=\([^ #][^ ]*\).*/\1/p' "$HOST" 2>/dev/null)
+if [ -z "$TEMPLATE_VMID" ] || [ -z "$ISO_STORAGE" ]; then
+  echo "selftest: cannot read TEMPLATE_VMID/ISO_STORAGE from $HOST (wrapper not installed?)" >&2
+  exit 1
+fi
+# 可选参数：CI 池里的测试 VMID（只走校验路径，不会真建 VM）；默认 950 在 900-999 内。
+VMID=${1:-950}
+case "$VMID" in
+  [9][0-9][0-9]) : ;;
+  *) echo "selftest: VMID must be in 900-999 (the CI pool), got '$VMID'" >&2; exit 1 ;;
+esac
+if [ "$VMID" = "$TEMPLATE_VMID" ]; then
+  echo "selftest: VMID must differ from TEMPLATE_VMID ($TEMPLATE_VMID)" >&2
+  exit 1
+fi
 pass=0
 fail=0
 
@@ -18,16 +36,27 @@ run() { local verb=$1 input=$2; printf '%s' "$input" | SSH_ORIGINAL_COMMAND=$ver
 out() { local verb=$1 input=$2; printf '%s' "$input" | SSH_ORIGINAL_COMMAND=$verb "$HOST" 2>/dev/null; }
 
 ok "$(run qm-list '')" "qm-list"
-ok "$(run qm-config $'899\n')" "qm-config 899"
-ok "$(run qm-status $'899\n')" "qm-status 899"
+# sudoers 的 env_keep SSH_ORIGINAL_COMMAND 是强制命令链的一环：sudo 默认 env_reset 会把它
+# 丢掉，wrapper 只会报 missing verb。直接调 $HOST 测不到这一环（评审 P3-4）。
+if command -v runuser >/dev/null 2>&1 && id pve-ci >/dev/null 2>&1; then
+  if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL: sudoers env_keep SSH_ORIGINAL_COMMAND (sudo -n $HOST as pve-ci)"; fail=$((fail + 1))
+  fi
+else
+  echo "selftest: SKIP sudoers env_keep check (runuser or pve-ci account missing)"
+fi
+ok "$(run qm-config "$TEMPLATE_VMID"$'\n')" "qm-config template"
+ok "$(run qm-status "$TEMPLATE_VMID"$'\n')" "qm-status template"
 ok "$(run pvesh-get $'/nodes/'"$NODE"$'/status\n')" "pvesh-get node status"
-ok "$(run pvesm-list $'hdd\n')" "pvesm-list hdd"
-ok "$(run pvesm-path $'hdd:iso/ci-selftest.iso\n')" "pvesm-path"
+ok "$(run pvesm-list "$ISO_STORAGE"$'\n')" "pvesm-list iso storage"
+ok "$(run pvesm-path "${ISO_STORAGE}:iso/ci-selftest.iso"$'\n')" "pvesm-path"
 ok "$(run lvs '')" "lvs"
 ok "$(run vgs '')" "vgs"
 ok "$(run thin-water '')" "thin-water"
 
-MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-/mnt/pve/ci-mirror}
+MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-${WRAPPER_MIRROR_ROOT:-/mnt/pve/ci-mirror}}
 # 每轮用唯一名字：固定名会 rm -f 掉别人的同名镜像日志/ISO（评审第 4 轮）。
 STAMP=$(date -u +%Y%m%dT%H%M%S)-$$
 MIRROR_NAME="ci-log-selftest-$STAMP.jsonl"
@@ -69,32 +98,32 @@ ISO_DIR=$MIRROR_ROOT/template/iso
 ISO=$ISO_DIR/$ISO_NAME
 mkdir -p "$ISO_DIR"
 if [ -e "$ISO" ]; then echo "selftest: $ISO already exists, refusing"; exit 1; fi
-ok "$(run iso-path "hdd:iso/ci-selftest-missing-$STAMP.iso"$'\n')" "iso-path before upload"
-ok "$(run iso-alloc "hdd:iso/$ISO_NAME"$'\n100000\n')" "iso-alloc"
+ok "$(run iso-path "${ISO_STORAGE}:iso/ci-selftest-missing-$STAMP.iso"$'\n')" "iso-path before upload"
+ok "$(run iso-alloc "${ISO_STORAGE}:iso/$ISO_NAME"$'\n100000\n')" "iso-alloc"
 if [ "$(stat -c %s "$ISO" 2>/dev/null)" = "100000" ]; then pass=$((pass + 1)); else echo "FAIL: iso-alloc size"; fail=$((fail + 1)); fi
-bad "$(run iso-alloc "hdd:iso/$ISO_NAME"$'\n100000\n')" "iso-alloc existing"
-ok "$(run iso-put "hdd:iso/$ISO_NAME 5"$'\nhello')" "iso-put"
-ok "$(run iso-path "hdd:iso/$ISO_NAME"$'\n')" "iso-path"
+bad "$(run iso-alloc "${ISO_STORAGE}:iso/$ISO_NAME"$'\n100000\n')" "iso-alloc existing"
+ok "$(run iso-put "${ISO_STORAGE}:iso/$ISO_NAME 5"$'\nhello')" "iso-put"
+ok "$(run iso-path "${ISO_STORAGE}:iso/$ISO_NAME"$'\n')" "iso-path"
 ok "$(run iso-delete "$ISO
 ")" "iso-delete"
 
 bad "$(run qm-config $'100\n')" "qm-config 100"
-bad "$(run qm-status $'899\nextra\n')" "extra input line"
-bad "$(run qm-clone $'899\nci-x\nd\n')" "clone onto template vmid"
-bad "$(run qm-clone $'950\nBAD\nd\n')" "bad clone name"
-bad "$(run qm-destroy $'899\n0\n')" "destroy template vmid"
-bad "$(run qm-set-tags $'899\ntag\n')" "set tags on template"
+bad "$(run qm-status "$TEMPLATE_VMID"$'\nextra\n')" "extra input line"
+bad "$(run qm-clone "$TEMPLATE_VMID"$'\nci-x\nd\n')" "clone onto template vmid"
+bad "$(run qm-clone "$VMID"$'\nBAD\nd\n')" "bad clone name"
+bad "$(run qm-destroy "$TEMPLATE_VMID"$'\n0\n')" "destroy template vmid"
+bad "$(run qm-set-tags "$TEMPLATE_VMID"$'\ntag\n')" "set tags on template"
 bad "$(run 'qm;rm' '')" "compound verb"
-bad "$(run qm-set-tags $'950\na b\n')" "tags with space"
-bad "$(run qm-set-scsi-iso $'950\nhdd:iso/evil.iso\n')" "bad iso volid"
+bad "$(run qm-set-tags "$VMID"$'\na b\n')" "tags with space"
+bad "$(run qm-set-scsi-iso "$VMID"$'\n${ISO_STORAGE}:iso/evil.iso\n')" "bad iso volid"
 bad "$(run iso-delete $'100:iso/x\n')" "iso-delete outside"
 bad "$(run sha256 $'/etc/shadow\n')" "sha256 outside mirror root"
 bad "$(run exposure-probe $'8.8.8.8\n')" "exposure probe outside CI net"
-bad "$(run qm-guest-exec $'950\n0\n0\n2\na\nb\nc\n')" "guest exec extra argv"
-bad "$(run qm-guest-exec $'950\n0\n0\n65\nx\n')" "guest exec argc over 64"
-bad "$(run qm-guest-exec $'950\n0\n0\n1\na;b\n')" "guest exec bad arg"
-bad "$(run qm-guest-exec-status $'950\nabc\n')" "bad pid"
+bad "$(run qm-guest-exec "$VMID"$'\n0\n0\n2\na\nb\nc\n')" "guest exec extra argv"
+bad "$(run qm-guest-exec "$VMID"$'\n0\n0\n65\nx\n')" "guest exec argc over 64"
+bad "$(run qm-guest-exec "$VMID"$'\n0\n0\n1\na;b\n')" "guest exec bad arg"
+bad "$(run qm-guest-exec-status "$VMID"$'\nabc\n')" "bad pid"
 bad "$(run pvesh-get $'/nodes/'"$NODE"$'/status\nextra\n')" "pvesh extra line"
-bad "$(run iso-put "hdd:iso/ci-selftest2-$STAMP.iso 10"$'\nhi')" "iso-put size mismatch"
+bad "$(run iso-put "${ISO_STORAGE}:iso/ci-selftest2-$STAMP.iso 10"$'\nhi')" "iso-put size mismatch"
 echo "selftest: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

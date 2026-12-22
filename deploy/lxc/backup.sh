@@ -11,12 +11,26 @@ umask 077
 STATE_DIR=${1:-/var/lib/pve-ci}
 DEST=${2:-/var/backups/pve-ci}
 RETAIN_DAYS=${PVE_CI_BACKUP_RETAIN_DAYS:-30}
+# 保留期必须在动手前校验：这后面有 `find -mtime +N` 的算术展开。
+#   - abc：算术报错，而此时新备份集已经装好，脚本以 1 退出 —— OnFailure 报「备份失败」，
+#     实际备份是好的，且这一轮的旧集清理被跳过。
+#   - 0 或负数：`-mtime +-1` 匹配一切，retention 会把整个 sets/ 删光。
+case "$RETAIN_DAYS" in
+  ''|*[!0-9]*)
+    echo "backup: PVE_CI_BACKUP_RETAIN_DAYS must be a positive integer, got '$RETAIN_DAYS'" >&2
+    exit 1
+    ;;
+esac
+if [ "$RETAIN_DAYS" -lt 1 ]; then
+  echo "backup: PVE_CI_BACKUP_RETAIN_DAYS must be >= 1 (0 would prune every backup set), got '$RETAIN_DAYS'" >&2
+  exit 1
+fi
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 SETS="$DEST/sets"
 
 # 前置工具先查：缺 sqlite3/rsync 时此前要到备份中途才失败（timer 每天 03:30 静默失败，
 # 直到需要恢复才发现没有可用备份）。
-for tool in sqlite3 rsync find; do
+for tool in sqlite3 rsync find sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || { echo "backup: required tool not found: $tool (install it, see deploy/lxc/install.md)" >&2; exit 1; }
 done
 [ -f "$STATE_DIR/ci.db" ] || { echo "backup: $STATE_DIR/ci.db not found" >&2; exit 1; }
@@ -85,6 +99,19 @@ if [ -d /etc/pve-ci ]; then
   fi
 fi
 chmod -R go-rwx "$TMP/state"
+
+# HMAC key 指纹写进备份集（sha256(key 文件字节)，与 secrets.Key.Fingerprint 同算法）：
+# 恢复端拿 `pve-ci server migrate` 打印的 hmacFingerprint= 直接对账，证明恢复出的 key 就是
+# 备份时那把（不是同目录里别的 key 或新铸造的 key）。指纹不是密钥，可以随集明文存放。
+if [ -f "$TMP/state/reap-hmac.key" ]; then
+  if ! ( cd "$TMP/state" && sha256sum reap-hmac.key | cut -d' ' -f1 ) > "$TMP/hmacFingerprint"; then
+    echo "backup: sha256sum of reap-hmac.key failed" >&2
+    exit 1
+  fi
+  chmod 600 "$TMP/hmacFingerprint"
+else
+  echo "backup: WARNING: $STATE_DIR/reap-hmac.key not found; hmacFingerprint omitted from this set" >&2
+fi
 
 # 3) 可选 age 加密：配置了收件人就要求 age 可用，绝不静默退回明文。
 if [ -n "${PVE_CI_BACKUP_AGE_RECIPIENT:-}" ]; then

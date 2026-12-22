@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,8 +22,22 @@ func TestLXCUnitsContract(t *testing.T) {
 			"RestartSec=10", "TimeoutStopSec=660", "NoNewPrivileges=yes",
 			"ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
 			"ReadWritePaths=/var/lib/pve-ci", "OnFailure=pve-ci-alert@pve-ci.service",
+			// P3-5：服务只需要出站 TCP/Unix 与状态目录写入。不给任何 capability（8165 不是
+			// 特权端口），不给内核面/命名空间，进程表与文件系统视图按只读收敛。
+			"CapabilityBoundingSet=", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+			"ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
+			"RestrictNamespaces=yes", "RestrictRealtime=yes", "SystemCallArchitectures=native",
+			"RestrictSUIDSGID=yes", "LockPersonality=yes", "UMask=0077",
 		},
-		"pve-ci-backup.service": {"ExecStart=/usr/local/lib/pve-ci/backup.sh", "OnFailure=pve-ci-alert@pve-ci-backup.service"},
+		"pve-ci-backup.service": {"ExecStart=/usr/local/lib/pve-ci/backup.sh",
+			"OnFailure=pve-ci-alert@pve-ci-backup.service",
+			// P3-5：备份只该碰状态目录与备份目录，其余按只读看。UMask=0077 保证落盘的
+			// ci.db/state 副本不被同容器其他用户读到（备份里含 TLS 私钥与 HMAC 密钥）。
+			// 状态目录必须在 ReadWritePaths 里：sqlite3 打开 WAL 库要把 -shm 映射成可写，
+			// 只给读会把备份做成静默失败。
+			"ProtectSystem=strict", "ProtectHome=yes", "NoNewPrivileges=yes", "PrivateTmp=yes",
+			"UMask=0077", "ReadWritePaths=/var/lib/pve-ci /var/backups/pve-ci",
+			"CapabilityBoundingSet=", "RestrictSUIDSGID=yes", "LockPersonality=yes"},
 		"pve-ci-backup.timer":   {"Persistent=true"},
 		"pve-ci-alert@.service": {"journalctl -u %i.service"},
 	}
@@ -111,6 +127,15 @@ func TestBackupScriptIsRepeatable(t *testing.T) {
 		// 同一备份集内 DB 与 state 必须共存（恢复不允许拿旧 DB 配新 state）。
 		if _, err := os.Stat(filepath.Join(set, "state")); err != nil {
 			t.Fatalf("set %s has no state: %v", set, err)
+		}
+		// P3-11：指纹记录必须写进备份集，且等于 sha256(reap-hmac.key) 的 64 位 hex。
+		fp, err := os.ReadFile(filepath.Join(set, "hmacFingerprint"))
+		if err != nil {
+			t.Fatalf("set %s missing hmacFingerprint: %v", set, err)
+		}
+		sum := sha256.Sum256([]byte(strings.Repeat("k", 32)))
+		if got := strings.TrimSpace(string(fp)); got != hex.EncodeToString(sum[:]) {
+			t.Fatalf("set %s hmacFingerprint = %q, want %x", set, got, sum)
 		}
 	}
 }
@@ -289,6 +314,10 @@ func seedState(t *testing.T, state string) {
 	}
 	if out, err := exec.Command("sqlite3", filepath.Join(state, "ci.db"), "CREATE TABLE t(x);").CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v %s", err, out)
+	}
+	// 真状态目录必有 reap-hmac.key（server migrate/启动时铸造）；备份集指纹记录靠它。
+	if err := os.WriteFile(filepath.Join(state, "reap-hmac.key"), []byte(strings.Repeat("k", 32)), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -470,5 +499,279 @@ func TestGitAttributesPinLFForVersionAndDeployFiles(t *testing.T) {
 		if !strings.Contains(string(b), want) {
 			t.Errorf(".gitattributes missing %q", want)
 		}
+	}
+}
+
+// P3-1：PVE_CI_BACKUP_RETAIN_DAYS 没校验就进 `find -mtime +N`。两个后果：
+//   - 写错成 abc：算术展开报错，而此时新备份集**已经装好**，脚本以 1 退出 ——
+//     systemd OnFailure 报警，运维看到「备份失败」，实际备份是好的，下轮清理又漏掉。
+//   - 写 0 或负数：`-mtime +-1` 匹配一切，retention 会把整个 sets/ 删掉。
+//
+// 必须在动手前失败关闭。
+func TestBackupRejectsBadRetainDays(t *testing.T) {
+	requireBackupTools(t)
+	state, dest := t.TempDir(), t.TempDir()
+	seedState(t, state)
+	keep := filepath.Join(dest, "sets", "20200101T000000Z")
+	if err := os.MkdirAll(keep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keep, "ci.db"), []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	for _, bad := range []string{"abc", "0", "-5", "3.5", " ", "30d"} {
+		cmd := exec.Command("sh", script, state, dest)
+		cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_RETAIN_DAYS="+bad)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("RETAIN_DAYS=%q must be refused, got success: %s", bad, out)
+		}
+		if !strings.Contains(string(out), "PVE_CI_BACKUP_RETAIN_DAYS") {
+			t.Fatalf("RETAIN_DAYS=%q: error must name the variable: %s", bad, out)
+		}
+		if _, err := os.Stat(filepath.Join(keep, "ci.db")); err != nil {
+			t.Fatalf("RETAIN_DAYS=%q must not touch existing sets: %v", bad, err)
+		}
+	}
+	// 只有预先放进去的那个旧集：被拒的这几次一轮写入都不能留下。
+	if sets := backupSets(t, dest); len(sets) != 1 || sets[0] != keep {
+		t.Fatalf("a refused run must not install a set: %v", sets)
+	}
+	// 合法值仍要放行
+	cmd := exec.Command("sh", script, state, dest)
+	cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_RETAIN_DAYS=7")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("RETAIN_DAYS=7 rejected: %v %s", err, out)
+	}
+}
+
+// P2-2 / P3-2：恢复演练脚本此前只存在于 install.md 的代码块里——两处各一份时，真机演练
+// 跑的总是文档里那份旧的（一期评审就是这么撞上的），而且文档副本没被任何测试看过。
+// 抽成文件后，这里固定它的安全属性。
+func TestRestoreDrillScript(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "lxc", "restore-drill.sh")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("restore-drill.sh must live in the repo: %v", err)
+	}
+	script := string(b)
+	if fi, serr := os.Stat(path); serr != nil || fi.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("restore-drill.sh must be executable, mode %v", fi.Mode())
+	}
+	if out, err := exec.Command("bash", "-n", path).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n: %v %s", err, out)
+	}
+	for _, want := range []string{
+		"set -euo pipefail",
+		// 解出来的是 TLS 私钥 / HMAC 密钥：默认 umask 022 会让它们 0644 落盘
+		"umask 077",
+		// 明文整包 tar 用完必须删
+		`rm -f -- "$tmp/backup.tar.gz"`,
+		// 711 是有意的：pve-ci 要能 traverse 进临时目录跑 migrate，700 会假失败
+		`chmod 711 "$tmp"`,
+		// 依赖与身份检查（缺 curl 时探针整段不可用；密钥权限不对等于没加密）
+		"command -v curl",
+		`$AGE_KEY must be mode 0600 and owned by root`,
+		`READY_TIMEOUT must be a positive integer`,
+		// 先验证再停服务、失败自动回滚
+		"systemctl stop pve-ci.service",
+		"failed-restore-",
+		"PREV_DIR",
+		// P3-11：备份集记录的 hmacFingerprint 与 migrate 输出对账，不一致直接中止
+		"ORIG_SET",
+		"hmacFingerprint mismatch",
+		"sed -n 's/.*hmacFingerprint=\\([0-9a-f]\\{64\\}\\).*/\\1/p'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("restore-drill.sh missing %q", want)
+		}
+	}
+	if !strings.Contains(script, "if [ -f \"$SET/backup.tar.gz.age\" ]") {
+		t.Error("restore-drill.sh must branch on encrypted vs plaintext sets")
+	}
+	// install.md 只留指针，不再复制正文（复制一份就会漂移一份）
+	doc, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "install.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "deploy/lxc/restore-drill.sh") {
+		t.Error("install.md must point at deploy/lxc/restore-drill.sh")
+	}
+	if strings.Contains(string(doc), "SET=${1:?usage") {
+		t.Error("install.md still embeds the restore script body")
+	}
+	// 文档里不该再塞回整段脚本：最长的代码块只可能是命令序列，不该是脚本正文。
+	longest, inFence, n := 0, false, 0
+	for _, line := range strings.Split(string(doc), "\n") {
+		if strings.HasPrefix(line, "```") {
+			if inFence {
+				if n > longest {
+					longest = n
+				}
+				n = 0
+			}
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			n++
+		}
+	}
+	if longest > 25 {
+		t.Errorf("install.md has a %d-line fenced block; the restore script belongs in deploy/lxc/restore-drill.sh", longest)
+	}
+}
+
+// P1-B / P2-1：CI 测试网络拓扑此前只存在于生产宿主/网关 CT 上，repo 里没有资产——
+// 重建环境要靠记忆重敲 nftables/dnsmasq/路由，且默认拒绝策略无法被审阅。
+// 这里固定每份网络资产的安装位置与关键指令，并防止私有网段泄回公开仓库。
+func TestNetworkAssetsContract(t *testing.T) {
+	root := filepath.Join("..", "..", "deploy", "network")
+	musts := map[string][]string{
+		// PVE 宿主：无上行的隔离网桥
+		"vmbr-ci.interfaces": {"auto vmbr-ci", "iface vmbr-ci inet manual", "bridge-ports none",
+			"bridge-stp off", "bridge-fd 0"},
+		// 网关 CT：默认拒绝转发，只放行控制器/PVE 宿主 → 测试网 + 回包；eth0 上 masquerade
+		"gateway/nftables.conf": {"flush ruleset", "table inet filter", "policy drop",
+			"ct state established,related accept",
+			"ip saddr { 192.0.2.10, 192.0.2.251 } ip daddr 198.51.100.0/24 accept",
+			"oifname \"eth0\" ip saddr 198.51.100.0/24 masquerade"},
+		// 网关 CT：DHCP 只绑测试口（两个指令缺一不可，否则 DHCP 暴露到管理网）
+		"gateway/dnsmasq-pve-ci.conf": {"interface=eth1", "bind-interfaces",
+			"dhcp-range=198.51.100.100,198.51.100.200,255.255.255.0,12h",
+			"dhcp-option=option:router,198.51.100.1", "dhcp-option=option:dns-server,198.51.100.1"},
+		"gateway/99-pve-ci.conf": {"net.ipv4.ip_forward=1"},
+		// 控制器 LXC：到测试网的静态路由，下一跳是网关 CT 管理口
+		"lxc/pve-ci-route.service": {"Type=oneshot", "RemainAfterExit=yes",
+			"ExecStart=/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11", "WantedBy=multi-user.target"},
+	}
+	for name, needles := range musts {
+		b, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatalf("deploy/network/%s: %v", name, err)
+		}
+		for _, n := range needles {
+			if !strings.Contains(string(b), n) {
+				t.Errorf("deploy/network/%s missing %q", name, n)
+			}
+		}
+	}
+	// install.md 必须指向这些资产（装错位置时 nftables/dnsmasq 静默不生效）
+	doc, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "install.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"deploy/network/vmbr-ci.interfaces", "deploy/network/gateway/nftables.conf",
+		"deploy/network/gateway/dnsmasq-pve-ci.conf", "deploy/network/gateway/99-pve-ci.conf",
+		"deploy/network/lxc/pve-ci-route.service"} {
+		if !strings.Contains(string(doc), n) {
+			t.Errorf("install.md does not reference %s", n)
+		}
+	}
+	// 公开仓库不得带私有网段（审计脚本只扫已跟踪文件，这里对网络资产兜底）
+	privateRE := regexp.MustCompile(`(^|[^0-9])(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.[0-9]+`)
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			t.Errorf("read %s: %v", path, rerr)
+			return nil
+		}
+		if m := privateRE.FindString(string(b)); m != "" {
+			t.Errorf("%s contains a private-range address %q; use RFC 5737 placeholders", path, m)
+		}
+		return nil
+	})
+}
+
+// P3-4：selftest.sh 以前把包装器常量（TEMPLATE_VMID=899、ISO_STORAGE=hdd）抄死在用例里，
+// VMID 参数读了没用；直接调 $HOST 也绕开了 sudoers 的 env_keep SSH_ORIGINAL_COMMAND——
+// 而那是强制命令链的一环（sudo 默认 env_reset 会把它丢掉，wrapper 只报 missing verb）。
+// 固定：常量从已安装 wrapper 现读、参数真的被使用、sudoers 路径有一条用例。
+func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "pve-host", "selftest.sh")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selftest := string(b)
+	if out, err := exec.Command("bash", "-n", path).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n selftest.sh: %v %s", err, out)
+	}
+	for _, want := range []string{
+		"TEMPLATE_VMID=$(sed -n",
+		"ISO_STORAGE=$(sed -n",
+		"VMID=${1:-950}",
+		`"$TEMPLATE_VMID"`,
+		`"$ISO_STORAGE"`,
+		`"$VMID"`,
+		`runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST"`,
+		"env_keep SSH_ORIGINAL_COMMAND",
+	} {
+		if !strings.Contains(selftest, want) {
+			t.Errorf("selftest.sh missing %q", want)
+		}
+	}
+	for _, bad := range []string{"$'899", "$'950", `"hdd:iso/`} {
+		if strings.Contains(selftest, bad) {
+			t.Errorf("selftest.sh still hardcodes %q instead of wrapper constants / $VMID", bad)
+		}
+	}
+	// wrapper 的常量名仍然是 selftest 读取的名字（改名时这里先红）
+	host, err := os.ReadFile(filepath.Join("..", "..", "deploy", "pve-host", "pve-ci-host"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"TEMPLATE_VMID=", "ISO_STORAGE=", "MIRROR_ROOT="} {
+		if !strings.Contains(string(host), "\n"+c) && !strings.HasPrefix(string(host), c) {
+			t.Errorf("pve-ci-host no longer defines %s at line start (selftest parses it)", c)
+		}
+	}
+}
+
+// P3-8：模板构建脚本没有 runbook，占位地址散在 ps1 里、ISO 生成脚本只在 macOS 可用（hdiutil）
+// 却没有任何说明。固定 README 存在并点名每处占位与平台限制，防止替换时漏改或换机器时踩空。
+func TestTemplateBuildRunbook(t *testing.T) {
+	root := filepath.Join("..", "..", "scripts")
+	read := func(rel string) string {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		return string(b)
+	}
+	readme := read("guestbuild/README.md")
+	for _, want := range []string{
+		"203.0.113.20:7890", "192.0.2.254", "192.0.2.0/24", "CI_PASS",
+		"hdiutil", "macOS", "qm template", "finalize.ps1", "pre-sysprep.ps1",
+		"ci-answer.xml", "make-provision-iso.sh", "TEMPLATE_VMID", "wim", "index", "4",
+	} {
+		if !strings.Contains(strings.ToLower(readme), strings.ToLower(want)) {
+			t.Errorf("scripts/guestbuild/README.md missing %q", want)
+		}
+	}
+	// 占位值仍留在脚本里（runbook 描述的是真实存在的占位，不是凭空的）
+	for rel, needle := range map[string]string{
+		"guestbuild/wu.ps1":       "203.0.113.20:7890",
+		"guestbuild/finalize.ps1": "192.0.2.254",
+		"guestbuild/fw.ps1":       "192.0.2.0/24",
+	} {
+		if !strings.Contains(read(rel), needle) {
+			t.Errorf("%s no longer contains its placeholder %q (update README too)", rel, needle)
+		}
+	}
+	// hostbuild 的 ISO 脚本确实依赖 hdiutil（macOS-only 的前提）
+	for _, rel := range []string{"hostbuild/make-ci-answer.sh", "hostbuild/make-provision-iso.sh"} {
+		if !strings.Contains(read(rel), "hdiutil") {
+			t.Errorf("%s no longer uses hdiutil; README's macOS-only note must be revisited", rel)
+		}
+	}
+	// 根 README 的仓库结构表要能指到这里
+	rootReadme := read("../README.md")
+	if !strings.Contains(rootReadme, "scripts/guestbuild/README.md") {
+		t.Error("README.md does not point at scripts/guestbuild/README.md")
 	}
 }

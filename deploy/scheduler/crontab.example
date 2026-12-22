@@ -1,9 +1,14 @@
 # pve-ci 调度示例（Unix cron）。安装：crontab -e 后按需粘贴，路径按本机替换。
+#
+# 这一套是 **v1 单机流程**的调度资产（本机 ledger + `pve-ci run`）。v3 server 模式不要照抄：
+# 队列、并发与生命周期由服务端与 worker 管，回收（reap）归服务端 scheduler 角色，
+# 在机器上再挂一份 cron reap 会与内置的收敛循环抢状态。见 deploy/lxc/install.md。
 # 夜间回归：周日-周四 02:30（precheck 失败只落 alert，不启动 run）。
 # CI_FILE 的相对路径按 cron 行的 cwd 解析；PROJECT_DIR 显式给出时脚本会切到该目录。
 30 2 * * 0-4  cd /path/to/project && CI_FILE=ci.json PVE_CI_BIN=/path/to/pve-ci /path/to/pve-ci/deploy/scheduler/nightly.sh
 # hourly reap（scheduler 角色）：走 reap.sh 而不是直调 CLI——reap.sh 负责 ssh-agent
-# 引导与重试；直调 CLI 在 cron 无 tty、密钥带口令时会直接失败。日志目录由脚本自己建。
+# 引导（cron 无 tty，密钥带口令时直调 CLI 会直接失败）。reap 本身不重试：一次没成功
+# 就等下一个整点，失败会写进日志与本行的退出码。日志目录由脚本自己建。
 17 * * * *    sh -c 'B="$HOME/.local/state/pve-ci"; mkdir -p "$B" && PVE_CI_SCHEDULER_ROLE=scheduler PVE_CI_BIN=/path/to/pve-ci PVE_CI_STATE_DIR="$B" /path/to/pve-ci/deploy/scheduler/reap.sh >> "$B/reap.log" 2>&1'  # 先建目录再做重定向：重定向在脚本执行前完成，脚本内的 mkdir 来不及
 # watchdog 告警投递：每 15 分钟扫一次 alert 文件
 */15 * * * *  /path/to/pve-ci/deploy/scheduler/watch-alerts.sh

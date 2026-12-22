@@ -1,0 +1,15 @@
+# 控制器 LXC 上的静态路由：到 CI 测试网 198.51.100.0/24 的下一跳是网关 CT 的管理口。
+# 装在 /etc/systemd/system/pve-ci-route.service，enable --now。
+# 占位地址：网关 CT 管理口 192.0.2.11（与 deploy/lxc/install.md 的 topology 一致）。
+[Unit]
+Description=pve-ci route to CI test network
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11
+
+[Install]
+WantedBy=multi-user.target

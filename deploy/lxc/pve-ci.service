@@ -27,7 +27,24 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# 只有状态目录可写：日志/归档/镜像都在 $PVE_CI_STATE_DIR 下，/etc/pve-ci 只读取证书与配置。
 ReadWritePaths=/var/lib/pve-ci
+UMask=0077
+# 一期评审 P3-5 补的收敛面：
+#   - 监听 8165 不是特权端口，也不需要任何 capability；给空集意味着 setuid 位失效。
+#   - 只放开实际用到的地址族。AF_NETLINK 保留：Go 的 net 会枚举网卡，缺它会让解析/绑定
+#     出现难以定位的失败。
+#   - 内核面/命名空间/实时调度都与服务无关，关掉可挡住一类提权与 DoS 面。
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target

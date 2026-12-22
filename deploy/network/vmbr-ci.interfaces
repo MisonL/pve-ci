@@ -1,0 +1,11 @@
+# PVE 宿主 /etc/network/interfaces 里的 CI 测试网桥片段（一期评审 P1-B/P2-1）。
+# 追加到既有文件末尾即可（不要另起一个文件覆盖）；地址为文档占位（RFC 5737），
+# 实际部署替换为你的测试网段。
+#
+# 无上行（bridge-ports none）：CI 测试 VM 只能经网关 CT 出网，不与办公网二层互通。
+# 网关 CT 的测试口（eth1）也挂在这座桥上，所以这里只需要建桥。
+auto vmbr-ci
+iface vmbr-ci inet manual
+	bridge-ports none
+	bridge-stp off
+	bridge-fd 0

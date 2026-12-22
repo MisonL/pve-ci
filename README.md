@@ -114,7 +114,7 @@ internal/guestassets/ guest 侧脚本与素材
 internal/verdict/    verdict schema
 internal/archive/    归档与脱敏
 scripts/guest/       guest 内执行的 PowerShell 步骤
-scripts/guestbuild/  模板构建期脚本
+scripts/guestbuild/  模板构建期脚本（构建 runbook 见 scripts/guestbuild/README.md）
 deploy/              systemd/launchd/cron 与调度脚本
 skill/               随仓库分发的 agent skill
 examples/            示例项目（Windows 专属小程序 + ci.json）
