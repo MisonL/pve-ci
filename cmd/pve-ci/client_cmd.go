@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,31 +38,66 @@ type sessionFile struct {
 
 func sessionPath() string { return filepath.Join(paths.ConfigDir(), "client.json") }
 
-func loadSession() sessionFile {
+// loadSessionChecked 读会话文件。文件不存在是正常状态（未登录）；文件损坏要报错，
+// 不能当成「没登录过」——那样 401 会把排障方向带到账号权限上。
+func loadSessionChecked() (sessionFile, error) {
 	var s sessionFile
 	b, err := os.ReadFile(sessionPath())
-	if err == nil {
-		_ = json.Unmarshal(b, &s)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return s, err
 	}
-	if v := os.Getenv("PVE_CI_SERVER"); v != "" {
-		s.Server = v
+	if err := json.Unmarshal(b, &s); err != nil {
+		return s, fmt.Errorf("corrupt session file %s: %w (delete it and run `pve-ci login`)", sessionPath(), err)
 	}
-	if v := os.Getenv("PVE_CI_TOKEN"); v != "" {
-		s.Token = ""
-	}
-	return s
+	return s, nil
 }
 
 func saveSession(s sessionFile) error {
-	if err := os.MkdirAll(paths.ConfigDir(), 0o700); err != nil {
+	dir := paths.ConfigDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(s, "", "  ")
-	return os.WriteFile(sessionPath(), b, 0o600)
+	// MkdirAll 不会收紧已存在目录的权限，WriteFile 也不会收紧已存在文件的权限。
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	// 写一半掉电留下截断 JSON，所有命令都会报「未登录」：临时文件 + rename 原子替换。
+	tmp, err := os.CreateTemp(dir, ".client.json-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, sessionPath())
 }
 
 func newClient(serverFlag, caFlag, patFlag *string) (*client.Client, sessionFile, error) {
-	sess := loadSession()
+	sess, err := loadSessionChecked()
+	if err != nil {
+		return nil, sess, err
+	}
 	cfg, err := clientConfig(sess, *serverFlag, *caFlag, *patFlag)
 	if err != nil {
 		return nil, sess, err
@@ -70,17 +106,55 @@ func newClient(serverFlag, caFlag, patFlag *string) (*client.Client, sessionFile
 	return c, sess, err
 }
 
-// clientConfig 组装客户端配置。PAT（--token 优先，其次 PVE_CI_TOKEN）与
-// session cookie 互斥：服务端收到两者直接 400 dual_credentials，
-// 所以一旦有 PAT 就丢掉会话 token/CSRF。
+// normalizeServer 把 server 地址归一到可比较的形态：小写 scheme/host、补默认端口、去尾斜杠。
+func normalizeServer(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(strings.ToLower(raw), "/")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	path := strings.TrimRight(u.Path, "/")
+	if port != "" {
+		return scheme + "://" + host + ":" + port + path
+	}
+	return scheme + "://" + host + path
+}
+
+func sameServer(a, b string) bool { return normalizeServer(a) == normalizeServer(b) }
+
+// clientConfig 组装客户端配置。
+//   - PAT（--token 优先，其次 PVE_CI_TOKEN）与 session cookie 互斥：服务端收到两者
+//     直接 400 dual_credentials，所以一旦有 PAT 就丢掉会话 token/CSRF。
+//   - 会话凭据（cookie/CSRF、登录时记下的 CA）属于登录时的那台 server。本次目标
+//     server（--server 或 PVE_CI_SERVER）指向另一台时不能发过去：cookie 会把写权限
+//     交给拼错的地址或有合法证书的第三方端点，CA 套错只会把「未登录」报成证书错误。
+//     丢的时候在 stderr 说明，免得用户对着一串 401 往账号权限上排查。
 func clientConfig(sess sessionFile, server, ca, pat string) (client.Config, error) {
-	base := sess.Server
-	if server != "" {
-		base = server
+	base := server
+	if base == "" {
+		base = os.Getenv("PVE_CI_SERVER")
+	}
+	if base == "" {
+		base = sess.Server
 	}
 	if base == "" {
 		return client.Config{}, fmt.Errorf("--server or `pve-ci login` required")
 	}
+	caExplicit := ca != ""
 	if ca == "" {
 		ca = sess.CACert
 	}
@@ -91,6 +165,16 @@ func clientConfig(sess sessionFile, server, ca, pat string) (client.Config, erro
 	if bearer != "" {
 		sess.Token = ""
 		sess.CSRF = ""
+	}
+	if sess.Server != "" && !sameServer(sess.Server, base) {
+		if sess.Token != "" || sess.CSRF != "" {
+			eprintf("warning: saved session belongs to %s, not %s; not sending its credentials. Run `pve-ci login --server %s` to sign in.\n", sess.Server, base, base)
+		}
+		sess.Token = ""
+		sess.CSRF = ""
+		if !caExplicit {
+			ca = ""
+		}
 	}
 	return client.Config{BaseURL: base, CACert: ca, Token: sess.Token, CSRF: sess.CSRF, Bearer: bearer}, nil
 }
