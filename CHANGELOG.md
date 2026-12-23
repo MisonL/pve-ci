@@ -158,8 +158,8 @@
   - 契约测试不再被注释影子：`TestNetworkAssetsContract` / `TestLXCUnitsContract` 的 musts 只匹配
     「去注释后的指令行」；nftables 的 `input`/`forward` 改为整链精确规则集断言（新增放宽规则或多
     一条就红）；私有网段扫描扩到全仓库（跳过 `.git/dist/node_modules/.superpowers` 与 >1MiB 构建
-    产物、沿用 audit 白名单），正则补 3 段/通配/CIDR/IPv6 ULA-link-local/前导零/CGNAT，WalkDir
-    错误显式报错并在 0 文件时失败。
+    产物、沿用 audit 白名单），正则补 3 段/通配/CIDR/IPv6 ULA-link-local/前导零/CGNAT（各段限合法 octet 且有结束边界，
+    `10.0.26300` 这类版本号不误报），WalkDir 错误显式报错并在 0 文件时失败。
   - `exposure-probe` 正向对照补到 forward 路径：宿主除路由与网关 ping 外再 `ping <guest>`；
     `scripts/guest/pre-checks.ps1` 只放行 ICMPv4 echo-request（规则名 `pve-ci-icmp-echo`）供这条
     探针使用。wrapper 契约测试桩改为校验 ip/ping/timeout 参数、记录被探测端口并断言 `OPEN` 输出，

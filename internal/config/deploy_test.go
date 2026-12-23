@@ -796,16 +796,7 @@ func TestNetworkAssetsContract(t *testing.T) {
 	// 公开仓库不得带私有网段（审计脚本只扫已跟踪文件，这里对全仓库兜底：Round-4 实测原正则漏
 	// 3 段/通配/CIDR/IPv6 ULA/link-local，且只扫 deploy/scripts/examples、吞 WalkDir 错误）。
 	// 重名测试夹具在 scripts/audit-allowlist.txt 里豁免，与 CI 审计脚本同口径。
-	privateREs := []*regexp.Regexp{
-		regexp.MustCompile(`(^|[^0-9.])(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.([0-9]{1,3}|\*)\.([0-9]{1,3}|\*)`),
-		regexp.MustCompile(`(^|[^0-9.])0+(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.([0-9]{1,3}|\*)\.([0-9]{1,3}|\*)`),
-		regexp.MustCompile(`(^|[^0-9.])172\.(1[6-9]|2[0-9]|3[01])\.([0-9]{1,3}|\*)([^0-9.*]|$)`),
-		regexp.MustCompile(`(^|[^0-9.])192\.168\.([0-9]{1,3}|\*)([^0-9.*]|$)`),
-		regexp.MustCompile(`(^|[^0-9.])(172\.(1[6-9]|2[0-9]|3[01])/(1[2-9]|2[0-9]|3[0-2])|192\.168/(1[6-9]|2[0-9]|3[0-2]))([^0-9]|$)`),
-		regexp.MustCompile(`(^|[^0-9.])100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.([0-9]{1,3}|\*)\.([0-9]{1,3}|\*)`),
-		regexp.MustCompile(`(?i)(^|[^0-9a-f:])(fc|fd)[0-9a-f]{2}:[0-9a-f:]+`),
-		regexp.MustCompile(`(?i)(^|[^0-9a-f:])fe80:[0-9a-f:]+`),
-	}
+	privateREs := privateRangeREs()
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -864,6 +855,50 @@ func TestNetworkAssetsContract(t *testing.T) {
 	}
 	if scanned == 0 {
 		t.Fatal("private-range scan walked 0 files")
+	}
+}
+
+// privateRangeREs 是仓库兜底的私有网段正则：各段必须是合法 octet 且有结束边界，
+// 否则 Windows 版本号（如 10.0.26300）这类 3 段数字串会被误判成内网地址。
+func privateRangeREs() []*regexp.Regexp {
+	oct := `(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])`
+	ow := `(` + oct + `|\*)`
+	priv := `(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)`
+	end := `([^0-9*]|$)`
+	return []*regexp.Regexp{
+		regexp.MustCompile(`(^|[^0-9.])` + priv + `\.` + ow + `\.` + ow + end),
+		regexp.MustCompile(`(^|[^0-9.])0+` + priv + `\.` + ow + `\.` + ow + end),
+		regexp.MustCompile(`(^|[^0-9.])172\.(1[6-9]|2[0-9]|3[01])\.` + ow + end),
+		regexp.MustCompile(`(^|[^0-9.])192\.168\.` + ow + end),
+		regexp.MustCompile(`(^|[^0-9.])(172\.(1[6-9]|2[0-9]|3[01])/(1[2-9]|2[0-9]|3[0-2])|192\.168/(1[6-9]|2[0-9]|3[0-2]))([^0-9]|$)`),
+		regexp.MustCompile(`(^|[^0-9.])100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.` + ow + `\.` + ow + end),
+		regexp.MustCompile(`(?i)(^|[^0-9a-f:])(fc|fd)[0-9a-f]{2}:[0-9a-f:]+`),
+		regexp.MustCompile(`(?i)(^|[^0-9a-f:])fe80:[0-9a-f:]+`),
+	}
+}
+
+func TestPrivateRangeREsRespectOctetBoundaries(t *testing.T) {
+	res := privateRangeREs()
+	for _, benign := range []string{"hello-win ok: 10.0.26300 arch=amd64", "10.0.26300", "192.168.30000", "172.16.844"} {
+		for _, re := range res {
+			if m := re.FindString(benign); m != "" {
+				t.Errorf("%q falsely matched private range %q", benign, m)
+			}
+		}
+	}
+	// 测试夹具运行时拼接：仓库审计/本扫描不允许源码里出现内网地址字面量。
+	for _, want := range []string{"10." + "0.0.1", "10." + "1.2", "172.16." + "84.251", "192.168." + "1.1",
+		"10." + "*.1.2", "100.64." + "0.1", "fd" + "00::1", "fe80" + "::1"} {
+		matched := false
+		for _, re := range res {
+			if re.FindString(want) != "" {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("%q was not detected as a private range", want)
+		}
 	}
 }
 
