@@ -69,7 +69,7 @@
 - `config.example.json` 的 `backupWindow` 留空并在 install.md 写明语义（P3-6）：它是**宿主 vzdump
   窗口**（`preflight` 据此判不就绪），不是 pve-ci 自己的备份计划，与 03:30 的 `pve-ci-backup.timer`
   无关；只被 v1 preflight 读取，server 模式不消费。
-- install.md 升级 runbook 补全（P3-3）：升级前排空看 `run list`（`status`/`capacity` 是 v1 动词）、
+- install.md 升级 runbook 补全（P3-3）：升级前排空看 `run list`（`status` 是 v1 动词，`capacity` 是 server 模式动词）、
   LXC 快照或整目录+`/etc/pve-ci` 备份（裸 `ci-premigrate-*.db` 不含私钥/HMAC key，回滚起不来）、
   旧二进制留存 `pve-ci.prev`、`server migrate` 带 `PVE_CI_STATE_DIR` 以 `pve-ci` 身份跑；§0 补
   `MIRROR_ROOT` 与 ISO 存储挂载点绑定及各侧预建目录（P3-9）；`openssh-client` 用途更正为接通
@@ -135,6 +135,41 @@
 
 ### Fixed
 
+- 第四轮全维度复评（infra 网络 / 控制器宿主备份 / 文档账本 / 测试强度，Claude Code 四路独立评审）：
+  - 网关隔离再收口：`nftables.conf` 的 `input` eth1 放行改为 IPv4-only，DNS/ICMP echo 限定目标
+    `198.51.100.1`（DHCP udp 67 保留广播）；`forward` 白名单加 `iifname "eth0" oifname "eth1"`（防
+    测试网内伪造源地址）；`dnsmasq-pve-ci.conf` 加 `no-hosts`（不把网关 `/etc/hosts` 的名字解析给
+    测试网）；`99-pve-ci.conf` 在 eth1 关闭 IPv6 并显式关 IPv6 转发。`vmbr-ci.interfaces` 加
+    `post-up sysctl -q -w net.ipv6.conf.vmbr-ci.disable_ipv6=1`：宿主在 vmbr-ci 上不再有 IPv6
+    link-local，测试 VM 不能同桥直连宿主 sshd/pveproxy/rpcbind 绕过网关（原先宿主 `[::]:8164`
+    与 `accept_ra=1` 就是缺口）。
+  - 契约测试不再被注释影子：`TestNetworkAssetsContract` / `TestLXCUnitsContract` 的 musts 只匹配
+    「去注释后的指令行」；nftables 的 `input`/`forward` 改为整链精确规则集断言（新增放宽规则或多
+    一条就红）；私有网段扫描扩到全仓库（跳过 `.git/dist/node_modules/.superpowers` 与 >1MiB 构建
+    产物、沿用 audit 白名单），正则补 3 段/通配/CIDR/IPv6 ULA-link-local/前导零/CGNAT，WalkDir
+    错误显式报错并在 0 文件时失败。
+  - `exposure-probe` 正向对照补到 forward 路径：宿主除路由与网关 ping 外再 `ping <guest>`；
+    `scripts/guest/pre-checks.ps1` 只放行 ICMPv4 echo-request（规则名 `pve-ci-icmp-echo`）供这条
+    探针使用。wrapper 契约测试桩改为校验 ip/ping/timeout 参数、记录被探测端口并断言 `OPEN` 输出，
+    删探测循环/改 ping 目标/删 `-c -W` 都会红。
+  - 验收变体契约与判别力：新增 `TestAcceptanceVariantsContract` 读取 `scripts/acceptance/variants/*.json`
+    并核对 `egress-blocked.json` 的两个网络断言与 nftables 规则一致；`egress-blocked` 的探测目标从
+    TEST-NET-3（`203.0.113.1`，本来就不通，exit 1 分不出「网关丢」与「不可达」）改为管理网可达的
+    `223.5.5.5`。
+  - 部署资产契约补齐：`tls.sh`（`sh -n` + `umask 077`/chmod/chown/已存在拒绝）、`sudoers.pve-ci`
+    三条关键行、`authorized_keys.example`、两份真实 launchd plist 模板（占位符集合与 README 一致
+    并能通过 `render-plist.sh` 渲染）、`examples/hello-win/ci.json` 合法解析、wrapper 的
+    `CI_GATEWAY`/`CI_NET` 与两侧 route unit 下一跳/`nftables` 白名单交叉一致。
+  - 测试强度：`TestBackupAgeMissingBinaryFails` 不再在装有 age 的机器上 skip（隔离 PATH 构造缺
+    age 环境）；`restore-drill.sh` 依赖预检补 `sudo`（最小化 Debian 模板没有 sudo 时不再伪装成
+    "migrate check failed"）。
+  - 文档与账本口径：install.md 升级退化 tar 命令补上 `/etc/pve-ci`、卸载清单补 `pve-ci-route.service`、
+    加密备份集描述补 `hmacFingerprint`、`capacity` 改回 server 模式动词、补 `HEALTH_CONNECT_IP`
+    （addr 非 127.0.0.1 时必须覆盖）/备份 timer 按容器时区（默认 UTC）/`/readyz` 就绪口径/演练依赖
+    含 `sudo` 与 `restore-drill.sh` 安装位置；`deploy/lxc/README.md` 同步网关放行与 IPv6 策略；
+    验收记录内悬空引用 `§6.6-2` 改 `§6.4-2`；公开仓库测试夹具里的本地挂载卷绝对路径
+    改为通用路径，`scripts/audit-generic.sh` 补 macOS 挂载卷路径规则；CHANGELOG 两处挤在一行的
+    多条 bullet 拆回正常列表。
 - 网关 CT 隔离补齐（第二轮 R2-INF-4/R2-INF-1 + 第四轮 ICMP 复核）：`deploy/network/gateway/nftables.conf`
   的 `input` 链改为 `policy drop`（此前 `accept`，测试网里被攻破的 VM 可直连网关 CT 的 sshd 等管理
   端口），只放行 `lo`、回包、管理口 `eth0` 整面、测试口 `eth1` 的 DHCP（udp 67）、DNS（udp/tcp 53）
@@ -342,7 +377,13 @@
   不应用 `ci.json` 的 `repoDir`，照文档上传必然 `build_failed`（`go: go.mod file not found`）。
   已改为项目根 tar（`tar -C examples/hello-win -cf /tmp/src.tar .`）并写明 `repoDir`
   只在 v1 本地流程生效（2026-12-22 手工复跑发现，见验收记录 §6.8）。
-- reconcile 收口的终态与销毁证据对齐：reap 已写下 destroyed 事件（分配也释放了）时，终态此前仍写 cleanup.destroyed=false——有证据却说没销毁，复制给 follower 的 verdict 也跟着说谎。- follower 不再在 leader 还在跑时被判 queue_refused：等待上限此前按 follower 自己提交时的队列截止算，leader 正常运行时 follower 先失败。现在 leader 还在推进就继续等，超时结论里带 leader id（spec §13.3）。- 快照回收的引用补上「保留期内被登记」：刚上传还没提交 run 的快照、以及另一项目仍登记着的共享快照，此前会被回收。登记行的 created_at 改为缺省当前时间（此前恒为 0，看起来都是陈旧登记）。- worker/reconcile/reap 写的事件不再落成 year 1：`AppendEvent` 直接写 `ev.At`，而这些事件字面量都没填 At，落库时间就是 0001-01-01，事件流里的排序与时间证据全废。没填 At 时改用当前时间。- 过期 owner 不再改写终态 run 的身份字段：`SealRun` 此前只按 id 匹配，被接管者能把已终态 run 的 pre_key/full_key/env_fingerprint/build_env 改成一次从未发生的构建。现在要求 state='running' 且 epoch 匹配。- follower 的 verdict 不再带 leader 的 runId：verdict 复制给 follower 时原样带着 leader 的 runId（此前只在 runId 为空时补），读 follower 终态的人会被告知错误的归属，而 runId 是事件/归档/缓存的关联键。现在按行归属。- 证据出口流式化补提交：`archive.StreamRedact`（按行脱敏、跨行 PEM 整块缓冲）与 `archive.OpenSealed`（流式校验摘要后返回新句柄），供 `/logs` 与 `/artifacts` 大文件路径使用（见上一节）。
+- reconcile 收口的终态与销毁证据对齐：reap 已写下 destroyed 事件（分配也释放了）时，终态此前仍写 cleanup.destroyed=false——有证据却说没销毁，复制给 follower 的 verdict 也跟着说谎。
+- follower 不再在 leader 还在跑时被判 queue_refused：等待上限此前按 follower 自己提交时的队列截止算，leader 正常运行时 follower 先失败。现在 leader 还在推进就继续等，超时结论里带 leader id（spec §13.3）。
+- 快照回收的引用补上「保留期内被登记」：刚上传还没提交 run 的快照、以及另一项目仍登记着的共享快照，此前会被回收。登记行的 created_at 改为缺省当前时间（此前恒为 0，看起来都是陈旧登记）。
+- worker/reconcile/reap 写的事件不再落成 year 1：`AppendEvent` 直接写 `ev.At`，而这些事件字面量都没填 At，落库时间就是 0001-01-01，事件流里的排序与时间证据全废。没填 At 时改用当前时间。
+- 过期 owner 不再改写终态 run 的身份字段：`SealRun` 此前只按 id 匹配，被接管者能把已终态 run 的 pre_key/full_key/env_fingerprint/build_env 改成一次从未发生的构建。现在要求 state='running' 且 epoch 匹配。
+- follower 的 verdict 不再带 leader 的 runId：verdict 复制给 follower 时原样带着 leader 的 runId（此前只在 runId 为空时补），读 follower 终态的人会被告知错误的归属，而 runId 是事件/归档/缓存的关联键。现在按行归属。
+- 证据出口流式化补提交：`archive.StreamRedact`（按行脱敏、跨行 PEM 整块缓冲）与 `archive.OpenSealed`（流式校验摘要后返回新句柄），供 `/logs` 与 `/artifacts` 大文件路径使用（见上一节）。
 - 运维动线修复（deploy/）：`nightly.sh` 先绝对化 `HERE`/`CI_FILE` 再切目录（cron 的 cd 不再被脚本内 `cd $HOME` 覆盖，夜间回归不再"永不运行且 exit 0"）；`reap.sh` 自建日志目录；`backup.sh` 前置检查 `sqlite3/rsync/find`、可写性检查先于 chmod 给出准确原因、INT/TERM 清理后按信号退出、备份集收录 `/etc/pve-ci` 与 `known_hosts`、注释写明 DB/state 的时点语义；`render-plist.sh` + `deploy/scheduler/README.md` 补 launchd 占位符渲染与日志目录说明；`supervisor install` 创建 state/日志目录；`pve-ci-host` 的 `read_line` 接受"末行无换行"的参数；`.gitattributes` 补 sudoers/crontab/authorized_keys/Makefile/审计词表的 `eol=lf`；`audit-generic.sh` 扫描范围改为全部 `git ls-files`（仓库根与 `.github/` 不再盲区）；`.gitleaks.toml` 按"文件+夹具字面量"重写（删失效条目、补真实夹具文件），CONTRIBUTING 口径同步；`ci.yml` 版本门禁改为字段精确比较；`audit` 在 v3 下从 `ci.db` 的 run 生命周期取审计窗口；install.md 补前置条件、`127.0.0.1` 登录示例、恢复演练的 `chmod 711`（pve-ci 身份可穿过临时目录）、卸载与凭据处置；acceptance 文档更正 `run wait` 映码口径。
 - server 侧边界再收口（一批 P2/P3）：`/events` 支持 `limit`（默认 1000、上限 5000）并给出 `X-Next-After` 游标（此前无上限、整段事件流一次读进内存下发）；`/logs` 与 `/artifacts` 改为流式（日志两遍：流式校验摘要 + 流式脱敏输出；大文件打包落临时文件脱敏），不再整份读进内存；maintainer 补 `cancel_other`；`ci-configs` 列表分页（limit ≤ 200）；`/clusters` 仅组织管理员；跨项目读 run 与「不存在」同形 404（原来 403/404 会泄露 run id 是否存在）；`writeJSON`/`writeErr` 收敛为方法并记录 Encode 失败；ci.json 首个解码错误脱敏；客户端 HTTP 超时 15 分钟；CSP 与（TLS 下）HSTS；会话 cookie 的 Secure 只在 HTTPS 设置（此前恒 true，HTTP 调试登录必丢 cookie）；`archiveDir` 只认封存归档；`/audit?project=` 允许项目管理员看本项目审计（全局仍组织管理员）；建令牌要求 `Idempotency-Key`，同 key 重放 409（schema v4 `token_issue`，重试不再多铸凭据）；新增 `POST /v1/admin/users/{id}/disable` 与 `/password` 管理入口；wait 轮询 100ms→500ms 且用服务端时钟；删掉无生产调用方的 `auth.Allowed`/`orgAllowed`；`X-Archive-SHA256` 注释与 SECURITY.md 口径对齐。
 - 登录与请求体的防护收口：`Login` 的 PBKDF2（600k 轮）移出全局锁（此前整段持 `a.mu`，并发登录串行化、随便几个请求就能把登录打满）；未知/停用账号也走一遍固定诱饵哈希（响应时间不再暴露账号是否存在）；失败锁定按（用户名, IP）计（此前只按用户名，攻击者可锁死任意账号）；脱敏词表补 `passphrase/credentials?/pwd/auth/session_key`；客户端响应读取超过上限时显式报错（此前静默截断、报 "unexpected end of JSON"）；HTTP 请求体超限一律 413（`body_too_large`/`config_too_large`），不再截断后按 "invalid JSON" 报错。
@@ -372,7 +413,11 @@
 - 脱敏词表与上传扫描器对齐（共用 `internal/credential`）：扫描器认的 sk_live_/glpat-/npm_/dop_v1_/AIza/JWT 此前原样进归档与 API 出口；敏感键名扩到 aws_secret_access_key/private_key/encryption_key/signing_key 一类。preKey/fullKey/idempotency_key 不是凭据，保持不脱敏。
 - 源码上传扫描器不再把散文与普通代码当凭据：此前 "bearer tokens for authentication"、"access_token = get_token()"、"PVEAPIToken = PVEAPIToken" 都被判成泄密，合法源码整包被 400 拒掉。赋值型规则改为「值像凭据才算」（长度、含大写或数字、非占位符）；词表抽到 `internal/credential`，上传侧与脱敏侧共用。
 - `--token` 不再把 PAT 写进 usage 文本：旗标默认值此前取自 `PVE_CI_TOKEN`，`--help` 或旗标拼错都会把管理员 PAT 打进终端记录与 CI 日志；默认值留空、环境回落移到用的时候。同时 PAT 与 session cookie 改为互斥（此前两者同发，服务端直接 400 dual_credentials，登录后想改用 PAT 必然撞上）。
-- `reap --execute` 有代码级角色门禁：此前只有 `--execute --yes` 两个旗标，任何能读状态目录的交互会话都能销毁 9xx VM。现在交互会话直接拒绝（exit 20），非交互环境还必须显式声明 `PVE_CI_SCHEDULER_ROLE=scheduler`；调度脚本（reap.sh / cron 示例 / launchd 模板）已带上声明并有契约测试钉住。- 读口令不再等 EOF：交互终端输入密码按 Enter 即完成（此前 `io.ReadAll` 读到 Ctrl-D，首装建管理员/登录直接卡在终端上）；管道输入只读一行、无换行结尾也能取到。- 崩溃恢复收口不再丢销毁证明：unreachable 的 run 在缺席证明通过时直接收口，终态说「没销毁」、审计里没有 destroyed 事件。现在按 destroy_issued 补写 destroyed + cleanup.destroyed=true；证据写不进就保留非终态与分配（未收敛 run 的分配不再被 GC 循环提前释放），下一轮再收口。- 宿主降级审计不再丢事实：审计写失败时把故障文本留在内存，恢复路径先补写故障审计再写恢复（顺序固定 失败→恢复）。此前「故障轮 → 立即恢复」时故障事件永久缺失，事后查不到宿主失联过。- 服务端 mint 的 run id 截项目 slug 到 8 字符（与 CLI 同口径）：此前不截，64 字符的项目名会让 `ci-<runID>` 超出 VM 名预算，clone 在控制器侧被自己拒、run 直接失败；同时导出 `pvetransport.ValidVMName` 供调用方复用同一套名字校验。
+- `reap --execute` 有代码级角色门禁：此前只有 `--execute --yes` 两个旗标，任何能读状态目录的交互会话都能销毁 9xx VM。现在交互会话直接拒绝（exit 20），非交互环境还必须显式声明 `PVE_CI_SCHEDULER_ROLE=scheduler`；调度脚本（reap.sh / cron 示例 / launchd 模板）已带上声明并有契约测试钉住。
+- 读口令不再等 EOF：交互终端输入密码按 Enter 即完成（此前 `io.ReadAll` 读到 Ctrl-D，首装建管理员/登录直接卡在终端上）；管道输入只读一行、无换行结尾也能取到。
+- 崩溃恢复收口不再丢销毁证明：unreachable 的 run 在缺席证明通过时直接收口，终态说「没销毁」、审计里没有 destroyed 事件。现在按 destroy_issued 补写 destroyed + cleanup.destroyed=true；证据写不进就保留非终态与分配（未收敛 run 的分配不再被 GC 循环提前释放），下一轮再收口。
+- 宿主降级审计不再丢事实：审计写失败时把故障文本留在内存，恢复路径先补写故障审计再写恢复（顺序固定 失败→恢复）。此前「故障轮 → 立即恢复」时故障事件永久缺失，事后查不到宿主失联过。
+- 服务端 mint 的 run id 截项目 slug 到 8 字符（与 CLI 同口径）：此前不截，64 字符的项目名会让 `ci-<runID>` 超出 VM 名预算，clone 在控制器侧被自己拒、run 直接失败；同时导出 `pvetransport.ValidVMName` 供调用方复用同一套名字校验。
 - 孤儿 ISO 回收认服务端 mint 的 run id：正则此前只认 4 位后缀，服务端的 8 位 hex run id 匹配不上，ISO 永远回收不掉；改成只抠 run id，合法性交给 `schema.ValidRunID`。
 - 残留检查认全 PVE 卷形：此前只认块存储（`local-lvm:vm-912-disk-0`），目录型存储的卷（`local:912/vm-912-disk-0.qcow2`/`.raw`）被判成「卷已清」，随后把仍在使用的 vmid 释放掉，残留 VM 无人回收。两处正则（`reVMVolid`、`vmidVolRe`）同步放宽。
 - 控制器与宿主 wrapper 的参数谓词再对齐一批（同一输入两侧不再给出不同结论）：数字槽位改为

@@ -6,10 +6,14 @@ Phase 1 runs the controller as one unprivileged LXC on the PVE host.
 - Network: management interface on `vmbr0` with a fixed address. The test
   network lives on a separate bridge (`vmbr-ci`, `198.51.100.0/24`) with no
   uplink; a dual-homed gateway CT provides DHCP/DNS/NAT with a default-deny
-  forward policy, a default-deny input chain (test net reaches only DHCP/DNS
-  on the gateway), and `no-resolv` so test-net DNS is not relayed upstream.
-  The CI VMs must not reach the office LAN. Host and controller both need a
-  static route to the test net via the gateway CT (`deploy/network/`).
+  forward policy, a default-deny input chain (test net reaches only DHCP,
+  DNS, and ICMP echo-request to the gateway's test address `198.51.100.1`),
+  and `no-resolv`/`no-hosts` so test-net DNS is not relayed upstream and the
+  gateway's own hostnames are not served. IPv6 is disabled on the host's
+  `vmbr-ci` bridge and the gateway's test interface, so test VMs cannot reach
+  the PVE host's management services over IPv6 link-local. The CI VMs must
+  not reach the office LAN. Host and controller both need a static route to
+  the test net via the gateway CT (`deploy/network/`).
 - Host access: install `deploy/pve-host/pve-ci-host` to
   `/usr/local/sbin/pve-ci-host`, `deploy/pve-host/sudoers.pve-ci` to
   `/etc/sudoers.d/pve-ci` (0440 root:root), and the controller public key to

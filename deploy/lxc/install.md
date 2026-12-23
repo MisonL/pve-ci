@@ -60,8 +60,12 @@ install -m 0644 deploy/lxc/pve-ci.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-backup.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-backup.timer /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-alert@.service /etc/systemd/system/
-install -m 0755 deploy/lxc/backup.sh deploy/lxc/tls.sh /usr/local/lib/pve-ci/
+install -m 0755 deploy/lxc/backup.sh deploy/lxc/tls.sh deploy/lxc/restore-drill.sh /usr/local/lib/pve-ci/
 ```
+
+`pve-ci --version` 打印 `VERSION (contract N, commit <7位 vcs.revision>)`（无 vcs 信息时省略 commit）；
+`make build` 会注入 `VERSION` 文件的版本号，直接 `go build` 得到的是 `dev`。核对线上二进制与仓库提交：
+`go version -m /usr/local/bin/pve-ci | grep vcs.revision` 对照 `git rev-parse HEAD`。
 
 `config.example.json` 里 `tlsCert`/`tlsKey` 指向 `/etc/pve-ci/server.{crt,key}`，**首次启动前必须先生成证书**，
 否则 `ListenAndServeTLS` 因缺文件直接失败。用 `pve-ci` 用户生成（私钥自动归它所有）：
@@ -125,6 +129,7 @@ sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci \
 systemctl daemon-reload
 systemctl enable --now pve-ci.service
 systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
+# 03:30 按容器本地时区（Debian 容器默认 UTC，即北京时间 11:30）；需要别的时区先设容器时区。
 
 # 服务默认只监听 127.0.0.1（`addr`），证书 SAN 含 IP:127.0.0.1：本机就用 127.0.0.1 访问。
 # 远端客户端需先把 `addr` 改成可达地址再接 DNS/证书名（见 §2），否则会 connection refused。
@@ -159,6 +164,7 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
 - `pve-ci.service` 失败会触发 `pve-ci-alert@pve-ci.service`（备份失败触发 `pve-ci-alert@pve-ci-backup.service`），该 oneshot 把失败单元名和 `journalctl -u %i.service` 排查入口写入 journal。
 - `systemctl stop pve-ci.service` 会等正在跑的 run 收尾（`--stop-grace`，默认 5 分钟）。收尾超时后进程以退出码 20 退出，systemd 把单元记为 failed 并触发上面那条告警——这是故意的：teardown 可能没做完、VM 可能留在宿主上，需要人看一眼。正常收尾完成时退出码是 0，单元是干净的 inactive。
 - run 失败的 verdict 可用 `pve-ci run wait --run-id <id>` 查看，归档步骤日志用 `pve-ci run logs --run-id <id> --step <step-id>`，Web UI 根路径 `/` 也显示 run 状态与 verdict。
+- server 模式的就绪探针是 `GET /readyz`（200 且 `{"degraded":false,"status":"ready"}`）；别拿 `pve-ci status --json` 判断 server 就绪——那是 v1 本地账本动词，在控制器上以 root 直接跑时读的是 root 自己的本地账本（若残留空 ledger 会返回 `{"runs":[]}` 且 exit 0），和 server 队列无关。
 - 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
 - LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如 `curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- https://ops.example.test/alert`）；
 投递命令的 stdin 是告警 JSON 内容，不读 stdin 的命令会投出空正文却仍记成 delivered。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
@@ -188,7 +194,8 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   （含私钥），备份集的访问控制按最高密级处理。恢复演练只在 `/etc/pve-ci` 不存在（全新容器）
   时自动复位它；已存在的机器不覆盖，人工比对备份集 `state/etc-pve-ci/` 后自行安装。
 - 加密：备份侧只需要**公钥收件人**；把 `PVE_CI_BACKUP_AGE_RECIPIENT=age1...` 写进 `/etc/pve-ci/backup.env`（0600，属主 pve-ci），
-  `pve-ci-backup.service` 通过 `EnvironmentFile` 读取；加密模式备份集里只有 `backup.tar.gz.age`。
+  `pve-ci-backup.service` 通过 `EnvironmentFile` 读取；加密模式备份集里是 `backup.tar.gz.age` 与
+  `hmacFingerprint`（两者都 0600）。
   收件人已配置但 `age` 未安装时备份直接失败，不会静默退回明文。
 - **age 私钥只放恢复侧**：控制器上不放私钥，只放收件人；需要解密恢复时才把私钥带到恢复机上（0600、属主 root）：
 
@@ -221,13 +228,15 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   全新容器（没有 `/var/lib/pve-ci`）同样可用：直接放入新状态目录。
   演练期间 `/var/lib` 需要同时容纳旧现场与新现场（约 2 倍状态目录空间）；空间不足会在校验阶段失败，此时服务仍在跑。
   健康探针的协议、主机名、端口、连接地址和 CA 证书都是脚本顶部的可覆盖变量（`HEALTH_SCHEME` / `HEALTH_HOST` /
-  `HEALTH_PORT` / `HEALTH_CONNECT_IP` / `HEALTH_CACERT`），默认对应 `/etc/pve-ci/default.json` 的
-  `addr`（`127.0.0.1:8165`）、`tlsCert`（`/etc/pve-ci/server.crt`）和 `tls.sh` 生成的证书 CN（`hostname -f`）。
-  实例改了 `addr` 的端口、证书换了路径或 CN 不是 `hostname -f` 时，**必须**用对应变量覆盖后再演练，
-  否则探针目标与实际监听不一致会误判不就绪并触发回滚；不就绪时脚本会打印实际探测的 URL、连接地址与 CA 路径。
-  演练依赖 `curl`（就绪探针）、`sqlite3`（完整性校验）、`rsync`（状态目录同步），
-  加密备份集另需 `age`；最小化 Debian 模板通常自带 sqlite3/rsync，但常常没有 curl，
-  演练前先确认（`command -v curl sqlite3 rsync`），缺 curl 时执行 `apt-get install -y curl`。
+  `HEALTH_PORT` / `HEALTH_CONNECT_IP` / `HEALTH_CACERT`）。默认值对应示例配置 `config.example.json` 的
+  `addr`：`127.0.0.1:8165`（`tlsCert` 为 `/etc/pve-ci/server.crt`，证书 CN 为 `hostname -f`）。
+  **只要 `default.json` 的 `addr` 不是 `127.0.0.1:8165`（例如监听固定地址 `192.0.2.10:8165`），就必须设
+  `HEALTH_CONNECT_IP=<addr 的 IP 部分>`（如 `HEALTH_CONNECT_IP=192.0.2.10`）**，端口不是 8165 时同时设
+  `HEALTH_PORT`；证书换了路径或 CN 不是 `hostname -f` 也须覆盖对应变量。否则探针目标与实际监听不一致会误判
+  不就绪并触发回滚；不就绪时脚本会打印实际探测的 URL、连接地址与 CA 路径。
+  演练依赖 `curl`（就绪探针）、`sqlite3`（完整性校验）、`rsync`（状态目录同步）与 `sudo`（以 pve-ci 身份跑
+  migrate 校验），加密备份集另需 `age`；最小化 Debian 模板通常自带 sqlite3/rsync，但常常没有 curl 与 sudo，
+  演练前先确认（`command -v curl sqlite3 rsync sudo`），缺哪个装哪个（`apt-get install -y curl sudo`）。
 
 脚本正文不在这里：`deploy/lxc/restore-drill.sh`（唯一出处，契约由
 `internal/config/deploy_test.go` 固定）。把它拷进隔离 LXC 后用 root 执行：
@@ -245,11 +254,12 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 ## 6. 升级与回滚
 
 1. 升级前排空：`pve-ci run list --project <id>` 看到没有 `running`/`queued` 的 run 再动手
-   （`status`、`capacity` 是 v1 本地流程的动词，server 模式不适用；`stop-grace` 收尾语义见 §4.1）。
+   （`status` 是 v1 本地流程的动词，server 模式不适用；`capacity` 是 server 模式动词；`stop-grace` 收尾语义见 §4.1）。
 2. 升级顺序：停服务 → 打 LXC 快照 → 新版本二进制 + `server migrate` → 启动。
    - 打快照在 PVE 宿主上做：`pct snapshot <ctid> pre-upgrade-<版本>`（时间点前的整机状态，含状态目录与 `/etc/pve-ci`）；
-     若 LXC 没有可快照的存储，退化为 `tar -C /var/lib -cf /var/backups/pve-ci/ci-premigrate-<UTC>.tar pve-ci`
-     并把 `/etc/pve-ci` 一起打进去——**`/var/backups/pve-ci/ci-premigrate-*.db` 这类裸 DB 副本不够，
+     若 LXC 没有可快照的存储，退化为
+     `tar -C / -cf /var/backups/pve-ci/ci-premigrate-<UTC>.tar var/lib/pve-ci etc/pve-ci`
+     （状态目录与 `/etc/pve-ci` 必须在同一个包里）——**`/var/backups/pve-ci/ci-premigrate-*.db` 这类裸 DB 副本不够，
      它不含 TLS 私钥与 `reap-hmac.key`，回滚后会起不来或账本对不上**。
    - 旧二进制先留一份：`cp -p /usr/local/bin/pve-ci /usr/local/bin/pve-ci.prev`（回滚直接换回）。
    - `server migrate` 必须带状态目录，且以 `pve-ci` 身份跑（服务已停，离线路径持写锁）：
@@ -277,13 +287,17 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
   `migrate` 打印的值与它对账，不一致直接中止（说明恢复出的 key 不是备份时那把）；旧备份集
   缺这个文件时只告警，人工用备份集里 `state/reap-hmac.key` 的 `sha256sum` 比对。
   手工核对时也走同一套：`sha256sum <备份集>/state/reap-hmac.key` 与当前 `server migrate` 的输出比较。
+- 审计脱敏是写入口径：`audit_log` 有 append-only 触发器，脱敏修复之前写入的旧行不会原地回填
+  （旧行 `target` 可能仍是原始 IP）。新写入的 actor/target 已统一走归档脱敏；如确需清旧行只能
+  走备份→重建表，属于受控变更。
 
 ## 8. 卸载与凭据处置
 
 ```sh
-systemctl disable --now pve-ci.service pve-ci-backup.timer
+systemctl disable --now pve-ci.service pve-ci-backup.timer pve-ci-route.service
 rm -f /etc/systemd/system/pve-ci.service /etc/systemd/system/pve-ci-backup.service \
-      /etc/systemd/system/pve-ci-backup.timer /etc/systemd/system/pve-ci-alert@.service
+      /etc/systemd/system/pve-ci-backup.timer /etc/systemd/system/pve-ci-alert@.service \
+      /etc/systemd/system/pve-ci-route.service
 systemctl daemon-reload
 rm -rf /usr/local/lib/pve-ci
 rm -f /usr/local/bin/pve-ci
@@ -314,16 +328,25 @@ PVE 宿主 ── 静态路由 198.51.100.0/24 via 192.0.2.11（exposure-probe �
 - 地址：控制器 `192.0.2.10`、网关管理口 `192.0.2.11`、PVE 宿主 `192.0.2.251`、vmbr0 网关 `192.0.2.254`；
   测试网 `198.51.100.0/24`，网关测试口 `198.51.100.1`，DHCP 池 `198.51.100.100-200`（12h 租期）。
 - `vmbr-ci` **无上行**（`bridge-ports none`）：测试 VM 与办公网二层隔离，出站只能经网关 CT。
+  宿主在 `vmbr-ci` 上关闭 IPv6（`vmbr-ci.interfaces` 的 post-up sysctl）：否则测试 VM 可经 IPv6 link-local
+  直连宿主的管理服务（sshd、pveproxy、rpcbind 等），绕过网关隔离。
 - 网关 CT（unprivileged，1 vCPU / 512 MiB 足够 dnsmasq+nft）：`eth0` 接 `vmbr0` 走管理网，`eth1` 接 `vmbr-ci`。
+  `99-pve-ci.conf` 在 `eth1` 上关闭 IPv6 并显式关掉 IPv6 转发（测试网只有 IPv4）。
 - 转发策略：`forward` 默认 **drop**；只放行「控制器 `192.0.2.10`、PVE 宿主 `192.0.2.251` → 测试网」
-  以及已建立连接的回包。测试网主动出站默认被丢（一期 hello-win 无需出站；需要出站的项目按目的地址
-  在网关规则里放行）。回程 NAT 在 `eth0` 上做 masquerade。
+  （入口 `eth0`、出口 `eth1`）以及已建立连接的回包。测试网主动出站默认被丢（一期 hello-win 无需出站；
+  需要出站的项目按目的地址在网关规则里放行）。回程 NAT 在 `eth0` 上做 masquerade。
 - 网关自身也不暴露给测试网：`input` 默认 **drop**，`eth0` 管理侧整面放行、`lo` 与回包放行；
-  `eth1` 只放行 DHCP（udp 67）、DNS（udp/tcp 53）与 ICMP echo-request（测试 VM 探活 ping 网关）。
-  测试网里的主机打不到网关 CT 的 sshd 等管理端口。
+  `eth1` 只放行 DHCP（udp 67，IPv4 广播）、DNS（udp/tcp 53）与 ICMP echo-request（测试 VM 探活 ping 网关），
+  且 DNS/ICMP 限目标为网关测试口 `198.51.100.1`。测试网里的主机打不到网关 CT 的 sshd 等管理端口，
+  ping 网关管理口也会被丢弃。
 - DNS 不出测试网：dnsmasq 配 `no-resolv`，不读 `/etc/resolv.conf` 向上游转发（DNS 是网关本机进程，
-  不走 `forward` 链，不加这一行就等于给测试网开了一条到管理网 DNS 的后门）。需要白名单解析时
-  显式写 `server=/<domain>/<ip>` 并同步网关 `output` 规则。
+  不走 `forward` 链，不加这一行就等于给测试网开了一条到管理网 DNS 的后门）；配 `no-hosts`，不把网关
+  `/etc/hosts` 里的管理侧主机名解析给测试网。需要白名单解析时显式写 `server=/<domain>/<ip>`，
+  并自行限定网关 `output` 链的出站（当前 `output` 为 policy accept，没有内置规则可同步）。
+- 正向对照：`exposure-probe` 在宿主上先用 `ip route get`（必须经网关或 `dev vmbr-ci`）、
+  `ping $CI_GATEWAY`（网关管理口）与 `ping <guest>` 三重预检确认路径；guest 的 `pre-checks.ps1`
+  只放行 ICMPv4 echo-request 供这条 ping 使用。缺路由、网关不可达或 guest 不应答都会 exit 66 失败关闭，
+  而不是把空探测输出当「端口全关」放行。
 - 路由：控制器与 PVE 宿主各装一份 `pve-ci-route.service`（同一内容，`ip` 路径按宿主 `/usr/sbin/ip`、
   控制器 `/sbin/ip`）。宿主到测试网的路由是 `exposure-probe` 的正向对照前提：没有它，宿主发的探测包
   走默认路由进办公网、三次连接全超时，wrapper 会直接报 `no route to CI network via …`（而不是把
@@ -333,11 +356,11 @@ PVE 宿主 ── 静态路由 198.51.100.0/24 via 192.0.2.11（exposure-probe �
 
 | 仓库文件 | 安装位置 | 说明 |
 | --- | --- | --- |
-| `deploy/network/vmbr-ci.interfaces` | PVE 宿主 `/etc/network/interfaces` 末尾 | 建 `vmbr-ci` 网桥片段（`ifup vmbr-ci` 生效） |
+| `deploy/network/vmbr-ci.interfaces` | PVE 宿主 `/etc/network/interfaces` 末尾 | 建 `vmbr-ci` 网桥片段（`ifup vmbr-ci` 生效；post-up 关 IPv6） |
 | `deploy/network/host/pve-ci-route.service` | PVE 宿主 `/etc/systemd/system/pve-ci-route.service` | 宿主到测试网的静态路由 + `ExecStop` 清理 |
-| `deploy/network/gateway/nftables.conf` | 网关 CT `/etc/nftables.conf` | `forward`/`input` 默认 drop + masquerade |
-| `deploy/network/gateway/dnsmasq-pve-ci.conf` | 网关 CT `/etc/dnsmasq.d/pve-ci.conf` | `interface=eth1` + `bind-interfaces` + `no-resolv` |
-| `deploy/network/gateway/99-pve-ci.conf` | 网关 CT `/etc/sysctl.d/99-pve-ci.conf` | `net.ipv4.ip_forward=1` |
+| `deploy/network/gateway/nftables.conf` | 网关 CT `/etc/nftables.conf` | `forward`/`input` 默认 drop + masquerade（eth1 仅 IPv4 67/53/ICMP，DNS/ICMP 限 198.51.100.1） |
+| `deploy/network/gateway/dnsmasq-pve-ci.conf` | 网关 CT `/etc/dnsmasq.d/pve-ci.conf` | `interface=eth1` + `bind-interfaces` + `no-resolv` + `no-hosts` |
+| `deploy/network/gateway/99-pve-ci.conf` | 网关 CT `/etc/sysctl.d/99-pve-ci.conf` | `net.ipv4.ip_forward=1` + eth1 关 IPv6 / 关 IPv6 转发 |
 | `deploy/network/lxc/pve-ci-route.service` | 控制器 LXC `/etc/systemd/system/pve-ci-route.service` | 静态路由 oneshot + `ExecStop` |
 
 安装顺序（每步都可单独验证）：
@@ -353,18 +376,26 @@ PVE 宿主 ── 静态路由 198.51.100.0/24 via 192.0.2.11（exposure-probe �
 
 ```sh
 # 网关 CT 内
-nft list chain inet filter forward                # policy drop；只放行 host/controller → CI 网 + 回包
-nft list chain inet filter input                  # policy drop；lo/回包/eth0 整面 + eth1 仅 67/53/ICMP echo
+nft list chain inet filter forward                # policy drop；只放行 eth0→eth1 的 host/controller → CI 网 + 回包
+nft list chain inet filter input                  # policy drop；lo/回包/eth0 整面 + eth1 仅 67(IPv4)/53/ICMP echo（DNS/ICMP 限 198.51.100.1）
 sysctl net.ipv4.ip_forward                        # = 1
-ss -lunp | grep :67                               # dnsmasq 只监听 198.51.100.1:67，不在 eth0 上
+sysctl net.ipv6.conf.eth1.disable_ipv6            # = 1
+sysctl net.ipv6.conf.all.forwarding               # = 0
+ss -lunp | grep :67                               # dnsmasq DHCP 只绑在 eth1（0.0.0.0%eth1:67），不在 eth0 上
 # PVE 宿主与控制器内
 ip route get 198.51.100.100                       # via 192.0.2.11
-# 从测试 VM：能拿到 198.51.100.x 租约；ping 网关通；解析外网域名失败（no-resolv）；
-#             访问管理网/网关管理口被丢（默认无出站、input drop）
+# PVE 宿主内
+sysctl net.ipv6.conf.vmbr-ci.disable_ipv6         # = 1
+ip -6 addr show vmbr-ci                           # 无 inet6
+# 从测试 VM：能拿到 198.51.100.x 租约；ping 198.51.100.1 通（ICMP echo 只放行到网关测试口）；
+#             解析外网域名失败（no-resolv）、解析不到网关管理口主机名（no-hosts）；
+#             访问管理网/网关管理口被丢（默认无出站；ping 网关管理口也被 daddr 限定丢弃）
 ```
 
 安全注意：`dnsmasq` 的 `interface=eth1` 与 `bind-interfaces` 两个都要有——只写 `interface` 在某些
-发行版上仍会监听全部地址，等于把 DHCP 暴露到管理网。`no-resolv` 与 `input` 的 `policy drop` 是
-测试网隔离的两条补充边界（DNS 不经 forward 链；网关自身是管理网的跳板）。`forward`/`input` 的
-`policy drop` 是默认拒绝的落点，新增放行规则要连同 `ct state established,related accept` 一起看，
-别顺手把 `policy` 改成 `accept`。
+发行版上仍会监听全部地址，等于把 DHCP 暴露到管理网。`no-resolv`、`no-hosts` 与 `input` 的 `policy drop` 是
+测试网隔离的补充边界（DNS 不经 forward 链；网关自身是管理网的跳板；本机 hosts 名字不泄漏）。`forward` 白名单
+限定 `iifname "eth0" oifname "eth1"`（防测试网内伪造源地址），`input` 的 eth1 放行限定 IPv4/目标地址；
+`forward`/`input` 的 `policy drop` 是默认拒绝的落点，新增放行规则要连同 `ct state established,related accept`
+一起看，别顺手把 `policy` 改成 `accept`。宿主与网关测试口都关闭 IPv6（见上），升级内核后若出现新的 IPv6
+使能路径，先查 `ip -6 addr show vmbr-ci` 与 `sysctl net.ipv6.conf.eth1.disable_ipv6`。
