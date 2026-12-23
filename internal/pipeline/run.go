@@ -255,6 +255,9 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	preparedOK := false
 	buildTransient := false
 
+	// priorLeak：此前某一轮的清理没做完（VM 可能残留）。清理证据是粘性的——后面
+	// 再成功多少轮都不能把它洗白，否则泄漏的 VM 无人回收且 verdict 谎报已清理。
+	priorLeak := false
 	finalize := func() (*verdict.Verdict, int) {
 		if class != "" {
 			v.Status = verdict.StatusFailed
@@ -304,7 +307,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 				tStart := d.now()
 				cu, cerr := doTeardown(tctx, d, vmid, v.RunID)
 				v.Timings.Teardown += int64(d.now().Sub(tStart).Seconds())
+				// 本轮 teardown 成功也不代表整个 run 干净：之前某轮漏清的 VM 还在。
+				// 「此前泄漏过」记在 priorLeak 里（v.Cleanup 每轮会被这里覆盖）。
 				v.Cleanup = cu
+				if priorLeak {
+					v.Cleanup.Destroyed = false
+				}
 				// 本地 ISO/staging 只服务于本次执行；VM 保现场不依赖它们，失败时也要清
 				defer cleanupLocalISO(isoInfo)
 				if cerr != nil {
@@ -313,6 +321,14 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 						v.Status = verdict.StatusFailed
 						v.FailureClass = strp(verdict.FCInfraFailed)
 						v.ErrorKind = strp("cleanup:" + cerr.Error())
+						v.NextAction = strp("run-reap")
+					}
+				} else if priorLeak || !v.Cleanup.Destroyed {
+					v.Checks.Teardown = false
+					if v.Status == verdict.StatusPassed {
+						v.Status = verdict.StatusFailed
+						v.FailureClass = strp(verdict.FCInfraFailed)
+						v.ErrorKind = strp("cleanup: earlier attempt left a VM")
 						v.NextAction = strp("run-reap")
 					}
 				} else {
@@ -541,10 +557,26 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			cu, rerr := doTeardown(rctx, d, vmid, v.RunID)
 			v.Timings.Teardown += int64(d.now().Sub(tStart).Seconds())
 			rcancel()
-			// 重试前的清理也是本 run 的清理：verdict.cleanup 必须反映，不能留 false
+			// 重试前的清理也是本 run 的清理，而且是**粘性的**：任何一轮漏清（rerr != nil
+			// 或 cu.Destroyed=false）都必须留进最终 verdict，不能被下一轮成功的 teardown
+			// 覆盖——否则「第一轮留了台 VM + 第二轮全绿」会以 cleanup.destroyed=true 落账
+			// 并进结果缓存，泄漏的 VM 再也没人收。
+			leakedNow := rerr != nil || !cu.Destroyed
 			v.Cleanup = cu
-			if rerr != nil {
-				ev(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "retry_teardown", "err": rerr.Error()})
+			if priorLeak || leakedNow {
+				// 一旦有一轮漏清，这个 run 的清理证据就钉死在 false：后续轮次成功
+				// 也不能把它洗白。
+				priorLeak = true
+				v.Cleanup.Destroyed = false
+				v.Checks.Teardown = false
+				if rerr != nil {
+					ev(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "retry_teardown", "err": rerr.Error()})
+				} else {
+					ev(ledger.TypeUnknownOp, map[string]any{"vmid": vmid, "op": "retry_teardown", "err": "destroy incomplete"})
+				}
+				if v.NextAction == nil || *v.NextAction == "" {
+					v.NextAction = strp("run-reap")
+				}
 			}
 			vmid = 0
 			// 本次尝试的 staging 产物随尝试结束；下一次尝试会重新构建。

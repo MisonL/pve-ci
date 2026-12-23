@@ -327,3 +327,42 @@ func TestCancelPersistsVerdictWithStoreJournal(t *testing.T) {
 		t.Fatalf("store journal has no %s event (got %d events)", ledger.TypeVerdictFinal, len(evs))
 	}
 }
+
+// R3-2：taint 必须落盘。只在内存里记账的话，进程重启后 OpenCache 重读文件只看到那条
+// 旧绿，一次没写进去的真实失败就被短路成 no_change —— 等于把红洗成绿，破「旧绿不得覆盖
+// 新红」（spec 的缓存裁决不变量）。
+func TestCacheTaintSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.jsonl")
+	c, err := OpenCache(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := c.Record(CacheEntry{FullKey: "fk", RunID: "r1", TerminalAt: now, Status: "passed", Evidence: "this-run"}); err != nil {
+		t.Fatal(err)
+	}
+	// 让后续 append 失败（文件只读），但旧内容仍可读：这正是「盘上留着旧绿、新红写不进」的形态。
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Record(CacheEntry{FullKey: "fk", RunID: "r2", TerminalAt: now.Add(time.Minute), Status: "failed", Evidence: "this-run"}); err == nil {
+		t.Fatal("want persistence error")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenCache(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reopened.Lookup("fk", time.Hour, now.Add(time.Minute), true); ok {
+		t.Fatal("taint lost after reopen：未落盘的失败被旧绿短路成 no_change")
+	}
+	// 同 key 之后成功写入更新的记录，必须解除 taint（一次磁盘抖动不能永久毒化这个键）。
+	if err := reopened.Record(CacheEntry{FullKey: "fk", RunID: "r3", TerminalAt: now.Add(2 * time.Minute), Status: "passed", Evidence: "this-run"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reopened.Lookup("fk", 3*time.Hour, now.Add(2*time.Minute), true); !ok {
+		t.Fatal("a fresh green record must clear the taint")
+	}
+}

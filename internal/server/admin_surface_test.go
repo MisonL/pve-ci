@@ -74,7 +74,7 @@ func TestEventsRejectsInvalidAfter(t *testing.T) {
 func TestSubmitRunRejectsUnknownFields(t *testing.T) {
 	fx := newServerFx(t)
 	rec := fx.do("POST", "/v1/runs", "", fx.adminPAT(), "k-unknown",
-		`{"project":"p1","tarSha":"tar1","configSha":"cfg1","tarhash":"x"}`)
+		fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q,"tarhash":"x"}`, testSHA("tar1"), testSHA("cfg1")))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"bad_request"`) {
 		t.Fatalf("unknown field = %d %s, want 400 bad_request", rec.Code, rec.Body.String())
 	}
@@ -89,7 +89,7 @@ func TestSubmitRunIdempotencyKeyTooLong(t *testing.T) {
 	fx := newServerFx(t)
 	big := strings.Repeat("k", 201)
 	rec := fx.do("POST", "/v1/runs", "", fx.adminPAT(), big,
-		`{"project":"p1","tarSha":"tar1","configSha":"cfg1"}`)
+		fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q}`, testSHA("tar1"), testSHA("cfg1")))
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"idempotency_required"`) {
 		t.Fatalf("oversized key = %d %s, want 422 idempotency_required", rec.Code, rec.Body.String())
 	}

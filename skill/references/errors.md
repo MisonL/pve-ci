@@ -20,4 +20,5 @@
 | 4 | (escape) | false | 逃生舱预览；需 --execute --yes 才执行 |
 | 50 | internal | false | 流水线缺陷（证据不变量/状态机违例）；立即上报，不要重试掩盖 |
 | 1 | (wrapper/tool) | false | 工具自身的就绪/自检不通过：precheck-wrapper 不就绪（已写 durable alert）/ skill check 失败 / supervisor audit 有发现；看 stderr 与 alert，按 preflight.md 或报告处置 |
-| 2 | (usage) | false | 命令行解析失败（未知旗标、缺参数、旗标值非法）：修命令行后重试，不是 run 结论 |
+| 2 | (usage) | false | 命令行旗标解析失败（未知旗标、旗标缺值）：修命令行后重试，不是 run 结论 |
+| 30 | (usage) | false | 必填旗标缺失或值非法（如缺 `--id`、`--name`、`--node`，角色拼错）：修命令行后重试（与 schema 校验失败同码） |

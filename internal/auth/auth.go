@@ -600,9 +600,6 @@ func (a *Authenticator) Authenticate(ctx context.Context, token, bearer string) 
 			return nil, ErrUnauthenticated
 		}
 		if err := a.st.TouchSession(ctx, sess.ID, now); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, ErrUnauthenticated
-			}
 			return nil, err
 		}
 		return &Subject{ID: u.ID, Name: u.Name, OrgRole: u.OrgRole}, nil
@@ -700,6 +697,10 @@ func (a *Authenticator) CreateToken(ctx context.Context, issuer *Subject, projec
 			return "", "", ErrForbidden
 		}
 	} else {
+		// 绑了项目的 PAT 不能铸组织级凭据：那等于让一枚项目凭据自己提权（spec §12.3）。
+		if issuer.TokenProject != "" {
+			return "", "", ErrForbidden
+		}
 		if !isOrgRole(role) {
 			return "", "", ErrForbidden
 		}
@@ -739,14 +740,6 @@ func isProjectRole(role string) bool {
 		return true
 	}
 	return false
-}
-
-// RevokeToken revokes one PAT.
-func (a *Authenticator) RevokeToken(ctx context.Context, projectID, id string) error {
-	if err := a.st.RevokeToken(ctx, projectID, id); err != nil {
-		return err
-	}
-	return a.st.AppendAudit(ctx, "system", "token_revoked", id, "ok", nil)
 }
 
 // Audit records one audit entry.

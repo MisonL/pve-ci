@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,18 +170,18 @@ func TestSubmitRejectsCrossProjectSnapshotWith403(t *testing.T) {
 	fx := newServerFx(t)
 	ctx := context.Background()
 	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{
-		Project: "p2", TarSHA: "cross1", ContentSHA: "crossc", Actor: fx.adminID, CreatedAt: time.Now(),
+		Project: "p2", TarSHA: testSHA("cross1"), ContentSHA: "crossc", Actor: fx.adminID, CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	rec := fx.do("POST", "/v1/runs", "", fx.adminPAT(), "k-cross",
-		`{"project":"p1","tarSha":"cross1","configSha":"cfg1"}`)
+		fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q}`, testSHA("cross1"), testSHA("cfg1")))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-project snapshot reference: %d %s, want 403", rec.Code, rec.Body.String())
 	}
 	// 完全没上传过的 tarSha 仍然是「未知对象」。
 	rec = fx.do("POST", "/v1/runs", "", fx.adminPAT(), "k-ghost-tar",
-		`{"project":"p1","tarSha":"never-uploaded","configSha":"cfg1"}`)
+		fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q}`, testSHA("never-uploaded"), testSHA("cfg1")))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("unknown snapshot: %d %s, want 422", rec.Code, rec.Body.String())
 	}

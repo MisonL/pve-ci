@@ -380,6 +380,7 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 		// 这里看真实组织角色，token 自身仍以签发角色为上限。
 		cur, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
 		if err != nil {
+			s.logProjectRoleErr(sub, project, err)
 			if sub.OrgRole == "admin" {
 				return sub.TokenRole, true
 			}
@@ -399,6 +400,7 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 		}
 		cur, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
 		if err != nil {
+			s.logProjectRoleErr(sub, project, err)
 			return "", false
 		}
 		role := effectiveOrgRole(sub)
@@ -409,9 +411,19 @@ func (s *Server) projectRole(ctx context.Context, sub *auth.Subject, project str
 	}
 	role, err := s.cfg.Store.ProjectRole(ctx, sub.ID, project)
 	if err != nil {
+		s.logProjectRoleErr(sub, project, err)
 		return "", false
 	}
 	return role, true
+}
+
+// logProjectRoleErr：成员查询失败对外一律 fail-closed（不可见/无权），但「库读不动」
+// 与「不是成员」对运维是两件不同的事，前者必须留下痕迹，否则排障只能靠猜。
+func (s *Server) logProjectRoleErr(sub *auth.Subject, project string, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		return // 项目或成员不存在是正常拒绝，不是故障
+	}
+	s.logf("projectRole actor=%s project=%s: %v", sub.ID, project, err)
 }
 
 // effectiveOrgRole：任何 PAT 的使用角色都以签发时登记的角色为硬上限，
@@ -545,7 +557,9 @@ func (s *Server) audit(ctx context.Context, actor, action, target, result string
 	defer cancel()
 	err := s.cfg.Store.AppendAudit(actx, actor, action, target, result, detail)
 	if err != nil {
-		s.log.Printf("audit write failed: action=%s target=%s result=%s: %v", action, target, result, err)
+		// 走 logf：target 可能是攻击者可控字段（如 submitRun 的 tarSha），
+		// 直接 s.log.Printf 会绕开脱敏出口，把敏感串原样写进 server.log。
+		s.logf("audit write failed: action=%s target=%s result=%s: %v", action, target, result, err)
 	}
 	return err
 }
@@ -699,12 +713,18 @@ func normalizeHost(host, defaultPort string) string {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		if lerr := s.cfg.Auth.Logout(r.Context(), c.Value); lerr != nil {
-			// 会话没删掉却回 204，客户端会以为已经退出。
-			s.internalErr(w, r, "logout", lerr)
-			return
-		}
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		// 只有 bearer 凭据时这里没有任何会话可吊销：回 204 等于谎报「已退出」，
+		// 那枚 PAT 仍然有效。吊销 PAT 走 DELETE /v1/projects/{id}/tokens/{tid}。
+		s.writeErr(w, http.StatusBadRequest, "no_session",
+			"logout only revokes cookie sessions; revoke a PAT via the tokens endpoint")
+		return
+	}
+	if lerr := s.cfg.Auth.Logout(r.Context(), c.Value); lerr != nil {
+		// 会话没删掉却回 204，客户端会以为已经退出。
+		s.internalErr(w, r, "logout", lerr)
+		return
 	}
 	// Secure 与登录同口径：明文回环部署下浏览器会丢弃带 Secure 的删除 cookie，
 	// 会话虽已服务端吊销，但客户端状态不即时清。
@@ -717,8 +737,13 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 // runOrErr 取 run 并鉴权：不存在写 404，无权写 403；成功返回 (run, true)。
 func (s *Server) runOrErr(w http.ResponseWriter, r *http.Request, sub *auth.Subject) (*store.Run, bool) {
 	run, err := s.cfg.Store.GetRun(r.Context(), r.PathValue("id"))
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		s.writeErr(w, http.StatusNotFound, "not_found", "run not found")
+		return nil, false
+	}
+	if err != nil {
+		// 读不动库不是「这个 run 不存在」：那样说会把后端故障伪装成账本丢失。
+		s.internalErr(w, r, "getRun", err)
 		return nil, false
 	}
 	if !s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {

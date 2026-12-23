@@ -56,6 +56,10 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 			s.writeErr(w, http.StatusUnprocessableEntity, "bad_role", "unknown org role")
 		case errors.Is(err, auth.ErrBadUserName):
 			s.writeErr(w, http.StatusUnprocessableEntity, "bad_name", "invalid name")
+		case errors.Is(err, store.ErrDuplicateUser):
+			// 预检查与插入之间的竞态（同名并发创建）落到同一个 409，
+			// 别让「已经存在」以 500 收场。
+			s.writeErr(w, http.StatusConflict, "user_exists", "user already exists")
 		case errors.Is(err, auth.ErrWeakPassword):
 			s.writeErr(w, http.StatusUnprocessableEntity, "weak_password", fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
 		default:

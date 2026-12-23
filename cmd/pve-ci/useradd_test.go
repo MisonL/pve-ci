@@ -134,3 +134,56 @@ func TestUserAddOfflineRejectsOverlongName(t *testing.T) {
 		t.Fatalf("overlong name accepted; stderr=%s", out)
 	}
 }
+
+// R3-CLI：`user add --offline` 的永久失败（账号重名、角色/口令不合体）必须退 30，
+// 与 HTTP 路径同口径；此前一律退 20（infra、可重试），调度器会反复重投一个
+// 永远不会变好的命令。重名走的是 users 唯一索引，是真实的存储层输入冲突。
+func TestUserAddOfflinePermanentFailureIsSchemaExit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	feedStdin(t, "pw-first-123\n")
+	if code := runUser([]string{"add", "--offline", "--name", "dup1", "--org", "runner"}); code != 0 {
+		t.Fatalf("first offline add: exit = %d", code)
+	}
+	feedStdin(t, "pw-second-123\n")
+	var code int
+	out := captureStderr(t, func() {
+		code = runUser([]string{"add", "--offline", "--name", "dup1", "--org", "runner"})
+	})
+	if code != 30 {
+		t.Fatalf("duplicate name: exit = %d, want 30; stderr=%s", code, out)
+	}
+}
+
+// 弱口令同样是永久失败：离线路径不能在 auth 校验之前就退 20。
+func TestUserAddOfflineWeakPasswordIsSchemaExit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "ci.db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	feedStdin(t, "short\n")
+	var code int
+	out := captureStderr(t, func() {
+		code = runUser([]string{"add", "--offline", "--name", "weak1", "--org", "runner"})
+	})
+	if code != 30 {
+		t.Fatalf("weak password: exit = %d, want 30; stderr=%s", code, out)
+	}
+}

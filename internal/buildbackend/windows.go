@@ -562,13 +562,21 @@ func (w *windowsCI) Build(ctx context.Context, req Request) (res Result, err err
 	runDir := w.runDir(req.RunID)
 	// 远端工作目录必须核验真的删掉了：rd 失败在此前是静默的，泄漏的目录既占构建机磁盘，
 	// 也会让下一轮复用同名目录时读到上一轮的残渣。核验失败就失败关闭（err == nil 时）。
+	// 构建本身失败时此前整段 cleanup 错误被丢：残留目录没人知道。保留原错误分类，
+	// 把清理失败作为注释挂在同一错误上（errors.Is 仍判得到原 sentinel）。
 	defer func() {
-		if cerr := w.cleanup(context.WithoutCancel(ctx), runDir); cerr != nil && err == nil {
+		cerr := w.cleanup(context.WithoutCancel(ctx), runDir)
+		if cerr == nil {
+			return
+		}
+		if err == nil {
 			if res.RootDir != "" {
 				_ = os.RemoveAll(res.RootDir)
 			}
 			err = fmt.Errorf("%w: %v", ErrBuildInfra, cerr)
+			return
 		}
+		err = fmt.Errorf("%w; %v", err, cerr)
 	}()
 
 	// 调用方（runner 的身份阶段）已经探过工具链指纹时不再重探：每次 attempt 两次 SSH

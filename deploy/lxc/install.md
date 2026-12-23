@@ -138,6 +138,7 @@ pve-ci run get --run-id <id>
 ```
 
 `config.example.json` 里的 `node` 是运行期 pvetransport 实际使用的节点名，集群记录应与它保持一致。
+`pve-ci server` 的 `--cluster`（默认 `default`）决定本实例认领哪个集群的 run 队列：`pve-ci.service` 已带 `--cluster c1`，所以 `cluster add` 的 `--id` 也必须是 `c1`——两边不一致时提交的 run 会留在别的集群队列里永远不被认领。
 
 `backupWindow` **不是** pve-ci 自己的备份计划，别和 `pve-ci-backup.timer` 混读：它是**宿主机 vzdump
 的窗口**，`pve-ci preflight` 用它来判断「现在正撞上主机全盘备份，跑 CI 会抢 IO」，落在窗口内就把

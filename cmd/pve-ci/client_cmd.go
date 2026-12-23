@@ -451,6 +451,11 @@ func runUserAdd(args []string) int {
 		id, err := a.CreateUser(context.Background(), *name, pw, *role)
 		if err != nil {
 			eprintln("user add:", err)
+			// 与 HTTP 路径同口径：重名/角色/口令这类永久失败退 30（重试不会变好），
+			// 只有真正的存储故障才是可重试的 20。
+			if offlineUserAddPermanent(err) {
+				return 30
+			}
 			return 20
 		}
 		fmt.Println(id)
@@ -677,6 +682,13 @@ func runLogout(args []string) int {
 	if err != nil {
 		eprintln("logout:", err)
 		return 30
+	}
+	if cfg.Bearer != "" {
+		// 这次是 API token：服务端的 logout 只吊销 cookie 会话（会回 400 no_session），
+		// 而吊销 token 本身是 `token revoke` 的事。两件事不混成一次必然失败的请求，
+		// 本地会话文件也不属于本次凭据，原样保留。
+		eprintf("logout: 本次用 API token，服务端没有会话可注销；保留 %s 不动，吊销 token 请用 pve-ci token revoke\n", sessionPath())
+		return 0
 	}
 	if err := c.Logout(context.Background()); err != nil {
 		var ce *client.Error
@@ -1193,4 +1205,11 @@ func remoteRunVerb(v string) bool {
 		}
 	}
 	return false
+}
+
+// offlineUserAddPermanent 判定 `user add --offline` 的失败是否是输入类（永久失败）：
+// 这类错误重试只会一样失败，不能按 infra（20）报给调度器。
+func offlineUserAddPermanent(err error) bool {
+	return errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrBadUserName) ||
+		errors.Is(err, auth.ErrWeakPassword) || errors.Is(err, store.ErrDuplicateUser)
 }

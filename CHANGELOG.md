@@ -135,6 +135,37 @@
 
 ### Fixed
 
+- 第三轮全维度复评（server/auth/store/runner/pipeline/buildbackend/CLI）：
+  - 认证：绑定项目的 PAT 不能再铸组织级凭据（此前一枚项目 PAT 能换出 org admin token 自己提权，
+    spec §12.3）；`Authenticate` 对会话 `TouchSession` 写失败不再塌成 401「未认证」（DB 故障回 500）。
+  - 审计脱敏：`audit_log` 的 actor/target 写入前过 `archive.Redact`（登录名可被写成 `Bearer …`、
+    target 可带 `user:pass@host`），读出侧对旧行再脱一层兜底（`ListAudit`/`ListAuditForProject`）；
+    `audit()` 写失败日志改走脱敏出口 `logf`（target 可能是 submitRun 的 tarSha）。
+  - 授权与状态码：`runOrErr` 库读失败回 500（此前一律 404「run 不存在」，把存储故障说成账本丢失）；
+    `submitRun` 按 §25.2 在入口校验 tarSha/configSha 为 64 位小写 hex，畸形回 422 `bad_snapshot_ref`
+    （不再落成 422 unknown_snapshot_or_config）；`no-destroy`/`keep-on-failure` 延长保留要求
+    project admin（§12.2 破坏性操作，新增 `ActionExtendRetention`）；`POST /v1/admin/clusters` 的
+    node 过 PVE 节点名语法（拼接进 `pvesh /nodes/<node>` 与宿主 wrapper）；重名用户落进统一 409
+    `user_exists`（`ErrDuplicateUser`，同名并发竞态不再 500）；`DELETE …/tokens/{id}` 对已吊销
+    令牌幂等 200（重复吊销不再 404）。
+  - logout：无会话 cookie（仅 PAT）时回 400 `no_session` 并说明吊销走令牌端点（此前回 204 谎报
+    「已退出」而 PAT 仍有效）。
+  - runner：`identityInputs` 缺失 `ContentSHA` 直接报错，删掉对 tar 字节另算 sha 的回退——那与
+    服务端 pre_key 同源的摘要不是一回事，缓存键会静默错位。
+  - 结果缓存：taint 改为带 seq 的 tombstone 并落盘（sidecar `*.taint` 兜底主文件写失败的场景），
+    进程重启后未落盘的失败不被旧绿短路成 `no_change`；同 key 成功写入更高 seq 的记录才解除。
+  - 重试轮清理证据粘性：某轮 teardown 漏清（`rerr != nil` 或 `Destroyed=false`）后，后续轮次成功
+    也不再洗白——终态降 `infra_failed`、`cleanup.destroyed=false`、`nextAction=run-reap`。
+  - 构建失败路径的远端目录残渣不再吞：`cleanup` 报错会并进构建错误（`ErrBuildFailed` 的
+    `errors.Is` 仍成立），不留「失败 + 残渣」却只报原错误的静默态。
+  - CLI：`user add --offline` 的永久失败（重名/角色/口令）退 30（此前一律 20 infra 可重试）；
+    `precheck-wrapper` 拒绝位置参数（30）；PAT 认证下的 `logout` 不再发出必然 400 的请求、保留
+    本地会话文件并提示用 `token revoke`；删掉 `serverErrorExit` 里对 `ErrForbidden` 的死分支；
+    `skill/references/errors.md` 补 exit 30 行并更正 exit 2 描述。
+  - 文档：spec §6.1 动词表按一期真实 CLI 面重写（`schedule` 属调度器阶段未实现）、§12.4 cookie
+    `Secure` 口径（TLS 直连或 `X-Forwarded-Proto: https`）、§25.4 审计读路径二次脱敏与登录失败。
+    限流审计封顶（每 IP 每分钟一行）；`deploy/lxc/install.md` 写明 `--cluster` 须与 `cluster add`
+    的 id 一致。
 - 第二轮全维度复评（server/auth/store）：
   - 认证：登录速率窗口与账号锁定分开（429 + `Retry-After` / 423 + `Retry-After`，此前混成一个
     `locked`，客户端按锁定退避会白等）；口令错误与存储故障不再一起报 401（DB 故障回 500，

@@ -41,6 +41,9 @@ func (s *Store) CreateUserRow(ctx context.Context, id, name, passwordHash, orgRo
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO users(id, name, password_hash, org_role, status, created_at) VALUES(?,?,?,?, 'active', ?)`,
 		id, name, passwordHash, orgRole, s.now().UnixNano())
+	if err != nil && isUniqueErr(err) {
+		return ErrDuplicateUser
+	}
 	return err
 }
 
@@ -78,6 +81,9 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 }
 
 func (s *Store) GetUserByName(ctx context.Context, name string) (*User, error) {
+	if faults.Enabled("user_lookup_notfound") {
+		return nil, ErrNotFound
+	}
 	u, err := scanUser(s.db.QueryRowContext(ctx,
 		`SELECT id, name, password_hash, org_role, status, created_at FROM users WHERE name=?`, name))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -242,7 +248,17 @@ func (s *Store) RevokeToken(ctx context.Context, projectID, id string) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n, _ := res.RowsAffected(); n == 1 {
+		return nil
+	}
+	// 影响 0 行有两种意思：这枚令牌不存在，或者已经吊销过。后者是幂等重跑
+	// （对齐 spec §20.1「取消终态：200 no-op」），报 404 会让清理脚本把重跑当失败。
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM tokens WHERE id=? AND project_id=?`, id, projectID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
 		return ErrNotFound
 	}
 	return nil

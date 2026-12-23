@@ -303,3 +303,40 @@ func TestLockoutIsPerNameAndIP(t *testing.T) {
 		t.Fatalf("other IP must not inherit the lockout: %v", err)
 	}
 }
+
+// R3：项目 PAT 不得签发组织级凭据——凭据一旦能跳出自己绑定的项目去铸 org 令牌，
+// 「令牌绑定项目」就形同虚设（spec §12.3：agent 不能提升自己的权限）。
+// HTTP 侧没有 org 签发路由，但 auth.CreateToken 是 CLI/内部路径的唯一授权收口。
+func TestProjectPATCannotMintOrgToken(t *testing.T) {
+	a, st, _ := newAuthStore(t)
+	ctx := context.Background()
+	if err := st.CreateProject(ctx, "p1", "P1"); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := st.GetUserByName(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddMember(ctx, "p1", admin.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	session := &auth.Subject{ID: admin.ID, Name: admin.Name, OrgRole: admin.OrgRole}
+	_, patPlain, err := a.CreateToken(ctx, session, "p1", "admin", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patSub, err := a.Authenticate(ctx, "", patPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patSub.TokenProject != "p1" {
+		t.Fatalf("fixture: TokenProject = %q, want p1", patSub.TokenProject)
+	}
+	if _, _, err := a.CreateToken(ctx, patSub, "", "viewer", time.Hour); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("project PAT must not mint an org-level token: %v", err)
+	}
+	// 同项目内继续签发不受影响（链式授权是 spec 允许的，只要不越角色上限）。
+	if _, _, err := a.CreateToken(ctx, patSub, "p1", "viewer", time.Hour); err != nil {
+		t.Fatalf("project PAT may still mint same-project tokens: %v", err)
+	}
+}

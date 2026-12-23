@@ -34,6 +34,8 @@ var (
 	ErrNoVMID              = errors.New("store: no free vmid")
 	ErrNotMember           = errors.New("store: not a project member")
 	ErrDuplicateEvent      = errors.New("store: duplicate event")
+	// ErrDuplicateUser：账号名或 id 撞唯一索引——是输入冲突，不是存储故障。
+	ErrDuplicateUser = errors.New("store: duplicate user")
 )
 
 // isUniqueErr 按 sqlite 错误码判定唯一约束冲突（唯一索引或主键），不匹配错误文本：
@@ -464,6 +466,9 @@ func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) erro
 }
 
 func (s *Store) GetRun(ctx context.Context, id string) (*Run, error) {
+	if faults.Enabled("run_get_fail") {
+		return nil, errors.New("store: injected run read failure")
+	}
 	run, err := scanRun(s.db.QueryRowContext(ctx, `SELECT `+runCols+` FROM runs WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1377,9 +1382,15 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target, result s
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO audit_log(at, actor, action, target, result, detail_json) VALUES(?,?,?,?,?,?)`,
-		s.now().UnixNano(), boundAuditField(actor, MaxAuditFieldLen), action,
-		boundAuditField(target, MaxAuditFieldLen), result, string(archive.Redact(raw)))
+		s.now().UnixNano(), boundAuditField(redactAuditField(actor), MaxAuditFieldLen), action,
+		boundAuditField(redactAuditField(target), MaxAuditFieldLen), result, string(archive.Redact(raw)))
 	return err
+}
+
+// redactAuditField 清掉 actor/target 里凭据形态的片段；先脱敏再截长度，
+// 截断会把 pattern 切碎。读出侧同样过这一层，兜住脱敏上线前写入的旧行。
+func redactAuditField(s string) string {
+	return string(archive.Redact([]byte(s)))
 }
 
 // ListAuditForProject 返回与项目相关的审计行：target 是项目本身（项目/配置/成员类动作）
@@ -1451,6 +1462,9 @@ func (s *Store) ListAuditForProject(ctx context.Context, project string, limit i
 			return nil, err
 		}
 		a.At = dbToTime(at)
+		a.Actor = redactAuditField(a.Actor)
+		a.Target = redactAuditField(a.Target)
+		a.DetailJSON = string(archive.Redact([]byte(a.DetailJSON)))
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -1471,6 +1485,9 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditRow, error) {
 			return nil, err
 		}
 		a.At = dbToTime(at)
+		a.Actor = redactAuditField(a.Actor)
+		a.Target = redactAuditField(a.Target)
+		a.DetailJSON = string(archive.Redact([]byte(a.DetailJSON)))
 		out = append(out, a)
 	}
 	return out, rows.Err()

@@ -212,7 +212,7 @@ v1 的可信机制不降级：两阶段 verdict、nonce/机器指纹/运行期�
 ### 6.1 接入层
 
 - REST API：提交、查询、取消、日志/事件流、产物下载、项目/集群/模板/容量/审计查询。
-- CLI：`pve-ci login/run/status/logs/cancel/wait/clusters/capacity/reap/template/schedule`；`--local` 保留 v1 行为。
+- CLI（一期已实现）：`pve-ci login/logout/user/project/cluster/clusters/capacity/config/snapshot/token/server`，远程 run 子命令 `pve-ci run submit|wait|logs|events|artifacts|cancel|list|get`，以及 `run`/`status`/`logs`/`reap`/`vm destroy`/`preflight`/`precheck-wrapper`/`template verify`/`spare`/`supervisor`/`audit`/`skill`；`--local` 保留 v1 行为。§14 的 `schedule` 管理命令属调度器阶段，一期未实现（一期由外部 cron/scheduler 触发 `POST /v1/runs`）。
 - skill：把 API 包装成 agent 可用的动作；输出协议沿用 v1 的 `action/errorKind/retryable/nextAction`。MCP server 是后续适配，不是 v3 交付物。
 - Web 控制台：只读为主 + 受控操作；见 §12。
 
@@ -635,7 +635,7 @@ POST /internal/v1/workers/{id}/complete 结果/归档上传完成
 - 邀请/加入：project admin 邀请，成员接受后生效；离职/转岗由管理员禁用账号并撤销项目成员关系。
 - 最后一名 project admin 不能直接移除，必须先转移；org admin 可强制接管。
 - 角色变更、令牌签发/吊销、审批、登录失败、越权尝试全部写审计；审计可导出，保留期独立于 run 归档。
-- 会话 cookie 只携带随机 token（库里存 sha256），属性 `HttpOnly; Secure; SameSite=Strict`；写请求**只有以 cookie 认证成功时**才校验 `X-CSRF-Token`（Bearer/PAT 没有 cookie 语义，不校验）；cookie 与 Bearer 同时出现按 §25.3 拒绝。
+- 会话 cookie 只携带随机 token（库里存 sha256），属性 `HttpOnly; SameSite=Strict`，`Secure` 在 HTTPS 下必带（`servingHTTPS`：TLS 直连或 `X-Forwarded-Proto: https`）；明文回环/内网调试部署（`http://127.0.0.1`）不带 `Secure`，否则浏览器不回传 cookie、登录永远「成功但未登录」（2026-12-23 复评裁决：与代码一致，生产部署一律 TLS，见 §25.7）；写请求**只有以 cookie 认证成功时**才校验 `X-CSRF-Token`（Bearer/PAT 没有 cookie 语义，不校验）；cookie 与 Bearer 同时出现按 §25.3 拒绝。
 - `audit_log` 用 SQLite trigger 禁止 UPDATE/DELETE，应用层没有改删路径。
 - break-glass 管理员账号单独审计、单独告警；日常不用。
 
@@ -1327,7 +1327,8 @@ LXC 注意事项：
 ### 25.4 审计
 
 - `audit_log(id, at, actor, action, target, result, detail_json)` 只插入不修改；登录失败、401/403、令牌签发/吊销、成员变更、配置发布、集群注册、run 取消、reap/destroy 全部写一行。
-- `GET /v1/audit` 只对 admin/auditor 开放；审计表不随 run 归档清理。
+- `GET /v1/audit` 只对 admin/auditor 开放；审计表不随 run 归档清理；读出时 actor/target/detail 再过一遍脱敏（`archive.Redact`），兜住写入侧脱敏上线前留下的旧行。
+- 登录失败/限流的审计按 IP 每分钟至多一行（`auth.auditLoginLocked`）：每次尝试都写会被撞库流量把永久审计表打爆；行内 `actor` 是尝试的用户名，`target` 是来源 IP（2026-12-23 复评裁决：此处与「登录失败全部写一行」刻意偏离，防审计表放大）。
 
 ### 25.5 构建失败分类
 

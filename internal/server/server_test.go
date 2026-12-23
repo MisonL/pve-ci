@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,8 +89,8 @@ func newServerFx(t *testing.T, opts ...func(*Config)) *serverFx {
 	if err := st.CreateCluster(ctx, "c1", "pve-node-1"); err != nil {
 		t.Fatal(err)
 	}
-	_ = st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: "tar1", ContentSHA: "content1", Actor: adminID, CreatedAt: time.Now()})
-	_ = st.PutCIConfig(ctx, "p1", "cfg1", "2", []byte(`{"schemaVersion":2}`))
+	_ = st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: testSHA("tar1"), ContentSHA: "content1", Actor: adminID, CreatedAt: time.Now()})
+	_ = st.PutCIConfig(ctx, "p1", testSHA("cfg1"), "2", []byte(`{"schemaVersion":2}`))
 
 	key, err := secrets.LoadOrCreate(filepath.Join(dir, "hmac.key"))
 	if err != nil {
@@ -225,12 +227,19 @@ func (fx *serverFx) adminPAT() string {
 
 func (fx *serverFx) projectAdminPAT(p string) string { return fx.patFor(p, "admin") }
 
+// testSHA 返回一个 shape 合法的 64 位 sha256 假值（spec §25.2：tarSha/configSha 必须
+// 是 64 位小写 hex，否则 handler 在入口 422 bad_snapshot_ref，走不到存储层）。
+func testSHA(tag string) string {
+	h := sha256.Sum256([]byte(tag))
+	return hex.EncodeToString(h[:])
+}
+
 func (fx *serverFx) submitBody(force bool) string {
 	flags := "{}"
 	if force {
 		flags = `{"force":true}`
 	}
-	return fmt.Sprintf(`{"project":"p1","tarSha":"tar1","configSha":"cfg1","flags":%s}`, flags)
+	return fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q,"flags":%s}`, testSHA("tar1"), testSHA("cfg1"), flags)
 }
 
 func runIDOf(rec *httptest.ResponseRecorder) string {
@@ -258,7 +267,7 @@ func (fx *serverFx) seedRun(project, id, state string) *store.Run {
 	ctx := context.Background()
 	run, _, err := fx.st.CreateRun(ctx, store.CreateRunParams{
 		ID: id, Project: project, Actor: fx.adminID, Cluster: "c1", PreKey: "pk-" + id,
-		TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}", IdempotencyKey: id, RequestHash: "rh-" + id,
+		TarSHA: testSHA("tar1"), ConfigSHA: testSHA("cfg1"), FlagsJSON: "{}", IdempotencyKey: id, RequestHash: "rh-" + id,
 	})
 	if err != nil {
 		fx.t.Fatal(err)
@@ -502,7 +511,7 @@ func (fx *serverFx) seedRunSimple(id, state, status string) {
 	ctx := context.Background()
 	run, _, err := fx.st.CreateRun(ctx, store.CreateRunParams{
 		ID: id, Project: "p1", Actor: fx.adminID, Cluster: "c1", PreKey: "pk-" + id,
-		TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}", IdempotencyKey: id, RequestHash: "rh-" + id,
+		TarSHA: testSHA("tar1"), ConfigSHA: testSHA("cfg1"), FlagsJSON: "{}", IdempotencyKey: id, RequestHash: "rh-" + id,
 	})
 	if err != nil {
 		fx.t.Fatal(err)
@@ -625,7 +634,7 @@ func TestUIPrerenderScopedToMembership(t *testing.T) {
 	fx.seedRunSimple(p1Run, "done", "passed")
 	// p2 run: seedRunSimple always uses p1; create directly.
 	run, _, err := fx.st.CreateRun(ctx, store.CreateRunParams{ID: p2Run, Project: "p2", Actor: fx.adminID,
-		Cluster: "c1", PreKey: "pk2", TarSHA: "tar1", ConfigSHA: "cfg1", FlagsJSON: "{}",
+		Cluster: "c1", PreKey: "pk2", TarSHA: testSHA("tar1"), ConfigSHA: testSHA("cfg1"), FlagsJSON: "{}",
 		IdempotencyKey: p2Run, RequestHash: "rh2"})
 	if err != nil {
 		t.Fatal(err)
@@ -1287,7 +1296,7 @@ func TestProjectMembershipIsPermissionCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: "tar2", ContentSHA: "content2", Actor: u.ID, CreatedAt: time.Now()}); err != nil {
+	if err := fx.st.PutSnapshot(ctx, store.SnapshotRow{Project: "p1", TarSHA: testSHA("tar2"), ContentSHA: "content2", Actor: u.ID, CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := fx.st.AddMember(ctx, "p1", u.ID, "viewer"); err != nil {
@@ -1297,7 +1306,7 @@ func TestProjectMembershipIsPermissionCeiling(t *testing.T) {
 	if rec := fx.doWithCSRF("GET", "/v1/runs?project=p1", tok, csrf, "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("viewer must read runs: %d %s", rec.Code, rec.Body.String())
 	}
-	body := `{"project":"p1","tarSha":"tar2","configSha":"cfg1","flags":{}}`
+	body := fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q,"flags":{}}`, testSHA("tar2"), testSHA("cfg1"))
 	rec := fx.doWithCSRF("POST", "/v1/runs", tok, csrf, "k-ceiling", body)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "submit_run role required") {
 		t.Fatalf("project viewer must be denied submit despite org runner: %d %s", rec.Code, rec.Body.String())
@@ -1460,7 +1469,7 @@ func TestUnknownProjectRejected(t *testing.T) {
 func TestSubmitBadProjectNoRawError(t *testing.T) {
 	fx := newServerFx(t)
 	admin := fx.adminPAT()
-	rec := fx.do("POST", "/v1/runs", "", admin, "k-bad-slug", `{"project":"Bad Slug!","tarSha":"tar1","configSha":"cfg1"}`)
+	rec := fx.do("POST", "/v1/runs", "", admin, "k-bad-slug", fmt.Sprintf(`{"project":"Bad Slug!","tarSha":%q,"configSha":%q}`, testSHA("tar1"), testSHA("cfg1")))
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"bad_project"`) {
 		t.Fatalf("bad project slug: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1473,12 +1482,12 @@ func TestSubmitBadProjectNoRawError(t *testing.T) {
 func TestSubmitConfigTemplateMismatchIs422(t *testing.T) {
 	fx := newServerFx(t)
 	ctx := context.Background()
-	if err := fx.st.PutCIConfig(ctx, "p1", "cfg-mismatch", "2", []byte(`{"schemaVersion":2,"vm":{"template":950}}`)); err != nil {
+	if err := fx.st.PutCIConfig(ctx, "p1", testSHA("cfg-mismatch"), "2", []byte(`{"schemaVersion":2,"vm":{"template":950}}`)); err != nil {
 		t.Fatal(err)
 	}
 	admin := fx.adminPAT()
 	rec := fx.do("POST", "/v1/runs", "", admin, "k-tpl",
-		`{"project":"p1","tarSha":"tar1","configSha":"cfg-mismatch","flags":{}}`)
+		fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q,"flags":{}}`, testSHA("tar1"), testSHA("cfg-mismatch")))
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"config_template_mismatch"`) {
 		t.Fatalf("template mismatch: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1489,7 +1498,7 @@ func TestSubmitConfigTemplateMismatchIs422(t *testing.T) {
 func TestSubmitBadFlagsIs422(t *testing.T) {
 	fx := newServerFx(t)
 	admin := fx.adminPAT()
-	rec := fx.do("POST", "/v1/runs", "", admin, "k-bad-flags", `{"project":"p1","tarSha":"tar1","configSha":"cfg1","flags":{"norestart":true}}`)
+	rec := fx.do("POST", "/v1/runs", "", admin, "k-bad-flags", fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q,"flags":{"norestart":true}}`, testSHA("tar1"), testSHA("cfg1")))
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"bad_flags"`) {
 		t.Fatalf("bad flags: %d %s", rec.Code, rec.Body.String())
 	}

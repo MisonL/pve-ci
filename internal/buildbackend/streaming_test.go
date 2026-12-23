@@ -319,3 +319,36 @@ func TestDownloadProductsReportsEarlyReaderClose(t *testing.T) {
 		t.Fatalf("err = %v, want sha mismatch", err)
 	}
 }
+
+// 构建本身失败时，defer 里 cleanup 的错误此前被整个丢掉：远端目录泄漏没人知道。
+// 失败必须同时保留原始分类（sentinel 不变）并点名残留目录。
+func TestWindowsBuildCleanupResidueNotSwallowedOnBuildFailure(t *testing.T) {
+	req := okRequest(t)
+	var cleanupCalls int
+	ex := &fakeExec{stepFn: func(index int, argv []string) fakeStep {
+		switch index {
+		case 0:
+			return fakeStep{stdout: "go1.27.5 windows/amd64"}
+		case 1:
+			nonce := securityNonce(decodeEncodedCommands(argv))
+			return fakeStep{stdout: "PVECI-" + nonce + " BUILDFAIL compile failed\n", err: exitError{code: 3}}
+		case 2:
+			// killUnfinished 的 run.pid 读取：目录不在 → 无需 kill
+			return fakeStep{stdout: ""}
+		default:
+			cleanupCalls++
+			if cleanupCalls == 1 {
+				return fakeStep{} // rd 成功
+			}
+			return fakeStep{stdout: "PVECI-CLEANUP-RESIDUE\n"}
+		}
+	}}
+	b := newWindowsCI(okConfig(), ex.fn)
+	_, err := b.Build(context.Background(), req)
+	if !errors.Is(err, ErrBuildFailed) {
+		t.Fatalf("err = %v, want original ErrBuildFailed classification kept", err)
+	}
+	if !strings.Contains(err.Error(), "still present") {
+		t.Fatalf("err = %v, cleanup residue on the failure path was swallowed", err)
+	}
+}

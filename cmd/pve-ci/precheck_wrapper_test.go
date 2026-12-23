@@ -75,3 +75,24 @@ func TestWrapperConfigFailureWritesAlert(t *testing.T) {
 		t.Fatalf("alert must record config failure: %s", b)
 	}
 }
+
+// R3-CLI：其余动词都拒绝位置参数，precheck-wrapper 也必须拒绝——
+// `pve-ci precheck-wrapper stray.json` 此前静默忽略参数、照常按 ci.json 判定就绪，
+// 正是 client_exit.go 注释里点名的病灶（用户以为传了自己的文件）。
+func TestPrecheckWrapperRejectsPositional(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PVE_CI_STATE_DIR", dir)
+	var code int
+	out := captureStderr(t, func() {
+		code = runPrecheckWrapper([]string{"--config", filepath.Join(dir, "missing.json"), "stray.json"})
+	})
+	if code != 30 {
+		t.Fatalf("positional arg: exit = %d, want 30; stderr=%s", code, out)
+	}
+	if !strings.Contains(out, "不接受位置参数") {
+		t.Fatalf("stderr = %q, want positional rejection message", out)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, "alerts")); len(entries) != 0 {
+		t.Fatalf("positional rejection must not write an alert: %v", entries)
+	}
+}

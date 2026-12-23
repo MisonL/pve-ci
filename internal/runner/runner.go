@@ -39,8 +39,7 @@ type Request struct {
 	Project   string
 	SourceDir string
 	SourceTar string
-	// ContentSHA 是服务端解包清单的内容摘要（与 pre_key 同源）。
-	// 为空时才回退到对 tar 字节做 sha（本地 CLI 路径）。
+	// ContentSHA 是服务端解包清单的内容摘要（与 pre_key 同源），必填。
 	ContentSHA  string
 	CIConfig    []byte
 	VMID, Epoch int
@@ -263,11 +262,9 @@ func buildRequest(req Request, ci *ciproj.Project, idIn pipeline.IdentityInputs)
 func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Request) (pipeline.IdentityInputs, error) {
 	srcSHA := req.ContentSHA
 	if srcSHA == "" {
-		var err error
-		srcSHA, err = fileSHA(req.SourceTar)
-		if err != nil {
-			return pipeline.IdentityInputs{}, fmt.Errorf("source sha: %w", err)
-		}
+		// 此前在这里回退成对 tar 字节做 sha：那和 pre_key 同源的 ContentSHA 不是同一个东西，
+		// 缓存键会静默错位。所有调用方都由服务端解包清单给出该值，缺失就是内部错误。
+		return pipeline.IdentityInputs{}, fmt.Errorf("content sha missing: runner request has no server content digest")
 	}
 	tplCfg, err := r.d.T.QmConfig(ctx, r.d.Cfg.VMID.Template)
 	if err != nil {
@@ -386,19 +383,6 @@ func GuestAssetsSHA() (string, error) {
 		}
 		fmt.Fprintf(h, "%d:%s%d:", len(name), path.Base(name), len(b))
 		h.Write(b)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func fileSHA(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

@@ -15,7 +15,9 @@ const (
 	ActionManageClusters Action = "manage_clusters"
 	ActionReadAudit      Action = "read_audit"
 	ActionReap           Action = "reap"
-	ActionDestroy        Action = "destroy"
+	// ActionExtendRetention：no-destroy / keep-on-failure 延长现场保留（spec §12.2 破坏性操作）。
+	ActionExtendRetention Action = "extend_retention"
+	ActionDestroy         Action = "destroy"
 )
 
 var ranks = map[string]int{"viewer": 1, "runner": 2, "maintainer": 3, "admin": 4}
@@ -33,7 +35,7 @@ var projectAllowed = map[string]map[Action]bool{
 	"admin": {
 		ActionReadRun: true, ActionReadLogs: true, ActionSubmitRun: true, ActionCancelOwn: true,
 		ActionCancelOther: true, ActionPublishConfig: true, ActionManageMembers: true,
-		ActionManageTokens: true, ActionReadAudit: true,
+		ActionManageTokens: true, ActionReadAudit: true, ActionExtendRetention: true,
 	},
 }
 

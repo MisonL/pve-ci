@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,7 +120,7 @@ func TestReadJSONErrorIsFixedMessage(t *testing.T) {
 func TestUnknownProjectRejectedOnSubmitAndUpload(t *testing.T) {
 	fx := newServerFx(t)
 	admin := fx.adminPAT()
-	if rec := fx.do("POST", "/v1/runs", "", admin, "k-ghost", `{"project":"ghost","tarSha":"tar1","configSha":"cfg1"}`); rec.Code != http.StatusNotFound {
+	if rec := fx.do("POST", "/v1/runs", "", admin, "k-ghost", fmt.Sprintf(`{"project":"ghost","tarSha":%q,"configSha":%q}`, testSHA("tar1"), testSHA("cfg1"))); rec.Code != http.StatusNotFound {
 		t.Fatalf("submit unknown project: %d %s", rec.Code, rec.Body.String())
 	}
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader([]byte("not-a-tar")))
@@ -226,7 +227,7 @@ func TestOrgPATRoleCeilingWithinProject(t *testing.T) {
 		t.Fatalf("project viewer must not publish config: %d %s", rec.Code, rec.Body.String())
 	}
 	// 提交同理：runner 及以上
-	if rec := fx.do("POST", "/v1/runs", "", pat, "k-mt", `{"project":"p1","tarSha":"tar1","configSha":"cfg1"}`); rec.Code != http.StatusForbidden {
+	if rec := fx.do("POST", "/v1/runs", "", pat, "k-mt", fmt.Sprintf(`{"project":"p1","tarSha":%q,"configSha":%q}`, testSHA("tar1"), testSHA("cfg1"))); rec.Code != http.StatusForbidden {
 		t.Fatalf("project viewer must not submit: %d %s", rec.Code, rec.Body.String())
 	}
 }

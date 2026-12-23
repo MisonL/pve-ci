@@ -5,7 +5,6 @@ import (
 	"flag"
 	"net/http"
 
-	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/client"
 	"github.com/MisonL/pve-ci/internal/cliexit"
 )
@@ -29,9 +28,6 @@ func serverErrorExit(err error) int {
 		if cerr.Status >= 400 && cerr.Status < 500 {
 			return cliexit.SchemaInvalid
 		}
-	}
-	if errors.Is(err, auth.ErrForbidden) {
-		return cliexit.SchemaInvalid
 	}
 	return cliexit.Infra
 }

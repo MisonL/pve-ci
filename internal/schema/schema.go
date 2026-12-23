@@ -9,6 +9,7 @@ var (
 	projectSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 	runIDRE       = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}-[a-z0-9]{1,64}-[a-z0-9]{4,8}$`)
 	clusterIDRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	nodeNameRE    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 )
 
 // ValidHex64 reports whether s is a lowercase 64-char hex digest.
@@ -22,3 +23,8 @@ func ValidRunID(s string) bool { return runIDRE.MatchString(s) }
 
 // ValidClusterID reports whether s is a valid cluster id.
 func ValidClusterID(s string) bool { return clusterIDRE.MatchString(s) }
+
+// ValidNodeName reports whether s is a valid PVE node short name. Node names are
+// spliced into pvesh paths (/nodes/<node>/...) and sent to the host wrapper, so they
+// get the same grammar guard as storage names (letters, digits, hyphen, <= 63 chars).
+func ValidNodeName(s string) bool { return nodeNameRE.MatchString(s) }

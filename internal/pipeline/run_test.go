@@ -39,11 +39,14 @@ type fwVM struct {
 }
 
 type FakeWorld struct {
-	Calls            []string
-	VMs              map[int]*fwVM
-	Digests          map[int]string
-	Storage          map[string]bool
-	StageExit        int
+	Calls     []string
+	VMs       map[int]*fwVM
+	Digests   map[int]string
+	Storage   map[string]bool
+	StageExit int
+	// StageExitQueue 按调用次序给出 stage-verify 的退出码（用尽后回落到 StageExit）：
+	// 需要「第一轮失败、第二轮走通」这种只有瞬时失败才会出现的覆盖问题才用得上。
+	StageExitQueue   []int
 	PreExit          int
 	PrechecksJSON    string
 	PrechecksReadErr error
@@ -54,18 +57,25 @@ type FakeWorld struct {
 	KeepResidue      bool
 	WaterPct         string
 	DestroyErr       error
-	PveshErr         error
-	ConfigErr        map[int]error
-	PingFail         bool
-	ISOSha           string
-	ISODeleteStuck   bool
-	LastCloneDesc    string
-	LastCloneVMID    int
-	MirrorPayload    string
-	Clones           []string
-	IPTmpRemoved     bool
-	DestroyCtxErr    string
-	TaskStatusJSON   string
+	// DestroyErrQueue 按调用次序注入失败（用掉即止）：只有恒定失败时最后一轮 teardown
+	// 也会失败，掩盖「中间某轮漏清、后一轮成功」这类被覆盖的问题。
+	DestroyErrQueue []error
+	PveshErr        error
+	ConfigErr       map[int]error
+	PingFail        bool
+	// PingFailOnce 只让第一次 ping 失败：用于「第一轮漏清、第二轮走通」这类
+	// 多轮场景（恒定失败时第二轮根本起不来，覆盖不到证据合并的问题）。
+	PingFailOnce   bool
+	pingsDone      int
+	ISOSha         string
+	ISODeleteStuck bool
+	LastCloneDesc  string
+	LastCloneVMID  int
+	MirrorPayload  string
+	Clones         []string
+	IPTmpRemoved   bool
+	DestroyCtxErr  string
+	TaskStatusJSON string
 }
 
 func NewFakeWorld() *FakeWorld {
@@ -73,6 +83,17 @@ func NewFakeWorld() *FakeWorld {
 }
 
 func (w *FakeWorld) rec(s string) { w.Calls = append(w.Calls, s) }
+
+func (w *FakeWorld) pingFails() bool {
+	if w.PingFail {
+		return true
+	}
+	if w.PingFailOnce {
+		w.pingsDone++
+		return w.pingsDone == 1
+	}
+	return false
+}
 func (w *FakeWorld) index(s string) int {
 	for i, c := range w.Calls {
 		if c == s {
@@ -162,7 +183,13 @@ func (w *FakeWorld) QmDestroy(ctx context.Context, p pvetransport.QmDestroyParam
 	if ctx.Err() != nil {
 		w.DestroyCtxErr = ctx.Err().Error()
 	}
-	if w.DestroyErr != nil {
+	if len(w.DestroyErrQueue) > 0 {
+		qerr := w.DestroyErrQueue[0]
+		w.DestroyErrQueue = w.DestroyErrQueue[1:]
+		if qerr != nil {
+			return "", qerr
+		}
+	} else if w.DestroyErr != nil {
 		return "", w.DestroyErr
 	}
 	vm := w.VMs[p.VMID]
@@ -264,7 +291,12 @@ func (w *FakeWorld) GuestExecSync(_ context.Context, vmid, _ int, argv []string)
 		return pvetransport.ExecResult{Exited: true, ExitCode: 0, OutData: []byte("GUID=G-1 BOOT=B-2026")}, nil
 	case strings.Contains(script, "stage-verify"):
 		w.rec("stage-verify")
-		return pvetransport.ExecResult{Exited: true, ExitCode: w.StageExit}, nil
+		code := w.StageExit
+		if len(w.StageExitQueue) > 0 {
+			code = w.StageExitQueue[0]
+			w.StageExitQueue = w.StageExitQueue[1:]
+		}
+		return pvetransport.ExecResult{Exited: true, ExitCode: code}, nil
 	case strings.Contains(script, "pre-checks"):
 		w.rec("pre-checks")
 		return pvetransport.ExecResult{Exited: true, ExitCode: w.PreExit, OutData: []byte(w.PrechecksJSON)}, nil
@@ -1559,5 +1591,35 @@ func TestRetryLeakedVMDoesNotClaimTeardown(t *testing.T) {
 	}
 	if v.NextAction == nil || *v.NextAction != "run-reap" {
 		t.Fatalf("nextAction = %v, want run-reap (a leaked VM needs reaping)", v.NextAction)
+	}
+}
+
+// R3-3：重试轮的清理失败不能被后一轮的成功覆盖。verdict.cleanup 是本 run「有没有留下 VM」
+// 的唯一证明：谎报 destroyed=true 会让泄漏的 VM 无人回收，还会带着这个假证明进结果缓存。
+func TestRetryRoundCleanupFailureIsNotOverwrittenByLaterSuccess(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.StageExitQueue = []int{5, 0} // 第一轮 stage 失败触发重试，第二轮走通
+	fx.w.DestroyErrQueue = []error{errors.New("destroy busy")}
+	// v1 扫描取号：第二轮拿到另一个号，于是第一轮漏下的那台只能靠 cleanup 证据追认。
+	next := 900
+	fx.d.AllocVM = func(context.Context) (int, error) { next++; return next, nil }
+
+	v, _ := fx.run(t, RunOptions{})
+	if len(v.Attempts) != 1 {
+		t.Fatalf("attempts = %+v, want 1（第一轮失败，第二轮成功不记入 attempts）", v.Attempts)
+	}
+	// 第二轮步骤虽然走通，但第一轮漏下的 VM 还在：终态不能是 passed（那样会带病进
+	// 结果缓存），必须降为 infra_failed 并给出 run-reap。
+	if v.Status != verdict.StatusFailed || v.FailureClass == nil || *v.FailureClass != verdict.FCInfraFailed {
+		t.Fatalf("status=%s class=%v, want failed/infra_failed（第一轮泄漏的 VM 未被回收）", v.Status, v.FailureClass)
+	}
+	if v.Cleanup.Destroyed {
+		t.Fatalf("cleanup 声称销毁完成，但第一轮留下了一台 VM：%+v", v.Cleanup)
+	}
+	if v.Checks.Teardown {
+		t.Fatal("checks.teardown 必须保持 false：任何一轮漏清都不是「清理完成」")
+	}
+	if v.NextAction == nil || *v.NextAction != "run-reap" {
+		t.Fatalf("nextAction = %v, want run-reap（残留 VM 要有人收）", v.NextAction)
 	}
 }

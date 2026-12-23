@@ -74,9 +74,22 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusUnprocessableEntity, "bad_request", "tarSha and configSha are required")
 		return
 	}
+	// spec §25.2：摘要是 sha256 的 64 位小写 hex。形状不对就在入口拦掉，
+	// 别让它进存储层再回一个「快照找不到」——那会把「字段拼错」说成「没上传」。
+	if !schema.ValidHex64(body.TarSHA) || !schema.ValidHex64(body.ConfigSHA) {
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_snapshot_ref",
+			"tarSha and configSha must be 64-character lowercase hex sha256")
+		return
+	}
 	if !s.can(r.Context(), sub, body.Project, auth.ActionSubmitRun) {
 		s.auditDenied(r, sub.ID, "submit_run", body.Project)
 		s.writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
+		return
+	}
+	// spec §12.2：延长失败现场保留是破坏性操作，要求 project admin 或 org admin。
+	// 不设这道门，runner 反复带旗提交就能把失败 VM 钉在 900-999 池上占住并发额度。
+	if wantsExtendedRetention(body.Flags) && !s.can(r.Context(), sub, body.Project, auth.ActionExtendRetention) {
+		s.deny(w, r, sub.ID, "submit_run", body.Project, "retention flags require project admin")
 		return
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), body.Project); errors.Is(gerr, store.ErrNotFound) {
@@ -575,4 +588,21 @@ func (s *Server) listClusters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, clusters)
+}
+
+// wantsExtendedRetention 只看两个延长保留的旗标是否被置真。flags 本身是否合法
+// 由 worker 的 canonicalFlagsJSON 负责（未知键与坏 JSON 在那里退 422 bad_flags），
+// 所以这里解析失败按「没有旗标」处理：那种提交根本建不出 run，不构成绕过。
+func wantsExtendedRetention(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var f struct {
+		KeepOnFailure bool `json:"keepOnFailure"`
+		NoDestroy     bool `json:"noDestroy"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return false
+	}
+	return f.KeepOnFailure || f.NoDestroy
 }

@@ -528,6 +528,11 @@ func TestLogoutWithPATKeepsSessionFile(t *testing.T) {
 	if !strings.Contains(out, "API token") {
 		t.Fatalf("stderr = %q, want PAT note", out)
 	}
+	// R3-6：服务端 logout 只吊销 cookie 会话，用 PAT 打它会回 400 no_session。
+	// 客户端知道自己这次是 token 认证，就不该发出这个必然失败的请求。
+	if rs.seen("POST /v1/logout") {
+		t.Fatalf("requests = %v, want no logout call when authenticating with a PAT", rs.requests())
+	}
 }
 
 // R2-CLI-10：stdin 上传超过服务端上限要按参数问题（30）结束，而不是 infra（20）——

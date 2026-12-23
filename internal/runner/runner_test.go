@@ -302,3 +302,21 @@ func TestIdentityInputsRejectsBadNodeStatus(t *testing.T) {
 		}
 	}
 }
+
+// ContentSHA 为空时此前回退到对 tar 字节做 sha：和 pre_key 同源的 ContentSHA 不是同一个东西，
+// 而且 3 个调用方都必然给出该值——死路径上的静默 fallback 必须改成明确报错。
+func TestIdentityRejectsMissingContentSHA(t *testing.T) {
+	tr := pvetransport.NewFake().
+		On("QmConfig", []byte("name: tpl\n"), nil).
+		On("PveshGet", []byte(`{"pveversion":"9.3.1"}`), nil)
+	cfg := &config.Config{}
+	cfg.VMID.Template = 899
+	r := New(Deps{T: tr, Cfg: cfg})
+	_, err := r.identityInputs(context.Background(), nil, Request{
+		RunID:     "20261216T010101-demo-abcd",
+		SourceTar: filepath.Join(t.TempDir(), "exists.tar"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "content sha") {
+		t.Fatalf("err = %v, want content sha required error", err)
+	}
+}

@@ -537,7 +537,7 @@ func (s *Server) adminAddCluster(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &body) {
 		return
 	}
-	if !schema.ValidClusterID(body.ID) || body.Node == "" {
+	if !schema.ValidClusterID(body.ID) || !schema.ValidNodeName(body.Node) {
 		s.writeErr(w, http.StatusUnprocessableEntity, "bad_cluster", "invalid cluster id or node")
 		return
 	}

@@ -40,6 +40,11 @@ func runPrecheckWrapper(args []string) int {
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		// 参数就是不对，不进入「不就绪」的告警路径：那是给调度器看的事实，不能拿来
+		// 掩盖一次拼错的调用。
+		return 30
+	}
 
 	cfg, err := loadConfig(*cfgPath)
 	var res preflight.Result
