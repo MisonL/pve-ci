@@ -37,6 +37,7 @@ func TestSnapshotScanBudgetExceeded(t *testing.T) {
 	}
 
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader(buf.Bytes()))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.Header.Set("X-Project", "p1")

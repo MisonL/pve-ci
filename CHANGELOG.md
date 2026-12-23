@@ -135,6 +135,33 @@
 
 ### Fixed
 
+- 第二轮全维度复评（server/auth/store）：
+  - 认证：登录速率窗口与账号锁定分开（429 + `Retry-After` / 423 + `Retry-After`，此前混成一个
+    `locked`，客户端按锁定退避会白等）；口令错误与存储故障不再一起报 401（DB 故障回 500，
+    不把「服务坏了」说成「口令错了」）；停用账号与改密的「会话清理 + 令牌吊销」合进同一事务
+    （此前半途中止会留下「人已停用、旧 PAT 仍能用」）。
+  - 授权：PAT 签发上限只对 PAT 生效（spec §25.3「不得高于自己当前角色」）——一枚 org viewer PAT
+    此前能换出 project admin 凭据；会话签发仍按项目内角色计，org runner 的项目管理员不被误伤。
+    maintainer 获得 `read_audit`（§12.2「看本项目审计」）并可查看/吊销**自己**的项目 PAT；
+    `capacity` 从「仅组织管理员」改为按可读项目过滤分配行（§12.1 跨项目不可见优先）。两处口径写进 spec。
+  - 快照上传契约（spec §25.1）：非 `application/x-tar` 回 415；请求体超限回 413 `snapshot_too_large`、
+    tar 结构超限回 400 `archive_too_large`（此前两者都塌成 400，客户端分不清该缩包还是该改上限）；
+    存储故障不再被写成 400 `invalid_snapshot`；跨项目引用他人快照以 403 拒绝（此前是 422 unknown）。
+    run id 语法收敛到 `schema.runIDRE` 一份出处（slug 段 `{1,64}`、后缀 `{4,8}`），spec §25.2 同步。
+  - 审计：签发 PAT 的令牌行与审计行同事务（审计写失败不再留下无主的孤儿令牌）；`audit()` 改用
+    `context.WithoutCancel` + 5s 上限并把写失败记进日志（请求取消不再让审计静默丢失）；
+    登录失败审计挪到锁外写（一次慢写不再把所有登录串行化）。
+  - 请求体：`readJSON` 拒绝尾部多余 JSON 文档（此前只解第一个对象，其余静默丢弃），超限仍报 413；
+    `waitRun` 的 `timeout` 非正整数回 400，而不是当成 0 立刻 408。
+  - 单写者租约：按分钟刷心跳（TTL 只有 2 分钟，此前启动两分钟后 `leader.json` 就是过期状态，
+    接管判定与告警失去依据）；监听失败改为先取消、等 worker 收尾后再以非 0 退（提前返回会在
+    teardown 未完成时释放写锁，第二个实例带着半死的 VM 现场接管）；该决策抽出 `supervise` 以便回归。
+  - 存储：`DeleteProject` 一并清 `token_issue`（残留行会以已删项目为键占住幂等槽）。
+  - `X-Forwarded-Proto: https` 参与 cookie `Secure` 判定（反代终结 TLS 时不再下发可明文传输的会话 cookie）。
+  - 文档与代码对齐：spec §20.1 把「请求体超限」写成 422，与 §25.1 的 413 自相矛盾，按实现收敛为
+    413（超限）/ 415（媒体类型不对）/ 400（JSON 本身坏）/ 422（领域规则不接受）；§12.2 与 §25.2 同步。
+
+
 - 第二轮全维度复评（CLI/配置/Web/构建/pipeline/worker/deploy）：
   - CLI 与配置：配置加载失败统一退 30（与 server 同口径）；`--state-dir` 认单横线且缺值/后跟
     旗标时报错；本地动词与 `server`/`server migrate` 拒绝位置参数；`logs` 归档不存在退 30；

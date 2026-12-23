@@ -303,3 +303,119 @@ func TestInflightAttemptsCountTowardLockout(t *testing.T) {
 	close(release)
 	wg.Wait()
 }
+
+// R2-SRV-16：停用→重新启用、改口令后，旧会话与旧 PAT 都不得复活。
+func TestDisableEnableAndPasswordChangeDoNotReviveOldCredentials(t *testing.T) {
+	a, st := newAuthInternal(t)
+	ctx := context.Background()
+	uid, err := a.CreateUser(ctx, "alice", "pw-alice-1", "runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := a.Login(ctx, "alice", "pw-alice-1", "cli", "192.0.2.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokID, pat, err := a.CreateToken(ctx, &Subject{ID: uid, Name: "alice", OrgRole: "admin"}, "", "runner", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DisableUser(ctx, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.EnableUser(ctx, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, sess, ""); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("old session revived after disable/enable: %v", err)
+	}
+	if _, err := a.Authenticate(ctx, "", pat); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("old PAT revived after disable/enable: %v", err)
+	}
+	if err := a.ChangePassword(ctx, uid, "pw-alice-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Login(ctx, "alice", "pw-alice-1", "cli", "192.0.2.5"); !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("old password still works: %v", err)
+	}
+	if _, err := a.Authenticate(ctx, "", pat); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("old PAT survived password change: %v", err)
+	}
+	toks, err := st.ListTokens(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tk := range toks {
+		if tk.ID == tokID {
+			found = true
+			if tk.RevokedAt.IsZero() {
+				t.Fatalf("token %s not revoked", tokID)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("token %s disappeared from the store", tokID)
+	}
+}
+
+// R2-SRV-12：按 IP 的速率窗口不是账号锁定 —— 前者是「你发太快了」(429)，
+// 后者是「这个账号被锁了」(423)。混成一个错误，客户端就无法区分退避还是换凭据。
+func TestRateLimitedLoginIsDistinctFromLockout(t *testing.T) {
+	a, _ := newAuthInternal(t)
+	ctx := context.Background()
+	var err error
+	for i := 0; i < 11; i++ {
+		_, _, err = a.Login(ctx, fmt.Sprintf("probe%d", i), "wrong-password", "ua", "198.51.100.77")
+		if i < 10 && !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("attempt %d: %v, want bad credentials", i, err)
+		}
+	}
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("11th attempt: %v, want ErrRateLimited", err)
+	}
+	if d := a.RateRetryAfter("198.51.100.77"); d <= 0 {
+		t.Fatalf("RateRetryAfter = %v, want > 0", d)
+	}
+	// 换一个 IP：不受这个窗口影响，也不该被记成锁定。
+	if _, _, err := a.Login(ctx, "probe0", "wrong-password", "ua", "198.51.100.78"); errors.Is(err, ErrLocked) {
+		t.Fatalf("other IP inherited the rate window: %v", err)
+	}
+}
+
+// R2-SRV-19：审计的 DB 写不能在 a.mu 里 —— 一次慢写会把所有登录串行化。
+func TestRecordFailureDefersAuditWriteOutsideLock(t *testing.T) {
+	a, st := newAuthInternal(t)
+	ctx := context.Background()
+	a.mu.Lock()
+	writeAudit := a.recordFailure(ctx, "admin", "198.51.100.79")
+	if n, _ := st.CountAudit(ctx, "login_failed"); n != 0 {
+		a.mu.Unlock()
+		t.Fatal("recordFailure must not write the audit row while the lock is held")
+	}
+	a.mu.Unlock()
+	writeAudit()
+	if n, _ := st.CountAudit(ctx, "login_failed"); n != 1 {
+		t.Fatalf("after releasing the lock the audit row must be written, got %d", n)
+	}
+}
+
+// R2-SRV-10：令牌与签发审计必须同事务。审计写失败时留下孤儿令牌，
+// 等于凭空多出一枚没人知道、也没法通过正常路径吊销的凭据。
+func TestCreateTokenAuditFailureLeavesNoToken(t *testing.T) {
+	t.Setenv("PVE_CI_FAULT_ALLOW", "1")
+	t.Setenv("PVE_CI_FAULT", "audit_fail")
+	a, st := newAuthInternal(t)
+	ctx := context.Background()
+	if _, _, err := a.CreateToken(ctx, &Subject{ID: "u_admin", Name: "admin", OrgRole: "admin"},
+		"p1", "runner", time.Hour); err == nil {
+		t.Fatal("audit_fail must fail the issuance")
+	}
+	toks, err := st.ListTokens(ctx, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(toks) != 0 {
+		t.Fatalf("orphan tokens after failed issuance: %d", len(toks))
+	}
+}

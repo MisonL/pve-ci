@@ -4,13 +4,27 @@ package server
 import (
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/schema"
 	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
 )
+
+// tarContentType 是快照上传与源码包下载共用的媒体类型（spec §25.1）：
+// 判定与写头用同一个常量，改一边不会让另一边悄悄失配。
+const tarContentType = "application/x-tar"
+
+// isTarContentType 判定 Content-Type 是否是 application/x-tar（可带参数）。
+// 缺失或解析失败都算不合格：spec §25.1 的上传契约只认这一个类型。
+func isTarContentType(raw string) bool {
+	mt, _, err := mime.ParseMediaType(strings.TrimSpace(raw))
+	return err == nil && mt == tarContentType
+}
 
 // limits 给客户端一个认证后可读的上限视图。CLI 需要在大文件上传前知道服务端会拒到
 // 什么程度：超限的流式上传被服务端中途断开时，客户端只会看到一个网络错误，看不出原因。
@@ -41,6 +55,13 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusServiceUnavailable, "not_ready", "snapshot store unavailable")
 		return
 	}
+	// spec §25.1：只接受 application/x-tar。带错类型的请求不是「快照太大」也不是「快照坏了」，
+	// 回 415 让客户端换 Content-Type，而不是去截文件。
+	if !isTarContentType(r.Header.Get("Content-Type")) {
+		s.writeErr(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
+			"Content-Type must be application/x-tar")
+		return
+	}
 	limit := s.cfg.MaxSourceBytes
 	if r.ContentLength > limit {
 		s.writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large",
@@ -50,9 +71,15 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	actor := store.ProjectActor{ProjectID: project, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)}
 	row, err := s.cfg.Source.SaveAuthorized(r.Context(), actor, http.MaxBytesReader(w, r.Body, limit), limit)
 	switch {
-	case errors.Is(err, source.ErrArchiveTooLarge):
+	case errors.Is(err, source.ErrBodyTooLarge):
+		// 请求体超过 MaxSourceBytes：客户端能把文件改小或换传输方式，重试同一个包没有意义。
 		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "too_large"})
 		s.writeErr(w, http.StatusRequestEntityTooLarge, "snapshot_too_large", "snapshot exceeds limits")
+		return
+	case errors.Is(err, source.ErrArchiveTooLarge):
+		// tar 结构超限（单条目/总量/条目数）：是坏包，不是大上传 —— spec §25.1 的 400 archive_too_large。
+		s.audit(r.Context(), sub.ID, "snapshot_upload", project, "denied", map[string]any{"reason": "archive_too_large"})
+		s.writeErr(w, http.StatusBadRequest, "archive_too_large", "snapshot exceeds structural limits")
 		return
 	case isMaxBytesError(err):
 		// 无 Content-Length 的分块上传超限：MaxBytesReader 的错误此前落到通用分支，
@@ -89,9 +116,15 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
 		return
 	case err != nil:
-		// 解包截断等客户端错误与磁盘/存储错误混在一起：详情只进服务端日志，不回显路径。
-		s.logf("uploadSnapshot %s: %v", project, err)
-		s.writeErr(w, http.StatusBadRequest, "invalid_snapshot", "invalid snapshot archive")
+		// 只有归档读取本身的意外截断/损坏属于 400（tar 头损坏在 Validate 里归入
+		// ErrUnsupportedEntry；这里兜住正文截断的 io.ErrUnexpectedEOF）。
+		// 其余（context 取消、磁盘满、SQLite 故障、commit 锁失败）是服务端故障，
+		// 必须 500，否则客户端会把服务端故障当成坏归档去原样重试。
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			s.writeErr(w, http.StatusBadRequest, "invalid_snapshot", "invalid snapshot archive")
+			return
+		}
+		s.internalErr(w, r, "uploadSnapshot", err)
 		return
 	}
 	s.audit(r.Context(), sub.ID, "snapshot_upload", project, "ok", map[string]any{"tarSha": row.TarSHA})

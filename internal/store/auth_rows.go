@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/MisonL/pve-ci/internal/faults"
 )
 
 // User is a local account row.
@@ -189,6 +191,31 @@ func (s *Store) InsertToken(ctx context.Context, v Token) error {
 	return err
 }
 
+// InsertTokenAudited 在同一事务里插令牌与审计行：审计写失败不会留下孤儿令牌。
+func (s *Store) InsertTokenAudited(ctx context.Context, v Token, actor, action, target string) error {
+	if faults.Enabled("audit_fail") {
+		return errors.New("store: injected audit write failure")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO tokens(id, project_id, subject, role, secret_hash, created_at, expires_at, revoked_at)
+		 VALUES(?,?,?,?,?,?,?,0)`,
+		v.ID, v.ProjectID, v.Subject, v.Role, v.SecretHash, s.timeToDB(v.CreatedAt), s.timeToDB(v.ExpiresAt)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO audit_log(at, actor, action, target, result, detail_json) VALUES(?,?,?,?,?,?)`,
+		s.now().UnixNano(), boundAuditField(actor, MaxAuditFieldLen), action,
+		boundAuditField(target, MaxAuditFieldLen), "ok", "{}"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) TokenByHash(ctx context.Context, hash string) (*Token, error) {
 	var v Token
 	var created, exp, rev, used int64
@@ -246,4 +273,50 @@ func (s *Store) ListTokens(ctx context.Context, projectID string) ([]Token, erro
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// DisableUserTx 在同一事务里停用账号、删会话、吊销 PAT：中途失败不会让旧凭据复活。
+func (s *Store) DisableUserTx(ctx context.Context, id string, at time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE users SET status='disabled' WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE subject=? AND revoked_at=0`, at.UnixNano(), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ChangePasswordTx 在同一事务里改口令、删会话、吊销 PAT。
+func (s *Store) ChangePasswordTx(ctx context.Context, id, hash string, at time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE users SET password_hash=? WHERE id=?`, hash, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE subject=? AND revoked_at=0`, at.UnixNano(), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

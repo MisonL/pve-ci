@@ -279,8 +279,10 @@ func TestSaveEnforcesSizeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := s.Save(ctx, "demo", "actor", f, 1024); !errors.Is(err, ErrArchiveTooLarge) {
-		t.Fatalf("size: %v", err)
+	// 请求体超过 MaxSourceBytes 是「上传太大」(413)，与 tar 结构超限
+	// （单条目/总量/条目数，400 archive_too_large）必须能分开：spec §25.1。
+	if _, err := s.Save(ctx, "demo", "actor", f, 1024); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("size: %v, want ErrBodyTooLarge", err)
 	}
 }
 

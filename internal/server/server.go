@@ -143,7 +143,7 @@ func securityHeaders(h http.Handler) http.Handler {
 			"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "+
 				"img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		// TLS 直连或在反向代理上终止 TLS（X-Forwarded-Proto）时都发 HSTS。
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if servingHTTPS(r) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		h.ServeHTTP(w, r)
@@ -161,11 +161,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if ok, retry := s.rateAllowed(clientIP(r)); !ok {
 		// spec §25.4/§限流：429 要带 Retry-After，否则客户端只能盲等重试；并要留痕。
-		secs := int(math.Ceil(retry.Seconds()))
-		if secs < 1 {
-			secs = 1
-		}
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		setRetryAfter(w, retry)
 		s.auditAnonDenied(r, "rate_limited")
 		s.writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 		return
@@ -186,14 +182,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	sub, err := s.cfg.Auth.Authenticate(ctx, tok, bearer)
 	if err != nil {
-		s.auditAuthFailure(r)
-		s.writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
+		if errors.Is(err, auth.ErrUnauthenticated) {
+			s.auditAuthFailure(r)
+			s.writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
+		} else {
+			// 存储故障不是「凭据错误」：报 500 而不是 401，也不要往 authenticate
+			// 拒绝审计里灌假失败记录（运维需要看到这是后端故障）。
+			s.internalErr(w, r, "authenticate", err)
+		}
 		return
 	}
 	if isUnsafe(r.Method) && bearer == "" {
 		if err := s.cfg.Auth.CheckCSRF(ctx, tok, r.Header.Get("X-CSRF-Token")); err != nil {
-			s.auditDenied(r, sub.ID, "csrf", r.URL.Path)
-			s.writeErr(w, http.StatusForbidden, "csrf_required", "missing or invalid CSRF token")
+			if errors.Is(err, auth.ErrUnauthenticated) {
+				s.auditDenied(r, sub.ID, "csrf", r.URL.Path)
+				s.writeErr(w, http.StatusForbidden, "csrf_required", "missing or invalid CSRF token")
+			} else {
+				s.internalErr(w, r, "checkCSRF", err)
+			}
 			return
 		}
 	}
@@ -309,7 +315,7 @@ func (s *Server) auditAnonDenied(r *http.Request, action string) {
 	}
 	s.authFailAt[key] = now
 	s.mu.Unlock()
-	_ = s.cfg.Store.AppendAudit(r.Context(), "", action, ip, "denied", nil)
+	_ = s.audit(r.Context(), "", action, ip, "denied", nil)
 }
 
 // auditAuthFailure 给认证失败留痕（按 IP 限频，见 auditAnonDenied）。
@@ -496,15 +502,26 @@ func (s *Server) readJSON(w http.ResponseWriter, r *http.Request, dst any) bool 
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		if isMaxBytesError(err) {
-			s.writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
-			return false
-		}
-		// 固定文案：解码器错误会带偏移/原始片段，属于实现细节，只走日志脱敏不失真的出口。
-		s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
-		return false
+		return s.rejectJSON(w, err)
+	}
+	// 尾部多一个 JSON 文档也是坏请求：此前只解第一个对象，后面的内容静默丢弃。
+	// 第二段若因超过 4 MiB 而读失败，同样报 413 而不是笼统的 400。
+	var extra any
+	if derr := dec.Decode(&extra); !errors.Is(derr, io.EOF) {
+		return s.rejectJSON(w, derr)
 	}
 	return true
+}
+
+// rejectJSON 把解码失败写成对客户端有用的码：超过读取上限是 413（不是「你的 JSON 坏了」），
+// 其余统一 400。固定文案：解码器错误串带偏移与原始片段，属于实现细节，不能进响应。
+func (s *Server) rejectJSON(w http.ResponseWriter, err error) bool {
+	if isMaxBytesError(err) {
+		s.writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 4 MiB")
+		return false
+	}
+	s.writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+	return false
 }
 
 // deny 把「权限不足」的两个动作绑在一起：留 denied 审计 + 回 403。
@@ -515,14 +532,22 @@ func (s *Server) deny(w http.ResponseWriter, r *http.Request, actor, action, tar
 }
 
 func (s *Server) auditDenied(r *http.Request, actor, action, target string) {
-	_ = s.cfg.Store.AppendAudit(r.Context(), actor, action, target, "denied", map[string]any{"path": r.URL.Path})
+	_ = s.audit(r.Context(), actor, action, target, "denied", map[string]any{"path": r.URL.Path})
 }
 
 // audit 写一条审计并返回存储错误。调用方可以忽略返回值（多数读路径无所谓），
 // 但「已经发生的副作用」那类事件（铸凭据、改拓扑、删项目）必须检查：审计写失败一次，
 // 该事件在追责视图里就不存在了。
 func (s *Server) audit(ctx context.Context, actor, action, target, result string, detail map[string]any) error {
-	return s.cfg.Store.AppendAudit(ctx, actor, action, target, result, detail)
+	// 审计记的是「已经发生」的事实：客户端在响应前断开不该让证据消失，也不能
+	// 因为请求 ctx 取消而写失败。写失败至少落一条服务端日志，不能静默。
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := s.cfg.Store.AppendAudit(actx, actor, action, target, result, detail)
+	if err != nil {
+		s.log.Printf("audit write failed: action=%s target=%s result=%s: %v", action, target, result, err)
+	}
+	return err
 }
 
 // ---------- health ----------
@@ -562,16 +587,27 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, csrf, err := s.cfg.Auth.Login(r.Context(), body.Name, body.Password, r.UserAgent(), clientIP(r))
 	switch {
+	case errors.Is(err, auth.ErrRateLimited):
+		// 按 IP 的速率窗口是 429（spec §20.1），不是账号锁定 423。
+		setRetryAfter(w, s.cfg.Auth.RateRetryAfter(clientIP(r)))
+		s.writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts; try later")
+		return
 	case errors.Is(err, auth.ErrLocked):
+		// 423 与 429 同口径给出最早可重试时刻：否则客户端只能等固定退避或猜锁多久。
+		setRetryAfter(w, s.cfg.Auth.LockRetryAfter(body.Name, clientIP(r)))
 		s.writeErr(w, http.StatusLocked, "locked", "too many attempts; try later")
 		return
 	case err != nil:
-		s.writeErr(w, http.StatusUnauthorized, "bad_credentials", "invalid credentials")
+		if errors.Is(err, auth.ErrBadCredentials) {
+			s.writeErr(w, http.StatusUnauthorized, "bad_credentials", "invalid credentials")
+		} else {
+			s.internalErr(w, r, "login", err)
+		}
 		return
 	}
 	// Secure 只在 HTTPS 下设置：恒为 true 时，http://127.0.0.1 的本机/内网调试场景
 	// 浏览器不会回传 cookie，登录永远"成功但未登录"。
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	secure := servingHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true, Secure: secure,
 		SameSite: http.SameSiteStrictMode, MaxAge: int((12 * time.Hour).Seconds()),
@@ -615,10 +651,28 @@ func loginOriginAllowed(r *http.Request) bool {
 	return true
 }
 
-// requestScheme 判定本次请求的对外协议：TLS 直连为 https；否则 http。
-// r.URL.Scheme 在真实入站请求上为空，只在测试/内部构造的请求里可能标着 https。
+// setRetryAfter 给出最早可重试时刻（向上取整秒）；剩余时间未知就不发这个头，
+// 尤其不能发 0——那是叫客户端立刻重试，与限流相反。
+func setRetryAfter(w http.ResponseWriter, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(d.Seconds()))))
+}
+
+// servingHTTPS 判定「这次请求等效于 HTTPS」：TLS 直连，或在反向代理上终止 TLS。
+// 反代之后 r.TLS 为空而浏览器看到的是 https Origin，不认 X-Forwarded-Proto 就会把
+// 合法登录判成跨源；反过来，某一处漏掉该判定则会在明文连接上下发 Secure cookie
+// （浏览器丢弃 → 登录「成功但未登录」）。HSTS、会话 cookie 的 Secure 与 Origin
+// 同 Host 比较都走这里，判定只有一份。
+func servingHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// requestScheme 是 servingHTTPS 的协议名形式，另认 r.URL.Scheme：真实入站请求里它为空，
+// 只有测试或内部构造的请求可能标着 https。
 func requestScheme(r *http.Request) string {
-	if r.TLS != nil || strings.EqualFold(r.URL.Scheme, "https") {
+	if servingHTTPS(r) || strings.EqualFold(r.URL.Scheme, "https") {
 		return "https"
 	}
 	return "http"
@@ -646,12 +700,15 @@ func normalizeHost(host, defaultPort string) string {
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		_ = s.cfg.Auth.Logout(r.Context(), c.Value)
+		if lerr := s.cfg.Auth.Logout(r.Context(), c.Value); lerr != nil {
+			// 会话没删掉却回 204，客户端会以为已经退出。
+			s.internalErr(w, r, "logout", lerr)
+			return
+		}
 	}
 	// Secure 与登录同口径：明文回环部署下浏览器会丢弃带 Secure 的删除 cookie，
 	// 会话虽已服务端吊销，但客户端状态不即时清。
-	logoutSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: logoutSecure})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: servingHTTPS(r)})
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -23,6 +23,8 @@ func TestRoleMatrix(t *testing.T) {
 		// maintainer 是项目运营角色：能发布配置，也要能取消项目内别人的 run。
 		{"maintainer", auth.ActionCancelOther, true},
 		{"maintainer", auth.ActionManageMembers, false},
+		// spec §12.2：maintainer 可看项目内审计（全局视图仍只给 org admin）。
+		{"maintainer", auth.ActionReadAudit, true},
 		{"admin", auth.ActionManageMembers, true},
 		{"admin", auth.ActionReadAudit, true},
 	}

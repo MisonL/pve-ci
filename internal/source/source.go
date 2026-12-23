@@ -236,7 +236,7 @@ func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, ma
 		if n > 0 {
 			size += int64(n)
 			if size > maxBytes {
-				return nil, ErrArchiveTooLarge
+				return nil, ErrBodyTooLarge
 			}
 			if _, err := tmp.Write(buf[:n]); err != nil {
 				return nil, err

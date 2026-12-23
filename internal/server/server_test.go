@@ -243,6 +243,7 @@ func runIDOf(rec *httptest.ResponseRecorder) string {
 
 func (fx *serverFx) uploadOversize(tok, csrf string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader([]byte("x")))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.Header.Set("X-Project", "p1")
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
@@ -818,14 +819,33 @@ func TestDeleteProjectPrunesExpiredUnreferencedSnapshots(t *testing.T) {
 	}
 }
 
-// 容量快照是全集群视角，只有组织管理员能看。
-func TestCapacityRequiresOrgAdmin(t *testing.T) {
+// spec §12.2：容量对全部项目角色可见；§12.1：跨项目默认不可见 ——
+// 非组织管理员只能看到自己可读项目的分配行，org admin 看全集群。
+func TestCapacityScopedToVisibleProjects(t *testing.T) {
 	fx := newServerFx(t)
-	if rec := fx.do("GET", "/v1/capacity", "", fx.patFor("p1", "admin"), "", ""); rec.Code != http.StatusForbidden {
-		t.Fatalf("project token must not read capacity, got %d", rec.Code)
+	ctx := context.Background()
+	r1 := fx.seedRun("p1", "20261216T010101-p1-cap1", "running")
+	r2 := fx.seedRun("p2", "20261216T010101-p2-cap2", "running")
+	if _, err := fx.st.AllocateVMID(ctx, "c1", r1.ID, 900, 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.AllocateVMID(ctx, "c1", r2.ID, 900, 999); err != nil {
+		t.Fatal(err)
+	}
+	rec := fx.do("GET", "/v1/capacity", "", fx.patFor("p1", "admin"), "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("project admin capacity: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), r1.ID) {
+		t.Fatalf("own-project allocation missing: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), r2.ID) {
+		t.Fatalf("cross-project allocation leaked: %s", rec.Body.String())
 	}
 	if rec := fx.do("GET", "/v1/capacity", "", fx.adminPAT(), "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("org admin capacity: %d %s", rec.Code, rec.Body.String())
+	} else if !strings.Contains(rec.Body.String(), r1.ID) || !strings.Contains(rec.Body.String(), r2.ID) {
+		t.Fatalf("org admin must see all allocations: %s", rec.Body.String())
 	}
 }
 
@@ -957,6 +977,7 @@ func TestSnapshotPathEscapeCode(t *testing.T) {
 	_, _ = tw.Write([]byte("x"))
 	_ = tw.Close()
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader(buf.Bytes()))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.Header.Set("X-Project", "p1")
@@ -1399,6 +1420,7 @@ func TestSnapshotSecretDetectedCode(t *testing.T) {
 	_, _ = tw.Write(body)
 	_ = tw.Close()
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader(buf.Bytes()))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.Header.Set("X-Project", "p1")
@@ -1551,6 +1573,7 @@ func TestSnapshotLimitFromConfig(t *testing.T) {
 	fx := newServerFx(t, func(c *Config) { c.MaxSourceBytes = limit })
 	tok, csrf := fx.login("admin", "pw-admin-1")
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader([]byte("x")))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.Header.Set("X-Project", "p1")
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})

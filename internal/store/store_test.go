@@ -364,6 +364,9 @@ func TestDeleteProjectCleansProjectScopedRows(t *testing.T) {
 		SecretHash: "h1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
+	if _, reserved, err := s.ReserveTokenIssue(ctx, "u1", "alpha", "key1", "pending"); err != nil || !reserved {
+		t.Fatalf("ReserveTokenIssue: reserved=%v err=%v", reserved, err)
+	}
 	if err := s.AppendAudit(ctx, "u1", "delete_project", "alpha", "ok", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +388,7 @@ func TestDeleteProjectCleansProjectScopedRows(t *testing.T) {
 		{"project", `SELECT COUNT(*) FROM projects WHERE id=?`, []any{"alpha"}},
 		{"members", `SELECT COUNT(*) FROM project_members WHERE project_id=?`, []any{"alpha"}},
 		{"tokens", `SELECT COUNT(*) FROM tokens WHERE project_id=?`, []any{"alpha"}},
+		{"token_issue", `SELECT COUNT(*) FROM token_issue WHERE project_id=?`, []any{"alpha"}},
 		{"configs", `SELECT COUNT(*) FROM ci_configs WHERE project=?`, []any{"alpha"}},
 		{"snapshots", `SELECT COUNT(*) FROM source_snapshots WHERE project=?`, []any{"alpha"}},
 		{"idempotency", `SELECT COUNT(*) FROM idempotency_key WHERE project_id=?`, []any{"alpha"}},

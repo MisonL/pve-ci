@@ -7,7 +7,7 @@ import "regexp"
 var (
 	hex64RE       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	projectSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
-	runIDRE       = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}-[a-z0-9]+-[a-z0-9]{4,8}$`)
+	runIDRE       = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}-[a-z0-9]{1,64}-[a-z0-9]{4,8}$`)
 	clusterIDRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
 

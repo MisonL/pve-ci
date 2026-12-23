@@ -365,7 +365,7 @@ func (s *Server) getArtifact(w http.ResponseWriter, r *http.Request) {
 		s.internalErr(w, r, "getArtifact", err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-tar")
+	w.Header().Set("Content-Type", tarContentType)
 	w.Header().Set("X-Archive-SHA256", sha)
 	_, _ = io.Copy(w, tmp)
 }
@@ -502,9 +502,12 @@ func (s *Server) waitRun(w http.ResponseWriter, r *http.Request) {
 	}
 	timeout := waitDefault
 	if v := r.URL.Query().Get("timeout"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			timeout = time.Duration(n) * time.Second
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "timeout must be a positive integer (seconds)")
+			return
 		}
+		timeout = time.Duration(n) * time.Second
 	}
 	if timeout > waitMax {
 		timeout = waitMax
@@ -512,8 +515,12 @@ func (s *Server) waitRun(w http.ResponseWriter, r *http.Request) {
 	deadline := s.now().Add(timeout)
 	for {
 		cur, err := s.cfg.Store.GetRun(r.Context(), run.ID)
-		if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			s.writeErr(w, http.StatusNotFound, "not_found", "run not found")
+			return
+		}
+		if err != nil {
+			s.internalErr(w, r, "waitRun", err)
 			return
 		}
 		if cur.State == "done" {

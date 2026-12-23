@@ -89,6 +89,17 @@ func (w *Worker) withSnapshotLock(fn func() error) error {
 func (w *Worker) createRunFor(ctx context.Context, p SubmitParams, flagsJSON string) (*store.Run, bool, string, error) {
 	snap, err := w.d.Store.GetSnapshot(ctx, p.Project, p.TarSHA)
 	if err != nil {
+		// spec §25.1：跨项目引用快照直接 403（不是「找不到」）——同一 tarSHA 在别的项目
+		// 有登记行时，返回归属拒绝，别让引用别人源码的尝试以 422 unknown 收场。
+		if errors.Is(err, store.ErrNotFound) {
+			n, nErr := w.d.Store.SnapshotRefs(ctx, p.TarSHA)
+			if nErr != nil {
+				return nil, false, "", nErr // 查不动归属就报错，别降级成 422「找不到」
+			}
+			if n > 0 {
+				return nil, false, "", ErrSnapshotForbidden
+			}
+		}
 		return nil, false, "", err
 	}
 	if snap.Actor != p.Actor && !w.canUseSnapshot(ctx, p.Actor, p.Project) {

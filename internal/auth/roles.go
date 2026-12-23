@@ -28,7 +28,7 @@ var projectAllowed = map[string]map[Action]bool{
 	"runner": {ActionReadRun: true, ActionReadLogs: true, ActionSubmitRun: true, ActionCancelOwn: true},
 	"maintainer": {
 		ActionReadRun: true, ActionReadLogs: true, ActionSubmitRun: true, ActionCancelOwn: true,
-		ActionCancelOther: true, ActionPublishConfig: true,
+		ActionCancelOther: true, ActionPublishConfig: true, ActionReadAudit: true,
 	},
 	"admin": {
 		ActionReadRun: true, ActionReadLogs: true, ActionSubmitRun: true, ActionCancelOwn: true,

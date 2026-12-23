@@ -254,6 +254,38 @@ func TestProjectPATIssuanceCappedByTokenRole(t *testing.T) {
 	}
 }
 
+// 组织级低权限 PAT 不得跨到项目维度签出 project admin：持者本身是 org admin
+// 且是该项目的 project admin，唯一能拦住它的只有「PAT 自身角色是硬上限」。
+func TestOrgViewerPATCannotMintProjectAdminToken(t *testing.T) {
+	a, st, _ := newAuthStore(t)
+	ctx := context.Background()
+	if err := st.CreateProject(ctx, "p1", "P1"); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := st.GetUserByName(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddMember(ctx, "p1", admin.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	issuer := &auth.Subject{ID: admin.ID, Name: admin.Name, OrgRole: admin.OrgRole}
+	if _, _, err := a.CreateToken(ctx, issuer, "p1", "admin", time.Hour); err != nil {
+		t.Fatalf("org admin who is project admin may mint project admin PAT: %v", err)
+	}
+	_, viewerPlain, err := a.CreateToken(ctx, issuer, "", "viewer", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerSub, err := a.Authenticate(ctx, "", viewerPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.CreateToken(ctx, viewerSub, "p1", "admin", time.Hour); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("org viewer PAT must not mint a project admin token: %v", err)
+	}
+}
+
 // 锁定必须按（用户名, IP）计：只按用户名时，任何人失败 5 次就能把真实用户锁在门外。
 func TestLockoutIsPerNameAndIP(t *testing.T) {
 	a, _ := newAuth(t)

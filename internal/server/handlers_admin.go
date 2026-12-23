@@ -337,6 +337,14 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, out)
 }
 
+// canManageOwnTokens 对应 spec §12.2「管理项目令牌：maintainer 自己的」：
+// maintainer 及以上可以看/吊销**自己**名下的 PAT。签发不在其中 —— §25.3 把
+// 「项目角色只能 project admin 签发」写成一期的硬约束，这里不放宽。
+func (s *Server) canManageOwnTokens(ctx context.Context, sub *auth.Subject, project string) bool {
+	pr, ok := s.projectRole(ctx, sub, project)
+	return ok && auth.RoleRank(pr) >= auth.RoleRank("maintainer")
+}
+
 func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
@@ -406,9 +414,14 @@ func (s *Server) createProjectToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
+	// spec §12.2：project admin 看项目全部令牌；maintainer 只看自己的。
+	ownOnly := false
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		s.deny(w, r, sub.ID, "list_tokens", id, "manage_tokens required")
-		return
+		if !s.canManageOwnTokens(r.Context(), sub, id) {
+			s.deny(w, r, sub.ID, "list_tokens", id, "manage_tokens required")
+			return
+		}
+		ownOnly = true
 	}
 	if _, gerr := s.cfg.Store.GetProject(r.Context(), id); errors.Is(gerr, store.ErrNotFound) {
 		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
@@ -421,6 +434,15 @@ func (s *Server) listProjectTokens(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.internalErr(w, r, "listProjectTokens", err)
 		return
+	}
+	if ownOnly {
+		mine := make([]store.Token, 0, len(toks))
+		for _, t := range toks {
+			if t.Subject == sub.ID {
+				mine = append(mine, t)
+			}
+		}
+		toks = mine
 	}
 	s.writeJSON(w, http.StatusOK, tokenViews(toks))
 }
@@ -461,14 +483,41 @@ func tokenWriteStatus(err error) int {
 func (s *Server) revokeProjectToken(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
+	ownOnly := false
 	if !s.can(r.Context(), sub, id, auth.ActionManageTokens) {
-		s.deny(w, r, sub.ID, "revoke_token", id, "manage_tokens required")
-		return
+		if !s.canManageOwnTokens(r.Context(), sub, id) {
+			s.deny(w, r, sub.ID, "revoke_token", id, "manage_tokens required")
+			return
+		}
+		ownOnly = true
 	}
 	tid := r.PathValue("tid")
+	if ownOnly {
+		// 只能吊销自己的：别人的令牌在这里与不存在的令牌同口径（404，不确认存在性）。
+		toks, err := s.cfg.Store.ListTokens(r.Context(), id)
+		if err != nil {
+			s.internalErr(w, r, "revokeProjectToken", err)
+			return
+		}
+		found := false
+		for _, t := range toks {
+			if t.ID == tid && t.Subject == sub.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.writeErr(w, http.StatusNotFound, "not_found", "token not found")
+			return
+		}
+	}
 	if err := s.cfg.Store.RevokeToken(r.Context(), id, tid); err != nil {
-		// 只有「确实找不到」才是 404：存储故障报成不存在，会让人以为令牌本来就没有而放弃回收。
-		s.writeErr(w, tokenWriteStatus(err), "not_found", "token not found")
+		// 只有「确实找不到」才是 404：存储故障报 500，不能把 code 也写成 not_found。
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeErr(w, http.StatusNotFound, "not_found", "token not found")
+		} else {
+			s.internalErr(w, r, "revokeProjectToken", err)
+		}
 		return
 	}
 	if aerr := s.audit(context.WithoutCancel(r.Context()), sub.ID, "revoke_token", id, "ok",
@@ -538,22 +587,24 @@ func (s *Server) adminReap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dry := r.URL.Query().Get("execute") != "true"
-	acts, err := s.cfg.Worker.Reap(r.Context(), dry)
+	// 破坏性回收一旦开始就要跑完：客户端断开（请求 ctx 取消）不能把销毁停在一半，
+	// destroyed 证据与审计也不能丢。回收本身有自己的超时。
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Minute)
+	defer cancel()
+	acts, err := s.cfg.Worker.Reap(opCtx, dry)
 	if err != nil {
 		s.internalErrCode(w, r, "adminReap", "reap_failed", err)
 		return
 	}
-	s.audit(r.Context(), sub.ID, "reap", "host", "ok", map[string]any{"dryRun": dry, "actions": len(acts)})
+	s.audit(opCtx, sub.ID, "reap", "host", "ok", map[string]any{"dryRun": dry, "actions": len(acts)})
 	s.writeJSON(w, http.StatusOK, map[string]any{"dryRun": dry, "actions": acts})
 }
 
 func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
-	// 全集群分配视图含各项目 run 信息：只对组织管理员开放。
-	if !s.isOrgAdmin(sub) {
-		s.deny(w, r, sub.ID, "read_capacity", "capacity", "org admin required")
-		return
-	}
+	// spec §12.2：容量对所有项目角色可见；但 §12.1「跨项目默认不可见」优先 ——
+	// 非组织管理员只保留自己能读项目的分配行，别的项目的 run/vmid 不出现在响应里。
+	orgAdmin := s.isOrgAdmin(sub)
 	clusters, err := s.cfg.Store.ListClusters(r.Context())
 	if err != nil {
 		s.internalErr(w, r, "capacity", err)
@@ -566,7 +617,25 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 			s.internalErr(w, r, "capacity", aerr)
 			return
 		}
-		out[c.ID] = allocs
+		if orgAdmin {
+			out[c.ID] = allocs
+			continue
+		}
+		vis := make([]store.Allocation, 0, len(allocs))
+		for _, a := range allocs {
+			run, rerr := s.cfg.Store.GetRun(r.Context(), a.RunID)
+			if errors.Is(rerr, store.ErrNotFound) {
+				continue // 分配指向已清理的 run：没有可归属的项目，不展示
+			}
+			if rerr != nil {
+				s.internalErr(w, r, "capacity", rerr)
+				return
+			}
+			if s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {
+				vis = append(vis, a)
+			}
+		}
+		out[c.ID] = vis
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out})
 }

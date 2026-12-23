@@ -18,8 +18,11 @@ var (
 	ErrPathEscape       = errors.New("source: path escape")
 	ErrUnsupportedEntry = errors.New("source: unsupported entry")
 	ErrArchiveTooLarge  = errors.New("source: archive too large")
-	ErrTarSHAMismatch   = errors.New("source: tar sha mismatch")
-	ErrSecretDetected   = errors.New("source: secret detected")
+	// ErrBodyTooLarge 是请求体超过 MaxSourceBytes（spec §25.1 的 413）；
+	// ErrArchiveTooLarge 是 tar 结构超限（单条目/总量/条目数，spec §25.1 的 400 archive_too_large）。
+	ErrBodyTooLarge   = errors.New("source: upload body exceeds max bytes")
+	ErrTarSHAMismatch = errors.New("source: tar sha mismatch")
+	ErrSecretDetected = errors.New("source: secret detected")
 )
 
 // Limits bounds a snapshot.

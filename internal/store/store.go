@@ -1256,6 +1256,7 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 		`DELETE FROM event WHERE run_id IN (SELECT id FROM runs WHERE project=?)`,
 		`DELETE FROM runs WHERE project=?`,
 		`DELETE FROM tokens WHERE project_id=?`,
+		`DELETE FROM token_issue WHERE project_id=?`,
 		`DELETE FROM ci_configs WHERE project=?`,
 		`DELETE FROM source_snapshots WHERE project=?`,
 		`DELETE FROM idempotency_key WHERE project_id=?`,

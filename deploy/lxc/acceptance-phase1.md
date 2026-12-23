@@ -119,6 +119,16 @@ P0–P3 未清或回滚不可用时，不开 go/no-go。
 | 同内容并发 | `20261217T065207-hellowin-511e` + `…e78a` | `passed`（1 leader + 1 attached） | follower `attachedTo`=leader，0 事件（仅 leader 执行） |
 | 不同内容并发 | `20261217T065541-hellowin-8f8d` + `…9883` | `passed` ×2 | 严格串行：A done 后才 B running |
 
+**2026-12-23 复评新增/改判的契约码**（下表是本轮改动引入的出口，全部有单测钉死；**真机验收待补**，不要把单测当上表那类实跑证据）：
+
+| 场景 | 期望 | 备注 |
+|---|---|---|
+| 快照上传 Content-Type 不是 `application/x-tar` | 415 `unsupported_media_type` | spec §25.1 |
+| 快照 tar 结构超限（单条目/总量/条目数） | 400 `archive_too_large` | 与 413 `snapshot_too_large`（请求体超 `MaxSourceBytes`）分开 |
+| 提交引用别的项目的 tarSHA | 403 `forbidden` | 此前是 422 `unknown_snapshot_or_config` |
+| 同 IP 连续撞口令超过登录速率窗口 | 429 + `Retry-After` | 账号锁定仍是 423，也带 `Retry-After` |
+| 认证/存储查询期间 DB 故障 | 500（不再是 401/404/400） | 含 authenticate、revoke、快照落盘、run 查询 |
+
 ### 6.3 修复：接管路径的 ISO 清理与 cleanup 证据
 
 首次 candidate 崩溃重演（`20261217T050536-hellowin-e1a5`）暴露两点：

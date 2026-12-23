@@ -174,6 +174,9 @@ func runServer(args []string) int {
 	}
 	httpSrv := server.NewHTTPServer(listen, srv.Handler(), redLog)
 
+	// 单写者租约的 TTL 只有 2 分钟：不刷心跳，leader.json 在启动 2 分钟后就是过期状态，
+	// 「谁持锁」这个事实对 supervisor / 运维不再可信（跨机接管检查、告警都读它）。
+	go heartbeatLoop(ctx, tok, time.Minute, redErr)
 	go gcLoop(ctx, dir, cfg, st, cache, redLog)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- wk.Run(ctx) }()
@@ -185,30 +188,60 @@ func runServer(args []string) int {
 		}
 		errCh <- httpSrv.ListenAndServe()
 	}()
-	exit := 0
-	select {
-	case <-ctx.Done():
-		// SIGTERM/SIGINT：先取消（worker 停新活、运行中的 run 走取消），再等 worker
-		// 完成 teardown（最多 stopGrace），不能只等 HTTP 关闭就把进程退掉。
-		exit = stopExitCode(workerDone, *stopGrace, redErr)
-	case werr := <-workerDone:
-		// worker 循环异常退出：必须以非 0 退出，否则 systemd Restart=on-failure 不会重启，
-		// 控制器停摆且 queued/running run 无人收敛。
-		if werr != nil {
-			fmt.Fprintln(redErr, "server: worker:", werr)
-			exit = 20
-		}
-		cancel()
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintln(redErr, "server: listen:", err)
-			return 20
-		}
-	}
+	exit := supervise(ctx, cancel, workerDone, errCh, *stopGrace, redErr)
 	shutCtx, shcancel := context.WithTimeout(context.Background(), *stopGrace)
 	defer shcancel()
 	_ = httpSrv.Shutdown(shutCtx)
 	return exit
+}
+
+// supervise 等三件事之一（信号 / worker 退出 / 监听失败）并给出进程退出码。
+// 两条故障路径都必须先 cancel 再等 worker 收尾完：提前返回会在 teardown 还没做完时
+// 释放写锁，第二个实例于是能带着半死的 VM 现场接管。
+func supervise(ctx context.Context, cancel context.CancelFunc, workerDone <-chan error,
+	errCh <-chan error, stopGrace time.Duration, redErr io.Writer) int {
+	select {
+	case <-ctx.Done():
+		// SIGTERM/SIGINT：先取消（worker 停新活、运行中的 run 走取消），再等 worker
+		// 完成 teardown（最多 stopGrace），不能只等 HTTP 关闭就把进程退掉。
+		return stopExitCode(workerDone, stopGrace, redErr)
+	case werr := <-workerDone:
+		// worker 循环异常退出：必须以非 0 退出，否则 systemd Restart=on-failure 不会重启，
+		// 控制器停摆且 queued/running run 无人收敛。
+		cancel()
+		if werr != nil {
+			fmt.Fprintln(redErr, "server: worker:", werr)
+			return 20
+		}
+		return 0
+	case err := <-errCh:
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return 0 // 优雅关闭：按计划停止，不是故障
+		}
+		fmt.Fprintln(redErr, "server: listen:", err)
+		cancel()
+		if wexit := stopExitCode(workerDone, stopGrace, redErr); wexit != 0 {
+			return wexit
+		}
+		return 20
+	}
+}
+
+// heartbeatLoop 定期刷新租约心跳。写失败只记日志不退出：flock 仍在本进程手里，
+// 同机接管不可能；跨机接管还要过 epoch fencing，误刷一次不该把控制器打挂。
+func heartbeatLoop(ctx context.Context, tok *lock.Token, every time.Duration, errW io.Writer) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := tok.Heartbeat(); err != nil {
+				fmt.Fprintln(errW, "server: lease heartbeat:", err)
+			}
+		}
+	}
 }
 
 // stopExitCode 在收到 SIGTERM 后等 worker 收尾：正常停返回 0；worker 报错或超过

@@ -24,6 +24,7 @@ var (
 	ErrUnauthenticated      = errors.New("auth: unauthenticated")
 	ErrForbidden            = errors.New("auth: forbidden")
 	ErrLocked               = errors.New("auth: locked")
+	ErrRateLimited          = errors.New("auth: rate limited")
 	ErrBadCredentials       = errors.New("auth: bad credentials")
 	ErrAmbiguousCredentials = errors.New("auth: cookie and bearer both present")
 	ErrWeakPassword         = errors.New("auth: weak password")
@@ -202,13 +203,7 @@ func (a *Authenticator) CreateUser(ctx context.Context, name, pw, orgRole string
 
 // DisableUser disables an account and revokes all of its credentials.
 func (a *Authenticator) DisableUser(ctx context.Context, id string) error {
-	if err := a.st.SetUserStatus(ctx, id, "disabled"); err != nil {
-		return err
-	}
-	if err := a.st.DeleteUserSessions(ctx, id); err != nil {
-		return err
-	}
-	return a.st.RevokeTokensForSubject(ctx, id)
+	return a.st.DisableUserTx(ctx, id, a.now())
 }
 
 // EnableUser 重新启用被停用的账号。停用（DisableUser）吊销了该账号的全部会话与 PAT，
@@ -252,13 +247,8 @@ func (a *Authenticator) ChangePassword(ctx context.Context, id, pw string) error
 	if err != nil {
 		return err
 	}
-	if err := a.st.UpdatePasswordHash(ctx, id, hash); err != nil {
-		return err
-	}
-	if err := a.st.DeleteUserSessions(ctx, id); err != nil {
-		return err
-	}
-	return a.st.RevokeTokensForSubject(ctx, id)
+	// 改口令与吊销旧会话/令牌必须同一事务：中途失败会让旧口令或旧 PAT 复活。
+	return a.st.ChangePasswordTx(ctx, id, hash, a.now())
 }
 
 func (a *Authenticator) rateOK(ip string) bool {
@@ -298,11 +288,45 @@ func (a *Authenticator) rateOK(ip string) bool {
 	return true
 }
 
-// Login verifies credentials and creates a cookie session.
-//
-// PBKDF2（600k 轮）在全局锁外执行：此前整个 Login 持 a.mu，一次慢哈希把所有
-// 登录串行化。锁只覆盖内存表的检查与更新。
-// 锁定按（用户名, IP）计：按用户名全局锁会被用来对任意账号做拒绝服务。
+// LockRetryAfter 返回该 (用户名, IP) 距离锁定过期的剩余时间；没有锁定返回 0。
+func (a *Authenticator) LockRetryAfter(name, ip string) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	until, ok := a.lockedAt[failKey(name, ip)]
+	if !ok {
+		return 0
+	}
+	d := until.Sub(a.now())
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// RateRetryAfter 返回该 IP 距速率窗口腾出名额的剩余时间（429 的 Retry-After）；没有限流返回 0。
+func (a *Authenticator) RateRetryAfter(ip string) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	list := a.rates[ip]
+	if len(list) == 0 {
+		return 0
+	}
+	now := a.now()
+	cut := now.Add(-rateWindow)
+	i := 0
+	for i < len(list) && !list[i].After(cut) {
+		i++
+	}
+	if len(list)-i < rateMax {
+		return 0
+	}
+	d := list[i].Add(rateWindow).Sub(now)
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
 func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (token, csrf string, err error) {
 	// 用户名来自请求体（最大 4MiB）。超长名字不可能命中任何账号，必须在限流检查、
 	// 失败计数表和本方法的任何审计之前拒绝：否则它会作为 4MiB 的键长期驻留在内存表里，
@@ -344,9 +368,12 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 	a.mu.Unlock()
 	if !rateOK {
 		a.mu.Lock()
-		a.auditLogin(ctx, ip, name, "login_rate_limited")
+		writeAudit := a.auditLoginLocked(ctx, ip, name, "login_rate_limited")
 		a.mu.Unlock()
-		return "", "", ErrLocked
+		writeAudit()
+		// 429 与 423 语义不同：按 IP 的速率窗口（429）不是账号锁定（423），
+		// 客户端按 Retry-After 退避，不应把这两件事混成一个错误。
+		return "", "", ErrRateLimited
 	}
 	defer func() {
 		a.mu.Lock()
@@ -362,18 +389,24 @@ func (a *Authenticator) Login(ctx context.Context, name, pw, ua, ip string) (tok
 		a.sleep(delay)
 	}
 	u, err := a.st.GetUserByName(ctx, name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		// 存储故障不是「账号不存在」：不能拿 401 掩盖后端故障，也不走诱饵哈希。
+		return "", "", err
+	}
 	if err != nil || u.Status != "active" {
 		// 未知/停用账号：用固定诱饵哈希走一遍同样代价的计算，避免时序泄露。
 		_ = a.verify(decoyHash, pw)
 		a.mu.Lock()
-		a.recordFailure(ctx, name, ip)
+		writeAudit := a.recordFailure(ctx, name, ip)
 		a.mu.Unlock()
+		writeAudit()
 		return "", "", ErrBadCredentials
 	}
 	if err := a.verify(u.PasswordHash, pw); err != nil {
 		a.mu.Lock()
-		a.recordFailure(ctx, name, ip)
+		writeAudit := a.recordFailure(ctx, name, ip)
 		a.mu.Unlock()
+		writeAudit()
 		return "", "", ErrBadCredentials
 	}
 	a.mu.Lock()
@@ -419,7 +452,9 @@ type failRec struct {
 	at time.Time
 }
 
-func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
+// recordFailure 更新失败计数/锁定状态（调用方持有 a.mu），返回应在释放锁之后调用的
+// 审计写入闭包：审计 DB 写不能留在 a.mu 里，否则一次慢写会把所有登录串行化。
+func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) func() {
 	now := a.now()
 	key := failKey(name, ip)
 	// 失败计数/锁定表按攻击者可控用户名增长：超限先清过期项，
@@ -433,8 +468,7 @@ func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 		}
 		if _, locked := a.lockedAt[key]; !locked && len(a.fails)+len(a.lockedAt) >= 4096 {
 			// 表满且全是未过期锁定：本窗口不再为新用户名记计数（等锁定过期自然腾出）。
-			a.auditLogin(ctx, ip, name, "login_failed")
-			return
+			return a.auditLoginLocked(ctx, ip, name, "login_failed")
 		}
 	}
 	// 跨 IP 的用户名级计数：容量上限与 fails 同口径，超限先清过期项。
@@ -465,7 +499,7 @@ func (a *Authenticator) recordFailure(ctx context.Context, name, ip string) {
 	} else {
 		a.fails[key] = rec
 	}
-	a.auditLogin(ctx, ip, name, "login_failed")
+	return a.auditLoginLocked(ctx, ip, name, "login_failed")
 }
 
 func (a *Authenticator) pruneGlobalFails(now time.Time) {
@@ -520,19 +554,21 @@ func (a *Authenticator) evictOldestFail() bool {
 }
 
 // auditLogin 给登录失败/限流留痕，但按 IP 每分钟至多一行（调用方持有 a.mu）。
-func (a *Authenticator) auditLogin(ctx context.Context, ip, actor, action string) {
+// auditLogin 在 a.mu 内调用：先按 IP 限频判定，释放锁之后再做 DB 写，
+// 避免 PBKDF2 之外再让登录串行化在审计写上。
+func (a *Authenticator) auditLoginLocked(ctx context.Context, ip, actor, action string) func() {
 	now := a.now()
 	if a.auditAt == nil {
 		a.auditAt = map[string]time.Time{}
 	}
 	if last, ok := a.auditAt[ip]; ok && now.Sub(last) < time.Minute {
-		return
+		return func() {}
 	}
 	if len(a.auditAt) > 4096 {
 		a.auditAt = map[string]time.Time{}
 	}
 	a.auditAt[ip] = now
-	_ = a.st.AppendAudit(ctx, actor, action, ip, "denied", nil)
+	return func() { _ = a.st.AppendAudit(ctx, actor, action, ip, "denied", nil) }
 }
 
 // Authenticate resolves either a cookie session token or a bearer PAT.
@@ -543,29 +579,53 @@ func (a *Authenticator) Authenticate(ctx context.Context, token, bearer string) 
 	now := a.now()
 	if token != "" {
 		sess, err := a.st.SessionByHash(ctx, sha256Hex(token))
-		if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			return nil, ErrUnauthenticated
+		}
+		if err != nil {
+			return nil, err
 		}
 		if !now.Before(sess.ExpiresAt) || now.Sub(sess.LastSeen) > idleTTL {
 			_ = a.st.DeleteSessionByHash(ctx, sess.TokenHash)
 			return nil, ErrUnauthenticated
 		}
 		u, err := a.st.GetUserByID(ctx, sess.UserID)
-		if err != nil || u.Status != "active" {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrUnauthenticated
+		}
+		if err != nil {
+			return nil, err
+		}
+		if u.Status != "active" {
 			return nil, ErrUnauthenticated
 		}
 		if err := a.st.TouchSession(ctx, sess.ID, now); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, ErrUnauthenticated
+			}
 			return nil, err
 		}
 		return &Subject{ID: u.ID, Name: u.Name, OrgRole: u.OrgRole}, nil
 	}
 	if bearer != "" {
 		tok, err := a.st.TokenByHash(ctx, sha256Hex(bearer))
-		if err != nil || !tok.RevokedAt.IsZero() || (!tok.ExpiresAt.IsZero() && !now.Before(tok.ExpiresAt)) {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrUnauthenticated
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !tok.RevokedAt.IsZero() || (!tok.ExpiresAt.IsZero() && !now.Before(tok.ExpiresAt)) {
 			return nil, ErrUnauthenticated
 		}
 		u, err := a.st.GetUserByID(ctx, tok.Subject)
-		if err != nil || u.Status != "active" {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrUnauthenticated
+		}
+		if err != nil {
+			return nil, err
+		}
+		if u.Status != "active" {
 			return nil, ErrUnauthenticated
 		}
 		// 记录「这枚 PAT 最近被用过」（spec §25.3，节流见 store.TouchToken）。
@@ -585,8 +645,11 @@ func (a *Authenticator) CheckCSRF(ctx context.Context, token, csrf string) error
 		return ErrUnauthenticated
 	}
 	sess, err := a.st.SessionByHash(ctx, sha256Hex(token))
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return ErrUnauthenticated
+	}
+	if err != nil {
+		return err
 	}
 	if subtle.ConstantTimeCompare([]byte(sess.CSRFHash), []byte(sha256Hex(csrf))) != 1 {
 		return ErrForbidden
@@ -624,11 +687,15 @@ func (a *Authenticator) CreateToken(ctx context.Context, issuer *Subject, projec
 			}
 			pr = "admin" // org admin 不是项目成员也能签发（组织级覆盖）
 		}
-		if issuer.TokenProject != "" && RoleRank(issuer.TokenRole) < RoleRank(pr) {
-			pr = issuer.TokenRole
+		// 通过 PAT 签发时，该 PAT 自身角色是硬上限（org 级和项目级都一样）：
+		// 否则一枚 viewer/runner 凭据能换出 project admin 凭据。会话登录没有
+		// TokenRole，上限只由项目内角色决定（spec §1322）。
+		if issuer.TokenRole != "" && RoleRank(eff) < RoleRank(pr) {
+			pr = eff
 		}
-		// Project admins may issue at most their own project role; org admins
-		// may issue any project role (org-level override).
+		// spec §1322：项目角色只能 project admin 签发且不得高于自己当前角色 ——
+		// 「当前角色」指项目内角色，org 角色低（runner）的项目 admin 仍可签发；
+		// org admin 可覆盖签发（上面的 org admin 分支）。
 		if eff != "admin" && (pr != "admin" || RoleRank(role) > RoleRank(pr)) {
 			return "", "", ErrForbidden
 		}
@@ -652,10 +719,7 @@ func (a *Authenticator) CreateToken(ctx context.Context, issuer *Subject, projec
 		ID: "t_" + mustRandom(8), ProjectID: projectID, Subject: issuer.ID, Role: role,
 		SecretHash: sha256Hex(plain), CreatedAt: now, ExpiresAt: now.Add(ttl),
 	}
-	if err := a.st.InsertToken(ctx, tok); err != nil {
-		return "", "", err
-	}
-	if err := a.st.AppendAudit(ctx, issuer.ID, "token_created", tok.ID, "ok", nil); err != nil {
+	if err := a.st.InsertTokenAudited(ctx, tok, issuer.ID, "token_created", tok.ID); err != nil {
 		return "", "", err
 	}
 	return tok.ID, plain, nil

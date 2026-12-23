@@ -17,6 +17,7 @@ func TestChunkedOversizeUploadReturns413(t *testing.T) {
 	tok, csrf := fx.login("admin", "pw-admin-1")
 	body := bytes.Repeat([]byte("a"), int(limit)+4096)
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", io.NopCloser(bytes.NewReader(body)))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.Header.Set("X-Project", "p1")
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})

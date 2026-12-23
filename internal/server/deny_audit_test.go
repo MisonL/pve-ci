@@ -34,7 +34,8 @@ func TestPermissionDenialsAreAudited(t *testing.T) {
 		{"POST", "/v1/admin/clusters", "add_cluster", true, 0},
 		{"GET", "/v1/admin/tokens", "list_tokens", false, 0},
 		{"POST", "/v1/admin/reap", "reap", true, 0},
-		{"GET", "/v1/capacity", "read_capacity", false, 0},
+		// /v1/capacity 不在这里：spec §12.2 把容量列为所有项目角色可读，跨项目部分由
+		// 处理器按可读项目过滤（见 TestCapacityScopedToVisibleProjects），不再是拒绝点。
 		{"GET", "/v1/audit", "list_audit", false, 0},
 		{"GET", "/v1/audit?project=p1", "list_audit", false, 0},
 		{"POST", "/v1/admin/users", "create_user", true, 0},

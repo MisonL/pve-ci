@@ -123,6 +123,7 @@ func TestUnknownProjectRejectedOnSubmitAndUpload(t *testing.T) {
 		t.Fatalf("submit unknown project: %d %s", rec.Code, rec.Body.String())
 	}
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader([]byte("not-a-tar")))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.Header.Set("X-Project", "ghost")
 	req.Header.Set("Authorization", "Bearer "+admin)
 	rec := httptest.NewRecorder()
@@ -155,6 +156,7 @@ func TestSnapshotUploadRefusedAfterMembershipRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest("POST", "/v1/source-snapshots", bytes.NewReader([]byte("x")))
+	req.Header.Set("Content-Type", "application/x-tar")
 	req.Header.Set("X-Project", "p1")
 	req.Header.Set("Authorization", "Bearer "+pat)
 	rec := httptest.NewRecorder()
