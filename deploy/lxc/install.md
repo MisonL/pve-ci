@@ -319,7 +319,8 @@ PVE 宿主 ── 静态路由 198.51.100.0/24 via 192.0.2.11（exposure-probe �
   以及已建立连接的回包。测试网主动出站默认被丢（一期 hello-win 无需出站；需要出站的项目按目的地址
   在网关规则里放行）。回程 NAT 在 `eth0` 上做 masquerade。
 - 网关自身也不暴露给测试网：`input` 默认 **drop**，`eth0` 管理侧整面放行、`lo` 与回包放行；
-  `eth1` 只放行 DHCP（udp 67）与 DNS（udp/tcp 53）。测试网里的主机打不到网关 CT 的 sshd 等管理端口。
+  `eth1` 只放行 DHCP（udp 67）、DNS（udp/tcp 53）与 ICMP echo-request（测试 VM 探活 ping 网关）。
+  测试网里的主机打不到网关 CT 的 sshd 等管理端口。
 - DNS 不出测试网：dnsmasq 配 `no-resolv`，不读 `/etc/resolv.conf` 向上游转发（DNS 是网关本机进程，
   不走 `forward` 链，不加这一行就等于给测试网开了一条到管理网 DNS 的后门）。需要白名单解析时
   显式写 `server=/<domain>/<ip>` 并同步网关 `output` 规则。
@@ -353,7 +354,7 @@ PVE 宿主 ── 静态路由 198.51.100.0/24 via 192.0.2.11（exposure-probe �
 ```sh
 # 网关 CT 内
 nft list chain inet filter forward                # policy drop；只放行 host/controller → CI 网 + 回包
-nft list chain inet filter input                  # policy drop；lo/回包/eth0 整面 + eth1 仅 67/53
+nft list chain inet filter input                  # policy drop；lo/回包/eth0 整面 + eth1 仅 67/53/ICMP echo
 sysctl net.ipv4.ip_forward                        # = 1
 ss -lunp | grep :67                               # dnsmasq 只监听 198.51.100.1:67，不在 eth0 上
 # PVE 宿主与控制器内

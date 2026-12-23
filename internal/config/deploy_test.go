@@ -645,13 +645,15 @@ func TestNetworkAssetsContract(t *testing.T) {
 		"vmbr-ci.interfaces": {"auto vmbr-ci", "iface vmbr-ci inet manual", "bridge-ports none",
 			"bridge-stp off", "bridge-fd 0"},
 		// 网关 CT：forward 默认拒绝，只放行控制器/PVE 宿主 → 测试网 + 回包；eth0 上 masquerade。
-		// R2-INF-4：input 同样默认拒绝，管理侧 eth0 整面放行，测试口 eth1 只放 DHCP/DNS。
+		// R2-INF-4：input 同样默认拒绝，管理侧 eth0 整面放行，测试口 eth1 只放 DHCP/DNS
+		// 加 ICMP echo-request（验收变体 net-gateway 步骤与 install.md 验证行依赖「测试 VM ping 网关通」）。
 		"gateway/nftables.conf": {"flush ruleset", "table inet filter",
 			"ct state established,related accept",
 			"ip saddr { 192.0.2.10, 192.0.2.251 } ip daddr 198.51.100.0/24 accept",
 			"oifname \"eth0\" ip saddr 198.51.100.0/24 masquerade",
 			"iifname \"lo\" accept", "iifname \"eth0\" accept",
-			"iifname \"eth1\" udp dport { 67, 53 } accept", "iifname \"eth1\" tcp dport 53 accept"},
+			"iifname \"eth1\" udp dport { 67, 53 } accept", "iifname \"eth1\" tcp dport 53 accept",
+			"iifname \"eth1\" icmp type echo-request accept"},
 		// 网关 CT：DHCP 只绑测试口（两个指令缺一不可，否则 DHCP 暴露到管理网）；
 		// R2-INF-1：no-resolv——DNS 是网关本机进程，不关上游就会把查询转发到管理网，绕过 forward drop。
 		"gateway/dnsmasq-pve-ci.conf": {"interface=eth1", "bind-interfaces", "no-resolv",

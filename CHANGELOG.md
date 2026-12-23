@@ -135,6 +135,13 @@
 
 ### Fixed
 
+- 网关 CT 隔离补齐（第二轮 R2-INF-4/R2-INF-1 + 第四轮 ICMP 复核）：`deploy/network/gateway/nftables.conf`
+  的 `input` 链改为 `policy drop`（此前 `accept`，测试网里被攻破的 VM 可直连网关 CT 的 sshd 等管理
+  端口），只放行 `lo`、回包、管理口 `eth0` 整面、测试口 `eth1` 的 DHCP（udp 67）、DNS（udp/tcp 53）
+  与 ICMP echo-request（验收变体 `net-gateway` 步骤与 install.md 验证行的「测试 VM ping 网关通」
+  依赖它）；`dnsmasq-pve-ci.conf` 加 `no-resolv`（DNS 是网关本机进程不走 `forward` 链，不关上游
+  等于给测试网留了到管理网 DNS 的后门）。契约测试 `TestNetworkAssetsContract` 钉住这两条规则与
+  2 个 `policy drop`，install.md §9 同步描述。
 - 构建机独立凭据的文档补录（P3-10）：`deploy/pve-host/README.md` 与 `deploy/lxc/install.md` §2.1
   写明 `build.windowsCI` 可与宿主分开使用专用文件——`identityFile=/var/lib/pve-ci/id_ed25519_build`、
   `knownHosts=/etc/pve-ci/known_hosts_build`（各自轮换；两者都在备份覆盖范围内）。
