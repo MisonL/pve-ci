@@ -4,8 +4,12 @@
 #
 # 无上行（bridge-ports none）：CI 测试 VM 只能经网关 CT 出网，不与办公网二层互通。
 # 网关 CT 的测试口（eth1）也挂在这座桥上，所以这里只需要建桥。
+# Round-4：宿主在 vmbr-ci 上关闭 IPv6——网桥默认会生成 IPv6 link-local 地址，而测试 VM
+# 与宿主同桥同 L2，不关的话 VM 可经 IPv6 link-local 直连宿主的管理服务（sshd 8164 /
+# pveproxy 8006 / rpcbind 111 等），绕过网关隔离。
 auto vmbr-ci
 iface vmbr-ci inet manual
 	bridge-ports none
 	bridge-stp off
 	bridge-fd 0
+	post-up sysctl -q -w net.ipv6.conf.vmbr-ci.disable_ipv6=1

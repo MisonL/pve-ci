@@ -608,14 +608,17 @@ ssh-audit)
 exposure-probe)
 	read_line ip; expect_eof
 	check_ci_ip "$ip"
-	# 正向对照：先确认宿主→测试网的路径存在（路由指向网关 CT，且网关可达）。
-	# 缺路由时三次连接全超时、输出为空，调用方会把它当成「没有开放端口」放行。
+	# 正向对照：先确认宿主→测试网的路径存在（路由指向网关 CT，网关可达，且 guest 应答 ping）。
+	# 缺路由/网关不可达时直接失败关闭；forward 白名单失配时三次 TCP 连接同样会全超时、输出为空，
+	# 调用方会把它当成「没有开放端口」放行——所以再用 guest 的 ICMP echo 应答（pre-checks.ps1
+	# 只放行 ICMPv4 echo-request）证明这条 forward 路径真的通。
 	route=$(ip route get "$ip" 2>/dev/null) || die "route lookup failed" 66
 	case "$route" in
 	*" via $CI_GATEWAY "*|*" dev vmbr-ci "*) ;;
 	*) die "no route to CI network via $CI_GATEWAY (install deploy/network/host/pve-ci-route.service)" 66 ;;
 	esac
 	ping -c 1 -W 2 "$CI_GATEWAY" >/dev/null 2>&1 || die "CI gateway $CI_GATEWAY unreachable from PVE host" 66
+	ping -c 1 -W 2 "$ip" >/dev/null 2>&1 || die "CI guest $ip did not answer ping from PVE host (forward path broken or guest firewall ICMP rule missing)" 66
 	for p in 445 135 3389; do
 		if timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$ip" "$p" 2>/dev/null; then printf "%s OPEN\n" "$p"; fi
 	done

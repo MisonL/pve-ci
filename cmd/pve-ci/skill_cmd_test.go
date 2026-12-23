@@ -85,16 +85,31 @@ func TestSkillFlagsExist(t *testing.T) {
 		t.Fatal(err)
 	}
 	usedRe := regexp.MustCompile(`--([a-z][a-z-]+)`)
-	for _, line := range strings.Split(string(skill), "\n") {
-		// 只扫"可执行调用形态"（反引号包裹的 pve-ci 命令），frontmatter 与禁则里的反例（如 --skiplist）不算
-		if !strings.Contains(line, "`pve-ci ") {
-			continue
-		}
-		for _, m := range usedRe.FindAllStringSubmatch(line, -1) {
-			if !defined[m[1]] {
-				t.Errorf("SKILL.md references undefined flag --%s (line: %s)", m[1], strings.TrimSpace(line))
+	checkLines := func(name, text string) {
+		for _, line := range strings.Split(text, "\n") {
+			// 只扫"可执行调用形态"（反引号包裹的 pve-ci 命令），frontmatter 与禁则里的反例（如 --skiplist）不算
+			if !strings.Contains(line, "`pve-ci ") {
+				continue
+			}
+			for _, m := range usedRe.FindAllStringSubmatch(line, -1) {
+				if !defined[m[1]] {
+					t.Errorf("%s references undefined flag --%s (line: %s)", name, m[1], strings.TrimSpace(line))
+				}
 			}
 		}
+	}
+	checkLines("skill/SKILL.md", string(skill))
+	// Round-4：references/*.md 同样是给 Agent 的可执行指引，其中 `pve-ci ...` 行的旗标也要存在。
+	refs, _ := filepath.Glob(filepath.Join("..", "..", "skill", "references", "*.md"))
+	if len(refs) == 0 {
+		t.Fatal("skill/references/*.md not found")
+	}
+	for _, ref := range refs {
+		b, rerr := os.ReadFile(ref)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		checkLines(filepath.Base(ref), string(b))
 	}
 }
 

@@ -2,7 +2,8 @@
 # 装在 PVE 宿主 /etc/systemd/system/pve-ci-route.service，enable --now。
 # 没有它：宿主发的探测包走默认路由进办公网，exposure-probe 三次连接全超时——
 # 新 wrapper 会因「路由不指向网关 CT」直接报错，而不是把空输出当「端口全关」。
-# 占位地址：网关 CT 管理口 192.0.2.11（与 deploy/network/lxc/pve-ci-route.service 一致）。
+# 地址占位（RFC 5737）：网关 CT 管理口 192.0.2.11（与 deploy/network/lxc/pve-ci-route.service 一致）；
+# 部署时把 192.0.2.11 替换为实际地址。
 [Unit]
 Description=pve-ci route to CI test network
 After=network-online.target

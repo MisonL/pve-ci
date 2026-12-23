@@ -20,7 +20,7 @@ func load(t *testing.T, content string) (*Project, error) {
 const validJSON = `{
   "schemaVersion": 2,
   "project": "demoapp-uninstaller",
-  "repoDir": "/Volumes/Work/code/demoapp-uninstaller",
+  "repoDir": "/opt/apps/demoapp-uninstaller",
   "source": { "requireClean": false, "allowedDirty": ["testdata/"] },
   "build": [
     { "id": "build", "cmd": "bash scripts/build.sh", "cwd": ".", "shell": "bash", "timeout": "5m" }
@@ -339,5 +339,20 @@ func TestStepShapeValidations(t *testing.T) {
 				t.Fatalf("%s: must be rejected at config time", tc.name)
 			}
 		})
+	}
+}
+
+// 公开示例 examples/hello-win/ci.json 必须始终是合法 ci.json（此前无任何测试读取它）。
+func TestExampleHelloWinCIJSON(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "hello-win", "ci.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Parse(raw, "examples/hello-win/ci.json")
+	if err != nil {
+		t.Fatalf("Parse examples/hello-win/ci.json: %v", err)
+	}
+	if p.Project != "hello-win" || len(p.Steps) == 0 {
+		t.Fatalf("unexpected parsed project: %+v", p)
 	}
 }

@@ -69,8 +69,15 @@ func TestChangePasswordRejectsWeakPassword(t *testing.T) {
 // 合规的账号名/口令照常能建（规则不能过严到把首装挡住）。
 func TestCreateUserAcceptsValidAccount(t *testing.T) {
 	a := auth.NewLocal(openRuleStore(t), nil)
-	if _, err := a.CreateUser(context.Background(), "svc-ci", "password-123", "runner"); err != nil {
+	id, err := a.CreateUser(context.Background(), "svc-ci", "password-123", "runner")
+	if err != nil {
 		t.Fatalf("valid account rejected: %v", err)
+	}
+	if id == "" {
+		t.Fatal("CreateUser returned empty id")
+	}
+	if tok, csrf, lerr := a.Login(context.Background(), "svc-ci", "password-123", "rule-test", "127.0.0.1"); lerr != nil || tok == "" || csrf == "" {
+		t.Fatalf("created account cannot log in: tok=%q csrf=%q err=%v", tok, csrf, lerr)
 	}
 }
 

@@ -74,6 +74,9 @@ func TestResidueProofCleanWhenAllStoragesClear(t *testing.T) {
 	if err := ResidueProof(context.Background(), f, "local-lvm", 912, []string{"local-lvm:vm-912-disk-0"}); err != nil {
 		t.Fatalf("clean storages must pass: %v", err)
 	}
+	if len(f.calls) == 0 || f.calls[0] != "local-lvm" {
+		t.Fatalf("clean result without querying the storage is vacuous: calls=%v", f.calls)
+	}
 }
 
 // 目录型存储（dir/nfs）的磁盘卷名是 <storage>:<vmid>/vm-<vmid>-disk-<n>.qcow2，

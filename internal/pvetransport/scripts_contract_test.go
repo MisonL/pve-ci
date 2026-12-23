@@ -276,47 +276,82 @@ func TestWrapperValidatesArguments(t *testing.T) {
 
 // R2-INF-2：exposure-probe 必须有正向对照。宿主没有到 CI 网的路由（或网关 CT 不可达）时，
 // 三次 /dev/tcp 连接全部超时、输出为空——旧实现 exit 0，pipeline 把空输出当「端口全关」放行，
-// 安全门空转。现在先核对 `ip route get` 指向网关 CT（或直连 vmbr-ci）且网关 ping 得通。
+// 安全门空转。现在先核对 `ip route get` 指向网关 CT（或直连 vmbr-ci）、网关 ping 得通、
+// 且 guest 应答 ping（forward 路径正向对照，Round-4）。
+// Round-4：旧桩忽略 ip/ping 参数、timeout 恒 1，改错 ping 目标或删探测循环都能假绿；
+// 现在桩严格校验参数并记录被探测端口，成功路径也断言输出。
 func TestWrapperExposureProbeFailsClosed(t *testing.T) {
 	wrapper, err := filepath.Abs(wrapperScriptPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeBin := func(route string, pingExit int) string {
+	const guestIP, gwIP = "198.51.100.100", "192.0.2.11"
+	writeBin := func(route string, pingGW, pingGuest int, openPorts string) (string, string) {
 		t.Helper()
 		dir := t.TempDir()
+		probed := filepath.Join(dir, "probed")
 		scripts := map[string]string{
-			"ip":      "#!/bin/sh\nif [ \"$1\" = route ] && [ \"$2\" = get ]; then printf '%s\\n' \"" + route + "\"; exit 0; fi\nexit 1\n",
-			"ping":    "#!/bin/sh\nexit " + strconv.Itoa(pingExit) + "\n",
-			"timeout": "#!/bin/sh\nexit 1\n",
+			"ip": "#!/bin/sh\n" +
+				"if [ \"$1\" = route ] && [ \"$2\" = get ] && [ \"$3\" = \"" + guestIP + "\" ]; then printf '%s\\n' \"" + route + "\"; exit 0; fi\n" +
+				"exit 91\n",
+			"ping": "#!/bin/sh\n" +
+				"[ \"$1 $2 $3 $4\" = \"-c 1 -W 2\" ] || exit 92\n" +
+				"case \"$5\" in\n" +
+				"  \"" + gwIP + "\") exit " + strconv.Itoa(pingGW) + ";;\n" +
+				"  \"" + guestIP + "\") exit " + strconv.Itoa(pingGuest) + ";;\n" +
+				"  *) exit 93;;\n" +
+				"esac\n",
+			"timeout": "#!/bin/sh\n" +
+				"[ \"$1\" = 3 ] && [ \"$2\" = bash ] && [ \"$3\" = -c ] && [ \"$6\" = \"" + guestIP + "\" ] || exit 94\n" +
+				"printf '%s\\n' \"$7\" >> \"" + probed + "\"\n" +
+				"case \" " + openPorts + " \" in *\" $7 \"*) exit 0;; esac\n" +
+				"exit 1\n",
 		}
 		for name, body := range scripts {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return dir
+		return dir, probed
 	}
 	viaGW := "198.51.100.100 via 192.0.2.11 dev vmbr0 src 192.0.2.251"
 	cases := []struct {
-		name, route string
-		pingExit    int
-		code        int
-		want        string
+		name, route       string
+		pingGW, pingGuest int
+		openPorts         string
+		code              int
+		want              string
 	}{
-		{"no-route-fails-closed", "198.51.100.100 via 192.0.2.254 dev vmbr0 src 192.0.2.251", 0, 66, "no route to CI network"},
-		{"gateway-down-fails-closed", viaGW, 1, 66, "unreachable from PVE host"},
-		{"route-via-gateway-ok", viaGW, 0, 0, ""},
-		{"direct-bridge-ok", "198.51.100.100 dev vmbr-ci src 198.51.100.2", 0, 0, ""},
+		{"no-route-fails-closed", "198.51.100.100 via 192.0.2.254 dev vmbr0 src 192.0.2.251", 0, 0, "", 66, "no route to CI network"},
+		{"gateway-down-fails-closed", viaGW, 1, 0, "", 66, "unreachable from PVE host"},
+		{"guest-unreachable-fails-closed", viaGW, 0, 1, "", 66, "did not answer ping"},
+		{"route-via-gateway-ok", viaGW, 0, 0, "", 0, ""},
+		{"direct-bridge-ok", "198.51.100.100 dev vmbr-ci src 198.51.100.2", 0, 0, "", 0, ""},
+		{"open-port-reported", viaGW, 0, 0, "445", 0, "445 OPEN"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code, out := runWrapper(t, wrapper, writeBin(tc.route, tc.pingExit), "exposure-probe", "198.51.100.100\n")
+			bin, probed := writeBin(tc.route, tc.pingGW, tc.pingGuest, tc.openPorts)
+			code, out := runWrapper(t, wrapper, bin, "exposure-probe", guestIP+"\n")
 			if code != tc.code {
 				t.Fatalf("exit = %d, want %d; out=%q", code, tc.code, out)
 			}
-			if tc.want != "" && !strings.Contains(out, tc.want) {
-				t.Fatalf("output %q missing %q", out, tc.want)
+			if tc.code != 0 {
+				if !strings.Contains(out, tc.want) {
+					t.Fatalf("output %q missing %q", out, tc.want)
+				}
+				return
+			}
+			if got := strings.TrimSpace(out); got != tc.want {
+				t.Fatalf("output = %q, want %q", got, tc.want)
+			}
+			// 探测循环必须对三个暴露端口各调一次 timeout（删循环或改端口集合都红）。
+			b, rerr := os.ReadFile(probed)
+			if rerr != nil {
+				t.Fatalf("probe loop did not run: %v", rerr)
+			}
+			if got, want := string(b), "445\n135\n3389\n"; got != want {
+				t.Fatalf("probed ports = %q, want %q", got, want)
 			}
 		})
 	}

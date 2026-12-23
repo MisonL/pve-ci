@@ -42,6 +42,15 @@ foreach ($p in "Domain", "Private", "Public") {
   $fw = Get-NetFirewallProfile -Profile $p
   if ($fw.Enabled -and $fw.DefaultInboundAction -eq "Block") { Pass "fw-$p" } else { Fail "fw-$p" "enabled=$($fw.Enabled) inbound=$($fw.DefaultInboundAction)" }
 }
+# 正向对照探针：宿主 exposure-probe 会 ping 本机 IP，证明宿主→测试网的 forward 路径真的通
+# （forward 白名单失配时三次端口探测会全超时、输出为空，被误当成「端口全关」）。只放行
+# ICMPv4 echo-request；其余入站仍按默认 Block。
+try {
+  if (-not (Get-NetFirewallRule -DisplayName "pve-ci-icmp-echo" -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule -DisplayName "pve-ci-icmp-echo" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any -ErrorAction Stop | Out-Null
+  }
+  Pass "fw-icmp-probe"
+} catch { Fail "fw-icmp-probe" "cannot allow ICMPv4 echo for host exposure probe" }
 # 445 在 guest 内探测：LanmanServer 停用后本机也连不上，属服务级断言。
 # 135/3389 的“网络侧无入口”不能在 guest 内证明（本机/自身 IP 连接不走防火墙），
 # 由 controller 侧 TCP 探测 445/135/3389 完成；这里只记录 IP 供其使用。

@@ -7,12 +7,33 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// activeLines 去掉整行注释（# / ; 开头）与行内 " #" 注释后按行返回指令文本。
+// Round-4 注入实证：全文 strings.Contains 会被注释里的同名字串影子命中——把 dnsmasq 的
+// no-resolv/interface 指令删掉、只留注释，契约测试仍绿。所有 musts 断言都以这里的结果为准。
+func activeLines(b []byte) string {
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
+			continue
+		}
+		if i := strings.Index(t, " #"); i >= 0 {
+			t = strings.TrimSpace(t[:i])
+		}
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	return strings.Join(out, "\n")
+}
 
 // LXC 单元/脚本的关键指令必须存在（防部署文档与实现漂移）。
 func TestLXCUnitsContract(t *testing.T) {
@@ -54,8 +75,9 @@ func TestLXCUnitsContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+		active := activeLines(b)
 		for _, n := range needles {
-			if !strings.Contains(string(b), n) {
+			if !strings.Contains(active, n) {
 				t.Errorf("%s missing %q", name, n)
 			}
 		}
@@ -180,22 +202,56 @@ func TestBackupRetentionPrunesOldSets(t *testing.T) {
 }
 
 // age 收件人已配置但 age 不可用：必须失败，绝不静默退回明文备份。
+// Round-4：此前在装了 age 的机器上整条 skip（本机/部分 CI 实测跳了），安全守护等于没运行。
+// 改为构造一个不含 age 的隔离 PATH，让「缺 age」在哪儿都能真跑。
 func TestBackupAgeMissingBinaryFails(t *testing.T) {
 	requireBackupTools(t)
-	if _, err := exec.LookPath("age"); err == nil {
-		t.Skip("age installed; missing-binary case not reproducible here")
+	binDir := pathWithout(t, "age")
+	if _, err := os.Lstat(filepath.Join(binDir, "age")); err == nil {
+		t.Fatal("isolated PATH unexpectedly contains age")
 	}
 	state, dest := t.TempDir(), t.TempDir()
 	seedState(t, state)
 	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
 	cmd := exec.Command("sh", script, state, dest)
-	cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_AGE_RECIPIENT=age1test")
+	cmd.Env = append(os.Environ(), "PVE_CI_BACKUP_AGE_RECIPIENT=age1test", "PATH="+binDir)
 	if out, err := cmd.CombinedOutput(); err == nil {
 		t.Fatalf("missing age must fail the backup, output: %s", out)
 	}
 	if sets := backupSets(t, dest); len(sets) != 0 {
 		t.Fatalf("failed backup must not install a set: %v", sets)
 	}
+}
+
+// pathWithout 把当前 PATH 各目录里的可执行文件逐个软链进一个临时目录，唯独跳过 name。
+func pathWithout(t *testing.T, name string) string {
+	t.Helper()
+	dir := t.TempDir()
+	seen := map[string]bool{}
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		ents, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.Name() == name || seen[e.Name()] {
+				continue
+			}
+			src := filepath.Join(d, e.Name())
+			fi, serr := os.Stat(src)
+			if serr != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+				continue
+			}
+			if werr := os.Symlink(src, filepath.Join(dir, e.Name())); werr != nil {
+				continue
+			}
+			seen[e.Name()] = true
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sh")); err != nil {
+		t.Fatalf("pathWithout(%q): isolated PATH has no sh: %v", name, err)
+	}
+	return dir
 }
 
 // 加密备份落地后，旧版本遗留的明文 state/state.old/ci-*.db 必须挪出顶层
@@ -584,6 +640,8 @@ func TestRestoreDrillScript(t *testing.T) {
 		`chmod 711 "$tmp"`,
 		// 依赖与身份检查（缺 curl 时探针整段不可用；密钥权限不对等于没加密）
 		"command -v curl",
+		// Round-4：最小化 Debian 模板没有 sudo，演练会在 migrate 校验一步报成 "migrate check failed"。
+		"for bin in sqlite3 rsync sudo; do",
 		`$AGE_KEY must be mode 0600 and owned by root`,
 		`READY_TIMEOUT must be a positive integer`,
 		// 先验证再停服务、失败自动回滚
@@ -641,25 +699,32 @@ func TestRestoreDrillScript(t *testing.T) {
 func TestNetworkAssetsContract(t *testing.T) {
 	root := filepath.Join("..", "..", "deploy", "network")
 	musts := map[string][]string{
-		// PVE 宿主：无上行的隔离网桥
+		// PVE 宿主：无上行的隔离网桥。Round-4：宿主在 vmbr-ci 上关 IPv6——网桥默认生成
+		// IPv6 link-local 地址，测试 VM 与宿主同桥同 L2，可绕过网关隔离直连宿主 sshd/pveproxy。
 		"vmbr-ci.interfaces": {"auto vmbr-ci", "iface vmbr-ci inet manual", "bridge-ports none",
-			"bridge-stp off", "bridge-fd 0"},
-		// 网关 CT：forward 默认拒绝，只放行控制器/PVE 宿主 → 测试网 + 回包；eth0 上 masquerade。
-		// R2-INF-4：input 同样默认拒绝，管理侧 eth0 整面放行，测试口 eth1 只放 DHCP/DNS
-		// 加 ICMP echo-request（验收变体 net-gateway 步骤与 install.md 验证行依赖「测试 VM ping 网关通」）。
+			"bridge-stp off", "bridge-fd 0",
+			"post-up sysctl -q -w net.ipv6.conf.vmbr-ci.disable_ipv6=1"},
+		// 网关 CT：forward 默认拒绝，只放行控制器/PVE 宿主 → 测试网（限入口 eth0/出口 eth1）+ 回包；
+		// eth0 上 masquerade。R2-INF-4：input 同样默认拒绝，管理侧 eth0 整面放行；Round-4：测试口 eth1
+		// 只放 DHCP（IPv4 广播）、DNS 与 ICMP echo-request，且 DNS/ICMP 限目标 198.51.100.1。
 		"gateway/nftables.conf": {"flush ruleset", "table inet filter",
 			"ct state established,related accept",
-			"ip saddr { 192.0.2.10, 192.0.2.251 } ip daddr 198.51.100.0/24 accept",
+			"iifname \"eth0\" oifname \"eth1\" ip saddr { 192.0.2.10, 192.0.2.251 } ip daddr 198.51.100.0/24 accept",
 			"oifname \"eth0\" ip saddr 198.51.100.0/24 masquerade",
 			"iifname \"lo\" accept", "iifname \"eth0\" accept",
-			"iifname \"eth1\" udp dport { 67, 53 } accept", "iifname \"eth1\" tcp dport 53 accept",
-			"iifname \"eth1\" icmp type echo-request accept"},
+			"iifname \"eth1\" meta nfproto ipv4 udp dport 67 accept",
+			"iifname \"eth1\" ip daddr 198.51.100.1 udp dport 53 accept",
+			"iifname \"eth1\" ip daddr 198.51.100.1 tcp dport 53 accept",
+			"iifname \"eth1\" ip daddr 198.51.100.1 icmp type echo-request accept"},
 		// 网关 CT：DHCP 只绑测试口（两个指令缺一不可，否则 DHCP 暴露到管理网）；
-		// R2-INF-1：no-resolv——DNS 是网关本机进程，不关上游就会把查询转发到管理网，绕过 forward drop。
-		"gateway/dnsmasq-pve-ci.conf": {"interface=eth1", "bind-interfaces", "no-resolv",
+		// R2-INF-1：no-resolv——DNS 是网关本机进程，不关上游就会把查询转发到管理网，绕过 forward drop；
+		// Round-4：no-hosts——不把网关 /etc/hosts 里的管理侧主机名解析给测试网。
+		"gateway/dnsmasq-pve-ci.conf": {"interface=eth1", "bind-interfaces", "no-resolv", "no-hosts",
 			"dhcp-range=198.51.100.100,198.51.100.200,255.255.255.0,12h",
 			"dhcp-option=option:router,198.51.100.1", "dhcp-option=option:dns-server,198.51.100.1"},
-		"gateway/99-pve-ci.conf": {"net.ipv4.ip_forward=1"},
+		// Round-4：eth1 上关闭 IPv6 并显式关 IPv6 转发，不把 IPv6 面留给未来规则兜底。
+		"gateway/99-pve-ci.conf": {"net.ipv4.ip_forward=1",
+			"net.ipv6.conf.eth1.disable_ipv6=1", "net.ipv6.conf.all.forwarding=0"},
 		// 控制器 LXC：到测试网的静态路由，下一跳是网关 CT 管理口
 		"lxc/pve-ci-route.service": {"Type=oneshot", "RemainAfterExit=yes",
 			"ExecStart=/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11", "WantedBy=multi-user.target",
@@ -670,21 +735,47 @@ func TestNetworkAssetsContract(t *testing.T) {
 			"ExecStop=-/usr/sbin/ip route del 198.51.100.0/24 via 192.0.2.11",
 			"WantedBy=multi-user.target"},
 	}
-	// 两处必须各有 policy drop：forward 与 input（缺一处就等于那份默认拒绝不存在）
-	nft, err := os.ReadFile(filepath.Join(root, "gateway", "nftables.conf"))
+	nftRaw, err := os.ReadFile(filepath.Join(root, "gateway", "nftables.conf"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(nft), "policy drop"); n != 2 {
+	nft := activeLines(nftRaw)
+	// 两处必须各有 policy drop：forward 与 input（缺一处就等于那份默认拒绝不存在）
+	if n := strings.Count(nft, "policy drop"); n != 2 {
 		t.Errorf("nftables.conf must have exactly 2 policy drop chains (forward+input), found %d", n)
+	}
+	// Round-4：musts 只证明子串存在，挡不住注释影子或「新增放行规则」（注入只加 "eth1 tcp dport 22 accept"
+	// 仍绿）。对 input/forward 做整链精确规则集断言：多一条、少一条、改一条都红。
+	chains := parseNFTChains(nft)
+	wantInput := []string{
+		"type filter hook input priority 0; policy drop;",
+		`iifname "lo" accept`,
+		"ct state established,related accept",
+		`iifname "eth0" accept`,
+		`iifname "eth1" meta nfproto ipv4 udp dport 67 accept`,
+		`iifname "eth1" ip daddr 198.51.100.1 udp dport 53 accept`,
+		`iifname "eth1" ip daddr 198.51.100.1 tcp dport 53 accept`,
+		`iifname "eth1" ip daddr 198.51.100.1 icmp type echo-request accept`,
+	}
+	wantForward := []string{
+		"type filter hook forward priority 0; policy drop;",
+		"ct state established,related accept",
+		`iifname "eth0" oifname "eth1" ip saddr { 192.0.2.10, 192.0.2.251 } ip daddr 198.51.100.0/24 accept`,
+	}
+	if got := chains["input"]; !reflect.DeepEqual(got, wantInput) {
+		t.Errorf("nftables.conf input chain drifted:\n got %q\nwant %q", got, wantInput)
+	}
+	if got := chains["forward"]; !reflect.DeepEqual(got, wantForward) {
+		t.Errorf("nftables.conf forward chain drifted:\n got %q\nwant %q", got, wantForward)
 	}
 	for name, needles := range musts {
 		b, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
 			t.Fatalf("deploy/network/%s: %v", name, err)
 		}
+		active := activeLines(b)
 		for _, n := range needles {
-			if !strings.Contains(string(b), n) {
+			if !strings.Contains(active, n) {
 				t.Errorf("deploy/network/%s missing %q", name, n)
 			}
 		}
@@ -702,26 +793,102 @@ func TestNetworkAssetsContract(t *testing.T) {
 			t.Errorf("install.md does not reference %s", n)
 		}
 	}
-	// 公开仓库不得带私有网段（审计脚本只扫已跟踪文件，这里对所有部署资产兜底：
-	// R2-INF-12 指出此前只扫 deploy/network，deploy/lxc、pve-host、scripts、examples 是缺口）。
-	privateRE := regexp.MustCompile(`(^|[^0-9])(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.[0-9]+`)
-	for _, rel := range []string{"deploy", "scripts", "examples"} {
-		base := filepath.Join("..", "..", rel)
-		_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return err
+	// 公开仓库不得带私有网段（审计脚本只扫已跟踪文件，这里对全仓库兜底：Round-4 实测原正则漏
+	// 3 段/通配/CIDR/IPv6 ULA/link-local，且只扫 deploy/scripts/examples、吞 WalkDir 错误）。
+	// 重名测试夹具在 scripts/audit-allowlist.txt 里豁免，与 CI 审计脚本同口径。
+	privateREs := []*regexp.Regexp{
+		regexp.MustCompile(`(^|[^0-9.])(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.([0-9]{1,3}|\*)\.([0-9]{1,3}|\*)`),
+		regexp.MustCompile(`(^|[^0-9.])0+(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.([0-9]{1,3}|\*)\.([0-9]{1,3}|\*)`),
+		regexp.MustCompile(`(^|[^0-9.])172\.(1[6-9]|2[0-9]|3[01])\.([0-9]{1,3}|\*)([^0-9.*]|$)`),
+		regexp.MustCompile(`(^|[^0-9.])192\.168\.([0-9]{1,3}|\*)([^0-9.*]|$)`),
+		regexp.MustCompile(`(^|[^0-9.])(172\.(1[6-9]|2[0-9]|3[01])/(1[2-9]|2[0-9]|3[0-2])|192\.168/(1[6-9]|2[0-9]|3[0-2]))([^0-9]|$)`),
+		regexp.MustCompile(`(^|[^0-9.])100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.([0-9]{1,3}|\*)\.([0-9]{1,3}|\*)`),
+		regexp.MustCompile(`(?i)(^|[^0-9a-f:])(fc|fd)[0-9a-f]{2}:[0-9a-f:]+`),
+		regexp.MustCompile(`(?i)(^|[^0-9a-f:])fe80:[0-9a-f:]+`),
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipDirs := map[string]bool{".git": true, "dist": true, "node_modules": true, ".superpowers": true}
+	allow := map[string]bool{}
+	if b, aerr := os.ReadFile(filepath.Join(repoRoot, "scripts", "audit-allowlist.txt")); aerr == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			l = strings.TrimSpace(l)
+			if l != "" && !strings.HasPrefix(l, "#") {
+				allow[l] = true
 			}
-			b, rerr := os.ReadFile(path)
-			if rerr != nil {
-				t.Errorf("read %s: %v", path, rerr)
-				return nil
-			}
-			if m := privateRE.FindString(string(b)); m != "" {
-				t.Errorf("%s contains a private-range address %q; use RFC 5737 placeholders", path, m)
+		}
+	}
+	scanned := 0
+	walkErr := filepath.WalkDir(repoRoot, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			t.Errorf("walk %s: %v", path, werr)
+			return nil
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] {
+				return filepath.SkipDir
 			}
 			return nil
-		})
+		}
+		rel, rerr := filepath.Rel(repoRoot, path)
+		if rerr != nil {
+			t.Errorf("rel %s: %v", path, rerr)
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if allow[rel] || rel == "scripts/audit-generic.sh" || rel == "scripts/audit-allowlist.txt" {
+			return nil
+		}
+		// 构建产物（仓库根可能留有 20MB 的 pve-ci 二进制）：只扫文本资产，跳过 >1MiB 的文件。
+		if info, ierr := d.Info(); ierr == nil && info.Size() > 1<<20 {
+			return nil
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			t.Errorf("read %s: %v", path, rerr)
+			return nil
+		}
+		scanned++
+		for _, re := range privateREs {
+			if m := re.FindString(string(b)); m != "" {
+				t.Errorf("%s contains a private-range address %q; use RFC 5737 placeholders", rel, strings.TrimSpace(m))
+				break
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("walk repo: %v", walkErr)
 	}
+	if scanned == 0 {
+		t.Fatal("private-range scan walked 0 files")
+	}
+}
+
+// parseNFTChains 把 nftables.conf 的非注释行按 chain 名分组（每行已 TrimSpace）；
+// 只给契约测试做整链精确比对用。
+func parseNFTChains(active string) map[string][]string {
+	chains := map[string][]string{}
+	cur := ""
+	for _, line := range strings.Split(active, "\n") {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "chain ") && strings.HasSuffix(s, "{") {
+			cur = strings.Fields(s)[1]
+			chains[cur] = []string{}
+			continue
+		}
+		if s == "}" {
+			cur = ""
+			continue
+		}
+		if cur == "" || s == "" {
+			continue
+		}
+		chains[cur] = append(chains[cur], s)
+	}
+	return chains
 }
 
 // P3-4：selftest.sh 以前把包装器常量（TEMPLATE_VMID=899、ISO_STORAGE=hdd）抄死在用例里，
