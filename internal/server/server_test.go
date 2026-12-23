@@ -1843,3 +1843,20 @@ func TestCreateTokenIsIdempotent(t *testing.T) {
 		t.Fatalf("different key: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// R2-CLI-12：只配 tlsCert 或只配 tlsKey 不能退化成「明文监听」——回环上会静默明文，
+// 运维以为 TLS 已启用；必须两边都配或都不配。
+func TestCheckTLSRequiresBothOrNeither(t *testing.T) {
+	if err := checkTLS("127.0.0.1:8443", "cert.pem", ""); err == nil {
+		t.Fatal("cert without key must be refused even on loopback")
+	}
+	if err := checkTLS("0.0.0.0:8443", "", "key.pem"); err == nil {
+		t.Fatal("key without cert must be refused")
+	}
+	if err := checkTLS("0.0.0.0:8443", "cert.pem", "key.pem"); err != nil {
+		t.Fatalf("cert+key must be accepted: %v", err)
+	}
+	if err := checkTLS("0.0.0.0:8443", "", ""); err == nil {
+		t.Fatal("plaintext on a non-loopback address must be refused")
+	}
+}

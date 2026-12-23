@@ -10,7 +10,8 @@ $root = $cd.DeviceID + "\"
 $manifestPath = Join-Path $root "manifest.sha256"
 if (-not (Test-Path -LiteralPath $manifestPath)) { exit 3 }
 $hashes = [ordered]@{}
-foreach ($line in Get-Content -LiteralPath $manifestPath) {
+# manifest 由控制器按 UTF-8 无 BOM 写入；显式指定编码，别依赖 PS 5.1 的 ANSI 默认。
+foreach ($line in Get-Content -LiteralPath $manifestPath -Encoding UTF8) {
   if (-not $line.Trim()) { continue }
   $parts = $line -split "  "
   if ($parts.Count -ne 2) { exit 3 }

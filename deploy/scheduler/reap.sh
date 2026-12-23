@@ -13,7 +13,9 @@ mkdir -p "${PVE_CI_STATE_DIR:-$HOME/.local/state/pve-ci}" 2>/dev/null || true
 
 # shellcheck source=ssh-agent.sh
 . "$HERE/ssh-agent.sh"
-trap pve_ci_agent_stop EXIT INT TERM
+trap pve_ci_agent_stop EXIT
+trap 'pve_ci_agent_stop; exit 130' INT
+trap 'pve_ci_agent_stop; exit 143' TERM
 pve_ci_agent_start || exit 1
 
 "$PVE_CI_BIN" reap --execute --yes --json

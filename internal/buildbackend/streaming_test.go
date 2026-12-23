@@ -113,9 +113,9 @@ func TestWindowsBuildKillsRemoteWhenTransportDiesWithoutDone(t *testing.T) {
 			return fakeStep{stdout: "PVECI-" + nonce + " SHA " + sha + "\n",
 				err: exitError{code: 255}}
 		case 2:
-			return fakeStep{stdout: nonce + " 4242\n"} // run.pid：nonce 绑定
+			return fakeStep{stdout: nonce + " 4242 133500000000000000\n"} // run.pid：nonce + pid + 创建时间
 		case 3:
-			return fakeStep{stdout: ""} // 身份核验通过（命令行仍指向本 run 目录）
+			return fakeStep{stdout: ""} // 身份核验通过（创建时间匹配）
 		default:
 			return fakeStep{}
 		}
@@ -128,8 +128,8 @@ func TestWindowsBuildKillsRemoteWhenTransportDiesWithoutDone(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	joined := strings.Join(argvs, "\n")
-	if !strings.Contains(joined, "Get-CimInstance") {
-		t.Fatalf("kill issued without verifying the process identity:\n%s", joined)
+	if !strings.Contains(joined, "StartTime.ToFileTimeUtc() -ne [long]133500000000000000") {
+		t.Fatalf("kill issued without verifying the recorded process instance:\n%s", joined)
 	}
 	if !strings.Contains(joined, "taskkill /T /F /PID 4242") {
 		t.Fatalf("no taskkill although the remote build never reported DONE:\n%s", joined)
@@ -154,7 +154,7 @@ func TestWindowsBuildNoKillWhenProcessIdentityMismatch(t *testing.T) {
 			nonce = securityNonce(text)
 			return fakeStep{stdout: "PVECI-" + nonce + " SHA deadbeef\n", err: exitError{code: 255}}
 		case 2:
-			return fakeStep{stdout: nonce + " 4242\n"}
+			return fakeStep{stdout: nonce + " 4242 133500000000000000\n"}
 		case 3:
 			return fakeStep{stdout: "PVECI-KILL-MISMATCH\n"}
 		default:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -481,5 +482,81 @@ func TestSnapshotUploadContinuesWhenLimitsUnknown(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "上限") {
 		t.Fatalf("stderr = %q, want the missing-limit fallback stated", stderr)
+	}
+}
+
+// R2-CLI-8：本地会话属于 server A，logout 目标指向 B 时不能删 A 的会话文件——
+// A 的会话并没有被吊销，删掉等于把 A 的凭据弄丢。
+func TestLogoutKeepsSessionFileForOtherServer(t *testing.T) {
+	isolateClientEnv(t)
+	rsA := startRec(t, jsonHandler(`{}`))
+	rsB := startRec(t, jsonHandler(`{}`))
+	if err := saveSession(sessionFile{Server: rsA.url(), Token: "sess-a", CSRF: "csrf-a"}); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStderr(t, func() { code = runLogout([]string{"--server", rsB.url()}) })
+	if code != 0 {
+		t.Fatalf("logout exit = %d, want 0 (target reached)", code)
+	}
+	if !rsB.seen("POST /v1/logout") {
+		t.Fatalf("requests on B = %v, want POST /v1/logout", rsB.requests())
+	}
+	if _, err := os.Stat(sessionPath()); err != nil {
+		t.Fatalf("session for %s removed by logout against %s: %v", rsA.url(), rsB.url(), err)
+	}
+	if !strings.Contains(out, "保留") {
+		t.Fatalf("stderr = %q, want an explanation that the local session was kept", out)
+	}
+}
+
+// PAT 注销没有发送会话凭据，本地会话文件必须原样保留。
+func TestLogoutWithPATKeepsSessionFile(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{}`))
+	if err := saveSession(sessionFile{Server: rs.url(), Token: "sess-1", CSRF: "csrf-1"}); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStderr(t, func() { code = runLogout([]string{"--server", rs.url(), "--token", "pat-1"}) })
+	if code != 0 {
+		t.Fatalf("logout exit = %d", code)
+	}
+	if _, err := os.Stat(sessionPath()); err != nil {
+		t.Fatalf("session file removed by PAT logout: %v", err)
+	}
+	if !strings.Contains(out, "API token") {
+		t.Fatalf("stderr = %q, want PAT note", out)
+	}
+}
+
+// R2-CLI-10：stdin 上传超过服务端上限要按参数问题（30）结束，而不是 infra（20）——
+// 否则用户会以为网络抖动去重试，重试仍然超限。
+func TestSnapshotUploadStdinOverLimitIsSchemaExit(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/limits" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"sourceBytes":10}`))
+			return
+		}
+		// 必须真正读完 body：上限在本地读端触发，服务端提前回包会掩盖断流。
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tarSha":"t","contentSha":"c"}`))
+	})
+	old := stdinReader
+	stdinReader = strings.NewReader(strings.Repeat("x", 50))
+	defer func() { stdinReader = old }()
+
+	var code int
+	out := captureStderr(t, func() {
+		code = runSnapshotUpload([]string{"--project", "p1", "--server", rs.url()})
+	})
+	if code != 30 {
+		t.Fatalf("exit=%d, want 30 (stderr=%s)", code, out)
+	}
+	if !strings.Contains(out, "超过服务端上限") {
+		t.Fatalf("stderr = %q, want the over-limit explanation", out)
 	}
 }

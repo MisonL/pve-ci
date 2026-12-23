@@ -25,6 +25,22 @@ type Report struct {
 	OrphanISOs []string
 }
 
+// finalizeUnreachable 用 CAS 收口一条 unreachable run；只有本次调用真正完成转移
+// （fin=true）才复制终态给 follower、释放分配。此前内层 CAS 结果被外层分配存在性
+// 遮蔽，CAS 失败也会释放分配并把 run 记成已收口。
+func (w *Worker) finalizeUnreachable(ctx context.Context, runID string, epoch int, raw []byte, hasAlloc bool, vmid int) (bool, error) {
+	if _, fin, serr := w.d.Store.FinalizeRun(ctx, runID, "unreachable", epoch, raw); serr != nil {
+		return false, serr
+	} else if !fin {
+		return false, nil
+	}
+	w.copyToFollowers(ctx, runID, raw)
+	if hasAlloc {
+		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, vmid, runID)
+	}
+	return true, nil
+}
+
 // Reconcile 处理四类现场：
 //  1. running + 租约仍有效 → 跳过；
 //  2. running + 租约过期/缺失 + VM 存在且标记有效 → 先 unreachable，再接管 teardown，置 done+lost；
@@ -44,6 +60,7 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
+	w.storeVMCache(now, vms)
 	present := map[int]pvetransport.VMRow{}
 	for _, vm := range vms {
 		present[vm.VMID] = vm
@@ -113,15 +130,14 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 				cu.Destroyed = true
 			}
 			raw := lostVerdict(verdict.FCAborted, "lost: adopted teardown (reconcile)", cu)
-			if _, ok, serr := w.d.Store.FinalizeRun(ctx, run.ID, "unreachable", run.Epoch, raw); serr != nil {
-				return rep, serr
-			} else if ok {
-				w.copyToFollowers(ctx, run.ID, raw)
+			fin, ferr := w.finalizeUnreachable(ctx, run.ID, run.Epoch, raw, ok, alloc.VMID)
+			if ferr != nil {
+				return rep, ferr
 			}
-			if ok {
-				_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, alloc.VMID, run.ID)
+			if fin {
+				// CAS 失败说明另一个 owner 已经收口：不释放分配、也不把这条 run 记成本轮收口。
+				rep.Aborted = append(rep.Aborted, run.ID)
 			}
-			rep.Aborted = append(rep.Aborted, run.ID)
 		}
 	}
 	// 挂在已终态/丢失 leader 上的 follower 每轮都收敛一次（attach 竞态与等待上限）。

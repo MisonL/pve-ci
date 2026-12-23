@@ -63,46 +63,47 @@ type verbSpec struct {
 
 // wrapperVerbs 与 deploy/pve-host/pve-ci-host 的 VERBS 表同源（封闭集）。
 var wrapperVerbs = map[string]verbSpec{
-	"qm-clone":             {slots: []slot{slotVmid, slotName, slotAnchor}},
-	"qm-set-tags":          {slots: []slot{slotVmid, slotTags}},
-	"qm-set-digest":        {slots: []slot{slotVmid, slotDigest}},
-	"qm-set-description":   {slots: []slot{slotVmid, slotAnchor}},
-	"qm-set-scsi-iso":      {slots: []slot{slotVmid, slotSCSIVolid}},
-	"qm-set-protection":    {slots: []slot{slotVmid, slotBool}},
-	"qm-set-delete":        {slots: []slot{slotVmid, slotDrive}},
-	"qm-start":             {slots: []slot{slotVmid}},
-	"qm-stop":              {slots: []slot{slotVmid}},
-	"qm-shutdown":          {slots: []slot{slotVmid, slotShutdownTimeout, slotBool}},
-	"qm-destroy":           {slots: []slot{slotVmid, slotBool}},
-	"qm-unlock":            {slots: []slot{slotVmid}},
-	"qm-config":            {slots: []slot{slotVmidRead}},
-	"qm-status":            {slots: []slot{slotVmidRead}},
-	"qm-pending":           {slots: []slot{slotVmidRead}},
-	"qm-listsnapshot":      {slots: []slot{slotVmidRead}},
-	"qm-list":              {},
-	"qm-agent":             {slots: []slot{slotVmid, slotSubcmd}},
-	"qm-guest-exec":        {guestExec: true},
-	"qm-guest-exec-status": {slots: []slot{slotVmid, slotPid}},
-	"qm-guest-cmd":         {slots: []slot{slotVmid, slotSubcmd}},
-	"pvesh-get":            {slots: []slot{slotPath}},
-	"pvesm-list":           {slots: []slot{slotStorage}},
-	"pvesm-path":           {slots: []slot{slotVolid}},
-	"storage-status":       {slots: []slot{slotStorage}},
-	"lvs":                  {},
-	"vgs":                  {},
-	"thin-water":           {},
-	"iso-alloc":            {slots: []slot{slotVolid, slotSize}},
-	"iso-put":              {framed: true},
-	"iso-path":             {slots: []slot{slotVolid}},
-	"iso-delete":           {slots: []slot{slotPath}},
-	"mirror-put":           {framed: true},
-	"mirror-get":           {slots: []slot{slotMirrorPath}},
-	"mirror-probe-delete":  {slots: []slot{slotProbePath}},
-	"sha256":               {slots: []slot{slotPath}},
-	"task-status":          {slots: []slot{slotNode, slotUPID}},
-	"task-log":             {slots: []slot{slotNode, slotUPID}},
-	"ssh-audit":            {slots: []slot{slotSince}},
-	"exposure-probe":       {slots: []slot{slotIPv4}},
+	"qm-clone":                  {slots: []slot{slotVmid, slotName, slotAnchor}},
+	"qm-set-tags":               {slots: []slot{slotVmid, slotTags}},
+	"qm-set-digest":             {slots: []slot{slotVmid, slotDigest}},
+	"qm-set-description":        {slots: []slot{slotVmid, slotAnchor}},
+	"qm-set-digest-description": {slots: []slot{slotVmid, slotDigest, slotAnchor}},
+	"qm-set-scsi-iso":           {slots: []slot{slotVmid, slotSCSIVolid}},
+	"qm-set-protection":         {slots: []slot{slotVmid, slotBool}},
+	"qm-set-delete":             {slots: []slot{slotVmid, slotDrive}},
+	"qm-start":                  {slots: []slot{slotVmid}},
+	"qm-stop":                   {slots: []slot{slotVmid}},
+	"qm-shutdown":               {slots: []slot{slotVmid, slotShutdownTimeout, slotBool}},
+	"qm-destroy":                {slots: []slot{slotVmid, slotBool}},
+	"qm-unlock":                 {slots: []slot{slotVmid}},
+	"qm-config":                 {slots: []slot{slotVmidRead}},
+	"qm-status":                 {slots: []slot{slotVmidRead}},
+	"qm-pending":                {slots: []slot{slotVmidRead}},
+	"qm-listsnapshot":           {slots: []slot{slotVmidRead}},
+	"qm-list":                   {},
+	"qm-agent":                  {slots: []slot{slotVmid, slotSubcmd}},
+	"qm-guest-exec":             {guestExec: true},
+	"qm-guest-exec-status":      {slots: []slot{slotVmid, slotPid}},
+	"qm-guest-cmd":              {slots: []slot{slotVmid, slotSubcmd}},
+	"pvesh-get":                 {slots: []slot{slotPath}},
+	"pvesm-list":                {slots: []slot{slotStorage}},
+	"pvesm-path":                {slots: []slot{slotVolid}},
+	"storage-status":            {slots: []slot{slotStorage}},
+	"lvs":                       {},
+	"vgs":                       {},
+	"thin-water":                {},
+	"iso-alloc":                 {slots: []slot{slotVolid, slotSize}},
+	"iso-put":                   {framed: true},
+	"iso-path":                  {slots: []slot{slotVolid}},
+	"iso-delete":                {slots: []slot{slotPath}},
+	"mirror-put":                {framed: true},
+	"mirror-get":                {slots: []slot{slotMirrorPath}},
+	"mirror-probe-delete":       {slots: []slot{slotProbePath}},
+	"sha256":                    {slots: []slot{slotPath}},
+	"task-status":               {slots: []slot{slotNode, slotUPID}},
+	"task-log":                  {slots: []slot{slotNode, slotUPID}},
+	"ssh-audit":                 {slots: []slot{slotSince}},
+	"exposure-probe":            {slots: []slot{slotIPv4}},
 }
 
 var (
@@ -438,20 +439,34 @@ func (t *SSHTransport) QmSet(ctx context.Context, p SetParams) error {
 			return err
 		}
 	}
-	if p.Digest != nil {
+	// digest 校验 + 写描述标记合成一个动词：拆成两次调用时，校验通过到写标记之间
+	// config 可被改掉，标记就贴到了未校验的配置上（check-then-act 窗口）。
+	if p.Digest != nil && p.Description != nil {
 		if !reDigest.MatchString(*p.Digest) {
 			return fmt.Errorf("%w: digest %q", ErrTokenInvalid, *p.Digest)
 		}
-		if err := run("qm-set-digest", vmid, *p.Digest); err != nil {
-			return err
-		}
-	}
-	if p.Description != nil {
 		if err := ValidDescriptionAnchor(*p.Description); err != nil {
 			return err
 		}
-		if err := run("qm-set-description", vmid, *p.Description); err != nil {
+		if err := run("qm-set-digest-description", vmid, *p.Digest, *p.Description); err != nil {
 			return err
+		}
+	} else {
+		if p.Digest != nil {
+			if !reDigest.MatchString(*p.Digest) {
+				return fmt.Errorf("%w: digest %q", ErrTokenInvalid, *p.Digest)
+			}
+			if err := run("qm-set-digest", vmid, *p.Digest); err != nil {
+				return err
+			}
+		}
+		if p.Description != nil {
+			if err := ValidDescriptionAnchor(*p.Description); err != nil {
+				return err
+			}
+			if err := run("qm-set-description", vmid, *p.Description); err != nil {
+				return err
+			}
 		}
 	}
 	if p.SCSIISO != nil {

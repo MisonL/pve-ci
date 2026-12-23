@@ -29,7 +29,7 @@
   },
   "identityFile": "/var/lib/pve-ci/id_ed25519",
   "knownHosts": "/etc/pve-ci/known_hosts",
-  "mirrorRoot": "/mnt/pve/ci-mirror",
+  "mirrorRoot": "/mnt/pve/hdd",
   "minPVEVersion": "9.3",
   "backupWindow": "",
   "addr": "127.0.0.1:8165",

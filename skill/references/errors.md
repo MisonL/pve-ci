@@ -10,7 +10,7 @@
 | 20 | infra_failed | true | 看 errorKind：capacity/build/reconcile/cleanup；预算内 CLI 自动重试一轮 |
 | 20 | infra_timeout | true | 同上；若带 poisoned 标记则 VM 已不可信，等自动销毁 |
 | 20 | cancelled | false | 服务端记录的取消（`run wait` 结论 / 人工中断远程 run）；`run cancel` 本身成功返回 0，取消结果看随后的 `run wait` / `run get`；确认 teardown 完成（status --json） |
-| 20 | aborted | false | 终态不明（unknown_op）；先 status --reconcile 再定 |
+| 20 | aborted | false | 终态不明（unknown_op）；v1 本地先 status --reconcile，v3 server 用 run get/run wait 取结论再定 |
 | 20 | build_infra_failed | true | 构建机不可达/超时/回传失败；CLI 按预算自动重试（预留 VMID 不变，未进 VM） |
 | 22 | (queue/lock) | false | 已有 leader；mode=attach 等结果或排队 |
 | 30 | (schema) | false | ci.json/参数校验失败；按 stderr 修配置，不应重试 |

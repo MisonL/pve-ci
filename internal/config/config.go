@@ -62,9 +62,43 @@ type Config struct {
 }
 
 var (
-	reBackupWindow = regexp.MustCompile(`^[A-Z][a-z]{2} [0-2][0-9]:[0-5][0-9]-[0-2][0-9]:[0-5][0-9]$`)
-	rePVEVersion   = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
+	reBackupWindowTime = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])-([01][0-9]|2[0-3]):([0-5][0-9])$`)
+	rePVEVersion       = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
 )
+
+// backupWindowDays 是合法星期缩写（只认这三个字母，不是任意三个小写字母）。
+var backupWindowDays = map[string]time.Weekday{
+	"Sun": time.Sunday, "Mon": time.Monday, "Tue": time.Tuesday, "Wed": time.Wednesday,
+	"Thu": time.Thursday, "Fri": time.Friday, "Sat": time.Saturday,
+}
+
+// ParseBackupWindowEntry 解析一条 backupWindow："Sun 04:30-05:30"。星期只认 Sun..Sat，
+// 小时 00-23；允许跨零点（start > end 表示窗口延续到次日）。配置校验与 preflight 判定
+// 共用这一个解析器（R2-CLI-3：此前是宽正则 + 各自解析，"Mno" 或 25 时都能过配置）。
+func ParseBackupWindowEntry(spec string) (day time.Weekday, startMin, endMin int, err error) {
+	dayStr, win, ok := strings.Cut(spec, " ")
+	if !ok {
+		return 0, 0, 0, fmt.Errorf("must look like %q", "Sun 04:30-05:30")
+	}
+	d, ok := backupWindowDays[dayStr]
+	if !ok {
+		return 0, 0, 0, fmt.Errorf("unknown weekday %q (want Sun..Sat)", dayStr)
+	}
+	m := reBackupWindowTime.FindStringSubmatch(win)
+	if m == nil {
+		return 0, 0, 0, fmt.Errorf("time range %q must look like 04:30-05:30 (hours 00-23)", win)
+	}
+	atoi := func(s string) int {
+		n := 0
+		for _, c := range s {
+			n = n*10 + int(c-'0')
+		}
+		return n
+	}
+	startMin = atoi(m[1])*60 + atoi(m[2])
+	endMin = atoi(m[3])*60 + atoi(m[4])
+	return d, startMin, endMin, nil
+}
 
 // jsonConfig 用指针区分“缺失”与零值，保证必填校验可命名到字段。
 type jsonConfig struct {
@@ -234,8 +268,8 @@ func Load(path string) (*Config, error) {
 			if spec == "" {
 				continue
 			}
-			if !reBackupWindow.MatchString(spec) {
-				return nil, fmt.Errorf("config %s: backupWindow entry %q must look like \"Sun 04:30-05:30\"", path, spec)
+			if _, _, _, perr := ParseBackupWindowEntry(spec); perr != nil {
+				return nil, fmt.Errorf("config %s: backupWindow entry %q: %v", path, spec, perr)
 			}
 		}
 	}
@@ -345,6 +379,13 @@ func Load(path string) (*Config, error) {
 		if w.GitBashDir != nil {
 			cfg.Build.WindowsCI.GitBashDir = *w.GitBashDir
 		}
+	}
+	// 900-999 是回收器（pipeline/worker reap）与宿主 wrapper 写动词共同硬编码的池：
+	// 配成别的区间后，分配到的号既不被 wrapper 接受、也不被回收器覆盖，所有 run
+	// 确定性失败且残留 VM 无人回收。
+	if cfg.VMID.CIStart < 900 || cfg.VMID.CIEnd > 999 || cfg.VMID.CIStart > cfg.VMID.CIEnd {
+		return nil, fmt.Errorf("config %s: vmid.ciStart/ciEnd must stay within 900-999 and ciStart <= ciEnd (got %d-%d)",
+			path, cfg.VMID.CIStart, cfg.VMID.CIEnd)
 	}
 	return cfg, nil
 }

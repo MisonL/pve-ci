@@ -1503,3 +1503,61 @@ func TestArchiveVerdictRefreshFailureIsNotGreen(t *testing.T) {
 		t.Fatalf("cache recorded a passed result without sealed evidence: %s", b)
 	}
 }
+
+// R2-PIPE-4：attempt/run 期限耗尽不是「用户取消」。此前 ctx.Err() != nil 一律记
+// cancelled（不可重试），把超时伪装成取消；构建阶段必须先认 Canceled 再看 Deadline。
+func TestBuildDeadlineIsInfraTimeoutNotCancelled(t *testing.T) {
+	fx := newRunFx(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(50*time.Millisecond))
+	defer cancel()
+	fx.d.BuildFn = func(c context.Context) (string, error) {
+		<-c.Done()
+		return "", c.Err()
+	}
+	v, code := Run(ctx, fx.d, fx.ci, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCInfraTimeout {
+		t.Fatalf("class = %v, want infra_timeout (deadline is not a user cancel)", v.FailureClass)
+	}
+	if code != 20 {
+		t.Fatalf("code = %d, want 20", code)
+	}
+}
+
+// 步骤阶段同理：guest 步骤因 ctx deadline 中断必须记 infra_timeout。
+func TestStepDeadlineIsInfraTimeout(t *testing.T) {
+	fx := newRunFx(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(200*time.Millisecond))
+	defer cancel()
+	base := fx.d.StepRunner
+	fx.d.StepRunner = func(c context.Context, vmid int, st ciproj.StepSpec, wt assert.Witness) (StepOutcome, error) {
+		if st.ID == "mutex" {
+			<-c.Done()
+			return StepOutcome{}, c.Err()
+		}
+		return base(c, vmid, st, wt)
+	}
+	v, code := Run(ctx, fx.d, fx.ci, RunOptions{})
+	if v.FailureClass == nil || *v.FailureClass != verdict.FCInfraTimeout {
+		t.Fatalf("class = %v, want infra_timeout", v.FailureClass)
+	}
+	if code != 20 {
+		t.Fatalf("code = %d, want 20", code)
+	}
+}
+
+// R2-PIPE-5：第一次尝试分配了 VM 但清理失败（vmid 已清零），第二次尝试在分配前失败时，
+// verdict 不能因为 vmid==0 就声称 checks.teardown=true——残留 VM 还在，nextAction 必须是 run-reap。
+func TestRetryLeakedVMDoesNotClaimTeardown(t *testing.T) {
+	fx := newRunFx(t)
+	fx.w.PingFail = true                         // 准备在 clone/start 之后失败
+	fx.w.DestroyErr = errors.New("destroy busy") // 重试前的清理失败 → VM 残留
+	fx.d.AllocVM = func(context.Context) (int, error) { return 901, nil }
+
+	v, _ := Run(context.Background(), fx.d, fx.ci, RunOptions{})
+	if v.Checks.Teardown {
+		t.Fatalf("verdict claims teardown done although VM %d was leaked and cleanup failed", v.VM.VMID)
+	}
+	if v.NextAction == nil || *v.NextAction != "run-reap" {
+		t.Fatalf("nextAction = %v, want run-reap (a leaked VM needs reaping)", v.NextAction)
+	}
+}

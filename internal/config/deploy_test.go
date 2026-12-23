@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +25,11 @@ func TestLXCUnitsContract(t *testing.T) {
 			"ReadWritePaths=/var/lib/pve-ci", "OnFailure=pve-ci-alert@pve-ci.service",
 			// P3-5：服务只需要出站 TCP/Unix 与状态目录写入。不给任何 capability（8165 不是
 			// 特权端口），不给内核面/命名空间，进程表与文件系统视图按只读收敛。
-			"CapabilityBoundingSet=", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+			"CapabilityBoundingSet=",
+			// R2-INF-12：整行等值断言——旧断言是子串，漏掉 AF_NETLINK 也会绿（Go 的 net 枚举网卡要用它）。
+			"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
+			// 路由 unit 先于服务就绪（pve-ci-route.service 的 After= 顺序）
+			"After=network-online.target pve-ci-route.service",
 			"ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
 			"RestrictNamespaces=yes", "RestrictRealtime=yes", "SystemCallArchitectures=native",
 			"RestrictSUIDSGID=yes", "LockPersonality=yes", "UMask=0077",
@@ -37,7 +42,9 @@ func TestLXCUnitsContract(t *testing.T) {
 			// 只给读会把备份做成静默失败。
 			"ProtectSystem=strict", "ProtectHome=yes", "NoNewPrivileges=yes", "PrivateTmp=yes",
 			"UMask=0077", "ReadWritePaths=/var/lib/pve-ci /var/backups/pve-ci",
-			"CapabilityBoundingSet=", "RestrictSUIDSGID=yes", "LockPersonality=yes"},
+			"CapabilityBoundingSet=", "RestrictSUIDSGID=yes", "LockPersonality=yes",
+			// R2-INF-5：oneshot 默认 90s 启动超时会在状态变大后掐断备份；显式给足 1h。
+			"TimeoutStartSec=1h"},
 		"pve-ci-backup.timer":   {"Persistent=true"},
 		"pve-ci-alert@.service": {"journalctl -u %i.service"},
 	}
@@ -60,7 +67,11 @@ func TestLXCUnitsContract(t *testing.T) {
 	for _, n := range []string{"umask 077", ".backup", "integrity_check", "rsync -a", "age -r",
 		"PVE_CI_BACKUP_RETAIN_DAYS", "sets/", "-mtime",
 		// 链尾锚点与账本不是同一时点读取：备份必须排除它，否则恢复后账本判定锚点超前。
-		"--exclude 'ledger.jsonl.head'"} {
+		"--exclude 'ledger.jsonl.head'",
+		// R2-INF-5：可重建的大临时产物不进备份集（崩溃残留由 Reconcile 扫）。
+		"--exclude 'staging-*' --exclude 'ci-*.iso'",
+		// R2-INF-9：被 SIGKILL/掉电打断留下的 .tmp-*（含明文密钥）兜底回收。
+		"-name '.tmp-*' -mtime +1"} {
 		if !strings.Contains(string(backup), n) {
 			t.Errorf("backup.sh missing %q", n)
 		}
@@ -492,6 +503,7 @@ func TestGitAttributesPinLFForVersionAndDeployFiles(t *testing.T) {
 		"VERSION text eol=lf",
 		"*.service text eol=lf",
 		"*.timer text eol=lf",
+		"deploy/network/** text eol=lf",
 		"*.tmpl text eol=lf",
 		"*.yml text eol=lf",
 		"*.toml text eol=lf",
@@ -632,19 +644,37 @@ func TestNetworkAssetsContract(t *testing.T) {
 		// PVE 宿主：无上行的隔离网桥
 		"vmbr-ci.interfaces": {"auto vmbr-ci", "iface vmbr-ci inet manual", "bridge-ports none",
 			"bridge-stp off", "bridge-fd 0"},
-		// 网关 CT：默认拒绝转发，只放行控制器/PVE 宿主 → 测试网 + 回包；eth0 上 masquerade
-		"gateway/nftables.conf": {"flush ruleset", "table inet filter", "policy drop",
+		// 网关 CT：forward 默认拒绝，只放行控制器/PVE 宿主 → 测试网 + 回包；eth0 上 masquerade。
+		// R2-INF-4：input 同样默认拒绝，管理侧 eth0 整面放行，测试口 eth1 只放 DHCP/DNS。
+		"gateway/nftables.conf": {"flush ruleset", "table inet filter",
 			"ct state established,related accept",
 			"ip saddr { 192.0.2.10, 192.0.2.251 } ip daddr 198.51.100.0/24 accept",
-			"oifname \"eth0\" ip saddr 198.51.100.0/24 masquerade"},
-		// 网关 CT：DHCP 只绑测试口（两个指令缺一不可，否则 DHCP 暴露到管理网）
-		"gateway/dnsmasq-pve-ci.conf": {"interface=eth1", "bind-interfaces",
+			"oifname \"eth0\" ip saddr 198.51.100.0/24 masquerade",
+			"iifname \"lo\" accept", "iifname \"eth0\" accept",
+			"iifname \"eth1\" udp dport { 67, 53 } accept", "iifname \"eth1\" tcp dport 53 accept"},
+		// 网关 CT：DHCP 只绑测试口（两个指令缺一不可，否则 DHCP 暴露到管理网）；
+		// R2-INF-1：no-resolv——DNS 是网关本机进程，不关上游就会把查询转发到管理网，绕过 forward drop。
+		"gateway/dnsmasq-pve-ci.conf": {"interface=eth1", "bind-interfaces", "no-resolv",
 			"dhcp-range=198.51.100.100,198.51.100.200,255.255.255.0,12h",
 			"dhcp-option=option:router,198.51.100.1", "dhcp-option=option:dns-server,198.51.100.1"},
 		"gateway/99-pve-ci.conf": {"net.ipv4.ip_forward=1"},
 		// 控制器 LXC：到测试网的静态路由，下一跳是网关 CT 管理口
 		"lxc/pve-ci-route.service": {"Type=oneshot", "RemainAfterExit=yes",
-			"ExecStart=/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11", "WantedBy=multi-user.target"},
+			"ExecStart=/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11", "WantedBy=multi-user.target",
+			"ExecStop=-/sbin/ip route del 198.51.100.0/24 via 192.0.2.11"},
+		// R2-INF-2：PVE 宿主侧同样要路由（exposure-probe 的正向对照前提；此前只在生产机上有）。
+		"host/pve-ci-route.service": {"Type=oneshot", "RemainAfterExit=yes",
+			"ExecStart=/usr/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11",
+			"ExecStop=-/usr/sbin/ip route del 198.51.100.0/24 via 192.0.2.11",
+			"WantedBy=multi-user.target"},
+	}
+	// 两处必须各有 policy drop：forward 与 input（缺一处就等于那份默认拒绝不存在）
+	nft, err := os.ReadFile(filepath.Join(root, "gateway", "nftables.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(nft), "policy drop"); n != 2 {
+		t.Errorf("nftables.conf must have exactly 2 policy drop chains (forward+input), found %d", n)
 	}
 	for name, needles := range musts {
 		b, err := os.ReadFile(filepath.Join(root, name))
@@ -664,27 +694,32 @@ func TestNetworkAssetsContract(t *testing.T) {
 	}
 	for _, n := range []string{"deploy/network/vmbr-ci.interfaces", "deploy/network/gateway/nftables.conf",
 		"deploy/network/gateway/dnsmasq-pve-ci.conf", "deploy/network/gateway/99-pve-ci.conf",
-		"deploy/network/lxc/pve-ci-route.service"} {
+		"deploy/network/lxc/pve-ci-route.service", "deploy/network/host/pve-ci-route.service",
+		"deploy/pve-host/README.md"} {
 		if !strings.Contains(string(doc), n) {
 			t.Errorf("install.md does not reference %s", n)
 		}
 	}
-	// 公开仓库不得带私有网段（审计脚本只扫已跟踪文件，这里对网络资产兜底）
+	// 公开仓库不得带私有网段（审计脚本只扫已跟踪文件，这里对所有部署资产兜底：
+	// R2-INF-12 指出此前只扫 deploy/network，deploy/lxc、pve-host、scripts、examples 是缺口）。
 	privateRE := regexp.MustCompile(`(^|[^0-9])(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.[0-9]+`)
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, rerr := os.ReadFile(path)
-		if rerr != nil {
-			t.Errorf("read %s: %v", path, rerr)
+	for _, rel := range []string{"deploy", "scripts", "examples"} {
+		base := filepath.Join("..", "..", rel)
+		_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			b, rerr := os.ReadFile(path)
+			if rerr != nil {
+				t.Errorf("read %s: %v", path, rerr)
+				return nil
+			}
+			if m := privateRE.FindString(string(b)); m != "" {
+				t.Errorf("%s contains a private-range address %q; use RFC 5737 placeholders", path, m)
+			}
 			return nil
-		}
-		if m := privateRE.FindString(string(b)); m != "" {
-			t.Errorf("%s contains a private-range address %q; use RFC 5737 placeholders", path, m)
-		}
-		return nil
-	})
+		})
+	}
 }
 
 // P3-4：selftest.sh 以前把包装器常量（TEMPLATE_VMID=899、ISO_STORAGE=hdd）抄死在用例里，
@@ -710,6 +745,9 @@ func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 		`"$VMID"`,
 		`runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST"`,
 		"env_keep SSH_ORIGINAL_COMMAND",
+		// R2-INF-13：失败路径要清理临时对象；python3 缺失要在动手前说清楚。
+		"trap cleanup EXIT",
+		"command -v python3",
 	} {
 		if !strings.Contains(selftest, want) {
 			t.Errorf("selftest.sh missing %q", want)
@@ -773,5 +811,199 @@ func TestTemplateBuildRunbook(t *testing.T) {
 	rootReadme := read("../README.md")
 	if !strings.Contains(rootReadme, "scripts/guestbuild/README.md") {
 		t.Error("README.md does not point at scripts/guestbuild/README.md")
+	}
+}
+
+// R2-INF-9：被 SIGKILL/掉电打断的备份留下 .tmp-*（含明文 state 与密钥）。retention
+// 之前只清 [0-9]*T*Z*，残留永远不被回收；现在兜底清 >1 天的 .tmp-*，1 天内的不动。
+func TestBackupPrunesStaleTempDirs(t *testing.T) {
+	requireBackupTools(t)
+	state, dest := t.TempDir(), t.TempDir()
+	seedState(t, state)
+	sets := filepath.Join(dest, "sets")
+	old := filepath.Join(sets, ".tmp-oldstale")
+	fresh := filepath.Join(sets, ".tmp-fresh")
+	for _, d := range []string{old, fresh} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "secret.key"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	if out, err := exec.Command("sh", script, state, dest).CombinedOutput(); err != nil {
+		t.Fatalf("backup: %v %s", err, out)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("stale .tmp dir must be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh .tmp dir must be kept (grace period), err=%v", err)
+	}
+}
+
+// R2-INF-5：staging/ISO 是可重建的大临时产物，不进备份集（由 Reconcile 扫）。
+func TestBackupExcludesRebuildableArtifacts(t *testing.T) {
+	requireBackupTools(t)
+	state, dest := t.TempDir(), t.TempDir()
+	seedState(t, state)
+	for _, d := range []string{"staging-run1-abc"} {
+		if err := os.MkdirAll(filepath.Join(state, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(state, d, "big.bin"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(state, "ci-run1.iso"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "deploy", "lxc", "backup.sh")
+	if out, err := exec.Command("sh", script, state, dest).CombinedOutput(); err != nil {
+		t.Fatalf("backup: %v %s", err, out)
+	}
+	sets := backupSets(t, dest)
+	if len(sets) != 1 {
+		t.Fatalf("want one set, got %v", sets)
+	}
+	for _, gone := range []string{"staging-run1-abc", "ci-run1.iso"} {
+		if _, err := os.Stat(filepath.Join(sets[0], "state", gone)); !os.IsNotExist(err) {
+			t.Errorf("state/%s must be excluded from the backup set (stat err=%v)", gone, err)
+		}
+	}
+}
+
+// R2-INF-18：render-plist.sh 逐轮 sed 替换会被值里的另一个占位符二次替换，值含换行会让 sed 报错
+// 或产出坏 plist。改成 awk 单遍替换：插入的值不再被扫描，含换行直接拒绝。
+func TestRenderPlistSinglePass(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "deploy", "scheduler", "render-plist.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tmpl := filepath.Join(dir, "t.plist.tmpl")
+	if err := os.WriteFile(tmpl, []byte("<a>__FIRST__</a>\n<b>__SECOND__</b>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 值里含另一个占位符原文：单遍替换下原样保留，不得被二次展开。
+	cmd := exec.Command("sh", script, tmpl)
+	cmd.Env = append(os.Environ(), "__FIRST__=x__SECOND__y", "__SECOND__=Z")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("render: %v %s", err, out)
+	}
+	if got, want := string(out), "<a>x__SECOND__y</a>\n<b>Z</b>\n"; got != want {
+		t.Fatalf("render = %q, want %q", got, want)
+	}
+	// 缺变量必须失败
+	cmd = exec.Command("sh", script, tmpl)
+	cmd.Env = append(os.Environ(), "__FIRST__=a")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "missing env __SECOND__") {
+		t.Fatalf("missing env: err=%v out=%s", err, out)
+	}
+	// 值含换行必须拒绝（会把 plist 结构撑坏）
+	cmd = exec.Command("sh", script, tmpl)
+	cmd.Env = append(os.Environ(), "__FIRST__=a\nb", "__SECOND__=Z")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "newline") {
+		t.Fatalf("newline value: err=%v out=%s", err, out)
+	}
+}
+
+// R2-INF-14/15：ssh-agent 启动失败不得被当成成功（后续 ssh-add 会报成口令/tty 问题）；
+// nightly/reap 的 INT/TERM trap 要停 agent 后退出，不能继续往下跑。
+func TestSchedulerAgentFailuresPropagate(t *testing.T) {
+	root := filepath.Join("..", "..", "deploy", "scheduler")
+	agent, err := os.ReadFile(filepath.Join(root, "ssh-agent.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"could not start ssh-agent", `eval "$(ssh-agent -s)" >/dev/null 2>&1; then`} {
+		if !strings.Contains(string(agent), want) {
+			t.Errorf("ssh-agent.sh missing %q", want)
+		}
+	}
+	if strings.Contains(string(agent), `eval "$(ssh-agent -s)" >/dev/null 2>&1 || return 0`) {
+		t.Error("ssh-agent.sh still swallows ssh-agent startup failure")
+	}
+	for _, name := range []string{"nightly.sh", "reap.sh"} {
+		b, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"trap pve_ci_agent_stop EXIT",
+			"trap 'pve_ci_agent_stop; exit 130' INT",
+			"trap 'pve_ci_agent_stop; exit 143' TERM",
+			"pve_ci_agent_start || exit 1",
+		} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+	}
+}
+
+// R2-INF-7：构建机准备此前没有任何 runbook（install.md 三处指向 deploy/pve-host/ 却只有宿主文件）。
+func TestPveHostAndBuildMachineRunbook(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "pve-host", "README.md"))
+	if err != nil {
+		t.Fatalf("deploy/pve-host/README.md: %v", err)
+	}
+	doc := string(b)
+	for _, want := range []string{
+		"selftest.sh", "sudoers.pve-ci", "authorized_keys", "TEMPLATE_VMID", "MIRROR_ROOT",
+		"CI_GATEWAY", "pve-ci-route.service",
+		"svc-ci", "8165", "authorized_keys", "administrators_authorized_keys",
+		"C:\\ci\\runs", "gitBashDir", "firewallMode", "SECURITY.md",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("deploy/pve-host/README.md missing %q", want)
+		}
+	}
+}
+
+// R2-INF-3：mirrorRoot 必须等于 storage.iso 的 dir 存储 path（pvesm path 落在它下面），
+// 日志直接写 <mirrorRoot>/ci-log-*.jsonl。示例配置与 wrapper 示例常量必须一致且不再出现
+// 把它写成「存储下的子目录」或「<mirrorRoot>/logs」的说法。
+func TestMirrorRootExampleConsistency(t *testing.T) {
+	cfgRaw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "config.example.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		MirrorRoot string `json:"mirrorRoot"`
+		Storage    struct {
+			ISO string `json:"iso"`
+		} `json:"storage"`
+	}
+	if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	wrapper, err := os.ReadFile(filepath.Join("..", "..", "deploy", "pve-host", "pve-ci-host"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`(?m)^MIRROR_ROOT=(\S+)`)
+	m := re.FindSubmatch(wrapper)
+	if m == nil {
+		t.Fatal("MIRROR_ROOT line not found in wrapper")
+	}
+	if cfg.MirrorRoot != string(m[1]) {
+		t.Errorf("config example mirrorRoot=%q != wrapper example MIRROR_ROOT=%q", cfg.MirrorRoot, m[1])
+	}
+	if cfg.MirrorRoot != "/mnt/pve/"+cfg.Storage.ISO {
+		t.Errorf("mirrorRoot %q should be the dir storage path /mnt/pve/<storage.iso>=/mnt/pve/%s", cfg.MirrorRoot, cfg.Storage.ISO)
+	}
+	doc, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "install.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(doc), "ci-mirror") || strings.Contains(string(doc), "<mirrorRoot>/logs") {
+		t.Error("install.md still describes mirrorRoot as a subdirectory or logs as <mirrorRoot>/logs")
 	}
 }

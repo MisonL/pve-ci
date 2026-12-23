@@ -215,8 +215,9 @@ func (s *Store) PutSnapshotChecked(ctx context.Context, p SnapshotRow, a Project
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
+		// 同内容重传刷新 created_at（fresh 判据按登记时间算）。
 		`INSERT INTO source_snapshots(project, tar_sha, content_sha, actor, size, created_at)
-		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO NOTHING`,
+		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO UPDATE SET created_at=excluded.created_at`,
 		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size,
 		s.timeToDB(s.snapshotCreatedAt(p.CreatedAt))); err != nil {
 		return err

@@ -236,3 +236,91 @@ func TestLogMirrorProbe(t *testing.T) {
 		t.Fatalf("offline-safe must skip: %+v", it)
 	}
 }
+
+// R2-CLI-3：跨零点窗口（Sat 23:00-01:00）此前恒不命中（smin>emin 时 smin<=mins<=emin 为假），
+// 而且不能靠 —— 周日的 00:00-01:00 尾段也要算在周六那条的窗口里。
+func TestBackupWindowCrossMidnight(t *testing.T) {
+	cfg := testConfig()
+	cfg.BackupWindow = "Sat 23:00-01:00"
+	sat := func(h, m int) time.Time { return time.Date(2026, 12, 12, h, m, 0, 0, time.Local) } // 2026-12-12 周六
+	sun := func(h, m int) time.Time { return time.Date(2026, 12, 13, h, m, 0, 0, time.Local) } // 次日周日
+	fri := func(h, m int) time.Time { return time.Date(2026, 12, 11, h, m, 0, 0, time.Local) }
+	cases := []struct {
+		at   time.Time
+		fail bool
+	}{
+		{fri(23, 30), false},
+		{sat(22, 59), false},
+		{sat(23, 0), true},
+		{sat(23, 59), true},
+		{sun(0, 0), true},
+		{sun(0, 30), true},
+		{sun(1, 0), true},
+		{sun(1, 1), false},
+		{sun(23, 30), false},
+	}
+	for _, tc := range cases {
+		item := CheckBackupWindow(cfg, tc.at)
+		if tc.fail && item.State != "fail" {
+			t.Errorf("%v: state=%s, want fail", tc.at, item.State)
+		}
+		if !tc.fail && item.State == "fail" {
+			t.Errorf("%v: state=fail (%s), want pass", tc.at, item.Reason)
+		}
+	}
+	// 非法条目（如绕开 config.Load 直接构造）必须 fail，不能静默当通过
+	bad := testConfig()
+	bad.BackupWindow = "Mno 05:00-06:00"
+	if it := CheckBackupWindow(bad, sat(5, 30)); it.State != "fail" || !strings.Contains(it.Reason, "bad backupWindow") {
+		t.Fatalf("unknown weekday must be a fail item: %+v", it)
+	}
+}
+
+// R2-CLI-4：backup-lock 此前用整串子串匹配：列表里有历史 vzdump（每日备份长期留在最近任务里）
+// + 任意别的 running 任务 → 误报；必须解析成任务对象、同一个任务同时满足 type/status。
+func TestBackupLockMatchesSameTask(t *testing.T) {
+	histVzdumpAndOtherRunning := []byte(`[
+	  {"type":"vzdump","status":"OK","upid":"UPID:n:0:1:2:vzdump:100:root@pam:"},
+	  {"type":"qmstart","status":"running","upid":"UPID:n:0:1:2:qmstart:901:root@pam:"}
+	]`)
+	if it := CheckBackupLock(histVzdumpAndOtherRunning); it.State != "ok" {
+		t.Fatalf("historical vzdump + unrelated running task must be ok: %+v", it)
+	}
+	vzdumpRunning := []byte(`[{"type": "vzdump", "status": "running"}]`)
+	if it := CheckBackupLock(vzdumpRunning); it.State != "fail" || !strings.Contains(it.Reason, "vzdump") {
+		t.Fatalf("running vzdump must fail: %+v", it)
+	}
+	if it := CheckBackupLock([]byte(`not json`)); it.State != "fail" || !strings.Contains(it.Reason, "parse") {
+		t.Fatalf("unparseable task list must fail closed: %+v", it)
+	}
+	if it := CheckBackupLock([]byte(`[]`)); it.State != "ok" {
+		t.Fatalf("empty list must be ok: %+v", it)
+	}
+}
+
+// R2-CLI-9：hmac-key 只查长度不查权限/属主——恢复演练把 key 变成 0644 后 preflight 报 ok，
+// run 才在 secrets.readKey 退 20。现在 preflight 用同一套校验。
+func TestHMACKeyChecksMode(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "reap-hmac.key")
+	if err := os.WriteFile(key, make([]byte, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if it := CheckHMACKey(key, true); it.State != "ok" {
+		t.Fatalf("0600 key must pass: %+v", it)
+	}
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if it := CheckHMACKey(key, true); it.State != "fail" || !strings.Contains(it.Reason, "0600") {
+		t.Fatalf("0644 key must fail naming the wanted mode: %+v", it)
+	}
+	if err := os.Chmod(key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, make([]byte, 31), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if it := CheckHMACKey(key, true); it.State != "fail" {
+		t.Fatalf("wrong-size key must fail: %+v", it)
+	}
+}

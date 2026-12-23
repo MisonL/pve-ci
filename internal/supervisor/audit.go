@@ -62,7 +62,7 @@ func RunAudit(sessions []Session, events []ledger.Event) ([]Finding, error) {
 		}
 	}
 	margin := 2 * time.Minute
-	var findings []Finding
+	findings := []Finding{}
 	for _, s := range sessions {
 		covered := false
 		for _, w := range windows {

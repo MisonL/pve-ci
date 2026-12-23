@@ -81,3 +81,21 @@ func TestStatusJSONFrameIsSingleDocument(t *testing.T) {
 	}
 	_ = time.Now
 }
+
+// R2-CLI-11：run id 语法对但本机没有该归档，是参数/输入问题（30），不是 infra（20）。
+func TestLogsMissingArchiveIsSchemaExit(t *testing.T) {
+	t.Setenv("PVE_CI_STATE_DIR", t.TempDir())
+	for _, args := range [][]string{
+		{"--run-id", "20261216T010101-p1-abcd"},
+		{"--pin", "20261216T010101-p1-abcd"},
+	} {
+		var code int
+		out := captureStderr(t, func() { code = runLogs(args) })
+		if code != 30 {
+			t.Errorf("%v exit=%d, want 30 (stderr=%s)", args, code, out)
+		}
+		if !strings.Contains(out, "archive not found") {
+			t.Errorf("%v stderr = %q, want archive-not-found", args, out)
+		}
+	}
+}

@@ -269,3 +269,46 @@ func TestPinnedMarkerSurvivesReseal(t *testing.T) {
 		t.Fatalf("pinned archive after reseal must verify: %v", err)
 	}
 }
+
+// R2-PIPE-3：归档超限截断只针对非断言证据。verdict.json / attestation.json 被截成
+// 半段 JSON 后既是非法证据，又会随 checksums 一起封存；attestation 不会被重写，
+// 损坏是永久的。
+func TestTruncateNonAssertKeepsStructuralJSON(t *testing.T) {
+	dir := t.TempDir()
+	verdict := []byte(`{"status":"failed","failureClass":"test_failed"}`)
+	att := []byte(`{"schemaVersion":1,"facts":{"guest":"ok"}}`)
+	if err := os.WriteFile(filepath.Join(dir, "verdict.json"), verdict, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "attestation.json"), att, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logDir := filepath.Join(dir, "steps")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "build.log"), []byte("assertion output\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("line of guest output\n", 60_000) // ~1.2MiB，非断言证据
+	if err := os.WriteFile(filepath.Join(logDir, "raw.log"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := TruncateNonAssert(dir, []string{"steps/build.log"}, 64<<10); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "verdict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(verdict) {
+		t.Fatalf("verdict.json was altered: %q", got)
+	}
+	got, err = os.ReadFile(filepath.Join(dir, "attestation.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(att) {
+		t.Fatalf("attestation.json was altered: %q", got)
+	}
+}

@@ -188,6 +188,27 @@ func TestQmSetSplitsPerPurpose(t *testing.T) {
 	}
 }
 
+// R2-PIPE-11：digest 校验与写描述标记必须原子（同一 qm set 调用），
+// 否则 check 与 act 之间的窗口里 config 可被改掉。
+func TestQmSetDigestAndDescriptionIsOneVerb(t *testing.T) {
+	rec := &recorder{scripts: []script{{stdout: ""}}}
+	tr := newWithExec(testConfig(), rec.exec)
+	digest := strings.Repeat("b", 40)
+	desc := "pve-ci run=r1 tok=" + strings.Repeat("c", 64) + " ts=1"
+	if err := tr.QmSet(context.Background(), SetParams{VMID: 912, Digest: &digest, Description: &desc}); err != nil {
+		t.Fatalf("QmSet: %v", err)
+	}
+	if len(rec.calls) != 1 {
+		t.Fatalf("calls = %d, want 1 (digest+description combined)", len(rec.calls))
+	}
+	if verb := lastVerb(rec.calls[0]); verb != "qm-set-digest-description" {
+		t.Fatalf("verb = %q, want qm-set-digest-description", verb)
+	}
+	if want := "912\n" + digest + "\n" + desc + "\n"; rec.calls[0].stdin != want {
+		t.Fatalf("stdin = %q, want %q", rec.calls[0].stdin, want)
+	}
+}
+
 func TestGuestExecTuples(t *testing.T) {
 	rec := &recorder{scripts: []script{{stdout: `{"pid": 4242}`}, {stdout: `{"pid":7,"exited":1,"exitcode":0,"out-data":"hi"}`}}}
 	tr := newWithExec(testConfig(), rec.exec)
@@ -532,15 +553,15 @@ func TestFileReadOffsetMatchesWrapper(t *testing.T) {
 // 镜像日志名限定为 ci-log-<id>.jsonl：通配符、空白、分隔符一律拒绝（wrapper 侧同一谓词）。
 func TestMirrorPathNameIsStrict(t *testing.T) {
 	cfg := testConfig()
-	cfg.MirrorRoot = "/mnt/pve/ci-mirror"
+	cfg.MirrorRoot = "/mnt/pve/hdd"
 	rec := &recorder{}
 	tr := newWithExec(cfg, rec.exec)
 	for _, bad := range []string{
-		"/mnt/pve/ci-mirror/ci-log-*.jsonl",
-		"/mnt/pve/ci-mirror/ci-log-a b.jsonl",
-		"/mnt/pve/ci-mirror/sub/ci-log-a.jsonl",
-		"/mnt/pve/ci-mirror/ci-log-..jsonl",
-		"/mnt/pve/ci-mirror/ci-log-a?.jsonl",
+		"/mnt/pve/hdd/ci-log-*.jsonl",
+		"/mnt/pve/hdd/ci-log-a b.jsonl",
+		"/mnt/pve/hdd/sub/ci-log-a.jsonl",
+		"/mnt/pve/hdd/ci-log-..jsonl",
+		"/mnt/pve/hdd/ci-log-a?.jsonl",
 		"/other/ci-log-a.jsonl",
 	} {
 		if err := tr.LogMirrorPut(context.Background(), bad, []byte("x")); !errors.Is(err, ErrTokenInvalid) {
@@ -548,8 +569,8 @@ func TestMirrorPathNameIsStrict(t *testing.T) {
 		}
 	}
 	for _, ok := range []string{
-		"/mnt/pve/ci-mirror/ci-log-20261219T010203-p1-abcd.jsonl",
-		"/mnt/pve/ci-mirror/ci-log-probe-1700000000.jsonl",
+		"/mnt/pve/hdd/ci-log-20261219T010203-p1-abcd.jsonl",
+		"/mnt/pve/hdd/ci-log-probe-1700000000.jsonl",
 	} {
 		if err := tr.validMirrorPath(ok); err != nil {
 			t.Errorf("validMirrorPath(%q) = %v, want nil", ok, err)
@@ -592,17 +613,17 @@ func TestValidGuestPathImpliesValidGuestArg(t *testing.T) {
 // mirror 名称谓词与 wrapper 一致：`..` 按子串拒绝（不只是路径段）。
 func TestMirrorNameDotDotSubstring(t *testing.T) {
 	cfg := testConfig()
-	cfg.MirrorRoot = "/mnt/pve/ci-mirror"
+	cfg.MirrorRoot = "/mnt/pve/hdd"
 	tr := newWithExec(cfg, (&recorder{}).exec)
 	for _, bad := range []string{
-		"/mnt/pve/ci-mirror/ci-log-a..b.jsonl",
-		"/mnt/pve/ci-mirror/ci-log-a..jsonl",
+		"/mnt/pve/hdd/ci-log-a..b.jsonl",
+		"/mnt/pve/hdd/ci-log-a..jsonl",
 	} {
 		if err := tr.validMirrorPath(bad); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("validMirrorPath(%q) = %v, want ErrTokenInvalid", bad, err)
 		}
 	}
-	if err := tr.validMirrorPath("/mnt/pve/ci-mirror/ci-log-a.b.jsonl"); err != nil {
+	if err := tr.validMirrorPath("/mnt/pve/hdd/ci-log-a.b.jsonl"); err != nil {
 		t.Errorf("single-dot name rejected: %v", err)
 	}
 }
@@ -610,23 +631,23 @@ func TestMirrorNameDotDotSubstring(t *testing.T) {
 // probe-delete 只接受 ci-log-probe-* 名称，且与 mirror 同样拒绝 `..` 子串。
 func TestProbePathRequiresProbePrefix(t *testing.T) {
 	cfg := testConfig()
-	cfg.MirrorRoot = "/mnt/pve/ci-mirror"
+	cfg.MirrorRoot = "/mnt/pve/hdd"
 	tr := newWithExec(cfg, (&recorder{}).exec)
-	if err := tr.validProbePath("/mnt/pve/ci-mirror/ci-log-probe-1700000000.jsonl"); err != nil {
+	if err := tr.validProbePath("/mnt/pve/hdd/ci-log-probe-1700000000.jsonl"); err != nil {
 		t.Errorf("validProbePath(good) = %v", err)
 	}
 	for _, bad := range []string{
-		"/mnt/pve/ci-mirror/ci-log-1700000000.jsonl",
-		"/mnt/pve/ci-mirror/ci-log-probe-a..b.jsonl",
-		"/mnt/pve/ci-mirror/ci-log-probe-*.jsonl",
-		"/mnt/pve/ci-mirror/sub/ci-log-probe-1.jsonl",
+		"/mnt/pve/hdd/ci-log-1700000000.jsonl",
+		"/mnt/pve/hdd/ci-log-probe-a..b.jsonl",
+		"/mnt/pve/hdd/ci-log-probe-*.jsonl",
+		"/mnt/pve/hdd/sub/ci-log-probe-1.jsonl",
 		"/other/ci-log-probe-1.jsonl",
 	} {
 		if err := tr.validProbePath(bad); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("validProbePath(%q) = %v, want ErrTokenInvalid", bad, err)
 		}
 	}
-	if _, err := tr.LogMirrorProbeDelete(context.Background(), "/mnt/pve/ci-mirror/ci-log-1700000000.jsonl"); !errors.Is(err, ErrTokenInvalid) {
+	if _, err := tr.LogMirrorProbeDelete(context.Background(), "/mnt/pve/hdd/ci-log-1700000000.jsonl"); !errors.Is(err, ErrTokenInvalid) {
 		t.Errorf("LogMirrorProbeDelete accepted non-probe name: %v", err)
 	}
 }
@@ -637,7 +658,7 @@ func TestHostVerbFramedParamsStrict(t *testing.T) {
 	tr := newWithExec(testConfig(), rec.exec)
 	for verb, in := range map[string]string{
 		"iso-put":    "hdd:iso/ci-abc.iso\t10\n",
-		"mirror-put": "/mnt/pve/ci-mirror/ci-log-a.jsonl\t1\n",
+		"mirror-put": "/mnt/pve/hdd/ci-log-a.jsonl\t1\n",
 	} {
 		if _, err := tr.HostVerb(context.Background(), verb, strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("%s tab params err = %v, want ErrTokenInvalid", verb, err)
@@ -649,7 +670,7 @@ func TestHostVerbFramedParamsStrict(t *testing.T) {
 		{"iso-put", "hdd:iso/ci-abc.iso  10\n"},
 		{"iso-put", "hdd:iso/ci-abc.iso\n"},
 		{"iso-put", "hdd:iso/ci-abc.iso 10 extra\n"},
-		{"mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1 extra\n"},
+		{"mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl 1 extra\n"},
 	} {
 		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(tc.in)); !errors.Is(err, ErrTokenInvalid) {
 			t.Errorf("%s %q err = %v, want ErrTokenInvalid", tc.verb, tc.in, err)
@@ -701,11 +722,11 @@ func TestMirrorPredicatesCoverRootAndHostVerb(t *testing.T) {
 	}
 
 	cfg2 := testConfig()
-	cfg2.MirrorRoot = "/mnt/pve/ci-mirror"
+	cfg2.MirrorRoot = "/mnt/pve/hdd"
 	rec := &recorder{}
 	tr2 := newWithExec(cfg2, rec.exec)
 	for _, verb := range []string{"mirror-get", "mirror-probe-delete"} {
-		for _, p := range []string{"/tmp/other/ci-log-a.jsonl", "/mnt/pve/ci-mirror/../x", "/mnt/pve/ci-mirror/../../etc/passwd"} {
+		for _, p := range []string{"/tmp/other/ci-log-a.jsonl", "/mnt/pve/hdd/../x", "/mnt/pve/hdd/../../etc/passwd"} {
 			if _, err := tr2.HostVerb(context.Background(), verb, strings.NewReader(p+"\n")); !errors.Is(err, ErrTokenInvalid) {
 				t.Errorf("HostVerb(%s, %q) err = %v, want ErrTokenInvalid", verb, p, err)
 			}
@@ -713,7 +734,7 @@ func TestMirrorPredicatesCoverRootAndHostVerb(t *testing.T) {
 	}
 	okRec := &recorder{scripts: []script{{}}}
 	tr3 := newWithExec(cfg2, okRec.exec)
-	if _, err := tr3.HostVerb(context.Background(), "mirror-get", strings.NewReader("/mnt/pve/ci-mirror/ci-log-a.jsonl\n")); err != nil {
+	if _, err := tr3.HostVerb(context.Background(), "mirror-get", strings.NewReader("/mnt/pve/hdd/ci-log-a.jsonl\n")); err != nil {
 		t.Errorf("valid mirror-get rejected: %v", err)
 	}
 	if len(okRec.calls) != 1 {
@@ -727,14 +748,14 @@ func TestMirrorPredicatesCoverRootAndHostVerb(t *testing.T) {
 // framed 载荷的数值上限与行式槽位一致：HostVerb 直连也不能发出超过 ISO 上限的尺寸。
 func TestFramedSizeUpperBound(t *testing.T) {
 	graf := testConfig()
-	graf.MirrorRoot = "/mnt/pve/ci-mirror"
+	graf.MirrorRoot = "/mnt/pve/hdd"
 	rec := &recorder{}
 	tr := newWithExec(graf, rec.exec)
 	// 先证明同形输入在边界内确实放行，再证明把数字 +1 就拒绝：否则路径谓词提前失败
 	// 会让超限断言因错误的原因变绿（mirror-put 曾因 testConfig 没设 MirrorRoot 而如此）。
 	for _, tc := range []struct{ verb, head, n string }{
 		{"iso-put", "hdd:iso/ci-abc.iso ", "1099511627777"},
-		{"mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl ", "9999999999999"},
+		{"mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl ", "9999999999999"},
 	} {
 		in := tc.head + tc.n + "\n"
 		if _, err := tr.HostVerb(context.Background(), tc.verb, strings.NewReader(in)); !errors.Is(err, ErrTokenInvalid) {
@@ -750,7 +771,7 @@ func TestFramedSizeUpperBound(t *testing.T) {
 	if _, err := tr2.HostVerb(context.Background(), "iso-put", strings.NewReader("hdd:iso/ci-abc.iso 1099511627776\n")); err != nil {
 		t.Errorf("max-size iso-put rejected: %v", err)
 	}
-	if _, err := tr2.HostVerb(context.Background(), "mirror-put", strings.NewReader("/mnt/pve/ci-mirror/ci-log-a.jsonl 1099511627776\n")); err != nil {
+	if _, err := tr2.HostVerb(context.Background(), "mirror-put", strings.NewReader("/mnt/pve/hdd/ci-log-a.jsonl 1099511627776\n")); err != nil {
 		t.Errorf("max-size mirror-put rejected: %v", err)
 	}
 	if len(ok.calls) != 2 {
@@ -859,9 +880,9 @@ func TestSha256OnlyAcceptsHostISOPath(t *testing.T) {
 	rec := &recorder{scripts: []script{{stdout: "abc  /srv/pve-data/template/iso/ci-x.iso\n"}}}
 	tr := newWithExec(testConfig(), rec.exec)
 	for _, bad := range []string{
-		"/mnt/pve/ci-mirror/ci-log-20261219T010203-p1-abcd.jsonl",
-		"/mnt/pve/ci-mirror/template/iso/other.iso",
-		"/mnt/pve/ci-mirror/template/iso/ci-x.iso.bak",
+		"/mnt/pve/hdd/ci-log-20261219T010203-p1-abcd.jsonl",
+		"/mnt/pve/hdd/template/iso/other.iso",
+		"/mnt/pve/hdd/template/iso/ci-x.iso.bak",
 		"/etc/passwd",
 	} {
 		if _, err := tr.Sha256(context.Background(), bad); !errors.Is(err, ErrTokenInvalid) {
@@ -882,7 +903,7 @@ func TestHostPathRejectsDotDotSubstring(t *testing.T) {
 	rec := &recorder{}
 	tr := newWithExec(testConfig(), rec.exec)
 	for _, tc := range []struct{ verb, line string }{
-		{"sha256", "/mnt/pve/ci-mirror/ci-log-a..b.jsonl\n"},
+		{"sha256", "/mnt/pve/hdd/ci-log-a..b.jsonl\n"},
 		{"iso-delete", "/var/lib/vz/template/iso/ci-a..b.iso\n"},
 		{"pvesh-get", "/nodes/pve-node-1/storage/hdd/content..x\n"},
 	} {

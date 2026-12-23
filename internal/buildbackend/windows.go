@@ -710,7 +710,9 @@ func (w *windowsCI) mainScript(runDir, script string, prod []string, nonce strin
 	b.WriteString("New-Item -ItemType Directory -Path $rd | Out-Null\n")
 	b.WriteString("New-Item -ItemType Directory -Path $src | Out-Null\n")
 	// 记下远端脚本 PID 和控制器生成的 nonce。超时处理只接受同时匹配 nonce 的记录。
-	fmt.Fprintf(&b, "('%s ' + $PID) | Set-Content -LiteralPath (Join-Path $rd 'run.pid')\n", psQuote(nonce))
+	// 第三列是进程创建时间：远端命令是 powershell -EncodedCommand，命令行里看不到
+	// runDir（base64 不含 '\\' ':'），PID 也可能被复用——只有创建时间能把进程实例钉死。
+	fmt.Fprintf(&b, "('%s ' + $PID + ' ' + (Get-Process -Id $PID).StartTime.ToFileTimeUtc()) | Set-Content -LiteralPath (Join-Path $rd 'run.pid')\n", psQuote(nonce))
 	b.WriteString("$tar = Join-Path $rd 'src.tar'\n")
 	b.WriteString("$fs = [IO.File]::Create($tar)\n")
 	b.WriteString("[Console]::OpenStandardInput().CopyTo($fs)\n")
@@ -807,18 +809,27 @@ func (w *windowsCI) killRun(ctx context.Context, runID, nonce string) error {
 	if len(fields) == 0 {
 		return nil // 目录或记录已不在：没有 owned 进程可杀
 	}
-	if len(fields) != 2 || fields[0] != nonce {
+	if len(fields) < 2 || fields[0] != nonce {
 		return fmt.Errorf("kill: run.pid record is not nonce-bound")
 	}
 	pid, perr := strconv.Atoi(fields[1])
 	if perr != nil || pid <= 0 {
 		return fmt.Errorf("kill: bad pid %q", fields[1])
 	}
-	// 身份核验：命令行必须引用本 run 的工作目录。
-	check := "$ErrorActionPreference = 'Stop'\n" +
-		"$p = Get-CimInstance Win32_Process -Filter 'ProcessId=" + strconv.Itoa(pid) + "'\n" +
-		"if (-not $p) { exit 0 }\n" +
-		"if ($p.CommandLine -notlike '*" + psQuote(runDir) + "*') { Write-Output 'PVECI-KILL-MISMATCH' }\n"
+	// 身份核验：优先用 run.pid 里记下的进程创建时间（PID 复用也挡得住）。
+	// 旧记录只有两列时回退到命令行核验——那是本改动前写入的格式。
+	var check string
+	if len(fields) >= 3 {
+		check = "$ErrorActionPreference = 'Stop'\n" +
+			"$p = Get-Process -Id " + strconv.Itoa(pid) + " -ErrorAction SilentlyContinue\n" +
+			"if (-not $p) { exit 0 }\n" +
+			"if ($p.StartTime.ToFileTimeUtc() -ne [long]" + psQuote(fields[2]) + ") { Write-Output 'PVECI-KILL-MISMATCH' }\n"
+	} else {
+		check = "$ErrorActionPreference = 'Stop'\n" +
+			"$p = Get-CimInstance Win32_Process -Filter 'ProcessId=" + strconv.Itoa(pid) + "'\n" +
+			"if (-not $p) { exit 0 }\n" +
+			"if ($p.CommandLine -notlike '*" + psQuote(runDir) + "*') { Write-Output 'PVECI-KILL-MISMATCH' }\n"
+	}
 	cout, _, cerr := w.exec(kctx, w.sshArgv(psCommand(check)...), nil)
 	if cerr != nil {
 		return fmt.Errorf("kill: verify pid %d: %w", pid, cerr)
@@ -942,19 +953,35 @@ func extractProducts(stream io.Reader, manifestData []byte, dir string) error {
 		if total > source.DefaultLimits().MaxTotalBytes {
 			return fmt.Errorf("%w: products exceed size limit", ErrBuildFailed)
 		}
-		var buf bytes.Buffer
-		if _, err := io.Copy(&buf, tr); err != nil {
-			return fmt.Errorf("%w: %w: products tar: %v", ErrBuildInfra, ErrBuildInfraTransient, err)
+		// 边读边落临时文件再按哈希核对：512MiB 上限下把每个产物整份读进
+		// bytes.Buffer 会造出明显的内存尖峰。
+		tmp, terr := os.CreateTemp(dir, ".product-*")
+		if terr != nil {
+			return fmt.Errorf("%w: %v", ErrBuildInfra, terr)
 		}
-		sum := sha256.Sum256(buf.Bytes())
-		if hex.EncodeToString(sum[:]) != expect {
+		tmpName := tmp.Name()
+		h := sha256.New()
+		_, cerr := io.Copy(io.MultiWriter(tmp, h), tr)
+		closeErr := tmp.Close()
+		if cerr != nil {
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("%w: %w: products tar: %v", ErrBuildInfra, ErrBuildInfraTransient, cerr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("%w: %v", ErrBuildInfra, closeErr)
+		}
+		if hex.EncodeToString(h.Sum(nil)) != expect {
+			_ = os.Remove(tmpName)
 			return fmt.Errorf("%w: product %q sha mismatch", ErrBuildFailed, name)
 		}
 		target := filepath.Join(dir, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			_ = os.Remove(tmpName)
 			return fmt.Errorf("%w: %v", ErrBuildInfra, err)
 		}
-		if err := os.WriteFile(target, buf.Bytes(), 0o600); err != nil {
+		if err := os.Rename(tmpName, target); err != nil {
+			_ = os.Remove(tmpName)
 			return fmt.Errorf("%w: %v", ErrBuildInfra, err)
 		}
 		got[name] = true

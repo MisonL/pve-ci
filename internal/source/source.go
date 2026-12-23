@@ -287,6 +287,15 @@ func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, ma
 			return nil, fmt.Errorf("source: commit: %w", err)
 		}
 		committed = true
+	} else if statErr == nil {
+		// 同内容重传：文件不重写，但新鲜度判据看 mtime——不刷新的话，刚上传的
+		// 快照仍按旧时间算过期，GC 会把它删掉（登记行的 created_at 另行刷新）。
+		now := time.Now()
+		if err := os.Chtimes(final, now, now); err != nil {
+			return nil, fmt.Errorf("source: refresh snapshot mtime: %w", err)
+		}
+	} else {
+		return nil, fmt.Errorf("source: stat snapshot: %w", statErr)
 	}
 	row := &store.SnapshotRow{Project: project, TarSHA: tarSHA, ContentSHA: contentSHA, Actor: actor, Size: size}
 	var perr error
@@ -305,6 +314,21 @@ func (s *Store) save(ctx context.Context, project, actor string, r io.Reader, ma
 		return nil, perr
 	}
 	return row, nil
+}
+
+// WithCommitLock 让调用方在「检查快照 → 建 run」期间与上传/回收串行化：
+// GC 在同一把锁里判断引用，不串行时会在两步之间删掉无引用且过期的快照。
+func (s *Store) WithCommitLock(fn func() error) error {
+	dir := filepath.Join(s.root, "sources")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	unlock, err := lockSourcesCommit(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
 }
 
 // lockSourcesCommit 串行化“快照文件落盘 + 登记行”：并发上传同一 tarSHA 时，一个失败方

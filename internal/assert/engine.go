@@ -56,6 +56,14 @@ type AssertSpec struct {
 	RecordProbe         string
 }
 
+// decodeStrict 与顶层 ci.json 解析同口径：嵌套对象里的未知字段也要报错，
+// 否则拼错的键（如 expectExitCode）会被静默忽略、断言按默认值跑。
+func decodeStrict(raw []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
 func strOrArr(raw json.RawMessage) ([]string, error) {
 	var single string
 	if err := json.Unmarshal(raw, &single); err == nil {
@@ -88,14 +96,14 @@ func (a *AssertSpec) UnmarshalJSON(b []byte) error {
 			a.AppLogContainsOneOf, err = strOrArr(v)
 		case "warningCount":
 			a.WarningCount = &WarningCount{}
-			err = json.Unmarshal(v, a.WarningCount)
+			err = decodeStrict(v, a.WarningCount)
 		case "fileExists":
 			a.FileExists, err = strOrArr(v)
 		case "fileAbsent":
 			a.FileAbsent, err = strOrArr(v)
 		case "powershell":
 			a.Powershell = &PSSpec{}
-			err = json.Unmarshal(v, a.Powershell)
+			err = decodeStrict(v, a.Powershell)
 		case "recordProbe":
 			err = json.Unmarshal(v, &a.RecordProbe)
 		default:

@@ -7,4 +7,7 @@ SRC_DIR="$(mktemp -d)"
 trap 'rm -rf "$SRC_DIR"' EXIT
 cp "$(dirname "$0")/ci-answer.xml" "$SRC_DIR/autounattend.xml"
 hdiutil makehybrid -udf -iso -joliet -o "$OUT" "$SRC_DIR" >/dev/null
+echo "files:"
+(cd "$SRC_DIR" && shasum -a 256 autounattend.xml)
+echo "iso:"
 shasum -a 256 "$OUT"

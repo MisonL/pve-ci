@@ -230,6 +230,10 @@ func Parse(raw []byte, source string) (*Project, error) {
 			}
 		}
 	}
+	// 0/负数的模板 VMID 会让 clone 在 wrapper 前被拒：ISO 已构建、重试也白跑。
+	if p.VM.Template <= 0 {
+		return nil, fmt.Errorf("ci.json vm.template must be a positive VMID")
+	}
 	if _, err := parseDurationField("vm.startupTimeout", p.VM.StartupTimeout); err != nil {
 		return nil, err
 	}
@@ -269,6 +273,26 @@ func Parse(raw []byte, source string) (*Project, error) {
 		default:
 			return nil, fmt.Errorf("step %s: unknown kind %q", st.ID, st.Kind)
 		}
+		if st.Kind != "builtin" {
+			// run.shell 只有 cmd|ps1（run-step.ps1 的 ValidateSet）；写错的 shell 会等到
+			// guest 里才以「参数校验失败」收场，白烧一次 VM 准备。
+			switch st.Run.Shell {
+			case "cmd":
+				if strings.TrimSpace(st.Run.Command) == "" {
+					return nil, fmt.Errorf("step %s: run.command required for shell=cmd", st.ID)
+				}
+			case "ps1":
+				if strings.TrimSpace(st.Run.Script) == "" {
+					return nil, fmt.Errorf("step %s: run.script required for shell=ps1", st.ID)
+				}
+			default:
+				return nil, fmt.Errorf("step %s: run.shell %q invalid (want cmd|ps1)", st.ID, st.Run.Shell)
+			}
+			// 空的 expectedExitCodes 会让每一步都判失败（退出码闭集为空）。
+			if len(st.ExpectedExitCodes) == 0 {
+				return nil, fmt.Errorf("step %s: expectedExitCodes must list at least one code", st.ID)
+			}
+		}
 		if st.FailureKind != "" && st.FailureKind != "infra" {
 			return nil, fmt.Errorf("step %s: failureKind %q invalid", st.ID, st.FailureKind)
 		}
@@ -284,6 +308,14 @@ func Parse(raw []byte, source string) (*Project, error) {
 			norm, err := guestpath.Normalize(*lp)
 			if err != nil {
 				return nil, fmt.Errorf("step %s: log path %q rejected: %v", st.ID, *lp, err)
+			}
+			if strings.EqualFold(norm, `C:\ci`) {
+				return nil, fmt.Errorf("step %s: log path %q must name a file, not C:\\ci itself", st.ID, *lp)
+			}
+			// 直接落在 C:\ci\ 下的 harness 文件（run-step.ps1、step.seq 等）被项目
+			// 日志覆盖后，后续步骤会在运行期神秘失败。
+			if rest := strings.TrimPrefix(norm, `C:\ci\`); rest != norm && !strings.Contains(rest, `\`) && staging.ReservedGuestCIFile(rest) {
+				return nil, fmt.Errorf("step %s: log path %q would overwrite trusted guest harness", st.ID, *lp)
 			}
 			*lp = norm
 		}
@@ -309,6 +341,9 @@ func Parse(raw []byte, source string) (*Project, error) {
 					return nil, fmt.Errorf("step %s: assert.recordProbe %q rejected: %v", st.ID, a.RecordProbe, err)
 				}
 				a.RecordProbe = strings.TrimPrefix(norm, probeBase)
+			}
+			if a.Powershell != nil && strings.TrimSpace(a.Powershell.Script) == "" {
+				return nil, fmt.Errorf("step %s: assert.powershell.script must not be empty", st.ID)
 			}
 			if a.Powershell != nil && a.Powershell.Script != "" {
 				const scriptBase = `C:\ci\`

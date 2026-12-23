@@ -29,7 +29,12 @@ import (
 )
 
 func main() {
-	os.Args = stripStateDirFlag(os.Args)
+	var serr error
+	os.Args, serr = stripStateDirFlag(os.Args)
+	if serr != nil {
+		eprintln("pve-ci:", serr)
+		os.Exit(cliexit.SchemaInvalid)
+	}
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
 		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap [--server <url>|--local] | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit [--server <url>] | skill install|where|check | server [migrate] | login | logout | user add|list|disable|enable|password | project create|delete | cluster add | clusters | capacity | config publish | snapshot upload | token create|revoke|list\n")
@@ -99,22 +104,37 @@ func main() {
 // stripStateDirFlag 在解析命令前收口 --state-dir：优先于 PVE_CI_STATE_DIR，并从参数里移除。
 // 各子命令的 FlagSet 不注册它——此前只预扫、不摘除，命令里带 --state-dir 会被 flag 当成
 // 未知旗标退 2。返回新的参数切片（含 argv[0]）。
-func stripStateDirFlag(args []string) []string {
+func stripStateDirFlag(args []string) ([]string, error) {
 	out := make([]string, 0, len(args))
+	looksLikeFlag := func(s string) bool { return len(s) > 1 && s[0] == '-' }
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--state-dir" && i+1 < len(args) {
-			_ = os.Setenv("PVE_CI_STATE_DIR", args[i+1])
-			i++
-			continue
+		// Go 的 flag 包把 -x 与 --x 当同一个旗标；这里也要认单横线，否则
+		// `-state-dir /tmp/x` 会被子命令当成未知旗标退 2。
+		for _, name := range []string{"--state-dir", "-state-dir"} {
+			if a == name {
+				if i+1 >= len(args) || looksLikeFlag(args[i+1]) {
+					return nil, fmt.Errorf("state-dir: %s requires a directory path", name)
+				}
+				_ = os.Setenv("PVE_CI_STATE_DIR", args[i+1])
+				i++
+				a = ""
+				break
+			}
+			if v, ok := strings.CutPrefix(a, name+"="); ok {
+				if v == "" {
+					return nil, fmt.Errorf("state-dir: %s= requires a directory path", name)
+				}
+				_ = os.Setenv("PVE_CI_STATE_DIR", v)
+				a = ""
+				break
+			}
 		}
-		if v, ok := strings.CutPrefix(a, "--state-dir="); ok {
-			_ = os.Setenv("PVE_CI_STATE_DIR", v)
-			continue
+		if a != "" {
+			out = append(out, a)
 		}
-		out = append(out, a)
 	}
-	return out
+	return out, nil
 }
 
 func loadConfig(displayPath string) (*config.Config, error) {
@@ -128,6 +148,9 @@ func runStatus(args []string) int {
 	runIDFilter := fs.String("run-id", "", "only this run")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	if refuseV1VerbInServerMode("status", "`pve-ci run list --project <p>` 或 `pve-ci run get --run-id <id>`") {
 		return 30
 	}
@@ -140,7 +163,7 @@ func runStatus(args []string) int {
 		cfg, err := loadConfig(*cfgPath)
 		if err != nil {
 			eprintf("status: %v\n", err)
-			return 40
+			return cliexit.SchemaInvalid
 		}
 		tok, err = lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
 		if err != nil {
@@ -260,12 +283,15 @@ func runTemplateVerify(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	printServerModeLedgerHint("template verify")
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintf("template verify: %v\n", err)
-		return 40
+		return cliexit.SchemaInvalid
 	}
 	tr := pvetransport.New(cfg)
 	res, err := templateverify.Run(context.Background(), tr, cfg)
@@ -337,7 +363,7 @@ func runReap(args []string) int {
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintf("reap: %v\n", err)
-		return 40
+		return cliexit.SchemaInvalid
 	}
 	key, err := secrets.LoadOrCreateChecked(filepath.Join(paths.StateDir(), "reap-hmac.key"), paths.StateDir())
 	if err != nil {
@@ -482,6 +508,9 @@ func runVMDestroy(args []string) int {
 	yes := fs.Bool("yes", false, "confirm destroy")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	if refuseV1VerbInServerMode("vm destroy", "`pve-ci reap --server <url>`（server 按归属与租约回收）") {
 		return 30
 	}
@@ -498,10 +527,17 @@ func runVMDestroy(args []string) int {
 		fmt.Printf("preview: would destroy vm %d (pass --execute --yes to confirm)\n", *vmid)
 		return 4
 	}
+	// 逃生舱也是破坏性销毁：与 reap --execute 同一道角色门禁（交互会话一律拒绝、非交互须
+	// 显式 PVE_CI_SCHEDULER_ROLE=scheduler），且在读配置/连 PVE 之前。
+	gate := reapExecutionGate{Interactive: reapInteractive(), Role: os.Getenv(reapSchedulerRoleEnv)}
+	if gerr := gate.check(); gerr != nil {
+		eprintf("vm destroy: %v\n", gerr)
+		return cliexit.Infra
+	}
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintf("vm destroy: %v\n", err)
-		return 40
+		return cliexit.SchemaInvalid
 	}
 	tok, err := lock.Acquire(paths.StateDir(), lock.LeaseSpec{PID: os.Getpid(), TTL: 90 * time.Second})
 	if err != nil {
@@ -578,6 +614,9 @@ func runPreflight(args []string) int {
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json path")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	printServerModeLedgerHint("preflight")
 	switch *phase {
 	case "bootstrap", "pre-build", "pre-run":
@@ -594,7 +633,7 @@ func runPreflight(args []string) int {
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintf("preflight: %v\n", err)
-		return 40
+		return cliexit.SchemaInvalid
 	}
 	opts := preflight.Options{
 		Phase: *phase, OfflineSafe: *offlineSafe, Now: time.Now(),

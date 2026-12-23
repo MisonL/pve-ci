@@ -146,3 +146,34 @@ func assertNoStagingDirs(t *testing.T, dir string) {
 		t.Fatalf("failed build left %d staging tree(s) in OutDir %s: %v", n, dir, names)
 	}
 }
+
+// R2-PIPE-7：非 ASCII/控制字符的 stage.to 在 guest 侧（PS 5.1 按 ANSI 读 manifest）
+// 会确定性失败，并且要等 clone/启动之后才炸；必须在配置期就拒绝。
+func TestGuestRelLayoutRejectsNonASCII(t *testing.T) {
+	for _, to := range []string{
+		`C:\ci\应用.exe`,
+		`C:\ci\app指数.txt`,
+		"C:\\ci\\tab\there.txt",
+		"C:\\ci\\nl\nhere.txt",
+	} {
+		if _, err := guestRelLayout(to); err == nil {
+			t.Errorf("stage target %q must be rejected (non-ASCII/control)", to)
+		}
+	}
+	if _, err := guestRelLayout(`C:\ci\plain.exe`); err != nil {
+		t.Fatalf("plain ASCII must stay valid: %v", err)
+	}
+	if _, err := guestRelLayout(`C:\ci\my app.exe`); err != nil {
+		t.Fatalf("spaces inside the name must stay valid: %v", err)
+	}
+}
+
+// R2-PIPE-8：watchdog 依据 C:\ci\spare.flag 切换 spare 行为；stage 写到它就能让
+// 非 spare VM 永不按租约关机。hashes.json.tmp 同理是 harness 的中间文件。
+func TestGuestRelLayoutReservesSpareAndTmpHarnessFiles(t *testing.T) {
+	for _, to := range []string{`C:\ci\spare.flag`, `C:\ci\SPARE.FLAG`, `C:\ci\hashes.json.tmp`} {
+		if _, err := guestRelLayout(to); err == nil {
+			t.Errorf("harness file %q must be reserved: %v", to, err)
+		}
+	}
+}

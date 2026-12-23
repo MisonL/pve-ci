@@ -56,12 +56,37 @@ var (
 	dialTimeout           = 10 * time.Second
 	tlsHandshakeTimeout   = 10 * time.Second
 	responseHeaderTimeout = 180 * time.Second
+	// 非流式请求（do/json 整包读 body）的单次总时限。ResponseHeaderTimeout 只覆盖到响应头；
+	// 服务端 GC 暂停或代理半死连接时 readCapped(resp.Body) 会永久阻塞。调用方自带 deadline
+	// （WaitRun 每轮预算）时以调用方为准。流式路径（日志/归档下载、256MiB 上传）不走 do。
+	bodyReadTimeout = 2 * time.Minute
 )
+
+// isLoopbackHost 判断 host 是否只指向本机：spec 只允许明文 HTTP 到 127.0.0.1 做本地调试。
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 
 func New(cfg Config) (*Client, error) {
 	u, err := url.Parse(cfg.BaseURL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("client: bad server URL %q", cfg.BaseURL)
+	}
+	// 明文 HTTP 只允许回环（本地调试）：口令、PAT 与 session cookie 不能经明文发往远端；
+	// 服务端自己也拒绝非回环明文监听，但 TLS 终止反代场景下拼错 https 为 http 时客户端
+	// 不给任何提示，会直接把口令发出去。
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return nil, fmt.Errorf("client: refusing plaintext http:// to non-loopback host %q; use https:// (http://127.0.0.1 is allowed for local debugging)", u.Host)
+		}
+	default:
+		return nil, fmt.Errorf("client: unsupported server URL scheme %q in %q", u.Scheme, cfg.BaseURL)
 	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cfg.CACert != "" {
@@ -120,6 +145,11 @@ func (c *Client) newReq(ctx context.Context, method, path string, body []byte, c
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte, contentType string, extra map[string]string) (*http.Response, []byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, bodyReadTimeout)
+		defer cancel()
+	}
 	req, err := c.newReq(ctx, method, path, body, contentType, extra)
 	if err != nil {
 		return nil, nil, err
@@ -264,7 +294,7 @@ type RunRef struct {
 	RunID      string `json:"runId"`
 	State      string `json:"state"`
 	AttachedTo string `json:"attachedTo"`
-	Created    bool
+	Created    bool   `json:"created"`
 }
 
 // SubmitRun 提交 run；Idempotency-Key 必填，202=首次、200=幂等重放。

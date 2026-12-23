@@ -178,6 +178,15 @@ const (
 	maxIdempotencyKeyLen = 200
 )
 
+// timeOrNil 把未发生的时刻输出成 null 而不是零值：排队中的 run 只有 createdAt，
+// 输出 0001-01-01T00:00:00Z 会被消费方当成真实时间。
+func timeOrNil(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t
+}
+
 func runSummary(run *store.Run) map[string]any {
 	var verdict any
 	if len(run.VerdictJSON) > 0 {
@@ -187,7 +196,7 @@ func runSummary(run *store.Run) map[string]any {
 	return map[string]any{
 		"runId": run.ID, "project": run.Project, "actor": run.Actor, "state": run.State,
 		"cluster": run.Cluster, "attachedTo": run.AttachedTo, "createdAt": run.CreatedAt,
-		"startedAt": run.StartedAt, "finishedAt": run.FinishedAt, "verdict": verdict,
+		"startedAt": timeOrNil(run.StartedAt), "finishedAt": timeOrNil(run.FinishedAt), "verdict": verdict,
 	}
 }
 

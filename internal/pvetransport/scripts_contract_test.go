@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -197,35 +198,35 @@ func TestWrapperValidatesArguments(t *testing.T) {
 		// 超长 guest 路径与传输层单行上限（4096）同口径拒绝。
 		{"file-read-too-long-refused", "pvesh-get", "/nodes/" + short + "/qemu/912/agent/file-read\nC:\\ci\\" + strings.Repeat("a", 4100) + "\n100\n0\n", 65, "guest path too long"},
 		// mirror-get / mirror-probe-delete 的路径与名称谓词（bad mirror path / bad probe path）。
-		{"mirror-get-glob-refused", "mirror-get", "/mnt/pve/ci-mirror/ci-log-*.jsonl\n", 66, "bad mirror path"},
-		{"mirror-get-dotdot-refused", "mirror-get", "/mnt/pve/ci-mirror/ci-log-a..b.jsonl\n", 65, "dot-dot not allowed"},
-		{"mirror-get-subdir-refused", "mirror-get", "/mnt/pve/ci-mirror/sub/ci-log-a.jsonl\n", 66, "bad mirror path"},
-		{"mirror-probe-glob-refused", "mirror-probe-delete", "/mnt/pve/ci-mirror/ci-log-probe-*.jsonl\n", 66, "bad probe path"},
-		{"mirror-probe-dotdot-refused", "mirror-probe-delete", "/mnt/pve/ci-mirror/ci-log-probe-a..b.jsonl\n", 65, "dot-dot not allowed"},
-		{"mirror-probe-wrong-prefix-refused", "mirror-probe-delete", "/mnt/pve/ci-mirror/ci-log-1700000000.jsonl\n", 66, "bad probe path"},
+		{"mirror-get-glob-refused", "mirror-get", "/mnt/pve/hdd/ci-log-*.jsonl\n", 66, "bad mirror path"},
+		{"mirror-get-dotdot-refused", "mirror-get", "/mnt/pve/hdd/ci-log-a..b.jsonl\n", 65, "dot-dot not allowed"},
+		{"mirror-get-subdir-refused", "mirror-get", "/mnt/pve/hdd/sub/ci-log-a.jsonl\n", 66, "bad mirror path"},
+		{"mirror-probe-glob-refused", "mirror-probe-delete", "/mnt/pve/hdd/ci-log-probe-*.jsonl\n", 66, "bad probe path"},
+		{"mirror-probe-dotdot-refused", "mirror-probe-delete", "/mnt/pve/hdd/ci-log-probe-a..b.jsonl\n", 65, "dot-dot not allowed"},
+		{"mirror-probe-wrong-prefix-refused", "mirror-probe-delete", "/mnt/pve/hdd/ci-log-1700000000.jsonl\n", 66, "bad probe path"},
 		// framed 参数行：多空格/制表符/前导尾随空格与缺字段一律拒绝（Go 侧严格同形）。
 		{"iso-put-tab-params-refused", "iso-put", "hdd:iso/ci-abc.iso\t10\n", 65, "bad iso-put params"},
 		{"iso-put-extra-params-refused", "iso-put", "hdd:iso/ci-abc.iso 10 extra\n", 65, "bad iso-put params"},
 		{"iso-put-double-space-refused", "iso-put", "hdd:iso/ci-abc.iso  10\n", 65, "bad iso-put params"},
-		{"mirror-put-tab-params-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl\t1\n", 65, "bad mirror-put params"},
-		{"mirror-put-extra-params-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1 extra\n", 65, "bad mirror-put params"},
-		{"mirror-put-leading-space-refused", "mirror-put", " /mnt/pve/ci-mirror/ci-log-a.jsonl 1\n", 65, "bad mirror-put params"},
-		{"mirror-put-double-space-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl  1\n", 65, "bad mirror-put params"},
+		{"mirror-put-tab-params-refused", "mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl\t1\n", 65, "bad mirror-put params"},
+		{"mirror-put-extra-params-refused", "mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl 1 extra\n", 65, "bad mirror-put params"},
+		{"mirror-put-leading-space-refused", "mirror-put", " /mnt/pve/hdd/ci-log-a.jsonl 1\n", 65, "bad mirror-put params"},
+		{"mirror-put-double-space-refused", "mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl  1\n", 65, "bad mirror-put params"},
 		// 数值字段：只接受纯数字（最多 13 位，与 controller reSizeDigits 同宽），上限 1TiB 与 maxIsoBytes 一致。
 		{"iso-put-non-digit-size-refused", "iso-put", "hdd:iso/ci-abc.iso 1x\n", 65, "bad size"},
 		{"iso-put-size-out-of-range", "iso-put", "hdd:iso/ci-abc.iso 1099511627777\n", 65, "size out of range"},
-		{"mirror-put-non-digit-length-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl -1\n", 65, "bad length"},
-		{"mirror-put-length-out-of-range", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 1099511627777\n", 65, "length out of range"},
+		{"mirror-put-non-digit-length-refused", "mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl -1\n", 65, "bad length"},
+		{"mirror-put-length-out-of-range", "mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl 1099511627777\n", 65, "length out of range"},
 		// iso-alloc 是 RE_SIZE 的第三个消费者，必须跟 iso-put 一样受 1TiB 上界约束。
 		{"iso-alloc-size-out-of-range", "iso-alloc", "hdd:iso/ci-abc.iso\n1099511627777\n", 65, "size out of range"},
 		{"iso-alloc-leading-zero-size-refused", "iso-alloc", "hdd:iso/ci-abc.iso\n010\n", 65, "bad size"},
 		// 前导零在宿主侧是歧义源头：iso-put 用字符串比对 actual != size，mirror-put 用数值
 		// 比对，同一输入两种结论，两侧谓词都只接受规范十进制。
 		{"iso-put-leading-zero-size-refused", "iso-put", "hdd:iso/ci-abc.iso 010\n", 65, "bad size"},
-		{"mirror-put-leading-zero-length-refused", "mirror-put", "/mnt/pve/ci-mirror/ci-log-a.jsonl 010\n", 65, "bad length"},
+		{"mirror-put-leading-zero-length-refused", "mirror-put", "/mnt/pve/hdd/ci-log-a.jsonl 010\n", 65, "bad length"},
 		// framed 参数行与传输层单行上限（4096）同口径，超长在读进变量后立刻拒绝。
 		{"iso-put-overlong-params-refused", "iso-put", "hdd:iso/" + strings.Repeat("a", 5000) + ".iso 1\n", 65, "framed params too long"},
-		{"mirror-put-overlong-params-refused", "mirror-put", "/mnt/pve/ci-mirror/" + strings.Repeat("a", 5000) + ".jsonl 1\n", 65, "framed params too long"},
+		{"mirror-put-overlong-params-refused", "mirror-put", "/mnt/pve/hdd/" + strings.Repeat("a", 5000) + ".jsonl 1\n", 65, "framed params too long"},
 		// guest argv 与 controller validGuestArg 的 8192 上限同口径。
 		{"guest-exec-arg-too-long-refused", "qm-guest-exec", "950\n60\n0\n1\n" + strings.Repeat("a", 9000) + "\n", 65, "guest arg too long"},
 		// 描述：qm-set-description 与 qm-clone 都按 ".." 子串拒绝（同一字段同一规则）。
@@ -273,6 +274,54 @@ func TestWrapperValidatesArguments(t *testing.T) {
 	}
 }
 
+// R2-INF-2：exposure-probe 必须有正向对照。宿主没有到 CI 网的路由（或网关 CT 不可达）时，
+// 三次 /dev/tcp 连接全部超时、输出为空——旧实现 exit 0，pipeline 把空输出当「端口全关」放行，
+// 安全门空转。现在先核对 `ip route get` 指向网关 CT（或直连 vmbr-ci）且网关 ping 得通。
+func TestWrapperExposureProbeFailsClosed(t *testing.T) {
+	wrapper, err := filepath.Abs(wrapperScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBin := func(route string, pingExit int) string {
+		t.Helper()
+		dir := t.TempDir()
+		scripts := map[string]string{
+			"ip":      "#!/bin/sh\nif [ \"$1\" = route ] && [ \"$2\" = get ]; then printf '%s\\n' \"" + route + "\"; exit 0; fi\nexit 1\n",
+			"ping":    "#!/bin/sh\nexit " + strconv.Itoa(pingExit) + "\n",
+			"timeout": "#!/bin/sh\nexit 1\n",
+		}
+		for name, body := range scripts {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	viaGW := "198.51.100.100 via 192.0.2.11 dev vmbr0 src 192.0.2.251"
+	cases := []struct {
+		name, route string
+		pingExit    int
+		code        int
+		want        string
+	}{
+		{"no-route-fails-closed", "198.51.100.100 via 192.0.2.254 dev vmbr0 src 192.0.2.251", 0, 66, "no route to CI network"},
+		{"gateway-down-fails-closed", viaGW, 1, 66, "unreachable from PVE host"},
+		{"route-via-gateway-ok", viaGW, 0, 0, ""},
+		{"direct-bridge-ok", "198.51.100.100 dev vmbr-ci src 198.51.100.2", 0, 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out := runWrapper(t, wrapper, writeBin(tc.route, tc.pingExit), "exposure-probe", "198.51.100.100\n")
+			if code != tc.code {
+				t.Fatalf("exit = %d, want %d; out=%q", code, tc.code, out)
+			}
+			if tc.want != "" && !strings.Contains(out, tc.want) {
+				t.Fatalf("output %q missing %q", out, tc.want)
+			}
+		})
+	}
+}
+
 // 大 payload 经管道传输时 dd 会先读到短块；缺少 fullblock 会在 64 KiB 处截断。
 func TestWrapperDDUsesFullblock(t *testing.T) {
 	b, err := os.ReadFile(wrapperScriptPath)
@@ -306,7 +355,7 @@ func patchedWrapper(t *testing.T, root string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	patched := strings.Replace(string(src), "MIRROR_ROOT=/mnt/pve/ci-mirror", "MIRROR_ROOT="+root, 1)
+	patched := strings.Replace(string(src), "MIRROR_ROOT=/mnt/pve/hdd", "MIRROR_ROOT="+root, 1)
 	if patched == string(src) {
 		t.Fatal("MIRROR_ROOT line not found in wrapper")
 	}
@@ -540,7 +589,7 @@ func TestWrapperMirrorPutRejectsGlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	patched := strings.Replace(string(src), "MIRROR_ROOT=/mnt/pve/ci-mirror", "MIRROR_ROOT="+root, 1)
+	patched := strings.Replace(string(src), "MIRROR_ROOT=/mnt/pve/hdd", "MIRROR_ROOT="+root, 1)
 	if patched == string(src) {
 		t.Fatal("MIRROR_ROOT line not found in wrapper")
 	}

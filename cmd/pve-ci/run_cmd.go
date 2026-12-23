@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -58,7 +60,7 @@ func runMain(args []string) int {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		eprintf("run: %v\n", err)
-		return cliexit.PreflightNotReady
+		return cliexit.SchemaInvalid
 	}
 	ci, err := ciproj.Load(*ciFile)
 	if err != nil {
@@ -243,6 +245,15 @@ func randomNonce() string {
 	return string(out)
 }
 
+// gitStatusZ 取未做引号转义的 porcelain 记录（NUL 分隔）。不能用 gitOut：
+// TrimSpace 会吃掉首条记录的状态列前导空格，破坏解析。
+func gitStatusZ(repo string) (string, error) {
+	cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "git", "-C", repo, "status", "--porcelain", "-z", "-uall").Output()
+	return string(out), err
+}
+
 func gitOut(repo string, args ...string) (string, error) {
 	full := append([]string{"-C", repo}, args...)
 	cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -256,7 +267,10 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 	if err != nil {
 		return pipeline.IdentityInputs{}, fmt.Errorf("git head: %w", err)
 	}
-	status, err := gitOut(ci.RepoDir, "status", "--porcelain")
+	// -z：路径按原样给出，不做 git 的 C 引号转义（非 ASCII/含空格的文件名此前会被
+	// 引号包住，快照与预检拿到的路径都与磁盘对不上）。-uall：未跟踪目录展开成文件，
+	// 目录本身进不了内容哈希。
+	status, err := gitStatusZ(ci.RepoDir)
 	if err != nil {
 		return pipeline.IdentityInputs{}, fmt.Errorf("git status: %w", err)
 	}
@@ -264,16 +278,10 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 	if err := pipeline.CheckDirty(ci.Source.AllowedDirty, dirty); err != nil {
 		return pipeline.IdentityInputs{}, err
 	}
-	// 工作树快照：脏文件内容哈希集合
-	h := sha256.New()
-	for _, d := range append([]string{}, dirty...) {
-		p := filepath.Join(ci.RepoDir, d)
-		if b, err := os.ReadFile(p); err == nil {
-			sum := sha256.Sum256(b)
-			fmt.Fprintf(h, "%s:%s\n", d, hex.EncodeToString(sum[:]))
-		}
+	wtSnap, err := worktreeSnapshot(ci.RepoDir, dirty)
+	if err != nil {
+		return pipeline.IdentityInputs{}, err
 	}
-	wtSnap := hex.EncodeToString(h.Sum(nil))
 	// guest 脚本摘要
 	set, err := guestScriptSHA()
 	if err != nil {
@@ -344,20 +352,43 @@ func parsePVEVersion(nodeOut []byte) (string, error) {
 	return info.PVEVersion, nil
 }
 
-func dirtyPaths(porcelain string) []string {
+// dirtyPaths 解析 `git status --porcelain -z` 的 NUL 记录：路径原样返回（无引号
+// 转义、无需反转义），重命名/复制只取目标路径，并跳过其后的原路径记录。
+func dirtyPaths(porcelainZ string) []string {
+	recs := strings.Split(porcelainZ, "\x00")
 	var out []string
-	for _, line := range strings.Split(porcelain, "\n") {
-		if len(line) < 4 {
+	for i := 0; i < len(recs); i++ {
+		rec := recs[i]
+		if len(rec) < 4 {
 			continue
 		}
-		p := strings.TrimSpace(line[3:])
-		if i := strings.Index(p, " -> "); i >= 0 {
-			p = p[i+4:]
+		out = append(out, rec[3:])
+		if rec[0] == 'R' || rec[0] == 'C' || rec[1] == 'R' || rec[1] == 'C' {
+			i++
 		}
-		out = append(out, p)
 	}
 	sort.Strings(out)
 	return out
+}
+
+// worktreeSnapshot 对脏路径的内容做哈希。删除的脏路径记成 :<deleted>，读不出来的
+// 路径直接报错——静默跳过会让两棵不同的树得到同一个快照键。
+func worktreeSnapshot(repoDir string, dirty []string) (string, error) {
+	h := sha256.New()
+	for _, d := range dirty {
+		p := filepath.Join(repoDir, d)
+		b, rerr := os.ReadFile(p)
+		switch {
+		case rerr == nil:
+			sum := sha256.Sum256(b)
+			fmt.Fprintf(h, "%s:%s\n", d, hex.EncodeToString(sum[:]))
+		case errors.Is(rerr, fs.ErrNotExist):
+			fmt.Fprintf(h, "%s:<deleted>\n", d)
+		default:
+			return "", fmt.Errorf("hash dirty path %s: %w", d, rerr)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func parseDirty(in *pipeline.IdentityInputs) []string { return dirtyPaths(in.TrackedDiff) }

@@ -49,6 +49,9 @@ func runServer(args []string) int {
 	interval := fs.Duration("interval", 5*time.Second, "worker tick")
 	reconcileEvery := fs.Duration("reconcile-interval", time.Minute, "crash-recovery sweep interval")
 	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	if qderr := validateQueueDeadline(fs, *queueDeadline); qderr != nil {
 		eprintln("server:", qderr)
 		return 30
@@ -391,6 +394,9 @@ func serverSchemaGate(v int) (msg string, code int) {
 func runServerMigrate(args []string) int {
 	fs := flag.NewFlagSet("server migrate", flag.ExitOnError)
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	// 状态目录统一走全局 --state-dir / PVE_CI_STATE_DIR（stripStateDirFlag 已设环境变量）。
 	dir := paths.StateDir()
 	tok, err := lock.Acquire(dir, lock.LeaseSpec{PID: os.Getpid(), TTL: time.Minute})

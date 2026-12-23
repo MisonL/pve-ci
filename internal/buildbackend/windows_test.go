@@ -523,7 +523,7 @@ func TestWindowsBuildTimeoutKillsTreeByPID(t *testing.T) {
 			<-ctx.Done() // 模拟长构建被 BuildTimeout 终止
 			return nil, nil, exitError{code: -1}
 		case 3:
-			return []byte(runNonce + " 4242\n"), nil, nil // 读 run.pid
+			return []byte(runNonce + " 4242 133500000000000000\n"), nil, nil // 读 run.pid（nonce + pid + 创建时间）
 		default:
 			return nil, nil, nil // taskkill
 		}
@@ -537,19 +537,23 @@ func TestWindowsBuildTimeoutKillsTreeByPID(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	var sawPIDRead, sawTaskkill bool
+	var sawPIDRead, sawTaskkill, sawInstanceCheck bool
 	for _, argv := range argvs {
 		joined := strings.Join(argv, " ")
-		if strings.Contains(decodeEncodedCommands(argv), "run.pid") {
+		text := decodeEncodedCommands(argv)
+		if strings.Contains(text, "run.pid") {
 			sawPIDRead = true
+		}
+		if strings.Contains(text, "StartTime.ToFileTimeUtc() -ne [long]133500000000000000") {
+			sawInstanceCheck = true
 		}
 		if strings.Contains(joined, "taskkill /T /F /PID 4242") {
 			sawTaskkill = true
 		}
 	}
-	if !sawPIDRead || !sawTaskkill {
-		t.Fatalf("kill must read run.pid then taskkill /T (pid-read=%v taskkill=%v), argvs=%v",
-			sawPIDRead, sawTaskkill, argvs)
+	if !sawPIDRead || !sawInstanceCheck || !sawTaskkill {
+		t.Fatalf("kill must read run.pid, verify the process instance, then taskkill /T (pid-read=%v instance=%v taskkill=%v), argvs=%v",
+			sawPIDRead, sawInstanceCheck, sawTaskkill, argvs)
 	}
 }
 

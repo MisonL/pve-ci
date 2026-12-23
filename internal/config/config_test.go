@@ -146,12 +146,24 @@ func TestLoadOptionalTransportFields(t *testing.T) {
 }
 
 func TestLoadRejectsBadBackupWindow(t *testing.T) {
-	bad := strings.Replace(fullJSON, `"spareMaxAgeHours": 24 }
+	// R2-CLI-3：旧正则 [A-Z][a-z]{2} + [0-2][0-9] 放过了非法星期（Mno）与 24-29 时，
+	// 那样的窗口在 preflight 里永远不命中 = 静默失效。
+	for _, badSpec := range []string{"Sunday 5-6", "Mno 05:00-06:00", "Sun 24:00-25:00", "Sun 25:00-26:00", "Sun 5:00-6:00", "Sun 04:30"} {
+		bad := strings.Replace(fullJSON, `"spareMaxAgeHours": 24 }
 }`,
-		`"spareMaxAgeHours": 24 }, "backupWindow": "Sunday 5-6"
+			`"spareMaxAgeHours": 24 }, "backupWindow": "`+badSpec+`"
 }`, 1)
-	if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "backupWindow") {
-		t.Fatalf("err = %v", err)
+		if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "backupWindow") {
+			t.Fatalf("%q: err = %v", badSpec, err)
+		}
+	}
+	// 跨零点窗口是合法的（preflight 现在按环绕区间判定）
+	ok := strings.Replace(fullJSON, `"spareMaxAgeHours": 24 }
+}`,
+		`"spareMaxAgeHours": 24 }, "backupWindow": "Sat 23:00-01:00"
+}`, 1)
+	if _, err := Load(writeConfig(t, ok)); err != nil {
+		t.Fatalf("cross-midnight window must load: %v", err)
 	}
 }
 
@@ -194,5 +206,19 @@ func TestLoadNetworkBridgeAndGitBashDir(t *testing.T) {
 	}
 	if cfg.Build.WindowsCI.GitBashDir != `D:\Tools\Git` {
 		t.Errorf("gitBashDir = %q", cfg.Build.WindowsCI.GitBashDir)
+	}
+}
+
+// R2-PIPE-16：分配池必须留在 900-999（reap 与宿主 wrapper 都硬编码这一段）。
+func TestLoadRejectsVMIDRangeOutsidePool(t *testing.T) {
+	for _, bad := range []string{
+		`"vmid": { "template": 899, "ciStart": 950, "ciEnd": 1000 }`,
+		`"vmid": { "template": 899, "ciStart": 100, "ciEnd": 200 }`,
+		`"vmid": { "template": 899, "ciStart": 990, "ciEnd": 950 }`,
+	} {
+		raw := strings.Replace(fullJSON, `"vmid": { "template": 899, "ciStart": 900, "ciEnd": 999 }`, bad, 1)
+		if _, err := Load(writeConfig(t, raw)); err == nil {
+			t.Errorf("%s: vmid range must be rejected", bad)
+		}
 	}
 }

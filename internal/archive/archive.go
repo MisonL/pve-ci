@@ -320,7 +320,9 @@ func TruncateNonAssert(dir string, assertPaths []string, cap int64) error {
 		}
 		rel, _ := filepath.Rel(dir, p)
 		rel = filepath.ToSlash(rel)
-		if rel == checksumsName || rel == sealedName {
+		// 结构性证据（清单、sealed 标记、verdict、attestation）不参与截断：
+		// 截一段 JSON 会造出非法证据，还被 checksums 按坏内容重新封存。
+		if rel == checksumsName || rel == sealedName || rel == "verdict.json" || rel == "attestation.json" {
 			return nil
 		}
 		info, err := d.Info()

@@ -11,16 +11,24 @@
 set -eu
 src=${1:?usage: render-plist.sh <template>}
 [ -r "$src" ] || { echo "render-plist: cannot read $src" >&2; exit 1; }
-body=$(cat "$src")
-for name in $(grep -o '__[A-Z][A-Z0-9_]*__' "$src" | sort -u); do
-  # 环境变量名就是占位符原文（含双下划线）：`__CI_FILE__=/x ./render-plist.sh ...`。
-  var=$name
-  eval "value=\${$var:-}"
-  if [ -z "$value" ]; then
-    echo "render-plist: missing env $var (template needs $name)" >&2
-    exit 1
-  fi
-  escaped=$(printf '%s' "$value" | sed -e 's/[\\&|]/\\&/g')
-  body=$(printf '%s' "$body" | sed "s|$name|$escaped|g")
-done
-printf '%s\n' "$body"
+# 单遍替换：一次扫描模板，按占位符取同名环境变量；值里即使含别的 __NAME__ 也不会被二次替换，
+# 含换行/回车的值会破坏 plist，直接拒绝。缺变量（空值）或未知占位符都失败。
+awk '
+{
+  out = ""; rest = $0
+  while (match(rest, /__[A-Z][A-Z0-9_]*__/)) {
+    name = substr(rest, RSTART, RLENGTH)
+    val = ENVIRON[name]
+    if (val == "") {
+      print "render-plist: missing env " name " (template needs " name ")" > "/dev/stderr"
+      exit 1
+    }
+    if (index(val, "\n") > 0 || index(val, "\r") > 0) {
+      print "render-plist: env " name " contains a newline; plist values must be single-line" > "/dev/stderr"
+      exit 1
+    }
+    out = out substr(rest, 1, RSTART - 1) val
+    rest = substr(rest, RSTART + RLENGTH)
+  }
+  print out rest
+}' "$src"

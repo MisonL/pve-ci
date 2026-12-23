@@ -3,6 +3,7 @@
 package preflight
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,8 @@ type Options struct {
 }
 
 // CheckBackupWindow：配置格式 "Sun 05:00-06:00[,Sat 05:00-06:00]"；空配置表示不限制。
+// 复用 config.ParseBackupWindowEntry：跨零点窗口（如 Sat 23:00-01:00）在当天 [start,24:00]
+// 与次日 [00:00,end] 两段内都算命中；此前 smin>emin 时恒不命中（窗口静默失效）。
 func CheckBackupWindow(cfg *config.Config, now time.Time) Item {
 	if cfg == nil || strings.TrimSpace(cfg.BackupWindow) == "" {
 		return redactedItem(Item{ID: "backup-window", State: "ok"})
@@ -63,29 +66,30 @@ func CheckBackupWindow(cfg *config.Config, now time.Time) Item {
 		if spec == "" {
 			continue
 		}
-		day, win, ok := strings.Cut(spec, " ")
-		if !ok {
+		day, smin, emin, err := config.ParseBackupWindowEntry(spec)
+		if err != nil {
 			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec})
 		}
-		if now.Weekday().String()[:3] != day {
-			continue
-		}
-		start, end, ok := strings.Cut(win, "-")
-		if !ok {
-			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec})
-		}
-		s, err1 := time.Parse("15:04", start)
-		e, err2 := time.Parse("15:04", end)
-		if err1 != nil || err2 != nil {
-			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "bad backupWindow entry " + spec})
-		}
-		smin := s.Hour()*60 + s.Minute()
-		emin := e.Hour()*60 + e.Minute()
-		if mins >= smin && mins <= emin {
+		if withinBackupWindow(day, smin, emin, now.Weekday(), mins) {
 			return redactedItem(Item{ID: "backup-window", State: "fail", Reason: "within vzdump window (" + spec + ")"})
 		}
 	}
 	return redactedItem(Item{ID: "backup-window", State: "ok"})
+}
+
+// withinBackupWindow 判断 nowDay/mins 是否落在一周内名为 day、[smin,emin] 的窗口里。
+// 两端都含；smin > emin 表示跨零点（当天从 smin 到 24:00，次日从 00:00 到 emin）。
+func withinBackupWindow(day time.Weekday, smin, emin int, nowDay time.Weekday, mins int) bool {
+	if nowDay == day {
+		if smin <= emin {
+			return mins >= smin && mins <= emin
+		}
+		return mins >= smin
+	}
+	if smin > emin && nowDay == (day+1)%7 {
+		return mins <= emin
+	}
+	return false
 }
 
 func CheckThinWater(ctx context.Context, t pvetransport.Transport, cfg *config.Config) Item {
@@ -208,23 +212,41 @@ func CheckBuildChain(lookup func(string) (string, error), goos string) Item {
 }
 
 // CheckHMACKey：key 缺失时 offline-safe 不得静默通过（scheduler 自愈依赖它）。
+// 已存在时走 secrets.LoadOrCreateChecked 的同一套校验（0600、属主、32 字节）——
+// 此前只查长度：恢复演练后权限变成 0644 时 preflight 报 ok，直到 run 才退 20（R2-CLI-9）。
 func CheckHMACKey(keyFile string, offlineSafe bool) Item {
-	b, err := os.ReadFile(keyFile)
-	switch {
-	case err == nil && len(b) == 32:
-		return redactedItem(Item{ID: "hmac-key", State: "ok"})
-	case err == nil:
-		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: "key file has wrong size"})
-	case os.IsNotExist(err) && offlineSafe:
-		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: "missing reap-hmac.key; run pve-ci once or re-check without --offline-safe"})
-	case os.IsNotExist(err):
+	if _, err := os.Stat(keyFile); os.IsNotExist(err) {
+		if offlineSafe {
+			return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: "missing reap-hmac.key; run pve-ci once or re-check without --offline-safe"})
+		}
 		if _, cerr := secrets.LoadOrCreateChecked(keyFile, filepath.Dir(keyFile)); cerr != nil {
 			return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: cerr.Error()})
 		}
 		return redactedItem(Item{ID: "hmac-key", State: "ok", Reason: "created"})
-	default:
-		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: err.Error()})
 	}
+	if _, lerr := secrets.LoadOrCreateChecked(keyFile, filepath.Dir(keyFile)); lerr != nil {
+		return redactedItem(Item{ID: "hmac-key", State: "fail", Reason: lerr.Error()})
+	}
+	return redactedItem(Item{ID: "hmac-key", State: "ok"})
+}
+
+// CheckBackupLock 解析 /nodes/<node>/tasks 的输出：同一个任务对象 type==vzdump 且
+// status==running 才算 vzdump 在跑。此前是整串子串匹配：列表里有历史 vzdump（每日任务
+// 长期留在最近任务里）+ 任意别的 running 任务就误报，JSON 空格形态变化又会漏报（R2-CLI-4）。
+func CheckBackupLock(out []byte) Item {
+	var tasks []struct {
+		Type   string `json:"type"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &tasks); err != nil {
+		return Item{ID: "backup-lock", State: "fail", Reason: "cannot parse task list: " + err.Error()}
+	}
+	for _, tk := range tasks {
+		if tk.Type == "vzdump" && tk.Status == "running" {
+			return Item{ID: "backup-lock", State: "fail", Reason: "vzdump task running"}
+		}
+	}
+	return Item{ID: "backup-lock", State: "ok"}
 }
 
 // probeCleanupTimeout 是探针清理（删掉刚写的探针文件）的独立预算。
@@ -406,10 +428,8 @@ func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config, opts
 	add(CheckBackupWindow(cfg, opts.Now))
 	if out, err := t.PveshGet(ctx, pvetransport.PveshPath{Kind: pvetransport.PTasksList}); err != nil {
 		add(Item{ID: "backup-lock", State: "skipped", Reason: err.Error()})
-	} else if strings.Contains(string(out), `"status":"running"`) && strings.Contains(string(out), "vzdump") {
-		add(Item{ID: "backup-lock", State: "fail", Reason: "vzdump task running"})
 	} else {
-		add(Item{ID: "backup-lock", State: "ok"})
+		add(CheckBackupLock(out))
 	}
 
 	res.Ready = true

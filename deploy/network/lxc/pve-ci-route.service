@@ -10,6 +10,8 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/sbin/ip route replace 198.51.100.0/24 via 192.0.2.11
+# stop/disable 时把路由摘掉（RemainAfterExit=yes 不会自动回滚）；不存在时忽略错误。
+ExecStop=-/sbin/ip route del 198.51.100.0/24 via 192.0.2.11
 
 [Install]
 WantedBy=multi-user.target

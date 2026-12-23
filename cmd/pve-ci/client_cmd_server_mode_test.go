@@ -266,8 +266,8 @@ func TestRunAuditServerModeHint(t *testing.T) {
 
 	var code int
 	stderr := captureStderr(t, func() { code = runAudit([]string{"--json"}) })
-	if code != 40 {
-		t.Fatalf("runAudit exit=%d, want existing missing-config exit 40", code)
+	if code != 30 {
+		t.Fatalf("runAudit exit=%d, want missing-config exit 30 (schema, like the server CLI)", code)
 	}
 	if !strings.Contains(stderr, "v3 server 模式") {
 		t.Fatalf("stderr = %q, want server mode hint", stderr)

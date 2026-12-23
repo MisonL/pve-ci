@@ -96,7 +96,11 @@ func checkTLS(addr, cert, key string) error {
 	if err != nil {
 		host = addr
 	}
-	if cert != "" && key != "" {
+	if cert != "" || key != "" {
+		// 只配了一半时不能当「未启用 TLS」：回环上会静默明文，运维以为 TLS 已经开了。
+		if cert == "" || key == "" {
+			return fmt.Errorf("server: TLSCert and TLSKey must be set together (cert set=%t, key set=%t)", cert != "", key != "")
+		}
 		return nil
 	}
 	// 空 host（如 ":8080"）就是通配所有网卡，和 0.0.0.0 一样，必须配 TLS。
@@ -777,8 +781,13 @@ func (s *Server) renderRunRows(ctx context.Context, sub *auth.Subject) string {
 			if status == "" {
 				status = "-"
 			}
+			// 表头是 started：排队中的 run 还没开始，不能拿 createdAt 顶替。
+			started := "-"
+			if !run.StartedAt.IsZero() {
+				started = run.StartedAt.Format(time.RFC3339)
+			}
 			b.WriteString("<tr>")
-			for _, cell := range []string{run.ID, run.Project, run.State, status, run.CreatedAt.Format(time.RFC3339)} {
+			for _, cell := range []string{run.ID, run.Project, run.State, status, started} {
 				b.WriteString("<td>")
 				b.WriteString(html.EscapeString(cell))
 				b.WriteString("</td>")

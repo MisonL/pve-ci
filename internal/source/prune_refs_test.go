@@ -183,3 +183,60 @@ func TestPutSnapshotCheckedBackfillsCreatedAt(t *testing.T) {
 		t.Fatalf("snapshot file must still be on disk: %v", err)
 	}
 }
+
+// R2-PIPE-2：内容寻址下重传同一份 tar 不重写文件、登记行也是 DO NOTHING——
+// mtime 与 created_at 都停在旧值，GC 会把「刚上传」的快照当过期删掉。
+func TestReuploadRefreshesSnapshotFreshness(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "ci.db"), store.Options{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(root, st)
+	body := testutil.MkTarBody(t, "a.txt", "hello")
+
+	save := func() string {
+		t.Helper()
+		f, err := os.Open(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		row, err := s.Save(ctx, "demo", "actor", f, 64<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.TarSHA
+	}
+	sha := save()
+	p := filepath.Join(root, "sources", sha+".tar")
+	oldMtime := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(p, oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+	// 时间推进 8 天：首传的登记与文件都已过期，重传必须把两者都刷新。
+	clock = clock.Add(8 * 24 * time.Hour)
+	if sha2 := save(); sha2 != sha {
+		t.Fatalf("same content must keep the same tar sha: %s vs %s", sha, sha2)
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().After(oldMtime.Add(24 * time.Hour)) {
+		t.Fatalf("re-upload must refresh file mtime (still %v)", info.ModTime())
+	}
+	fresh, err := st.SnapshotFreshRefs(ctx, sha, clock.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh == 0 {
+		t.Fatalf("re-upload must refresh created_at so the snapshot counts as fresh")
+	}
+}

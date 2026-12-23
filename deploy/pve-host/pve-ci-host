@@ -19,12 +19,18 @@ ISO_STORAGE=hdd
 THIN_STORAGE=local-lvm
 # VG/LV of the thin pool behind THIN_STORAGE (lvs takes VG/LV, not the storage ID).
 THIN_POOL=pve/data
-MIRROR_ROOT=/mnt/pve/ci-mirror  # 安装时按宿主数据挂载替换（示例值）
+# MIRROR_ROOT 必须等于 ISO 存储（ISO_STORAGE）的 dir 存储 path：`pvesm path hdd:iso/x.iso`
+# 的结果（<MIRROR_ROOT>/template/iso/…）要落在它下面。镜像日志直接写 <MIRROR_ROOT>/ci-log-*.jsonl。
+MIRROR_ROOT=/mnt/pve/hdd  # 安装时按实际存储 path 替换（示例值）
 CI_NET=198.51.100.0/24
+# 网关 CT 管理口：宿主到 CI 测试网的下一跳（见 deploy/network/host/pve-ci-route.service）。
+# exposure-probe 用它确认路由确实指向网关 CT——没有这条路由时三次连接全超时，
+# 空输出会被调用方误判成「端口全关」。
+CI_GATEWAY=192.0.2.11
 NODE=$(hostname -s)
 
 # Closed verb set; tests parse this line and compare it with the Go table.
-VERBS="qm-clone qm-set-tags qm-set-digest qm-set-description qm-set-scsi-iso qm-set-protection qm-set-delete qm-start qm-stop qm-shutdown qm-destroy qm-unlock qm-config qm-status qm-list qm-pending qm-listsnapshot qm-agent qm-guest-exec qm-guest-exec-status qm-guest-cmd pvesh-get pvesm-list pvesm-path storage-status lvs vgs thin-water iso-alloc iso-put iso-path iso-delete mirror-put mirror-get mirror-probe-delete sha256 task-status task-log ssh-audit exposure-probe"
+VERBS="qm-clone qm-set-tags qm-set-digest qm-set-description qm-set-digest-description qm-set-scsi-iso qm-set-protection qm-set-delete qm-start qm-stop qm-shutdown qm-destroy qm-unlock qm-config qm-status qm-list qm-pending qm-listsnapshot qm-agent qm-guest-exec qm-guest-exec-status qm-guest-cmd pvesh-get pvesm-list pvesm-path storage-status lvs vgs thin-water iso-alloc iso-put iso-path iso-delete mirror-put mirror-get mirror-probe-delete sha256 task-status task-log ssh-audit exposure-probe"
 
 # Regexes live in variables: bash treats a quoted RHS of =~ as a literal string.
 RE_VERB='^[a-z0-9-]+$'
@@ -257,6 +263,17 @@ qm-set-description)
 	[ ${#desc} -le 512 ] || die "description too long" 65
 	case "$desc" in *..*) die "dot-dot not allowed" 65 ;; esac
 	exec qm set "$vmid" --description "$desc"
+	;;
+qm-set-digest-description)
+	# digest 校验与写标记必须原子：分成两条命令时，校验通过后、写标记前的窗口里
+	# config 可被改掉，标记就贴到了未校验的配置上。
+	read_line vmid; read_line digest; read_line desc
+	expect_eof
+	check_vmid "$vmid"
+	[[ $digest =~ $RE_DIGEST ]] || die "bad digest" 65
+	[ ${#desc} -le 512 ] || die "description too long" 65
+	case "$desc" in *..*) die "dot-dot not allowed" 65 ;; esac
+	exec qm set "$vmid" --digest "$digest" --description "$desc"
 	;;
 qm-set-scsi-iso)
 	read_line vmid; read_line volid
@@ -591,6 +608,14 @@ ssh-audit)
 exposure-probe)
 	read_line ip; expect_eof
 	check_ci_ip "$ip"
+	# 正向对照：先确认宿主→测试网的路径存在（路由指向网关 CT，且网关可达）。
+	# 缺路由时三次连接全超时、输出为空，调用方会把它当成「没有开放端口」放行。
+	route=$(ip route get "$ip" 2>/dev/null) || die "route lookup failed" 66
+	case "$route" in
+	*" via $CI_GATEWAY "*|*" dev vmbr-ci "*) ;;
+	*) die "no route to CI network via $CI_GATEWAY (install deploy/network/host/pve-ci-route.service)" 66 ;;
+	esac
+	ping -c 1 -W 2 "$CI_GATEWAY" >/dev/null 2>&1 || die "CI gateway $CI_GATEWAY unreachable from PVE host" 66
 	for p in 445 135 3389; do
 		if timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$ip" "$p" 2>/dev/null; then printf "%s OPEN\n" "$p"; fi
 	done

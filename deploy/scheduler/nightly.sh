@@ -17,7 +17,9 @@ fi
 
 # shellcheck source=ssh-agent.sh
 . "$HERE/ssh-agent.sh"
-trap pve_ci_agent_stop EXIT INT TERM
+trap pve_ci_agent_stop EXIT
+trap 'pve_ci_agent_stop; exit 130' INT
+trap 'pve_ci_agent_stop; exit 143' TERM
 pve_ci_agent_start || exit 1
 
 if ! "$PVE_CI_BIN" precheck-wrapper --json --ci-file "$CI_FILE" >/dev/null; then

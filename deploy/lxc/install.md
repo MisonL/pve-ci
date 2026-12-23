@@ -1,20 +1,19 @@
 # pve-ci 单机部署（PVE LXC）
 
 一期部署形态：一个 Debian 12/13 LXC（2C/2G/30G），单进程 `pve-ci server` 独占状态目录。
-构建机（Windows CI）与 PVE 宿主按 `deploy/pve-host/` 的 wrapper/sudoers 说明准备。
+构建机（Windows CI）与 PVE 宿主按 `deploy/pve-host/README.md` 准备。
 
 ## 0. 前置条件
 
-宿主侧（PVE）先按 `deploy/pve-host/` 装 wrapper、sudoers 与 `authorized_keys`，并确认
+宿主侧（PVE）先按 `deploy/pve-host/README.md` 装 wrapper、sudoers 与 `authorized_keys`，并确认
 `MIRROR_ROOT` 与 `config.example.json` 的 `mirrorRoot` **逐字一致**（同一绝对路径）。
-两份文档只给示例值 `/mnt/pve/ci-mirror`。装错一侧时宿主 wrapper 会拒绝镜像写入：run 本身
-不会因此失败（`mirrorEvidence` 只追加 `log_mirror` 事件），但证据镜像会静默缺失——启动探针会在
+示例值 `/mnt/pve/hdd`。`mirrorRoot` **必须等于** `storage.iso` 这块 dir 存储的 `path`——
+`pvesm path <id>:iso/x.iso` 的结果要落在它下面（示例 storage id=`hdd` → `/mnt/pve/hdd`），
+**不是**它下面的子目录。指到 tmpfs、根盘或别的卷上会绕开存储配额，也可能在重挂载后消失。
+镜像日志直接写 `<mirrorRoot>/ci-log-<runID>.jsonl`（没有 `logs/` 子目录，`mirror-put` 的名字
+正则也不允许 `/`）。装错一侧时宿主 wrapper 会拒绝镜像/ISO 写入（`resolved path outside mirror root`）：
+run 本身不会因此失败（`mirrorEvidence` 只追加 `log_mirror` 事件），但证据镜像会静默缺失——启动探针会在
 `server.log` 与审计里报出一次镜像不可用，日常要靠 `pve-ci run events` 里的 `log_mirror` 发现。
-
-`mirrorRoot` **不是**任意目录：它是 `config.example.json` 里 `storage.iso`（示例 `hdd`）这块 PVE 存储的
-**挂载点路径**——宿主上现成的规范位置是 `/mnt/pve/<storage-id>`（`pvesm status` 能看到 storage 名）。
-镜像写入经宿主 wrapper 落在这块存储上，运维在 PVE 界面里能直接看到并清理；指到 tmpfs、根盘或别的卷上
-会绕开存储配额，也可能在重挂载后消失。
 
 各侧需要预建的目录（不存在时 wrapper 与备份都以"目录不存在"失败，不会自动创建）：
 
@@ -22,9 +21,9 @@
 | --- | --- | --- |
 | 控制器 LXC | `/var/lib/pve-ci`、`/etc/pve-ci`、`/var/backups/pve-ci` | `pve-ci:pve-ci 0700`（见 §1） |
 | 控制器 LXC | `/usr/local/lib/pve-ci` | `root:root 0755`（见 §1） |
-| PVE 宿主 | `<mirrorRoot>`（即 `/mnt/pve/<storage-id>` 下的子目录） | 由存储插件建好；`pve-ci` 账号需可写 |
-| PVE 宿主 | `<mirrorRoot>/logs` | 同上，`ci-log-*.jsonl` 落在这里 |
-| 构建机 | `remoteRoot`（示例 `C:\ci\runs`） | `svc-ci` 可写，见 `deploy/pve-host/` |
+| PVE 宿主 | `<mirrorRoot>`（= `storage.iso` 的 dir 存储 path） | 由存储插件建好；`pve-ci` 账号需可写 |
+| PVE 宿主 | `<mirrorRoot>/template/iso` | 由存储插件建好（`pvesm path <id>:iso/x.iso` 的父目录） |
+| 构建机 | `remoteRoot`（示例 `C:\ci\runs`） | `svc-ci` 可写，见 `deploy/pve-host/README.md` |
 
 LXC 内需要的命令（最小化 Debian 模板不全有）：
 
@@ -35,6 +34,7 @@ LXC 内需要的命令（最小化 Debian 模板不全有）：
 | `curl` | 恢复演练就绪探针 | `apt-get install -y curl` |
 | `age` | 仅加密备份集需要（`PVE_CI_BACKUP_AGE_RECIPIENT`） | `apt-get install -y age` |
 | `openssh-client` | 控制器直连 PVE 宿主/构建机（注入 wrapper 与 sshd），备份与恢复本身不做远端复制 | `apt-get install -y openssh-client` |
+| `iproute2` | 控制器路由 unit（`/sbin/ip route`） | 模板通常自带 `ip`；没有时 `apt-get install -y iproute2` |
 | `ca-certificates` | 系统证书链（访问外部服务时） | 模板通常自带 |
 | `sudo` | 部署/恢复演练里的 `sudo -u pve-ci` | `apt-get install -y sudo`（最小模板不一定带） |
 
@@ -263,7 +263,7 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 ## 7. 安全边界
 
 - `pve-ci-host` wrapper + sudoers `env_keep SSH_ORIGINAL_COMMAND`；客户端不得绕过 CLI 直接 ssh/qm/pvesh。
-- 构建机 `lan` 模式下防火墙按 `deploy/pve-host` 说明放行；共享网络上残余风险见 SECURITY。
+- 构建机防火墙与 `lan`/`nat` 模式见 `deploy/pve-host/README.md`；共享网络上的残余风险见 `SECURITY.md`。
 - 密钥 `<stateDir>/reap-hmac.key` 0600、属主 pve-ci。`pve-ci server migrate` 会在 stdout 打出
   `schema=<n> stateDir=<dir> hmacFingerprint=<64 hex>`，其中指纹是 key 文件字节的 sha256
   （与 `secrets.Key.Fingerprint` 同一算法，不泄露密钥本身）——这就是对账用的数据源。
@@ -287,21 +287,22 @@ rm -f /usr/local/bin/pve-ci
   `known_hosts`、`backup.env`）与备份集**都不是卸载的一部分**：确认不再需要后手工删除，
   或先按 §5 留一份备份归档。删除 `/etc/pve-ci` 前确认里面没有别的东西。
 - `pve-ci` 系统账户：`userdel pve-ci`（先确认没有残留进程/定时任务）；它的 home 就是状态目录。
-- 凭据去留：PVE 侧的 pve-ci API token（`deploy/pve-host/`）、宿主 sudoers 条目、宿主
+- 凭据去留：宿主 sudoers 条目、宿主
   `authorized_keys` 里的 pve-ci 公钥、构建机 SSH key、`/etc/pve-ci/backup.env` 的 age 收件人、
   age 私钥——按各自文档撤销/删除；age 私钥只影响旧备份能否解密，若备份集还留着就先别删。
 - LXC 本身若不再用于 pve-ci，按 PVE 常规流程销毁；销毁前确认备份集已迁出或不再需要。
 
-## 9. CI 测试网络（vmbr-ci、网关 CT、控制器路由）
+## 9. CI 测试网络（vmbr-ci、网关 CT、控制器与宿主路由）
 
 一期拓扑（占位地址与 `config.example.json`、`deploy/pve-host/` 一致）：
 
 ```
 控制器 LXC ── eth0 ── vmbr0 ── 网关 CT eth0 ──(NAT masquerade)── 管理网
     │                              │
-    └─ 静态路由 198.51.100.0/24    └─ eth1 198.51.100.1/24
-       via 192.0.2.11                └── vmbr-ci（PVE 宿主，无上行）
-                                          └── CI 测试 VM（DHCP 198.51.100.100-200）
+    │                              └─ eth1 198.51.100.1/24
+    └─ 静态路由 198.51.100.0/24       └── vmbr-ci（PVE 宿主，无上行）
+       via 192.0.2.11                     └── CI 测试 VM（DHCP 198.51.100.100-200）
+PVE 宿主 ── 静态路由 198.51.100.0/24 via 192.0.2.11（exposure-probe 与 ISO/镜像工具依赖）
 ```
 
 - 地址：控制器 `192.0.2.10`、网关管理口 `192.0.2.11`、PVE 宿主 `192.0.2.251`、vmbr0 网关 `192.0.2.254`；
@@ -311,21 +312,31 @@ rm -f /usr/local/bin/pve-ci
 - 转发策略：`forward` 默认 **drop**；只放行「控制器 `192.0.2.10`、PVE 宿主 `192.0.2.251` → 测试网」
   以及已建立连接的回包。测试网主动出站默认被丢（一期 hello-win 无需出站；需要出站的项目按目的地址
   在网关规则里放行）。回程 NAT 在 `eth0` 上做 masquerade。
-- 控制器到测试网的路由由 `pve-ci-route.service` 注入（`ip route replace 198.51.100.0/24 via 192.0.2.11`）。
+- 网关自身也不暴露给测试网：`input` 默认 **drop**，`eth0` 管理侧整面放行、`lo` 与回包放行；
+  `eth1` 只放行 DHCP（udp 67）与 DNS（udp/tcp 53）。测试网里的主机打不到网关 CT 的 sshd 等管理端口。
+- DNS 不出测试网：dnsmasq 配 `no-resolv`，不读 `/etc/resolv.conf` 向上游转发（DNS 是网关本机进程，
+  不走 `forward` 链，不加这一行就等于给测试网开了一条到管理网 DNS 的后门）。需要白名单解析时
+  显式写 `server=/<domain>/<ip>` 并同步网关 `output` 规则。
+- 路由：控制器与 PVE 宿主各装一份 `pve-ci-route.service`（同一内容，`ip` 路径按宿主 `/usr/sbin/ip`、
+  控制器 `/sbin/ip`）。宿主到测试网的路由是 `exposure-probe` 的正向对照前提：没有它，宿主发的探测包
+  走默认路由进办公网、三次连接全超时，wrapper 会直接报 `no route to CI network via …`（而不是把
+  空输出当「端口全关」）。
 
 仓库资产（唯一出处，契约由 `internal/config/deploy_test.go` 固定）：
 
 | 仓库文件 | 安装位置 | 说明 |
 | --- | --- | --- |
 | `deploy/network/vmbr-ci.interfaces` | PVE 宿主 `/etc/network/interfaces` 末尾 | 建 `vmbr-ci` 网桥片段（`ifup vmbr-ci` 生效） |
-| `deploy/network/gateway/nftables.conf` | 网关 CT `/etc/nftables.conf` | 默认拒绝转发 + masquerade |
-| `deploy/network/gateway/dnsmasq-pve-ci.conf` | 网关 CT `/etc/dnsmasq.d/pve-ci.conf` | `interface=eth1` + `bind-interfaces`，只服务测试口 |
+| `deploy/network/host/pve-ci-route.service` | PVE 宿主 `/etc/systemd/system/pve-ci-route.service` | 宿主到测试网的静态路由 + `ExecStop` 清理 |
+| `deploy/network/gateway/nftables.conf` | 网关 CT `/etc/nftables.conf` | `forward`/`input` 默认 drop + masquerade |
+| `deploy/network/gateway/dnsmasq-pve-ci.conf` | 网关 CT `/etc/dnsmasq.d/pve-ci.conf` | `interface=eth1` + `bind-interfaces` + `no-resolv` |
 | `deploy/network/gateway/99-pve-ci.conf` | 网关 CT `/etc/sysctl.d/99-pve-ci.conf` | `net.ipv4.ip_forward=1` |
-| `deploy/network/lxc/pve-ci-route.service` | 控制器 LXC `/etc/systemd/system/pve-ci-route.service` | 静态路由 oneshot |
+| `deploy/network/lxc/pve-ci-route.service` | 控制器 LXC `/etc/systemd/system/pve-ci-route.service` | 静态路由 oneshot + `ExecStop` |
 
 安装顺序（每步都可单独验证）：
 
-1. PVE 宿主：把 `vmbr-ci.interfaces` 片段追加进 `/etc/network/interfaces`，`ifup vmbr-ci`，`ip -br link show vmbr-ci`。
+1. PVE 宿主：把 `vmbr-ci.interfaces` 片段追加进 `/etc/network/interfaces`，`ifup vmbr-ci`，`ip -br link show vmbr-ci`；
+   装 `deploy/network/host/pve-ci-route.service` 到 `/etc/systemd/system/`，`systemctl daemon-reload && systemctl enable --now pve-ci-route.service`。
 2. 建网关 CT（两网卡：`eth0` 接 `vmbr0` 静态 `192.0.2.11/23`，`eth1` 接 `vmbr-ci` 静态 `198.51.100.1/24`），
    装 `nftables`、`dnsmasq`；把三份 gateway 配置拷到对应路径；
    `sysctl --system`、`systemctl enable --now nftables dnsmasq`。
@@ -335,14 +346,18 @@ rm -f /usr/local/bin/pve-ci
 
 ```sh
 # 网关 CT 内
-nft list ruleset | grep -A3 'chain forward'      # policy drop 且只有两条放行
+nft list chain inet filter forward                # policy drop；只放行 host/controller → CI 网 + 回包
+nft list chain inet filter input                  # policy drop；lo/回包/eth0 整面 + eth1 仅 67/53
 sysctl net.ipv4.ip_forward                        # = 1
 ss -lunp | grep :67                               # dnsmasq 只监听 198.51.100.1:67，不在 eth0 上
-# 控制器内
+# PVE 宿主与控制器内
 ip route get 198.51.100.100                       # via 192.0.2.11
-# 从测试 VM：能拿到 198.51.100.x 租约；ping 网关通；访问管理网被丢（默认无出站）
+# 从测试 VM：能拿到 198.51.100.x 租约；ping 网关通；解析外网域名失败（no-resolv）；
+#             访问管理网/网关管理口被丢（默认无出站、input drop）
 ```
 
 安全注意：`dnsmasq` 的 `interface=eth1` 与 `bind-interfaces` 两个都要有——只写 `interface` 在某些
-发行版上仍会监听全部地址，等于把 DHCP 暴露到管理网。`forward` 的 `policy drop` 是默认拒绝的落点，
-新增放行规则要连同 `ct state established,related accept` 一起看，别顺手把 `policy` 改成 `accept`。
+发行版上仍会监听全部地址，等于把 DHCP 暴露到管理网。`no-resolv` 与 `input` 的 `policy drop` 是
+测试网隔离的两条补充边界（DNS 不经 forward 链；网关自身是管理网的跳板）。`forward`/`input` 的
+`policy drop` 是默认拒绝的落点，新增放行规则要连同 `ct state established,related accept` 一起看，
+别顺手把 `policy` 改成 `accept`。

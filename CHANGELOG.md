@@ -135,6 +135,28 @@
 
 ### Fixed
 
+- 第二轮全维度复评（CLI/配置/Web/构建/pipeline/worker/deploy）：
+  - CLI 与配置：配置加载失败统一退 30（与 server 同口径）；`--state-dir` 认单横线且缺值/后跟
+    旗标时报错；本地动词与 `server`/`server migrate` 拒绝位置参数；`logs` 归档不存在退 30；
+    `logout` 只在目标 server 与会话一致且本次未用 PAT 时删本地会话；stdin 上传超限退 30；
+    `audit --json` 空发现输出 `[]`；`vm destroy --execute` 与 `reap` 共用调度器门禁；
+    client 拒绝非回环明文 http、限制非流式响应体读取时长、`created` 键改小写；
+    server 只配 tlsCert/tlsKey 之一直接报错（回环不再静默明文）。
+  - Web UI：`startedAt`/`finishedAt` 零值输出 null，预渲染 started 列取 startedAt，页头按
+    「每个项目最近 50 条」表述。
+  - ci.json 配置期校验：`vm.template>0`；`run.shell ∈ {cmd,ps1}` 且命令非空；`expectedExitCodes`
+    非空；`assert.powershell.script` 非空；`logPath`/`stdoutLog` 不得指向 `C:\ci` 根或 harness
+    文件；`stage.to` 限可打印 ASCII（PS 5.1 按 ANSI 读 manifest）；assert 嵌套对象（powershell/
+    warningCount）未知键报错；vmid 池须落在 900-999。
+  - 构建后端：远端进程身份改用 run.pid 记录的进程创建时间（`-EncodedCommand` 命令行不含
+    runDir，原命令行核验在真机恒为 MISMATCH）；产物解包改为流式落盘。
+  - pipeline/worker：取消与 deadline 分类分开（prepare/构建/步骤各自归因，上下文取消不再开
+    新一轮准备，Sleep/QGA 轮询/scsi 等待可被打断）；重试前泄漏 VM 时 `checks.teardown` 不再
+    谎报完成（`nextAction=run-reap`）；vmid 分配跳过 PVE 现存 VM（复用本轮回收敛的列表）；
+    reconcile 的 CAS 结果不再被外层分配存在性遮蔽；快照提交与回收共用 commit 锁；同内容重传
+    刷新 mtime 与 created_at；归档截断不再碰 verdict/attestation；digest 校验与写描述标记合成
+    单一宿主动词（`qm-set-digest-description`）；runner 节点状态严格解析。
+
 - 恢复演练脚本全程 `umask 077`（P3-2）：解出的 TLS 私钥、`id_ed25519`、`reap-hmac.key` 不再以默认
   0644 落盘；临时目录 `chmod 711` 是有意的（`pve-ci` 需穿过它跑 migrate 校验，700 会假失败）。
 - 越权探测不再无痕（SRV-P2-2）：22 处只回 403 不写审计的分支统一走 `Server.deny`

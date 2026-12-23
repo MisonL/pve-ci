@@ -135,6 +135,21 @@ var reservedGuestCIPaths = map[string]bool{
 	"lease":            true,
 	"step.seq":         true,
 	"hashes.json":      true,
+	"hashes.json.tmp":  true,
+	// watchdog 用 spare.flag 的存在性切换 spare 行为（忽略 45m 租约、放宽到 24h）：
+	// 项目 stage 写到它，就能把普通 VM 变成「永不关机」的 spare。
+	"spare.flag": true,
+}
+
+// ReservedGuestCIFile 判断 C:\ci 下的单段文件名是否是 harness 自己写入的普通文件
+// （evidence/logs 是目录，往里写文件属正常用法，不在此列）。
+func ReservedGuestCIFile(name string) bool {
+	switch strings.ToLower(name) {
+	case "pre-checks.ps1", "run-step.ps1", "stage-verify.ps1", "watchdog.ps1",
+		"hashes.json", "hashes.json.tmp", "lease", "step.seq", "spare.flag":
+		return true
+	}
+	return false
 }
 
 // guestRelLayout 把 guest 目标映射为 ISO 内部布局：C:\ci\X → /layout/ci/X。
@@ -161,6 +176,14 @@ func guestRelLayout(to string) (string, error) {
 		// 会以 exit 3（「缺 manifest」）收场；前导空格同样破坏 Join-Path 之后的比对。
 		if strings.HasPrefix(base, " ") || strings.Contains(base, "  ") {
 			return "", fmt.Errorf("stage target %q rejected: leading or consecutive spaces break the two-space manifest format", to)
+		}
+		// guest 侧（PowerShell 5.1，默认 ANSI）按 UTF-8 无 BOM 的 manifest 读路径：
+		// 非 ASCII 会因解码不一致找错文件，控制字符会破坏行格式。都必须在配置期拒掉，
+		// 而不是等 clone/启动/stage 上传之后以 infra_failed 收场。
+		for _, r := range base {
+			if r < 0x20 || r > 0x7e {
+				return "", fmt.Errorf("stage target %q rejected: only printable ASCII is allowed", to)
+			}
 		}
 		if reservedGuestCIPaths[strings.ToLower(base)] {
 			return "", fmt.Errorf("stage target %q conflicts with trusted guest harness", to)

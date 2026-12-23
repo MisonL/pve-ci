@@ -95,16 +95,23 @@ func saveSession(s sessionFile) error {
 }
 
 func newClient(serverFlag, caFlag, patFlag *string) (*client.Client, sessionFile, error) {
+	c, sess, _, err := newClientWithConfig(serverFlag, caFlag, patFlag)
+	return c, sess, err
+}
+
+// newClientWithConfig 同 newClient，但把解析后的 client.Config 一并返回：需要区分
+// 「这次用的是本地会话还是 PAT、目标是不是会话所属 server」的调用方（logout）必须看它。
+func newClientWithConfig(serverFlag, caFlag, patFlag *string) (*client.Client, sessionFile, client.Config, error) {
 	sess, err := loadSessionChecked()
 	if err != nil {
-		return nil, sess, err
+		return nil, sess, client.Config{}, err
 	}
 	cfg, err := clientConfig(sess, *serverFlag, *caFlag, *patFlag)
 	if err != nil {
-		return nil, sess, err
+		return nil, sess, client.Config{}, err
 	}
 	c, err := client.New(cfg)
-	return c, sess, err
+	return c, sess, cfg, err
 }
 
 // normalizeServer 把 server 地址归一到可比较的形态：小写 scheme/host、补默认端口、去尾斜杠。
@@ -610,7 +617,7 @@ func runSnapshotUpload(args []string) int {
 		eprintln("snapshot upload: --project required")
 		return 30
 	}
-	var r io.Reader = os.Stdin
+	var r io.Reader = stdinReader
 	if *file != "-" {
 		f, err := os.Open(*file)
 		if err != nil {
@@ -644,6 +651,12 @@ func runSnapshotUpload(args []string) int {
 	}
 	tarSHA, contentSHA, err := c.UploadSnapshot(ctx, *project, r)
 	if err != nil {
+		// stdin 没有长度，超限只能表现为半路断流；这与「文件超限」同为参数问题（30），
+		// 不能落进 serverErrorExit 的 infra（20）——那会让人以为是网络抖动去重试。
+		if cr, ok := r.(*cappedReader); ok && cr.exceeded {
+			eprintf("snapshot upload: 输入流超过服务端上限 %d 字节；未上传\n", lim)
+			return cliexit.SchemaInvalid
+		}
 		eprintln("snapshot upload:", err)
 		return serverErrorExit(err)
 	}
@@ -660,7 +673,7 @@ func runLogout(args []string) int {
 	if rejectPositional(fs) {
 		return 30
 	}
-	c, sess, err := newClient(server, cacert, pat)
+	c, sess, cfg, err := newClientWithConfig(server, cacert, pat)
 	if err != nil {
 		eprintln("logout:", err)
 		return 30
@@ -675,7 +688,17 @@ func runLogout(args []string) int {
 		// 会话早就过期/被吊销：本地那份也是死凭据，说清楚再清掉。
 		eprintln("logout: 服务端会话已失效，只清理本地凭据")
 	}
-	if sess.Token != "" {
+	// 本地会话文件属于登录时的那台 server。本次目标是别的 server，或这次是用 PAT
+	// 注销（没发送会话凭据）时不能删：删了等于把另一台/另一次登录的凭据弄丢，
+	// 而那份会话并没有被吊销。
+	switch {
+	case sess.Token == "":
+		// 本来就没有本地会话。
+	case cfg.Bearer != "":
+		eprintf("logout: 本次用 API token 注销，未使用本地会话；保留 %s 不动\n", sessionPath())
+	case sess.Server == "" || !sameServer(sess.Server, cfg.BaseURL):
+		eprintf("logout: 本次目标是 %s，本地会话属于 %s（未吊销）；保留本地会话\n", cfg.BaseURL, sess.Server)
+	default:
 		if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			eprintln("logout: remove session file:", rerr)
 			return 30
@@ -1001,16 +1024,23 @@ func rejectFlagsNotForVerb(fs *flag.FlagSet, verb string) bool {
 	return true
 }
 
+// stdinReader 是 `--file -` 的输入源；测试替换它来模拟无长度流。
+var stdinReader io.Reader = os.Stdin
+
+var errSnapshotTooLarge = errors.New("snapshot exceeds the server upload limit")
+
 // cappedReader 给没有长度的上传流计数：读满 allowed 字节后直接报错停下，
 // 让调用方看到「超过服务端上限」而不是连接错误。
 type cappedReader struct {
-	r       io.Reader
-	allowed int64
+	r        io.Reader
+	allowed  int64
+	exceeded bool
 }
 
 func (cr *cappedReader) Read(p []byte) (int, error) {
 	if cr.allowed <= 0 {
-		return 0, errors.New("snapshot exceeds the server upload limit")
+		cr.exceeded = true
+		return 0, errSnapshotTooLarge
 	}
 	if int64(len(p)) > cr.allowed {
 		p = p[:cr.allowed]

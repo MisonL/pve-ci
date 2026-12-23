@@ -7,6 +7,10 @@ OnFailure=pve-ci-alert@pve-ci-backup.service
 
 [Service]
 Type=oneshot
+# Type=oneshot 默认沿用 DefaultTimeoutStartSec=90s：库/状态变大或盘慢时备份会被
+# SIGTERM 掐断（trap 清掉临时目录、exit 143），OnFailure 报警但当晚没有新备份，
+# Persistent=true 补跑同样超时。备份是全天最重的一步，给足 1 小时。
+TimeoutStartSec=1h
 User=pve-ci
 Group=pve-ci
 Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci

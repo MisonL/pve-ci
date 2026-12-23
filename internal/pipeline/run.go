@@ -324,6 +324,13 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 					ev(ledger.TypeUnknownOp, map[string]any{"op": "spare_provision", "err": perr.Error()})
 				}
 			}
+		} else if v.VM.VMID != 0 && !v.Cleanup.Destroyed {
+			// 分配过 VM、但（上一次尝试的）清理没成功：不能声称 teardown 完成，
+			// 残留的 VM 要按 run-reap 处理。此前无条件置 true，verdict 自相矛盾。
+			v.Checks.Teardown = false
+			if v.NextAction == nil {
+				v.NextAction = strp("run-reap")
+			}
 		} else {
 			v.Checks.Teardown = true // 未分配 VM（no_change/早失败）无 teardown 义务
 		}
@@ -446,9 +453,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 	v.Timings.Build = int64(d.now().Sub(buildStart).Seconds())
 	if err != nil {
 		switch {
-		case ctx.Err() != nil || errors.Is(err, context.Canceled):
+		case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 			// 用户取消优先于任何构建分类；否则取消会被当成可重试 infra 再跑一轮。
 			class = verdict.FCCancelled
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// attempt 预算/run 期限把 ctx 掐断：是超时，不是「用户取消」（否则不会重试）。
+			class = verdict.FCInfraTimeout
 		case errors.Is(err, buildbackend.ErrConfigInvalid):
 			// ci.json 写了后端无法满足的设置（例如非法的 build[].timeout）：
 			// 这是配置问题，重试不会变好，也不能算编译失败。
@@ -541,6 +551,10 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			cleanupLocalISO(isoInfo)
 			isoInfo = staging.ISOInfo{}
 		}
+		if ctx.Err() != nil {
+			// 取消/超时后不再开新一轮 VM 准备（teardown 已按 WithoutCancel 跑完）。
+			break
+		}
 		rd, _ := time.ParseDuration(ci.Policy.RunDeadline)
 		if attempt >= 2 || rd-d.now().Sub(runStart) < vmPhaseWorst {
 			break
@@ -560,8 +574,12 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 		if st.Kind == "builtin" {
 			continue
 		}
-		if ctx.Err() == context.Canceled {
-			class = verdict.FCCancelled
+		if cerr := ctx.Err(); cerr != nil {
+			if errors.Is(cerr, context.DeadlineExceeded) {
+				class = verdict.FCInfraTimeout
+			} else {
+				class = verdict.FCCancelled
+			}
 			v.Steps = append(v.Steps, verdict.StepResult{ID: st.ID, State: "skipped", Attempt: attempt})
 			break
 		}
@@ -589,8 +607,10 @@ func Run(ctx context.Context, d Deps, ci *ciproj.Project, opts RunOptions) (*ver
 			ev(ledger.TypeStepFinished, map[string]any{"step": st.ID, "err": err.Error()})
 			state := "failed"
 			switch {
-			case ctx.Err() == context.Canceled || errors.Is(err, context.Canceled):
+			case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 				class = verdict.FCCancelled
+			case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+				class = verdict.FCInfraTimeout
 			case errors.Is(err, ErrStepTimeout):
 				state = "timeout"
 				if st.FailureKind == "infra" {
@@ -730,7 +750,16 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	var vmid int
 	var isoInfo staging.ISOInfo
 	fail := func(e error) (string, int, qga.Attestation, staging.ISOInfo, error) {
-		return verdict.FCInfraFailed, vmid, qga.Attestation{}, isoInfo, e
+		// 取消/超时导致的准备失败不能被记成普通 infra：前者会让 retry 再开一台，
+		// 后者会被当成「用户取消」而不是超时。
+		cls := verdict.FCInfraFailed
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			cls = verdict.FCCancelled
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			cls = verdict.FCInfraTimeout
+		}
+		return cls, vmid, qga.Attestation{}, isoInfo, e
 	}
 	view, err := d.L.View()
 	if err != nil {
@@ -851,10 +880,13 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	// 停机 attach 的 scsi1 在开机后才生效；qm start 返回时配置可能还没落盘，轮询等到 pending 清空
 	sleep := d.Sleep
 	if sleep == nil {
-		sleep = func(_ context.Context, dur time.Duration) { time.Sleep(dur) }
+		sleep = sleepCtx
 	}
 	scsiClear := false
 	for i := 0; i < 30; i++ {
+		if cerr := ctx.Err(); cerr != nil {
+			return fail(fmt.Errorf("scsi1 wait: %w", cerr))
+		}
 		pend, perr := d.T.QmPending(ctx, vmid)
 		if perr != nil || !pendingHas(pend, "scsi1") {
 			scsiClear = true
@@ -1383,4 +1415,15 @@ func classOfVerdict(v *verdict.Verdict) string {
 		return ""
 	}
 	return *v.FailureClass
+}
+
+// sleepCtx 是可被取消打断的等待：默认 time.Sleep 在 ctx 取消后仍会睡满，
+// 取消的 run 会继续占着单实例 worker。
+func sleepCtx(ctx context.Context, dur time.Duration) {
+	t := time.NewTimer(dur)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }

@@ -1,7 +1,7 @@
 [Unit]
 Description=pve-ci controller
 Documentation=https://github.com/MisonL/pve-ci
-After=network-online.target
+After=network-online.target pve-ci-route.service
 Wants=network-online.target
 OnFailure=pve-ci-alert@pve-ci.service
 # 崩溃循环要真的进入 failed，OnFailure 才会触发。systemd 默认的

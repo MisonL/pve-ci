@@ -285,3 +285,20 @@ func TestBuildRequestCarriesBudgetAndFingerprint(t *testing.T) {
 		t.Fatal("no ci.json must mean no budget, not a made-up one")
 	}
 }
+
+// R2-PIPE-12：节点状态解析失败此前被 _ = json.Unmarshal 吞掉，PVEVersion 空串进身份键；
+// 本地 run 路径是严格解析的，两条路径的 EnvFingerprint 键强度必须一致。
+func TestIdentityInputsRejectsBadNodeStatus(t *testing.T) {
+	for _, nodeOut := range []string{`not-json`, `{"cpuinfo":{"model":"x"}}`} {
+		tr := pvetransport.NewFake().
+			On("QmConfig", []byte("name: tpl\n"), nil).
+			On("PveshGet", []byte(nodeOut), nil)
+		cfg := &config.Config{}
+		cfg.VMID.Template = 899
+		r := New(Deps{T: tr, Cfg: cfg})
+		_, err := r.identityInputs(context.Background(), nil, Request{RunID: "r1", ContentSHA: "src1"})
+		if err == nil {
+			t.Fatalf("node status %q must be rejected", nodeOut)
+		}
+	}
+}

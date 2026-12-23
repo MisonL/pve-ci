@@ -87,8 +87,8 @@ func TestRunReapLetsSchedulerRoleThroughTheGate(t *testing.T) {
 	out := captureStderr(t, func() {
 		code = runReap([]string{"--execute", "--yes", "--config", filepath.Join(t.TempDir(), "missing.json")})
 	})
-	if code != 40 {
-		t.Fatalf("exit=%d, want 40 (gate must let the scheduler role through; stderr=%s)", code, out)
+	if code != cliexit.SchemaInvalid {
+		t.Fatalf("exit=%d, want %d (gate must let the scheduler role through; stderr=%s)", code, cliexit.SchemaInvalid, out)
 	}
 }
 
@@ -103,10 +103,57 @@ func TestRunReapDryRunIsNotGated(t *testing.T) {
 	out := captureStderr(t, func() {
 		code = runReap([]string{"--config", filepath.Join(t.TempDir(), "missing.json")})
 	})
-	if code != 40 {
-		t.Fatalf("exit=%d, want 40 (dry-run must not be gated; stderr=%s)", code, out)
+	if code != cliexit.SchemaInvalid {
+		t.Fatalf("exit=%d, want %d (dry-run must not be gated; stderr=%s)", code, cliexit.SchemaInvalid, out)
 	}
 	if strings.Contains(out, "调度器") {
 		t.Fatalf("dry-run must not mention the scheduler gate: %s", out)
+	}
+}
+
+// R2-CLI-1：vm destroy --execute --yes 是另一个能销毁 9xx VM 的入口，此前没有任何门禁，
+// 交互会话可绕过「仅调度器可销毁」的约定（保留现场与 spare 都不持 run 锁，最易误删）。
+func TestRunVMDestroyExecuteIsGatedLikeReap(t *testing.T) {
+	t.Setenv("PVE_CI_STATE_DIR", t.TempDir())
+	missing := filepath.Join(t.TempDir(), "missing.json")
+
+	restore := reapInteractive
+	defer func() { reapInteractive = restore }()
+	reapInteractive = func() bool { return true }
+	t.Setenv(reapSchedulerRoleEnv, reapSchedulerRoleValue)
+	var code int
+	out := captureStderr(t, func() {
+		code = runVMDestroy([]string{"--vmid", "950", "--execute", "--yes", "--config", missing})
+	})
+	if code != cliexit.Infra || !strings.Contains(out, "调度器") {
+		t.Fatalf("interactive --execute must be refused with %d + scheduler hint; got %d stderr=%s", cliexit.Infra, code, out)
+	}
+
+	reapInteractive = func() bool { return false }
+	t.Setenv(reapSchedulerRoleEnv, "")
+	out = captureStderr(t, func() {
+		code = runVMDestroy([]string{"--vmid", "950", "--execute", "--yes", "--config", missing})
+	})
+	if code != cliexit.Infra || !strings.Contains(out, reapSchedulerRoleEnv) {
+		t.Fatalf("non-interactive without role must be refused; got %d stderr=%s", code, out)
+	}
+
+	// 调度器角色 + 非交互：门禁放行，后面才会因为缺配置退 30。
+	t.Setenv(reapSchedulerRoleEnv, reapSchedulerRoleValue)
+	_ = captureStderr(t, func() {
+		code = runVMDestroy([]string{"--vmid", "950", "--execute", "--yes", "--config", missing})
+	})
+	if code != cliexit.SchemaInvalid {
+		t.Fatalf("scheduler role must pass the gate and reach config load (%d); got %d", cliexit.SchemaInvalid, code)
+	}
+
+	// 预览（不带 --execute --yes）不受门禁约束：交互会话照常 exit 4。
+	reapInteractive = func() bool { return true }
+	t.Setenv(reapSchedulerRoleEnv, "")
+	out = captureStderr(t, func() {
+		code = runVMDestroy([]string{"--vmid", "950", "--config", missing})
+	})
+	if code != 4 {
+		t.Fatalf("preview must stay ungated (exit 4); got %d stderr=%s", code, out)
 	}
 }

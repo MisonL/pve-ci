@@ -93,6 +93,10 @@ type Worker struct {
 	// 恢复路径先把它补写出来（故障→立即恢复时，失败事件不能只剩一条恢复）。
 	auditMu             sync.Mutex
 	pendingReconcileErr string
+	// vmCache 是本轮收敛看到的 PVE VM 列表：分配 vmid 时复用，避免同一 tick 重复 QmList。
+	vmCacheMu sync.Mutex
+	vmCache   []pvetransport.VMRow
+	vmCacheAt time.Time
 }
 
 // Degraded 报告最近一轮收敛是否处于降级态（宿主实况未知，期间不认领新 run）。

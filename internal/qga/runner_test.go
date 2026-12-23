@@ -200,3 +200,26 @@ func RunStepWithClock(ctx context.Context, t pvetransport.Transport, vmid int, s
 	_, err := r.RunStep(ctx, vmid, spec)
 	return err
 }
+
+// R2-PIPE-4：取消后 ping 轮询必须立刻收口，不能睡满整个启动窗口。
+func TestBootstrapAbortsOnCancel(t *testing.T) {
+	f := pvetransport.NewFake().On("GuestCmd", nil, errors.New("qga not ready"))
+	r := &Runner{
+		T:            f,
+		Now:          time.Now,
+		PollInterval: 50 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err := r.Bootstrap(ctx, 912, time.Now().Add(60*time.Second))
+	if err == nil {
+		t.Fatal("cancelled ctx must abort bootstrap")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("bootstrap took %v after cancel, want immediate abort", d)
+	}
+}

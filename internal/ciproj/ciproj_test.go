@@ -318,3 +318,26 @@ func TestParseRejectsSpaceShapesInStageTarget(t *testing.T) {
 		}
 	}
 }
+
+// R2-PIPE-9：这些形状错误此前通过配置校验，到运行期才炸（白烧一次 VM 准备）。
+func TestStepShapeValidations(t *testing.T) {
+	cases := []struct{ name, old, new string }{
+		{"zero-template", `"template": 899`, `"template": 0`},
+		{"unknown-shell", `{ "id": "selftest", "run": { "shell": "cmd", "command": "C:\\ci\\selftest-amd64.exe" }`,
+			`{ "id": "selftest", "run": { "shell": "sh", "command": "C:\\ci\\selftest-amd64.exe" }`},
+		{"empty-exit-codes", `"timeout": "2m", "expectedExitCodes": [0] }`, `"timeout": "2m" }`},
+		{"empty-powershell-script", `"timeout": "2m", "expectedExitCodes": [0] }`,
+			`"timeout": "2m", "expectedExitCodes": [0], "assert": {"powershell": {"script": "  "}} }`},
+		{"logpath-harness-file", `"timeout": "2m", "expectedExitCodes": [0] }`,
+			`"timeout": "2m", "expectedExitCodes": [0], "logPath": "C:\\ci\\step.seq" }`},
+		{"logpath-ci-root", `"timeout": "2m", "expectedExitCodes": [0] }`,
+			`"timeout": "2m", "expectedExitCodes": [0], "logPath": "C:\\ci" }`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := load(t, replaceOnce(t, validJSON, tc.old, tc.new)); err == nil {
+				t.Fatalf("%s: must be rejected at config time", tc.name)
+			}
+		})
+	}
+}

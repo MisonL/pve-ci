@@ -27,8 +27,8 @@ func TestCmdFlagsParse(t *testing.T) {
 		} else if err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
-		if code != 40 {
-			t.Errorf("%v exit=%d, want 40 (unknown flag would be 2)", args, code)
+		if code != 30 {
+			t.Errorf("%v exit=%d, want 30 (unknown flag would be 2)", args, code)
 		}
 	}
 }

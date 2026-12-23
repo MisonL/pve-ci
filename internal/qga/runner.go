@@ -46,7 +46,7 @@ func (r *Runner) defaults() {
 		r.Now = time.Now
 	}
 	if r.Sleep == nil {
-		r.Sleep = func(_ context.Context, d time.Duration) { time.Sleep(d) }
+		r.Sleep = sleepCtx
 	}
 	if r.PollInterval == 0 {
 		r.PollInterval = 2 * time.Second
@@ -165,6 +165,10 @@ func base64Std(b []byte) string { return b64Enc.EncodeToString(b) }
 func (r *Runner) Bootstrap(ctx context.Context, vmid int, deadline time.Time) (Attestation, error) {
 	r.defaults()
 	for attempt := 0; ; attempt++ {
+		// 取消/租约丢失时立刻收口：否则 ping 循环会一直跑到 60s 的启动窗口。
+		if cerr := ctx.Err(); cerr != nil {
+			return Attestation{}, fmt.Errorf("qga bootstrap: %w", cerr)
+		}
 		if _, err := r.T.GuestCmd(ctx, vmid, "ping"); err == nil {
 			break
 		}
@@ -175,6 +179,9 @@ func (r *Runner) Bootstrap(ctx context.Context, vmid int, deadline time.Time) (A
 	}
 	// 稳定性窗：连续 3 次 ping 成功（真实环境配合 PollInterval=2s 约 6s，外层另有 60s 长窗）
 	for i := 0; i < 3; i++ {
+		if cerr := ctx.Err(); cerr != nil {
+			return Attestation{}, fmt.Errorf("qga bootstrap: %w", cerr)
+		}
 		r.Sleep(ctx, r.PollInterval)
 		if _, err := r.T.GuestCmd(ctx, vmid, "ping"); err != nil {
 			return Attestation{}, fmt.Errorf("qga bootstrap: flaky ping: %w", err)
@@ -223,4 +230,14 @@ func firstMac(raw []byte) string {
 		}
 	}
 	return ""
+}
+
+// sleepCtx 是可被取消打断的等待：取消后不睡满，启动轮询能立刻返回。
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }

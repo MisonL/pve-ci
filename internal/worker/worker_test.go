@@ -2325,3 +2325,64 @@ func TestPrepareSourceClearsCrashLeftoverWorkDir(t *testing.T) {
 		t.Fatalf("a.txt = %q, want freshly unpacked content", b)
 	}
 }
+
+// R2-PIPE-6：池里被外部 VM 占着的号不能一直分给下一个 run——否则 pipeline 每次
+// 都拒用同一个号、释放、再分到，队列确定性卡死。
+func TestAllocSkipsVMIDsOccupiedOnPVE(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	first := fx.cfg.VMID.CIStart
+	fx.tr.vms = []pvetransport.VMRow{{VMID: first, Status: "running"}}
+	run := fx.submitSameSource("k-skip-1")
+	vmid, err := fx.w.allocVMID(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("alloc: %v", err)
+	}
+	if vmid == first {
+		t.Fatalf("allocated vmid %d although PVE reports it occupied", first)
+	}
+	if vmid != first+1 {
+		t.Fatalf("vmid = %d, want %d (next free)", vmid, first+1)
+	}
+}
+
+// R2-PIPE-10：收口 unreachable 时内层 CAS 结果曾被外层「分配存在」遮蔽——CAS 失败
+// （另一个 owner 已收口）也会释放分配、把 run 记成本轮 Aborted。
+func TestReconcileCASFailureDoesNotReleaseOrClaim(t *testing.T) {
+	ctx := context.Background()
+	fx := newWorkerFx(t)
+	run0 := fx.seedRunning(t, "20261216T010101-p1-casf")
+	run, err := fx.st.GetRun(ctx, run0.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err := fx.st.TransitionRun(ctx, run.ID, "running", "unreachable", run.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmid, err := fx.st.AllocateVMID(ctx, "c1", run.ID, fx.cfg.VMID.CIStart, fx.cfg.VMID.CIEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fin, ferr := fx.w.finalizeUnreachable(ctx, run.ID, cur.Epoch+9, []byte(`{"status":"failed"}`), true, vmid)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
+	if fin {
+		t.Fatal("stale-epoch CAS must not claim the transition")
+	}
+	allocs, err := fx.st.Allocations(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allocs) != 1 || allocs[0].State == "released" {
+		t.Fatalf("allocation released although CAS failed: %+v", allocs)
+	}
+	got, err := fx.st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "unreachable" {
+		t.Fatalf("state = %s, want unreachable (CAS failed)", got.State)
+	}
+}

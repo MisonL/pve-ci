@@ -44,6 +44,8 @@ Linux 上要用等价的 `xorriso` / `genisoimage`（UDF + Joliet）或在另一
    CI_PASS='<口令>' scripts/hostbuild/make-provision-iso.sh /tmp/ci-provision.iso
    ```
    两条命令都会打印 ISO 及各成员文件的 sha256，留作对账。
+   `ci-provision.iso` 里的 `ci-unattend.xml` 含**明文** `CI_PASS`：按密钥对待（0600 保存，
+   别进仓库/群聊，用完即删）。
 2. 在 PVE 上建 VM（EFI、virtio-scsi、示例 2 vCPU / 4 GiB / 40 GiB、Windows 11 机型），挂
    安装 ISO + virtio-win ISO + `ci-answer.iso` 启动安装；安装结束用 `ciadmin` 登录。
 3. 把模板内脚本（`wu.ps1`、`fw.ps1`、`finalize.ps1`、`pre-sysprep.ps1`）与供给三件套

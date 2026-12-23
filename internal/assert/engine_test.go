@@ -150,3 +150,22 @@ func TestStringOrArrayDecode(t *testing.T) {
 		t.Fatal("sanity")
 	}
 }
+
+// R2-PIPE-9：assert 的嵌套对象（powershell/warningCount）此前用普通 Unmarshal 解析，
+// 拼错的键（如 expectExitCode）被静默忽略、断言按默认值跑。未知键必须报错。
+func TestAssertNestedUnknownKeysRejected(t *testing.T) {
+	for _, raw := range []string{
+		`{"powershell":{"script":"x","bogus":1}}`,
+		`{"powershell":{"script":"x","expectExitCode":3}}`,
+		`{"warningCount":{"source":"stdout","pattern":"w","min":1,"max":2,"bogus":1}}`,
+	} {
+		var a AssertSpec
+		if err := json.Unmarshal([]byte(raw), &a); err == nil {
+			t.Fatalf("%s: unknown nested key must be rejected", raw)
+		}
+	}
+	var ok AssertSpec
+	if err := json.Unmarshal([]byte(`{"powershell":{"script":"x","expectExit":3}}`), &ok); err != nil {
+		t.Fatalf("valid nested keys must parse: %v", err)
+	}
+}

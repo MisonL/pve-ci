@@ -917,6 +917,13 @@ func (s *Store) ReleaseLease(ctx context.Context, kind, resource, instanceID str
 }
 
 func (s *Store) AllocateVMID(ctx context.Context, cluster, runID string, from, to int) (int, error) {
+	return s.AllocateVMIDExcluding(ctx, cluster, runID, from, to, nil)
+}
+
+// AllocateVMIDExcluding 在跳过 exclude 里已占用的号（PVE 侧现存 VM）后分配。
+// 只查数据库不够：外部 VM / 无标记残留占着池首号时，每次都会分到同一个号，
+// pipeline 拒用、释放、下次再分到——确定性失败循环。
+func (s *Store) AllocateVMIDExcluding(ctx context.Context, cluster, runID string, from, to int, exclude map[int]bool) (int, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT vmid FROM vm_allocation WHERE cluster=? AND state<>'released'`, cluster)
 	if err != nil {
 		return 0, err
@@ -932,7 +939,7 @@ func (s *Store) AllocateVMID(ctx context.Context, cluster, runID string, from, t
 	}
 	rows.Close()
 	for v := from; v <= to; v++ {
-		if used[v] {
+		if used[v] || exclude[v] {
 			continue
 		}
 		_, err := s.db.ExecContext(ctx,
@@ -1003,8 +1010,10 @@ func (s *Store) snapshotCreatedAt(at time.Time) time.Time {
 func (s *Store) PutSnapshot(ctx context.Context, p SnapshotRow) error {
 	at := s.snapshotCreatedAt(p.CreatedAt)
 	_, err := s.db.ExecContext(ctx,
+		// 同内容重传要刷新 created_at：fresh 判据按登记时间算，DO NOTHING 会让
+		// 「刚上传」的快照仍显示为过期，GC 随后把它删掉。
 		`INSERT INTO source_snapshots(project, tar_sha, content_sha, actor, size, created_at)
-		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO NOTHING`,
+		 VALUES(?,?,?,?,?,?) ON CONFLICT(project, tar_sha) DO UPDATE SET created_at=excluded.created_at`,
 		p.Project, p.TarSHA, p.ContentSHA, p.Actor, p.Size, s.timeToDB(at))
 	return err
 }

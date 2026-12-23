@@ -23,8 +23,8 @@ ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest �
 前置：
 
 - Go 1.27+
-- 一台 Proxmox VE 节点，已建好 Windows 模板 VM，并授权一个 API token（或受限 SSH 通道）
-- 控制机（macOS 或 Linux）能访问 PVE 的 8006 端口的 API
+- 一台 Proxmox VE 节点，已建好 Windows 模板 VM，并按 `deploy/pve-host/README.md` 装好受限的宿主 wrapper
+- 控制机（macOS 或 Linux）能经 SSH 连到该节点（所有 PVE 操作都走 wrapper 动词，不经 8006 API）
 
 ```bash
 git clone https://github.com/MisonL/pve-ci.git
@@ -58,21 +58,23 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 | `run get --run-id <id>` | server（v3）模式查看单个 run |
 | `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本 |
 | `logs --run-id <id>` | 本地（v1）模式读归档日志（默认脱敏视图） |
-| `reap` | 本地（v1）模式回收泄漏的 VM/锁；`--execute` 有代码级门禁：交互会话直接拒绝（exit 20），非交互还需 `PVE_CI_SCHEDULER_ROLE=scheduler` |
+| `reap` | 回收泄漏的 VM/锁：本地（v1）模式直接跑，server（v3）模式加 `--server <url>`；`--execute` 有代码级门禁：交互会话直接拒绝（exit 20），非交互还需 `PVE_CI_SCHEDULER_ROLE=scheduler` |
 | `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议 |
 | `precheck-wrapper` | 调度链前置：只有退出码 0 才触发真正的 run |
 | `template verify` | 核对模板 VM 的驱动/防火墙/无人值守状态 |
 | `spare status\|provision` | 预热 spare VM |
 | `supervisor tick\|install\|uninstall` | 定时清理与告警的看护进程 |
-| `audit` | 账本与归档的一致性核对 |
+| `audit` | 账本与归档的一致性核对；`--server <url> [--project <p>]` 读 server 侧审计流水（需 read_audit） |
 | `skill install\|where\|check` | 安装随仓库分发的 agent skill |
 | `snapshot upload --project <p>` | 上传源码快照（server 模式，stdin 或 `--file`） |
 | `config publish --project <p>` | 发布 ci.json（server 模式，服务端校验并返回 sha） |
 | `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式） |
 | `project create\|delete` | 项目创建/删除（server 模式，需相应角色） |
-| `user add` | 新建本地账号（server 模式，需 org 管理员） |
-| `cluster add` | 注册集群（server 模式，需 org 管理员） |
+| `user add\|list\|disable\|enable\|password` | 本地账号管理（server 模式，需 org 管理员） |
+| `cluster add` / `clusters` | 注册集群 / 列出集群（server 模式，需 org 管理员） |
+| `capacity` | 查看各集群的 VM 容量水位（server 模式） |
 | `login` | 登录 server（会话 cookie；也可用 `--token`/`PVE_CI_TOKEN` 走 PAT） |
+| `logout` | 吊销当前会话并清掉本地凭据（指向别的 server 或用 PAT 注销时保留本地会话，见 stderr） |
 | `server` | 启动 server（`migrate` 子命令做版本化结构迁移） |
 | `vm destroy --vmid <9xx>` | 逃生舱：单台 9xx VM 的销毁预览（`--execute --yes` 才执行，exit 4 预览） |
 

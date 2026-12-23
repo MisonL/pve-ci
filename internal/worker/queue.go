@@ -55,16 +55,48 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 	if err != nil {
 		return nil, false, err
 	}
+	var run *store.Run
+	var created bool
+	var preKey string
+	err = w.withSnapshotLock(func() error {
+		var serr error
+		run, created, preKey, serr = w.createRunFor(ctx, p, flagsJSON)
+		return serr
+	})
+	if err != nil {
+		return nil, created, err
+	}
+	if created && coalesceWanted(flagsJSON) {
+		run, err = w.attachToLeader(ctx, p.Project, preKey, flagsJSON, run.ID)
+		if err != nil {
+			return nil, true, err
+		}
+	}
+	return run, created, nil
+}
+
+// withSnapshotLock 把「读快照登记行 → 建 run」与上传/回收的提交段串行化：
+// 不串行时 GC 可能在这两步之间删掉无引用且过期的快照，新 run 于是指向不存在的
+// tar，要等到 prepareSource 才以 infra_failed 收场。
+func (w *Worker) withSnapshotLock(fn func() error) error {
+	if w.d.Source == nil {
+		return fn()
+	}
+	return w.d.Source.WithCommitLock(fn)
+}
+
+// createRunFor 校验快照/配置并建 run；调用方负责快照提交锁。
+func (w *Worker) createRunFor(ctx context.Context, p SubmitParams, flagsJSON string) (*store.Run, bool, string, error) {
 	snap, err := w.d.Store.GetSnapshot(ctx, p.Project, p.TarSHA)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	if snap.Actor != p.Actor && !w.canUseSnapshot(ctx, p.Actor, p.Project) {
-		return nil, false, ErrSnapshotForbidden
+		return nil, false, "", ErrSnapshotForbidden
 	}
 	cfgRow, err := w.d.Store.GetCIConfig(ctx, p.Project, p.ConfigSHA)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	if w.d.Cfg != nil && w.d.Cfg.VMID.Template > 0 {
 		var probe struct {
@@ -74,13 +106,13 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 		}
 		if err := json.Unmarshal(cfgRow.Raw, &probe); err == nil && probe.VM.Template != 0 &&
 			probe.VM.Template != w.d.Cfg.VMID.Template {
-			return nil, false, fmt.Errorf("%w: ci.json vm.template=%d, configured template=%d",
+			return nil, false, "", fmt.Errorf("%w: ci.json vm.template=%d, configured template=%d",
 				ErrTemplateMismatch, probe.VM.Template, w.d.Cfg.VMID.Template)
 		}
 	}
 	preKey, err := w.preKey(p.Project, snap.ContentSHA, cfgRow.Raw)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	now := w.d.Now()
 	// run id 语法只允许 [a-z0-9]+ 的项目段；项目 slug 里的连字符在这里去掉，
@@ -109,16 +141,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 			break
 		}
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	if created && coalesceWanted(flagsJSON) {
-		run, err = w.attachToLeader(ctx, p.Project, preKey, flagsJSON, run.ID)
-		if err != nil {
-			return nil, true, err
-		}
-	}
-	return run, created, nil
+	return run, created, preKey, err
 }
 
 // preKey 只含模板的逻辑选择（spec §13.1），不读宿主：解析后的模板摘要由 runner 在

@@ -284,7 +284,14 @@ func (r *Runner) identityInputs(ctx context.Context, ci *ciproj.Project, req Req
 			Model string `json:"model"`
 		} `json:"cpuinfo"`
 	}
-	_ = json.Unmarshal(nodeOut, &st)
+	// 与本地 run 的 parsePVEVersion 同口径：坏 JSON/缺 pveversion 直接报错，
+	// 否则两条路径生成的 EnvFingerprint 键强度不一致（缓存错误命中或该命中不命中）。
+	if err := json.Unmarshal(nodeOut, &st); err != nil {
+		return pipeline.IdentityInputs{}, fmt.Errorf("parse node status (identity): %w", err)
+	}
+	if st.PVEVersion == "" {
+		return pipeline.IdentityInputs{}, fmt.Errorf("node status missing pveversion (identity)")
+	}
 	// VM 配置摘要：绑定 ci.json 的 vm 段（模板/CPU/内存/网络等执行环境），
 	// 与模板摘要、CPU 型号一起进入 EnvFingerprint。
 	var vmSum [sha256.Size]byte

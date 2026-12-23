@@ -7,7 +7,11 @@ PVE_CI_AGENT_PID=""
 
 pve_ci_agent_start() {
   [ -n "${PVE_CI_SSH_KEY:-}" ] || return 0
-  eval "$(ssh-agent -s)" >/dev/null 2>&1 || return 0
+  # 启动失败不能当成功：后面 ssh-add 会因为"没有 agent"报成口令/tty 问题，误导排查。
+  if ! eval "$(ssh-agent -s)" >/dev/null 2>&1; then
+    echo "ssh-agent.sh: could not start ssh-agent; cannot load $PVE_CI_SSH_KEY" >&2
+    return 1
+  fi
   PVE_CI_AGENT_PID="${SSH_AGENT_PID:-}"
   # 载入失败不能吞掉：吞了之后调度任务要到 ssh 阶段才炸，报的是
   # "Permission denied (publickey)"，看不出真正的原因是没有口令/没有 agent 身份。

@@ -82,6 +82,7 @@ rsync -a \
   --exclude 'ci.db' --exclude 'ci.db-*' \
   --exclude 'work/' --exclude 'logs/' --exclude 'runner-*.jsonl' \
   --exclude 'ledger.jsonl.head' \
+  --exclude 'staging-*' --exclude 'ci-*.iso' \
   "$STATE_DIR/" "$TMP/state/"
 # 配置、TLS 私钥/证书与 known_hosts 不在状态目录里，但恢复时缺了它们就跑不起来：
 # 它们在 /etc/pve-ci（服务实际的 knownHosts 也是这里的 known_hosts，见 config.example.json）。
@@ -162,6 +163,14 @@ fi
 if ! find "$DEST" -mindepth 1 -maxdepth 1 -type d -name 'legacy-*' -mtime +"$((RETAIN_DAYS - 1))" \
   -exec rm -rf -- {} +; then
   echo "backup: retention cleanup of legacy dirs failed" >&2
+  exit 1
+fi
+# 被 SIGKILL/掉电打断的备份会留下 .tmp-XXXXXX 临时目录（里面有明文 state 与密钥，
+# umask 077 只挡住同机其它用户）。正常退出走 trap 清理，这里兜底回收超过 1 天的残留；
+# 1 天宽限避免误删正在进行的另一份备份。
+if ! find "$SETS" -mindepth 1 -maxdepth 1 -type d -name '.tmp-*' -mtime +1 \
+  -exec rm -rf -- {} +; then
+  echo "backup: retention cleanup of stale temp dirs failed" >&2
   exit 1
 fi
 echo "backup: $FINAL"

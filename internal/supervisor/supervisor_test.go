@@ -525,3 +525,18 @@ func TestAuditReverseWindowNormalized(t *testing.T) {
 		t.Fatalf("session inside the run window must not be reported: %+v", findings)
 	}
 }
+
+// R2-CLI-6：无发现时 audit --json 必须打印 []，不能是 null（消费方按数组解析会炸）。
+func TestAuditEmptyFindingsMarshalAsArray(t *testing.T) {
+	findings, err := RunAudit(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(findings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "[]" {
+		t.Fatalf("empty findings marshal = %s, want []", b)
+	}
+}

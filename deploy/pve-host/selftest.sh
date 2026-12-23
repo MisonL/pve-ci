@@ -26,8 +26,13 @@ if [ "$VMID" = "$TEMPLATE_VMID" ]; then
   echo "selftest: VMID must differ from TEMPLATE_VMID ($TEMPLATE_VMID)" >&2
   exit 1
 fi
+command -v python3 >/dev/null 2>&1 || { echo "selftest: python3 is required for the slow-write mirror probe" >&2; exit 1; }
 pass=0
 fail=0
+# 失败/中断时清掉本轮创建的临时对象（名字都带 STAMP，不会撞到别人的）。
+MIRROR="" BIG="" ISO="" BIGIN=""
+cleanup() { local f; for f in "$MIRROR" "$BIG" "$ISO" "$BIGIN"; do [ -n "$f" ] && rm -f -- "$f"; done; }
+trap cleanup EXIT
 
 ok() { if [ "$1" -eq 0 ]; then pass=$((pass + 1)); else echo "FAIL(expect 0): $2"; fail=$((fail + 1)); fi; }
 bad() { if [ "$1" -eq 65 ] || [ "$1" -eq 66 ]; then pass=$((pass + 1)); else echo "FAIL(expect 65/66): $2 -> $1"; fail=$((fail + 1)); fi; }
@@ -56,7 +61,7 @@ ok "$(run lvs '')" "lvs"
 ok "$(run vgs '')" "vgs"
 ok "$(run thin-water '')" "thin-water"
 
-MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-${WRAPPER_MIRROR_ROOT:-/mnt/pve/ci-mirror}}
+MIRROR_ROOT=${PVE_CI_MIRROR_ROOT:-${WRAPPER_MIRROR_ROOT:-/mnt/pve/hdd}}
 # 每轮用唯一名字：固定名会 rm -f 掉别人的同名镜像日志/ISO（评审第 4 轮）。
 STAMP=$(date -u +%Y%m%dT%H%M%S)-$$
 MIRROR_NAME="ci-log-selftest-$STAMP.jsonl"

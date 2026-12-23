@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MisonL/pve-ci/deploy"
+	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/clock"
 	"github.com/MisonL/pve-ci/internal/ledger"
 	"github.com/MisonL/pve-ci/internal/paths"
@@ -32,10 +33,13 @@ func runSupervisor(args []string) int {
 		fs := flag.NewFlagSet("supervisor tick", flag.ExitOnError)
 		cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 		_ = fs.Parse(args[1:])
+		if rejectPositional(fs) {
+			return 30
+		}
 		cfg, err := loadConfig(*cfgPath)
 		if err != nil {
 			eprintln("supervisor tick:", err)
-			return 40
+			return cliexit.SchemaInvalid
 		}
 		l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
 		if err != nil {
@@ -263,7 +267,7 @@ func runAudit(args []string) int {
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintln("audit:", err)
-		return 40
+		return cliexit.SchemaInvalid
 	}
 	tr := pvetransport.New(cfg)
 	out, err := tr.SSHAudit(context.Background(), *since)

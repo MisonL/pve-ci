@@ -154,3 +154,25 @@ func TestLimitsEndpointReportsSourceBytes(t *testing.T) {
 		t.Fatalf("unauthenticated limits = %d, want 401", rec.Code)
 	}
 }
+
+// R2-CLI-7：排队中的 run 只有 createdAt。startedAt/finishedAt 必须是 null，
+// 预渲染的 started 列不能出现 0001 年（JS 版已按 startedAt 为空显示 "-"）。
+func TestQueuedRunTimesRenderAsAbsent(t *testing.T) {
+	fx := newServerFx(t)
+	fx.seedRun("p1", "20261216T010101-p1-nul1", "queued")
+
+	body := fx.do("GET", "/v1/runs?project=p1", "", fx.adminPAT(), "", "").Body.String()
+	if !strings.Contains(body, `"startedAt":null`) || !strings.Contains(body, `"finishedAt":null`) {
+		t.Fatalf("body = %s, want null startedAt/finishedAt", body)
+	}
+	if strings.Contains(body, "0001-01-01") {
+		t.Fatalf("body leaks zero time: %s", body)
+	}
+	page := fx.uiBody(fx.loginCookie())
+	if strings.Contains(page, "0001-01-01") {
+		t.Fatalf("pre-rendered page leaks zero started time")
+	}
+	if !strings.Contains(page, `每个项目最近 50 条`) {
+		t.Fatalf("page header must state the per-project window")
+	}
+}

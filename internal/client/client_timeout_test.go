@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -112,5 +113,69 @@ func TestWaitRunPropagatesCallerCancel(t *testing.T) {
 	}()
 	if _, err := c.WaitRun(ctx, "r1", 5*time.Second); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+// R2-CLI-2：响应头已到、body 一直不结束时，非流式 JSON 读必须按 bodyReadTimeout 收口，
+// 否则一次挂住的 GET 会让 CLI（caffeinate 下）永远等下去。
+func TestDoBodyReadTimesOut(t *testing.T) {
+	old := bodyReadTimeout
+	bodyReadTimeout = 150 * time.Millisecond
+	defer func() { bodyReadTimeout = old }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := c.GetRun(context.Background(), "20261216T010101-p1-abcd"); err == nil {
+		t.Fatal("stalled body must produce an error, not a hang")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("body stall took %v, want it closed near %v", d, bodyReadTimeout)
+	}
+}
+
+// R2-CLI-13：明文 http 只允许回环；scheme 只允许 http/https。
+func TestNewRejectsPlaintextToNonLoopback(t *testing.T) {
+	for _, base := range []string{"http://192.0.2.5:8165", "http://pve-ci.example.com:8165"} {
+		if _, err := New(Config{BaseURL: base}); err == nil {
+			t.Errorf("%s: plaintext http to a non-loopback host must be refused", base)
+		}
+	}
+	for _, base := range []string{"http://127.0.0.1:8165", "http://localhost:8165", "http://[::1]:8165", "https://192.0.2.5:8165"} {
+		if _, err := New(Config{BaseURL: base}); err != nil {
+			t.Errorf("%s: must be accepted: %v", base, err)
+		}
+	}
+	if _, err := New(Config{BaseURL: "ftp://127.0.0.1"}); err == nil {
+		t.Error("unsupported scheme must be refused")
+	}
+}
+
+// R2-CLI-5：run submit 的 200/202 区分字段必须是小写 created，消费方按 camelCase 读。
+func TestRunRefJSONUsesCamelCaseCreated(t *testing.T) {
+	b, err := json.Marshal(RunRef{RunID: "r1", State: "queued", Created: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"created":true`) {
+		t.Fatalf("RunRef JSON = %s, want lowercase created key", b)
+	}
+	if strings.Contains(string(b), "Created") {
+		t.Fatalf("RunRef JSON = %s, must not leak the Go field name", b)
 	}
 }

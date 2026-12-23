@@ -25,6 +25,9 @@ func runSpareStatus(args []string) int {
 	fs := flag.NewFlagSet("spare status", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	printServerModeLedgerHint("spare status")
 	l, err := ledger.Open(paths.LedgerPath(), nil, clock.System())
 	if err != nil {
@@ -67,6 +70,9 @@ func runSpareProvision(args []string) int {
 	ciFile := fs.String("ci-file", "ci.json", "project ci.json")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	if refuseV1VerbInServerMode("spare provision", "server 的 clone 路径（`pve-ci run submit`，模板由 server 管理）") {
 		return 30
 	}
@@ -74,7 +80,7 @@ func runSpareProvision(args []string) int {
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		eprintln("spare provision:", err)
-		return cliexit.PreflightNotReady
+		return cliexit.SchemaInvalid
 	}
 	ci, err := ciproj.Load(*ciFile)
 	if err != nil {

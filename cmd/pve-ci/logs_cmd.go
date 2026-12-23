@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -11,9 +12,20 @@ import (
 	"strings"
 
 	"github.com/MisonL/pve-ci/internal/archive"
+	"github.com/MisonL/pve-ci/internal/cliexit"
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/schema"
 )
+
+// errArchiveNotFound 是「这个 run id 下没有归档」，属于参数问题（30）；glob/IO 失败才是 infra（20）。
+var errArchiveNotFound = errors.New("archive not found")
+
+func logsArchiveExit(err error) int {
+	if errors.Is(err, errArchiveNotFound) {
+		return cliexit.SchemaInvalid
+	}
+	return cliexit.Infra
+}
 
 func runLogs(args []string) int {
 	fs := flag.NewFlagSet("logs", flag.ExitOnError)
@@ -23,6 +35,9 @@ func runLogs(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	redacted := fs.Bool("redacted", true, "redact sensitive fields (default); --redacted=false only for local terminal")
 	_ = fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
 	if refuseV1VerbInServerMode("logs", "`pve-ci run logs --run-id <id> --step <s>`（server 侧归档）") {
 		return 30
 	}
@@ -34,8 +49,11 @@ func runLogs(args []string) int {
 			return "", fmt.Errorf("invalid run id %q", id)
 		}
 		matches, err := filepath.Glob(filepath.Join(paths.StateDir(), "*", "*", "*", "*", id))
-		if err != nil || len(matches) == 0 {
-			return "", fmt.Errorf("archive for %s not found under %s", id, paths.StateDir())
+		if err != nil {
+			return "", fmt.Errorf("glob archives: %w", err)
+		}
+		if len(matches) == 0 {
+			return "", fmt.Errorf("%w: %s under %s", errArchiveNotFound, id, paths.StateDir())
 		}
 		return matches[0], nil
 	}
@@ -48,7 +66,7 @@ func runLogs(args []string) int {
 		dir, err := findArchive(*pinID)
 		if err != nil {
 			eprintln("logs:", err)
-			return 20
+			return logsArchiveExit(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, ".pinned"), []byte("pinned\n"), 0o600); err != nil {
 			eprintln("logs: pin:", err)
@@ -75,7 +93,7 @@ func runLogs(args []string) int {
 	dir, err := findArchive(*runID)
 	if err != nil {
 		eprintln("logs:", err)
-		return 20
+		return logsArchiveExit(err)
 	}
 	if !archive.Sealed(dir) {
 		eprintln("logs: archive not sealed (still active?)")
