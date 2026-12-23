@@ -785,6 +785,12 @@ func (w *windowsCI) downloadProducts(ctx context.Context, runDir string, manifes
 		execErr <- nil
 	}()
 	xerr := extractProducts(pr, manifestData, dir)
+	if xerr == nil {
+		// tar.Reader 在两道 EOF 零块处就停，而 Windows 系统 tar 会把归档补齐到
+		// 10KiB 记录边界。把余下的填充排空，否则写侧会写进刚关掉的读端得到
+		// io.ErrClosedPipe，整次构建被误判成 build_infra_failed。
+		_, _ = io.Copy(io.Discard, pr)
+	}
 	// 解包提前返回（sha 不符、超限）时必须先关掉读端，否则还在写管道的 exec
 	// goroutine 会永远阻塞，<-execErr 就把整个构建挂死。
 	_ = pr.Close()

@@ -404,3 +404,49 @@ func TestWindowsBuildCleanupResidueNotSwallowedOnBuildFailure(t *testing.T) {
 		t.Fatalf("err = %v, cleanup residue on the failure path was swallowed", err)
 	}
 }
+
+// bsdtar（Windows 系统 tar）把产物 tar 补齐到 10KiB 记录边界；Go 的 tar.Reader
+// 在两道 EOF 零块处就停，剩下的填充字节还在管道里。downloadProducts 此前读完 tar
+// 立刻关读端，写侧 goroutine 下一笔填充写进已关管道得到 io.ErrClosedPipe，整次构建
+// 被误判成 build_infra_failed（真机 20261223T181001 复现：构建本身 1s 成功）。
+func TestDownloadProductsDrainsTrailingTarPadding(t *testing.T) {
+	payload := []byte("payload")
+	buf := &bytes.Buffer{}
+	tw := tar.NewWriter(buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "app.exe", Mode: 0o600, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tarBytes := buf.Bytes()
+	pad := make([]byte, 10240)
+	manifest := []byte(shaOf(string(payload)) + "  app.exe\n")
+
+	execStream := func(ctx context.Context, argv []string, stdin io.Reader, out io.Writer) ([]byte, error) {
+		if _, err := out.Write(tarBytes); err != nil {
+			return nil, err
+		}
+		// 给解包器时间读到 tar EOF 并返回，再写填充字节；不排空就会写进已关读端。
+		time.Sleep(100 * time.Millisecond)
+		if _, err := out.Write(pad); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	dir := t.TempDir()
+	b := newWindowsCIStream(okConfig(), (&fakeExec{}).fn, execStream).(*windowsCI)
+	if err := b.downloadProducts(context.Background(), `C:\ci\runs\x`, manifest, dir); err != nil {
+		t.Fatalf("downloadProducts: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "app.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("product = %q, want %q", got, payload)
+	}
+}
