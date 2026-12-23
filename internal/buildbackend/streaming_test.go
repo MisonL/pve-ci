@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // 构建输出与产物 tar 都没有上限：整段进内存会让一次啰嗦的构建把控制器打爆（WIN-P1-1）。
@@ -229,6 +232,10 @@ func TestKillSurvivesCancelledParentContext(t *testing.T) {
 
 // TestBuildScriptPerStepTimeout 固定住「ci.json 的 build[].timeout 真的进脚本」这件事：
 // 此前后端解析了这个字段却从不使用，配置里的超时是假的。
+//
+// 必须用 coreutils 的 timeout 前台包装，不能再用后台 `sleep` 监视器：Windows OpenSSH
+// 会一直等到会话里最后一个进程退出，后台 sleep 会让每次构建都拖满整段超时预算
+// （真机复现：533ms 的 go build 之后 ssh 仍挂 180s，verdict 报成 build_infra_failed）。
 func TestBuildScriptWrapsStepWithItsOwnTimeout(t *testing.T) {
 	var doc ciDoc
 	if err := json.Unmarshal([]byte(`{"build":[{"id":"compile","cmd":"go build ./...","timeout":"90s"}]}`), &doc); err != nil {
@@ -238,9 +245,14 @@ func TestBuildScriptWrapsStepWithItsOwnTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"sleep 90", "kill -TERM $_step", "wait $_step || _rc=$?", "exit $_rc"} {
+	for _, want := range []string{"timeout -k 5 90 bash .pve-ci-step-1.sh", "build step compile timed out after 90s", "exit $_rc"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
+		}
+	}
+	for _, forbidden := range []string{"sleep ", "$!", "_watch", "&\n"} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("script must not background a watchdog (%q):\n%s", forbidden, script)
 		}
 	}
 }
@@ -254,8 +266,48 @@ func TestBuildScriptWithoutTimeoutStaysPlain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(script, "sleep ") {
+	if strings.Contains(script, "sleep ") || strings.Contains(script, "timeout -k") {
 		t.Fatalf("unspecified timeout must not add a watchdog:\n%s", script)
+	}
+}
+
+// 超时必须真的按时终止步骤并留下可读原因（不只是脚本里有 timeout 这个字）。
+// macOS 默认没有 coreutils timeout；构建机是 Git for Windows，Linux 有，装不到就跳过。
+func TestBuildScriptTimeoutKillsHungStep(t *testing.T) {
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("no coreutils timeout on this host")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var doc ciDoc
+	if err := json.Unmarshal([]byte(`{"build":[{"id":"hang","cmd":"sleep 30; echo should-not-run","timeout":"1s"}]}`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	script, err := buildScript(&doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "build.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	cmd := exec.Command("bash", "build.sh")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("hung step must fail, output:\n%s", out)
+	}
+	if elapsed > 15*time.Second {
+		t.Fatalf("timeout did not fire promptly: %s", elapsed)
+	}
+	if !strings.Contains(string(out), "build step hang timed out after 1s") {
+		t.Fatalf("missing timeout reason:\n%s", out)
+	}
+	if strings.Contains(string(out), "should-not-run") {
+		t.Fatalf("step kept running after timeout:\n%s", out)
 	}
 }
 

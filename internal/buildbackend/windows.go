@@ -381,7 +381,7 @@ type ciDoc struct {
 func buildScript(doc *ciDoc) (string, error) {
 	var b strings.Builder
 	b.WriteString("#!/bin/bash\nset -eo pipefail\ncd \"$(dirname \"$0\")/src\" || exit 90\n")
-	for _, st := range doc.Build {
+	for i, st := range doc.Build {
 		switch st.Shell {
 		case "", "bash":
 		default:
@@ -415,16 +415,21 @@ func buildScript(doc *ciDoc) (string, error) {
 		}
 		// 每步自己的预算必须真的生效：此前 ci.json 的 build[].timeout 被静默忽略，
 		// 一条卡住的步骤会一路拖到宿主的整次构建超时（20 分钟起），前面几步的时间也白烧。
-		// 监视器只 kill 子 shell；步骤自己派生的进程由随后的会话关闭（PowerShell 退出、
-		// ssh 通道断开）回收——那是 Windows/Git Bash 上唯一可靠的一层。
-		b.WriteString(step + " &\n")
-		b.WriteString("_step=$!\n")
-		b.WriteString("( sleep " + strconv.Itoa(secs) +
-			"; kill -TERM $_step 2>/dev/null; sleep 5; kill -KILL $_step 2>/dev/null ) &\n")
-		b.WriteString("_watch=$!\n")
+		// 用前台 coreutils timeout 包装（Git for Windows 自带 /usr/bin/timeout）：它把
+		// 命令放进独立进程组并按组发信号。不能用后台 sleep 监视器——Windows OpenSSH
+		// 要等会话里最后一个进程退出才关连接，后台 sleep 会让每次构建拖满整段预算
+		// （真机：go build 533ms 完成后 ssh 仍挂 180s，整次被判 build_infra_failed）。
+		// 步骤体写进独立文件再交给 timeout：直接 `bash -c <quoted>` 会在生成的
+		// build.sh 里叠一层转义，出错时日志里全是 \'\''。heredoc 终止符带步骤体哈希，
+		// 命令里不可能出现与自身哈希相同的终止行。
+		sum := sha256.Sum256([]byte(step))
+		id := sanitizeStepID(st.ID)
+		num := fmt.Sprintf("%d", i+1)
+		marker := "PVECI_STEP_EOF_" + num + "_" + hex.EncodeToString(sum[:4])
 		b.WriteString("_rc=0\n")
-		b.WriteString("wait $_step || _rc=$?\n")
-		b.WriteString("kill -KILL $_watch 2>/dev/null\n")
+		fmt.Fprintf(&b, "cat > .pve-ci-step-%s.sh <<'%s'\n%s\n%s\n", num, marker, step, marker)
+		fmt.Fprintf(&b, "timeout -k 5 %d bash .pve-ci-step-%s.sh || _rc=$?\n", secs, num)
+		fmt.Fprintf(&b, "if [ $_rc -eq 124 ] || [ $_rc -eq 137 ]; then echo 'pve-ci: build step %s timed out after %ds' >&2; fi\n", id, secs)
 		b.WriteString("if [ $_rc -eq 0 ]; then :; else exit $_rc; fi\n")
 	}
 	return b.String(), nil

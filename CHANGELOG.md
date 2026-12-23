@@ -135,6 +135,13 @@
 
 ### Fixed
 
+- 构建步骤超时回归（Round-3 `f60d1c4` 引入，Round-4 真机验收暴露）：`buildScript` 给
+  `build[].timeout` 套的 Git Bash 后台 `sleep` 监视器会让 Windows OpenSSH 等到该子进程退出才
+  关闭会话，每次限时构建都拖满整段预算（真机：`go build` 533ms 完成后 ssh 仍挂 180s，verdict
+  被误判 `build_infra_failed` 重试 3 次）。改为前台 coreutils `timeout -k 5 <secs>` 包装
+  （限时步骤体写进 `.pve-ci-step-<n>.sh`，heredoc 终止符带步骤体哈希），超时按进程组结束并输出
+  `pve-ci: build step <id> timed out after <n>s`；`TestBuildScriptTimeoutKillsHungStep` 实跑验证按时
+  终止，脚本契约不再允许后台监视器。
 - 第四轮全维度复评（infra 网络 / 控制器宿主备份 / 文档账本 / 测试强度，Claude Code 四路独立评审）：
   - 网关隔离再收口：`nftables.conf` 的 `input` eth1 放行改为 IPv4-only，DNS/ICMP echo 限定目标
     `198.51.100.1`（DHCP udp 67 保留广播）；`forward` 白名单加 `iifname "eth0" oifname "eth1"`（防
