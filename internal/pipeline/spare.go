@@ -1,4 +1,4 @@
-// Warm spare 与请求合并（spec D8）。
+// Warm spare 与请求合并（v3 §13.3 合并；一期不做 warm spare，见 §25.8）。
 // spare 消费 = ledger 内 CAS + PVE 侧 --digest CAS 双重防护；任何一步失败弃用走冷启动。
 // 请求合并 = 按 fullKey 的进程间 flock 选主；follower flags 不一致时独立排队。
 package pipeline

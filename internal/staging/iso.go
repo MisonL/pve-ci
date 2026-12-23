@@ -1,5 +1,5 @@
 // Package staging：staging ISO 组装（三向不变量：ISO 文件 = manifest 行集 = stage+guest 脚本）、
-// 上传后的宿主哈希对账（spec D3）。
+// 上传后的宿主哈希对账（v3 §8 步骤 10 集群准备：ISO 上传并做宿主侧哈希）。
 package staging
 
 import (

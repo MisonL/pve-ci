@@ -1,4 +1,4 @@
-// Reaper：按所有权证据强度分级回收（spec §5.11.4）。
+// Reaper：按所有权证据强度分级回收（v3 §15.3 reaper 分层）。
 // 证据=description 中的 HMAC 标记 `pve-ci <run|spare>=<id> tok=<hex> ts=<unix>`；
 // ≤899 永不触碰；HMAC 无效只告警；销毁前逐字段复核（重读 config）、任务收敛才允许 unlock。
 package pipeline

@@ -177,7 +177,7 @@ func (w *Worker) reconcile(ctx context.Context) (Report, error) {
 		}
 		_ = w.d.Store.ReleaseVMID(ctx, w.cfg.Cluster, al.VMID, al.RunID)
 	}
-	// 4. ISO 残留（spec §1345）：终态且不在保留期的 run，其 ci-<runID>.iso 必须回收。
+	// 4. ISO 残留（v3 §25.6 进程内 reconcile）：终态且不在保留期的 run，其 ci-<runID>.iso 必须回收。
 	//    失败不外抛：reconcile 的报错会让 worker 退出并连带关停 server，
 	//    而「ISO 删不掉」是可重试的现场问题，不是让控制面下线的理由。
 	swept, isoErr := w.sweepOrphanISOs(ctx, present, allocOf)
@@ -297,7 +297,7 @@ func (w *Worker) sweepOrphanISOs(ctx context.Context, present map[int]pvetranspo
 }
 
 // deleteRunISO：接管/巡检路径的 ISO 清理，沿用 teardown 的「意图先写 → 删除 → 证明 GONE」。
-// 意图事件写不下去就不删（spec §1342）。
+// 意图事件写不下去就不删（v3 §25.6：Journal 写入失败时不得执行破坏性操作）。
 func (w *Worker) deleteRunISO(ctx context.Context, runID string, epoch int) (bool, error) {
 	if w.d.Cfg == nil || w.d.Cfg.Storage.ISO == "" {
 		return false, nil

@@ -1,5 +1,5 @@
 // Package pipeline 是 run 编排与恢复逻辑。本文件的 Reconcile 以 PVE 实况为事实源，
-// 与账本双向修正：lost/adopt/abandon、销毁证明（卷清单核对）与任务收敛检查（spec §5.4）。
+// 与账本双向修正：lost/adopt/abandon、销毁证明（卷清单核对）与任务收敛检查（v3 §15.2 写前账本与恢复协议）。
 package pipeline
 
 import (

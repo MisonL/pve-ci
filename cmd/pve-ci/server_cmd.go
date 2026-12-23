@@ -411,7 +411,7 @@ func diskFree(dir string) (int64, error) {
 	return int64(st.Bavail) * int64(st.Bsize), nil
 }
 
-// serverSchemaGate 把「启动只校验 schema_version，不匹配就拒绝启动」（spec §13）集中一处：
+// serverSchemaGate 把「启动只校验 schema_version，不匹配就拒绝启动」（v3 §17.5 / §25.7）集中一处：
 // 落后 → 提示显式跑 server migrate；超前 → 提示二进制太旧（绝不让旧二进制按更新的库结构跑）。
 func serverSchemaGate(v int) (msg string, code int) {
 	switch {

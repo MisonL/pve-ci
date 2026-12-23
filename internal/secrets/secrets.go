@@ -1,6 +1,6 @@
 // Package secrets 管理 reaper HMAC 签名（k=<stateDir>/reap-hmac.key, 0600）。
 // 标记串格式 pve-ci <run|spare>=<id> tok=<hex> ts=<unix>，HMAC 覆盖 "<kind>=<id>:<ts>"，
-// 伪造 ts 或 purpose 都会破坏签名（spec §5.11.4 所有权证据）。
+// 伪造 ts 或 purpose 都会破坏签名（v3 §15.3 / §25.6：所有权标记 HMAC 绑定 vmid）。
 package secrets
 
 import (

@@ -1,4 +1,4 @@
-// Identity 闭合哈希（spec D8）：preKey 构建前可算（绑定工作树快照而非 HEAD），
+// Identity 闭合哈希（v3 §13.1 身份与环境指纹）：preKey 构建前可算（绑定工作树快照而非 HEAD），
 // fullKey 追加产物与构建环境，identity 再加 stage manifest 与 PVE 环境。
 // 序列化采用长度前缀，避免字段拼接歧义。
 package pipeline

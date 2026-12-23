@@ -1,5 +1,5 @@
 // audit：检测补偿——把 PVE 上的 SSH 会话时间线与账本轮次窗口对账，
-// 不落在任何 run 窗口（±2 分钟余量）里的 root 会话即告警（spec §5.6-K）。
+// 不落在任何 run 窗口（±2 分钟余量）里的 root 会话即告警（v1 审计补偿机制沿用，v3 §25.4 审计）。
 package supervisor
 
 import (

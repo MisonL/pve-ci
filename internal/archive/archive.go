@@ -1,4 +1,4 @@
-// Package archive：本地归档封存与读回（spec §5.8）。
+// Package archive：本地归档封存与读回（v3 §8 步骤 16 归档与封存 / §6.5 归档布局）。
 // 封存协议：临时目录写完 → checksums.sha256 → 原子 rename → sealed 标记；
 // reader/reaper 只认 sealed 目录；读回校验 checksums，不符=integrity broken。
 package archive

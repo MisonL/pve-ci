@@ -95,7 +95,7 @@ func TestSubmitRunIdempotencyKeyTooLong(t *testing.T) {
 	}
 }
 
-// spec §571：取消是幂等请求，终态后取消返回 200 并说明 no-op。此前返回 409 run_finished，
+// v3 §11.3：取消是幂等请求，终态后取消返回 200 并说明 no-op。此前返回 409 run_finished，
 // CLI 映成 exit 30（像失败），agent 会以为取消没生效而重试。
 func TestCancelFinishedRunIsNoOp(t *testing.T) {
 	fx := newServerFx(t)

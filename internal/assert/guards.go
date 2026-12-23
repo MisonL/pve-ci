@@ -1,4 +1,4 @@
-// Package assert：Mac 侧构建守卫（spec §5.5 buildGuards 闭集）。
+// Package assert：Mac 侧构建守卫（ci.json buildGuards 闭集；守卫失败按 v3 §6.4 / §25.5 判 build_failed 不重试）。
 // 未知 guard 类型返回错误（上层映射 exit 30）；stringsContains 的每个 pattern 是独立断言。
 package assert
 

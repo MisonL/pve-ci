@@ -40,7 +40,7 @@ func ValidStepID(s string) error {
 	return nil
 }
 
-// ValidGuestPath 只放行 C:\ci\ 之内、无 Win32 别名与元字符的路径——spec §5.6-B。
+// ValidGuestPath 只放行 C:\ci\ 之内、无 Win32 别名与元字符的路径（v3 §16.2 wrapper 参数白名单 / §25.2）。
 // 谓词本体在 internal/guestpath，与宿主 wrapper 的 check_guest_ci_path 同一套规则。
 func ValidGuestPath(s string) error {
 	if err := guestpath.Validate(s); err != nil {

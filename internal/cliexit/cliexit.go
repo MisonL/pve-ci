@@ -1,4 +1,4 @@
-// Package cliexit 收口退出码语义（D7）。
+// Package cliexit 收口退出码语义（v3 附录 A：沿用 v1 D7 退出码映射并新增 build_failed/build_infra_failed/queue_refused）。
 package cliexit
 
 import "github.com/MisonL/pve-ci/internal/verdict"
@@ -15,7 +15,7 @@ const (
 	EscapeHatch       = 4
 )
 
-// CodeForClass 把 failureClass 映射为进程退出码（spec §5.11.3）。
+// CodeForClass 把 failureClass 映射为进程退出码（v3 附录 A / §25.5；与 skill/references/errors.md 同源）。
 func CodeForClass(class string) int {
 	switch class {
 	case verdict.FCTestFailed, verdict.FCTestTimeout, verdict.FCBuildFailed:

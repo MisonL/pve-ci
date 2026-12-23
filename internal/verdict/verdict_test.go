@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// 状态、失败分类、nextAction 闭集（D7/§5.11.3）
+// 状态、失败分类、nextAction 闭集（v3 附录 A / §25.5）
 func TestCodeTableExhaustive(t *testing.T) {
 	// 由 cliexit 测试覆盖映射；此处钉死 verdict 侧闭集常量
 	if len(AllStatuses) != 3 {

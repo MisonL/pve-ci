@@ -1027,7 +1027,7 @@ func TestEvidenceMirrorBeforeTeardown(t *testing.T) {
 	}
 }
 
-// 反例必红表（§8 P2 验收清单的流水线级覆盖）。
+// 反例必红表（v3 §23.2 负向测试必须红的流水线级覆盖）。
 func TestNegativeScenariosNeverGreen(t *testing.T) {
 	cases := []struct {
 		name      string

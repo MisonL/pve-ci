@@ -1,6 +1,6 @@
 // Package lock 是 pve-ci 的单写者租约：flock 独占 + leader.json 心跳 + 单调 epoch。
 // epoch 只增不减（存在 stateDir/epoch），任何旧 epoch 的写入都会 CheckEpoch 拒绝，
-// 用于跨进程 fencing（spec §5.4）。
+// 用于跨进程 fencing（v3 §25.6 单写者锁）。
 package lock
 
 import (

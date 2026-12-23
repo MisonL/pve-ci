@@ -1418,7 +1418,7 @@ func TestProjectPATListsOnlyMemberProjects(t *testing.T) {
 	}
 }
 
-// 上传含固定模式密钥的快照必须返回 spec §1291 规定的 400 secret_detected，而不是 invalid_snapshot。
+// 上传含固定模式密钥的快照必须返回 v3 §25.1 规定的 400 secret_detected，而不是 invalid_snapshot。
 func TestSnapshotSecretDetectedCode(t *testing.T) {
 	fx := newServerFx(t)
 	tok, csrf := fx.login("admin", "pw-admin-1")

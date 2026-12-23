@@ -1,5 +1,5 @@
 // 单 run 证据读取预算：FileReadAll 单文件上限在 SSHTransport 内执行，
-// 这里管住同一 run 内所有 FileReadAll 的累计量（spec §2：64MiB/文件、512MiB/run）。
+// 这里管住同一 run 内所有 FileReadAll 的累计量（本包传输上限：64MiB/文件、512MiB/run）。
 package pvetransport
 
 import (

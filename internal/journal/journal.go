@@ -1,5 +1,5 @@
 // Package journal 是 run 事件的统一写入视界：v1 走 JSONL 账本，v3 走 store。
-// 写入前统一脱敏（spec §5.6-J）；journal_fail 故障注入也在这一层。
+// 写入前统一脱敏（v3 §16.4）；journal_fail 故障注入也在这一层。
 package journal
 
 import (
@@ -67,7 +67,7 @@ func (v *ledgerView) Append(_ context.Context, typ string, data any) error {
 	if err != nil {
 		return err
 	}
-	// 与 storeView 同口径：写入前统一脱敏（spec §5.6-J），凭据不得进 JSONL 账本。
+	// 与 storeView 同口径：写入前统一脱敏（v3 §16.4），凭据不得进 JSONL 账本。
 	if m != nil {
 		raw, err := json.Marshal(m)
 		if err != nil {

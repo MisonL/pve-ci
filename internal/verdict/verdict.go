@@ -1,4 +1,4 @@
-// Package verdict 定义最终判定 schema（spec §5.11.3 schemaVersion 2）。
+// Package verdict 定义最终判定 schema（v3 附录 A 状态与事件命名；schemaVersion 2）。
 // 两阶段输出协议：Candidate 只进账本；stdout 永远只出现一帧 Final（见 Emitter）。
 package verdict
 

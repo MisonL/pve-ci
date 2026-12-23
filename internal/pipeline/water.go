@@ -1,4 +1,4 @@
-// 水位连续门禁（spec D5）：每步前、重试前、spare 预建前、teardown 后各测一次。
+// 水位连续门禁（v3 §9.4 水位分级）：每步前、重试前、spare 预建前、teardown 后各测一次。
 // 分级：data<70 ok；70-80 warn（放行+告警）；80-90 refuse（停止新建 VM，含重试/spare）；
 // ≥90 或 meta≥50 stop（本轮中止）。
 package pipeline

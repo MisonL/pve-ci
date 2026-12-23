@@ -147,7 +147,7 @@ func runMain(args []string) int {
 		HMACKey:       hmacKey,
 		ProductsExist: func(sha string) bool { return pipeline.ProductsExist(paths.StateDir(), sha) },
 	}
-	// 租约心跳：每 30s 刷新 leader.json（design §5.4：run 进程持有者更新心跳）
+	// 租约心跳：每 30s 刷新 leader.json（v3 §10.4：run 进程持有者更新心跳）
 	hbStop := make(chan struct{})
 	go func() {
 		t := time.NewTicker(30 * time.Second)
@@ -205,7 +205,7 @@ func localRunEmitter(stdout, stderr io.Writer) *verdict.Emitter {
 	return verdict.NewEmitter(archive.NewRedactingWriter(stdout), archive.NewRedactingWriter(stderr))
 }
 
-// makeRunID 生成项目无关的 runID：<ts>-<slug>-<nonce4>（spec §5.6-B 格式）。
+// makeRunID 生成项目无关的 runID：<ts>-<slug>-<nonce4>（v3 §7.3 / §25.2 schema.runIDRE 格式）。
 func makeRunID(now time.Time, project, nonce string) string {
 	return now.UTC().Format("20060102T150405") + "-" + slugFromProject(project) + "-" + nonce
 }
@@ -318,7 +318,7 @@ func computeIdentityInputs(ctx context.Context, tr pvetransport.Transport, cfg *
 	}, nil
 }
 
-// collectBuildEnv：构建环境摘要（spec D8：go/python3/bash/go-winres/shasum 版本 + 有效环境）。
+// collectBuildEnv：构建环境摘要（v3 §13.1 buildEnv：go/python3/bash/go-winres/shasum 版本 + 有效环境）。
 func collectBuildEnv() string {
 	parts := []string{runtime.Version(), os.Getenv("GOFLAGS"), os.Getenv("CGO_ENABLED")}
 	for _, cmdline := range [][]string{

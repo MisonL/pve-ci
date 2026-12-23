@@ -1,4 +1,4 @@
-// Package ledger 是 append-only JSONL 写前账本（spec §5.4）：
+// Package ledger 是 append-only JSONL 写前账本（v3 §15.2 写前账本与恢复协议）：
 // 每次 Append 前校验 owner epoch（旧 epoch 一律 ErrFenced 拒写）、写后 fdatasync；
 // View 全量重放并容错半行；时间为墙钟 + 进程内单调双轨，deadline 判定只看单调。
 //
@@ -30,7 +30,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/lock"
 )
 
-// 事件类型闭集（spec §5.4 序列 + 恢复/回收事件）。
+// 事件类型闭集（v3 §15.2 序列 + 附录 A + 恢复/回收事件）。
 const (
 	TypeRunCreated           = "run_created"
 	TypeQueueWait            = "queue_wait"

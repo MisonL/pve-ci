@@ -686,11 +686,11 @@ func (a *Authenticator) CreateToken(ctx context.Context, issuer *Subject, projec
 		}
 		// 通过 PAT 签发时，该 PAT 自身角色是硬上限（org 级和项目级都一样）：
 		// 否则一枚 viewer/runner 凭据能换出 project admin 凭据。会话登录没有
-		// TokenRole，上限只由项目内角色决定（spec §1322）。
+		// TokenRole，上限只由项目内角色决定（v3 §25.3 签发上限）。
 		if issuer.TokenRole != "" && RoleRank(eff) < RoleRank(pr) {
 			pr = eff
 		}
-		// spec §1322：项目角色只能 project admin 签发且不得高于自己当前角色 ——
+		// v3 §25.3：项目角色只能 project admin 签发且不得高于自己当前角色 ——
 		// 「当前角色」指项目内角色，org 角色低（runner）的项目 admin 仍可签发；
 		// org admin 可覆盖签发（上面的 org admin 分支）。
 		if eff != "admin" && (pr != "admin" || RoleRank(role) > RoleRank(pr)) {

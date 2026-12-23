@@ -160,7 +160,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, retry := s.rateAllowed(clientIP(r)); !ok {
-		// spec §25.4/§限流：429 要带 Retry-After，否则客户端只能盲等重试；并要留痕。
+		// v3 §20.1（429 + Retry-After）/ §25.4（拒绝类留痕）：限流响应必须带 Retry-After，否则客户端只能盲等重试。
 		setRetryAfter(w, retry)
 		s.auditAnonDenied(r, "rate_limited")
 		s.writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests")

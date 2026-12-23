@@ -1137,7 +1137,7 @@ func runEvents(t *testing.T, fx *workerFx, runID string) map[string]bool {
 	return out
 }
 
-// 接管销毁必须连带删除该 run 的 ISO（spec §1345：ISO 残留由进程内 reconcile 收敛）。
+// 接管销毁必须连带删除该 run 的 ISO（v3 §25.6：ISO 残留由进程内 reconcile 收敛）。
 func TestReconcileAdoptDeletesRunISO(t *testing.T) {
 	ctx := context.Background()
 	runID := "20261216T010101-p1-aaaa"

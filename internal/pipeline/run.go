@@ -1,6 +1,6 @@
 // Run 主流水线（v1，maxParallel=1）：reconcile → preflight → 身份/构建 → 缓存判定 →
 // VM 准备（ISO/克隆/启动/QGA/见证/prechecks）→ 步骤链 → 证据镜像 → 候选 verdict →
-// teardown（销毁证明）→ 保现场/最终 verdict（spec §5.4/§5.11）。
+// teardown（销毁证明）→ 保现场/最终 verdict（v3 §8 请求生命周期 / §15.2 写前账本）。
 package pipeline
 
 import (
@@ -858,7 +858,7 @@ func prepareVM(ctx context.Context, d Deps, ci *ciproj.Project, v *verdict.Verdi
 	}
 	isoInfo = iso
 	ev(ledger.TypeISOBuilt, map[string]any{"sha": iso.SHA256})
-	// identity 要绑定 stage manifest（spec D8）：ISO 组装完成后才有这个摘要。
+	// identity 要绑定 stage manifest（v3 §13.1）：ISO 组装完成后才有这个摘要。
 	if d.IdentityStage != nil && iso.ManifestSHA != "" {
 		v.Identity = d.IdentityStage(iso.ManifestSHA)
 	}

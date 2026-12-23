@@ -1,5 +1,5 @@
 // ci.json（schemaVersion 2）加载与校验：未知键、枚举闭集、needs 闭合、超时预算
-// 必须落在 spec §5.11.1 表值全集内（预算唯一来源；偏离 exit 30）。
+// 必须落在本文件 allowedTimeouts 表值全集内（预算唯一来源；偏离 exit 30）。
 package ciproj
 
 import (
@@ -18,7 +18,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/staging"
 )
 
-// §5.11.1 超时预算表值全集（任何 ci.json 的 timeout 必须命中其一）。
+// allowedTimeouts 是超时预算表值全集（任何 ci.json 的 timeout 必须命中其一）。
 var allowedTimeouts = map[time.Duration]bool{
 	60 * time.Second:  true,
 	90 * time.Second:  true,
@@ -38,7 +38,7 @@ func parseDurationField(field, s string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: bad duration %q", field, s)
 	}
 	if !allowedTimeouts[d] {
-		return 0, fmt.Errorf("%s: duration %s outside §5.11.1 budget table", field, d)
+		return 0, fmt.Errorf("%s: duration %s outside allowed timeout budget", field, d)
 	}
 	return d, nil
 }

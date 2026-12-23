@@ -182,7 +182,7 @@ func TestMirrorStartupProbeFailureIsLoggedAndAudited(t *testing.T) {
 	}
 }
 
-// 启动 schema 门禁：落后提示跑 migrate、超前提示换二进制、相等放行（spec §13：只校验不迁移）。
+// 启动 schema 门禁：落后提示跑 migrate、超前提示换二进制、相等放行（v3 §17.5 / §25.7：只校验不迁移）。
 func TestServerSchemaGate(t *testing.T) {
 	if msg, code := serverSchemaGate(store.SchemaTargetVersion); msg != "" || code != 0 {
 		t.Fatalf("matching version must pass the gate: msg=%q code=%d", msg, code)

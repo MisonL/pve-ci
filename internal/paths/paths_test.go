@@ -34,7 +34,7 @@ func TestConfigDir(t *testing.T) {
 }
 
 func TestArtifactsDirLayout(t *testing.T) {
-	// spec §5.11.3: verdict.archive = "<project>/<date>/<runId>"，相对 artifactsDir
+	// v3 §6.5: verdict.archive = "<project>/<date>/<runId>"，相对 artifactsDir
 	t.Setenv("PVE_CI_STATE_DIR", "/state")
 	runID := "20261213T023000-a1b2c3d4-e5f6"
 	got := ArtifactsDir("demoapp-uninstaller", "2026-12-13", runID)

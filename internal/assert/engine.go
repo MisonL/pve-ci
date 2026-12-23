@@ -153,7 +153,7 @@ func firstLine(b []byte) []byte {
 }
 
 func checkStreamWitness(stream []byte, w Witness, source string) error {
-	// PS 5.1 日志带 UTF-8 BOM；controller 读回层统一剥离（spec §5.11.2）
+	// PS 5.1 日志带 UTF-8 BOM；controller 读回层统一剥离（v1 读回层规则沿用，v3 §16.4）
 	if bytes.HasPrefix(stream, []byte{0xEF, 0xBB, 0xBF}) {
 		stream = stream[3:]
 	}

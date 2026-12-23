@@ -33,7 +33,7 @@ func (r Result) OK() bool {
 	return true
 }
 
-// Run 断言 spec §5.2-4 全表。凭据自查产物取自 stateDir/template-build/ 下最新目录。
+// Run 断言模板自检全表（v3 §9.2 模板版本与兼容性）。凭据自查产物取自 stateDir/template-build/ 下最新目录。
 func Run(ctx context.Context, t pvetransport.Transport, cfg *config.Config) (Result, error) {
 	vmid := cfg.VMID.Template
 	var res Result

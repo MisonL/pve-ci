@@ -82,7 +82,7 @@ func New(d Deps) *Runner { return &Runner{d: d} }
 
 func strp(s string) *string { return &s }
 
-// applyPhase1Policy 强制一期策略：不做 warm spare，每个 run 自己冷启动（spec D8 二期再说）。
+// applyPhase1Policy 强制一期策略：不做 warm spare，每个 run 自己冷启动（v3 §25.8 一期不做 warm spare）。
 func applyPhase1Policy(ci *ciproj.Project) {
 	ci.Policy.Reuse.WarmSpare = 0
 }
@@ -331,7 +331,7 @@ func randomNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
-// checkBuildGuards 执行 ci.json buildGuards（spec §5.5 闭集）。
+// checkBuildGuards 执行 ci.json buildGuards（buildGuards 闭集；失败判 build_failed，见 v3 §6.4 / §25.5）。
 // 默认在构建产物树上求值；g.Root=="source" 时才读源码快照。
 // 绝不"任一树通过即绿"：源码快照里的旧文件不能替产物通过守卫。
 func checkBuildGuards(ci *ciproj.Project, productsDir, sourceDir string) error {

@@ -494,7 +494,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if run.State == "done" {
-		// spec §取消语义：取消是幂等请求，终态后再取消返回 200 并说明是 no-op。
+		// v3 §11.3：取消是幂等请求，终态后再取消返回 200 并说明是 no-op。
 		// 409 会让 CLI 退 30（看着像失败），调用方于是重试本来就已经结束的事。
 		s.writeJSON(w, http.StatusOK, map[string]any{"runId": run.ID, "state": run.State, "noop": true})
 		return

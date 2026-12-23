@@ -1,4 +1,4 @@
-// 脱敏（spec §5.6-J）：唯一执行点是 controller 读回层，同时管住归档/stdout/agent 历史。
+// 脱敏（v3 §16.4：日志脱敏在 worker 读回层做，v1 规则沿用；唯一执行点同时管住归档/stdout/agent 历史）。
 // 规则：IP、MAC、域名敏感面、SID、用户目录、AK/LTAI/token/password、代理凭据。
 // 断言业务文本（校验通过/失败 N 项等）不在替换范围。
 package archive

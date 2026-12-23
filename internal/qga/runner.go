@@ -1,5 +1,5 @@
 // Package qga：guest 执行编排。异步模板 + exec-status 轮询；终态读到即返回（丢失=unknown）；
-// 超时先 taskkill /T 进程树并验证终止证据，拿不到证据判 poisoned（spec §5.4/§5.11.2）。
+// 超时先 taskkill /T 进程树并验证终止证据，拿不到证据判 poisoned（v3 §20.4 / §15.1）。
 package qga
 
 import (
@@ -99,7 +99,7 @@ func (r *Runner) killAndVerify(ctx context.Context, vmid, pid int, spec StepExec
 	// taskkill /T /F /PID：连进程树一起杀。/PID 不能省——裸位置参数不是 taskkill 的语法，
 	// 它会直接报错退出，进程一个都没杀，然后复核窗口只能把一次普通超时误判成 poisoned。
 	// 退出码同样不可信（终止证据以 exec-status 复核为准），但必须留在信息里：
-	// 无法证明终止按 spec §5.11.2 判 poisoned，事后要能分辨「杀不掉进程」「杀命令参数错了」和「transport 挂了」。
+	// 无法证明终止按 v3 §20.4 判 poisoned，事后要能分辨「杀不掉进程」「杀命令参数错了」和「transport 挂了」。
 	killRes, killErr := r.T.GuestExecSync(ctx, vmid, 30, []string{"taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)})
 	killNote := ""
 	if killErr != nil {

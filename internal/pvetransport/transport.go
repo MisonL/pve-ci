@@ -1,5 +1,5 @@
 // Package pvetransport 是 pve-ci 与 PVE 之间唯一的命令出口。
-// 设计要点（spec §5.11.6）：每个远端命令都是常量模板，业务变量只经 stdin
+// 设计要点（v3 §16.2 wrapper 动词表）：每个远端命令都是常量模板，业务变量只经 stdin
 // 以行传递；token 一律先过 schema 校验，失败返回 ErrTokenInvalid（上层 exit 30）；
 // 任何方法都不提供自由字符串拼接入口。
 package pvetransport

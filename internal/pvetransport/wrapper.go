@@ -598,7 +598,7 @@ func (t *SSHTransport) QmDestroy(ctx context.Context, p QmDestroyParams) (TaskUP
 	return parseUPIDOptional(out)
 }
 
-// QmUnlock 清残留锁；没有「任务已收敛」证明（TaskSettled）一律拒绝——spec §5.11.4。
+// QmUnlock 清残留锁；没有「任务已收敛」证明（TaskSettled）一律拒绝——v3 §15.3（任务未收敛只告警，不销毁）。
 func (t *SSHTransport) QmUnlock(ctx context.Context, vmid int, proof *TaskSettled) error {
 	if err := t.checkCI(vmid); err != nil {
 		return err
@@ -696,7 +696,7 @@ func (t *SSHTransport) GuestCmd(ctx context.Context, vmid int, cmd string) ([]by
 }
 
 const (
-	// file-read 单次上限 16MiB，按 1MiB 分段解码（spec §2）。
+	// file-read 单次上限 16MiB，按 1MiB 分段解码（本包传输上限）。
 	fileReadChunkMax = 1 << 20
 	// 单文件证据上限 64MiB，超出即拒绝并报错。
 	fileReadMaxBytes = 64 << 20
@@ -725,7 +725,7 @@ func (t *SSHTransport) FileRead(ctx context.Context, vmid int, guestPath string,
 	return readFileReadResponse(out)
 }
 
-// FileReadAll 按 1MiB 分段循环，段间独立 base64 解码后拼接（spec §2）。
+// FileReadAll 按 1MiB 分段循环，段间独立 base64 解码后拼接（本包传输上限）。
 func (t *SSHTransport) FileReadAll(ctx context.Context, vmid int, guestPath string) ([]byte, error) {
 	var all []byte
 	var offset int64

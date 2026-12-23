@@ -1,4 +1,4 @@
-// Preflight 三阶段门禁（spec §5.11.5）：bootstrap 豁免 template/identity/repo 部分项；
+// Preflight 三阶段门禁（v3 §8 步骤 12 见证与预检 / §9.2 模板校验）：bootstrap 豁免 template/identity/repo 部分项；
 // offline-safe 跳过一切写探针。fixture 附加项：备份窗口、备份任务锁、宿主时钟偏差。
 package preflight
 

@@ -98,7 +98,7 @@ func (s *Server) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusBadRequest, "unsupported_entry", err.Error())
 		return
 	case errors.Is(err, source.ErrSecretDetected):
-		// spec §1291：命中固定模式密钥返回 400 secret_detected（审计已由 source.Save 写入）。
+		// v3 §25.1：命中固定模式密钥返回 400 secret_detected（审计已由 source.Save 写入）。
 		s.writeErr(w, http.StatusBadRequest, "secret_detected", "snapshot contains secrets")
 		return
 	case errors.Is(err, source.ErrScanBudgetExceeded):

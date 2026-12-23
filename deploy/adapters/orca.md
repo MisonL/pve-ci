@@ -1,6 +1,6 @@
 # 可选适配器：Orca automations
 
-核心不依赖 Orca（见设计 §5.10）。若所在环境使用 Orca，可用其 automations 实现夜间调度与投递；
+核心不依赖 Orca（见设计 §14 调度器：cron/launchd/CI 系统仍可直接调用）。若所在环境使用 Orca，可用其 automations 实现夜间调度与投递；
 以下为参考实现（原方案），语义承诺以原生 cron/launchd 文档为准。
 触发日必须与原生调度一致：cron 的 0=周日，`0-4` 即「周日到周四夜里」，与
 `deploy/scheduler/crontab.example`、launchd 模板里的 Weekday 0-4 同义；写成 `2-6`

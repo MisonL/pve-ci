@@ -24,7 +24,7 @@ func baseInputs() IdentityInputs {
 	}
 }
 
-// D8：preKey 必须绑定工作树快照而非 HEAD——同 HEAD 不同脏工作树不得错误合并。
+// v3 §13.1：preKey 必须绑定工作树快照而非 HEAD——同 HEAD 不同脏工作树不得错误合并。
 func TestPreKeyBindsWorktreeNotHead(t *testing.T) {
 	a := baseInputs()
 	b := baseInputs()

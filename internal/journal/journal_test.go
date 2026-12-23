@@ -40,7 +40,7 @@ func TestLedgerAdapterRoundTrip(t *testing.T) {
 	}
 }
 
-// v1 账本路径与 v3 同口径：写入前统一脱敏（spec §5.6-J）。
+// v1 账本路径与 v3 同口径：写入前统一脱敏（v3 §16.4）。
 // 此前 ledgerView.Append 原样落盘，凭据进了 JSONL 账本。
 func TestLedgerAdapterRedactsBeforeWrite(t *testing.T) {
 	path := t.TempDir() + "/ledger.jsonl"

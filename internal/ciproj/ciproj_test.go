@@ -90,7 +90,7 @@ func TestNeedsClosure(t *testing.T) {
 func TestTimeoutOutOfTable(t *testing.T) {
 	bad := replaceOnce(t, validJSON, `"timeout": "2m", "expectedExitCodes": [0] }`, `"timeout": "99m", "expectedExitCodes": [0] }`)
 	if _, err := load(t, bad); err == nil {
-		t.Fatal("timeout outside §5.11.1 table must fail (budget single source)")
+		t.Fatal("timeout outside allowed timeout budget must fail (budget single source)")
 	}
 }
 

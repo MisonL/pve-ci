@@ -133,7 +133,7 @@ P0–P3 未清或回滚不可用时，不开 go/no-go。
 
 首次 candidate 崩溃重演（`20261217T050536-hellowin-e1a5`）暴露两点：
 
-1. `Reconcile.adoptOrAbort` 只销毁 VM，不删该 run 的 ISO —— 事件流缺 `iso_delete_issued`/`iso_deleted`（spec §1345 要求进程内 reconcile 收敛 ISO 残留）。
+1. `Reconcile.adoptOrAbort` 只销毁 VM，不删该 run 的 ISO —— 事件流缺 `iso_delete_issued`/`iso_deleted`（v3 §25.6 要求进程内 reconcile 收敛 ISO 残留）。
 2. 接管后的 verdict `cleanup={destroyed:false,isoDeleted:false}` —— `classVerdict` 只填 status/failureClass/errorKind。
 
 修复（commit `f19aa41`）：`adoptOrAbort` 与 `reapListed` 在证实销毁后追加 `deleteRunISO`（`iso_delete_issued` → 删除 → `GONE` → `iso_deleted`）；`lostVerdict` 写实 cleanup；`reconcile` 增加 `sweepOrphanISOs` 按 runID 回收终态且不在保留期的 ISO（未知 runID、活跃、保留一律不动）。TDD 新增 4 个 worker 测试 + 1 个 pipeline 测试（RED→GREEN）。

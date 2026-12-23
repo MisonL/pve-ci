@@ -1,4 +1,4 @@
-// 结果缓存（spec D8）：最多一条封存完成 verdict/身份；比较用单调 Seq，
+// 结果缓存（v3 §13.2 构建缓存与结果缓存）：最多一条封存完成 verdict/身份；比较用单调 Seq，
 // 晚到的旧绿不得覆盖新红；仅 passed+this-run+产物在内容寻址存储中才可短路 no_change。
 package pipeline
 
