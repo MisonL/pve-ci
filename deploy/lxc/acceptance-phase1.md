@@ -266,3 +266,48 @@ v1 的 launchd nightly/reap 按割接步骤停用后，按文档在控制机手�
 修复：`examples/README.md`、`deploy/lxc/install.md`、本文件 §1 的打包命令改为项目根
 tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-ci run --ci-file`）
 不受影响。
+
+### 6.9 2026-12-23 Round-4 部署与 egress-blocked 变体复验
+
+**生产部署**（Round-4 复评修复，均先备份再改）：
+
+- 网关 CT：部署仓库版 `nftables.conf`（`input` policy drop；eth1 只放 DHCP udp 67 与到
+  `198.51.100.1` 的 DNS/ICMP echo；`forward` 只放 `iifname eth0 oifname eth1` 且
+  `ip saddr { controller, host } ip daddr 198.51.100.0/24`）、`dnsmasq-pve-ci.conf`（加
+  `no-hosts`）、`99-pve-ci.conf`（eth1 `disable_ipv6=1`、`all.forwarding=0`）。验证：
+  `nft list chain inet filter input/forward` 与仓库一致；`sysctl net.ipv6.conf.eth1.disable_ipv6=1`、
+  `ip -6 addr show eth1` 空；dnsmasq 仅 IPv4 绑定（`198.51.100.1:53`、`0.0.0.0%eth1:67` 与 loopback）；
+  `nslookup pve-ci-gw.mison.local 198.51.100.1` 返回 REFUSED（`/etc/hosts` 不再泄漏给测试网）。
+  备份：`/root/pre-r4b-20261224/{nftables.conf,dnsmasq.conf,99-pve-ci.conf}`。
+- PVE 宿主：`/etc/network/interfaces` 的 vmbr-ci 段加
+  `post-up sysctl -q -w net.ipv6.conf.vmbr-ci.disable_ipv6=1` 并立即生效（`ip -6 addr show vmbr-ci` 无
+  inet6）；装新 `/usr/local/sbin/pve-ci-host`（exposure-probe 增加宿主 → guest ping 正向对照，
+  sha `e6a16da6…`）；`pve-ci-route.service` 换上无占位数字注释的版本。备份在
+  `/root/pre-r4b-20261224/`。
+- 控制器 CT：重编二进制（`make build`，`--version` = `0.1.0 (contract 1, commit dee3de9)`）、
+  装 `sudo`（`sudo -u pve-ci true` 通过）；`/etc/pve-ci/default.json` 的 `backupWindow` 置空；
+  删除孤儿已吊销 token `t_6860cfbac8ec6b93`（项目 p2 不存在；删前备份
+  `/var/backups/pve-ci/ci-before-r4b-20261223T163319Z.db`，`changes()=1`）；清理临时脚本与旧二进制，
+  迁移工作目录备份到 `/root/pre-r4b-20261224/backup-work-20261223` 后移除。本机 CLI 同步重编为
+  `0.1.0 (contract 1, commit …)`。
+
+**验收复跑**（`scripts/acceptance/variants/egress-blocked.json` → config_sha `12e3713e…`；
+`tar -C examples/hello-win -cf /tmp/src.tar .` → tarSha `3ca6c81c…`、contentSha `5bfc6abf…`）：
+
+- 首次 `20261223T163858-hellowin-60d306d4`：`build_infra_failed` / timeout，build 180s——Round-3
+  `f60d1c4` 给限时构建步骤加的后台 `sleep` 监视器让 Windows OpenSSH 等子进程退出才关会话
+  （真机复现：`go build` 完成 533ms 后 ssh 仍挂 180s）。修复 `346f2e5`：改前台 coreutils
+  `timeout -k 5 <secs>`，步骤体写进 `.pve-ci-step-<n>.sh`。
+- 第二次 `20261223T181001-hellowin-5632ac75`：`build_infra_failed` / `io: read/write on closed pipe`，
+  build 2s 即返回（构建本身已成功）——`downloadProducts` 在 `tar.Reader` 读完 EOF 零块后立刻关读端，
+  Windows 系统 tar 的 10KiB 记录填充还没写完。修复 `dee3de9`：成功路径先 `io.Copy(io.Discard, pr)`
+  排空余量再关读端；两处都补了先红后绿的测试。
+- 终跑 `20261223T233818-hellowin-a625a1b8`（二进制 commit `dee3de9`，`--force`）：
+  `state=done`、`status=passed`；`timings={build:2,boot:71,steps:52,teardown:14}`；
+  `cleanup={destroyed:true,isoDeleted:true}`、`checks` 全 true；`attestation.preChecksSha=44117fff…`
+  （新 `pre-checks.ps1`，含 `pve-ci-icmp-echo` 规则）；步骤：
+  `net-gateway` exit 0（ping 198.51.100.1 2/2 应答，验证 input ICMP 规则与新 guest 防火墙）、
+  `egress-blocked` exit 1（ping 223.5.5.5 2 发 0 收；跑前宿主已确认管理网可达 223.5.5.5）、
+  `run-exe` exit 0（`hello-win ok: 10.0.26300 arch=amd64`，asserts 2）。
+  事件含 `clone_started`/`destroy_issued`/`destroyed`/`iso_delete_issued`/`iso_deleted`；
+  归档 `run artifacts` 下载 sha `e44a87ff…` 与服务端一致，归档内无 `PVEAPIToken=` 原文。
