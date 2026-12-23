@@ -45,11 +45,13 @@ pve-ci v3 一期除控制器 LXC（见 `deploy/lxc/install.md`）外，还要准
 - 账户：专用**非管理员**账户（示例 `svc-ci`），只需要能写 `remoteRoot`（示例 `C:\ci\runs`）。
 - OpenSSH Server：装 Windows OpenSSH Server 并把 sshd 端口设为 `build.windowsCI.port`（示例 8165）。
 - 公钥：控制器使用的 key 的公钥（默认与宿主同一把 `/var/lib/pve-ci/id_ed25519.pub`，也可给构建机
-  单独一把并填 `build.windowsCI.identityFile`）装到 `svc-ci` 的
+  单独一把并填 `build.windowsCI.identityFile`——单独一把时建议命名 `/var/lib/pve-ci/id_ed25519_build`，
+  与宿主 key 分开轮换）装到 `svc-ci` 的
   `%USERPROFILE%\.ssh\authorized_keys`，收紧 ACL 只留 SYSTEM/Administrators/`svc-ci`。
   非管理员账户不会读取 `administrators_authorized_keys`——放那里登录不成立。
 - `known_hosts`：在控制器上 `ssh-keyscan -p 8165 -t ed25519 <build-host> >> /etc/pve-ci/known_hosts`
-  （或用单独的 `build.windowsCI.knownHosts` 文件）。
+  （或用单独的 `build.windowsCI.knownHosts` 文件——建议命名 `/etc/pve-ci/known_hosts_build`，
+  与宿主主机键分开；两种文件都在 `/etc/pve-ci/` 下，随备份集一起收录）。
 - 工具：Go、Git Bash（`gitBashDir` 指到安装目录，如 `C:\Program Files\Git`）、Python、`shasum`
   （Git Bash 自带）。构建步骤显式设置 PATH，不依赖交互式会话。
 - 边界：构建机不持有 PVE 凭据；每轮独立目录 `C:\ci\runs\<runId>`，用完清理、不跨轮复用；同机串行。

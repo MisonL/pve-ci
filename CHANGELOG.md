@@ -135,6 +135,9 @@
 
 ### Fixed
 
+- 构建机独立凭据的文档补录（P3-10）：`deploy/pve-host/README.md` 与 `deploy/lxc/install.md` §2.1
+  写明 `build.windowsCI` 可与宿主分开使用专用文件——`identityFile=/var/lib/pve-ci/id_ed25519_build`、
+  `knownHosts=/etc/pve-ci/known_hosts_build`（各自轮换；两者都在备份覆盖范围内）。
 - 第三轮全维度复评（server/auth/store/runner/pipeline/buildbackend/CLI）：
   - 认证：绑定项目的 PAT 不能再铸组织级凭据（此前一枚项目 PAT 能换出 org admin token 自己提权，
     spec §12.3）；`Authenticate` 对会话 `TouchSession` 写失败不再塌成 401「未认证」（DB 故障回 500）。
