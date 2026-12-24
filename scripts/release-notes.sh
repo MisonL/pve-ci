@@ -5,6 +5,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# 单条摘要的字节预算（约 80 个汉字）。写成常量而不是环境变量：Release 正文要能从一个
+# tag 复现，不该取决于发布那台机器上碰巧设了什么。
+NOTES_LIMIT=240
+
 usage() {
 	echo 'usage: scripts/release-notes.sh [--full] <git-tag>' >&2
 	exit 1
@@ -48,18 +52,37 @@ if [ -z "$(printf '%s' "$lead" | tr -d '[:space:]')" ]; then
 fi
 
 summary() {
-	# 小节标题降一级（### → ##）；每条变更只取**首句**（到第一个句号），完整说明留在 CHANGELOG.md。
+	# 每条变更只留「一句能读懂的话」，完整说明留在 CHANGELOG.md。
+	# 断点取括号外最早出现的 。；：（CHANGELOG 常写成「标题：详述……」，标题才是给读者看的那句），
+	# 取到 。；： 中的 。 时保留句号，取到 ；： 时丢掉分隔符（结尾孤零零一个冒号不像话）。
+	# 预算 LIMIT 字节内找不到停顿就整条保留：**不按字节硬切**——中文是三字节的 UTF-8，
+	# 切一半在 Release 页面上就是乱码，多印几行比出乱码好。
 	# LC_ALL=C 让 index/substr 一律按字节走：中文句号是 3 字节，gawk 在 UTF-8 locale 下按字符数
 	# 计位会把句子切一半，Linux runner 上多半是 mawk（字节）——两边都要同一个结果。
-	printf '%s\n' "$section" | LC_ALL=C awk '
-		function emit(b,   p) {
-			p = index(b, "。")
-			if (p > 0) b = substr(b, 1, p + 2)
-			print "- " b
+	printf '%s\n' "$section" | LC_ALL=C awk -v LIMIT="$NOTES_LIMIT" '
+		function clip(b,   i, seg, tail, depth, n) {
+			n = length(b); depth = 0
+			for (i = 1; i <= n; i++) {
+				seg = substr(b, i, 3)
+				if (seg == "（") { depth++; continue }
+				if (seg == "）") { if (depth > 0) depth--; continue }
+				seg = substr(b, i, 1)
+				if (seg == "(") { depth++; continue }
+				if (seg == ")") { if (depth > 0) depth--; continue }
+				if (depth != 0) continue
+				seg = substr(b, i, 3)
+				if (seg != "。" && seg != "；" && seg != "：") continue
+				if (i + 2 > LIMIT) return b
+				if (seg == "。") return substr(b, 1, i + 2)
+				tail = substr(b, 1, i - 1)
+				return tail == "" ? b : tail
+			}
+			return b
 		}
+		function emit(b) { print "- " clip(b) }
 		/^### / {
 			if (collecting) { emit(buf); collecting = 0 }
-			sub(/^### /, "## "); print; next
+			print; next
 		}
 		/^- / {
 			if (collecting) { emit(buf); collecting = 0 }
@@ -95,7 +118,7 @@ summary() {
 	echo
 	printf '%s\n' "$lead"
 	echo
-	echo '## 本版本包含（每条只取首句，完整说明见 CHANGELOG.md）'
+	echo '## 本版本包含（每条只留一句，完整说明见 CHANGELOG.md）'
 	echo
 	if [ "$full" = "1" ]; then
 		printf '%s\n' "$section"

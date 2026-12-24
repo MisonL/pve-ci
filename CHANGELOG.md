@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Release 正文的摘要规则收紧（`scripts/release-notes.sh`）：每条变更以前只按「。」断句，遇到
+  CHANGELOG 里常见的「标题：详述……」写法会把整段详述当成一句留下（`v0.1.0` 的 Release 页面里
+  最长一条 1860 字节）。现在断点取**括号外**最早出现的 `。；：`，取到 `：`/`；` 时丢掉分隔符本身；
+  240 字节预算内找不到停顿则**整条保留**，不按字节硬切（中文是三字节 UTF-8，切一半就是乱码）。
+  分类标题不再从 `###` 提升为 `##`——那会让 Added/Changed/Fixed 与父节「本版本包含」同级，
+  读者的大纲里父节下面是空的。新增 `internal/config/release_notes_test.go` 钉住这些契约，
+  含一条跑真实 `CHANGELOG.md` + `VERSION` 的回归（发布当天用的就是这两个文件）。
+
 ## [0.1.0] - 2026-12-24
 
 第一个公开发布版。形态是 v3 一期的 server 模式：`pve-ci server` 单进程 + SQLite 状态库 + 本地账号与
