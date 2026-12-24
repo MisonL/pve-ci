@@ -81,8 +81,10 @@ func TestSkillOpeningProtocolMatchesV3ServerMode(t *testing.T) {
 	opening := s[start:end]
 	for _, must := range []string{
 		"pve-ci clusters", "pve-ci capacity", "pve-ci run list --project", // server 模式的开场检查
-		"--cacert",     // 自签证书：login 不带它只会拿到 x509 错误
-		"PVE_CI_TOKEN", // agent 长任务用 PAT，而不是 12h 会话
+		"pve-ci project list", // 项目发现：未知项目名的 run list 只回空数组
+		"--cacert",            // 自签证书：login 不带它只会拿到 x509 错误
+		"PVE_CI_TOKEN",        // agent 长任务用 PAT，而不是 12h 会话
+		"PVE_CI_CACERT",       // CA 也要能走环境，否则每条命令都得记着补 --cacert
 	} {
 		if !strings.Contains(opening, must) {
 			t.Errorf("开场协议缺少 v3 server 模式必需内容 %q", must)

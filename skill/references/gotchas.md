@@ -1,6 +1,7 @@
 # 环境坑
 
-- 开场检查按模式分：v3 server 模式用 `pve-ci clusters` / `pve-ci capacity` / `pve-ci run list --project <p>`；
+- 开场检查按模式分：v3 server 模式用 `pve-ci project list` / `pve-ci clusters` / `pve-ci capacity` /
+  `pve-ci run list --project <p>`；
   `pve-ci preflight` 只属于 v1 本地流程，在工作站上跑它必然 exit 40（`pvesh-get: command not found`，
   宿主动词只在控制器到宿主的 `pve-ci@host` 强制命令通道里可见），别当环境故障去修。
 - `pve-ci status` / `logs` / `vm destroy` / `spare` 的拒绝只在控制器状态目录成立（判据是同时存在
@@ -12,8 +13,24 @@
   `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
 - server 模式几个命令的旗标不一致，照抄会 exit 2：`clusters` / `capacity` / `user list` / `token list`
   输出本身就是 JSON，**不接受** `--json`；`run logs` / `run artifacts` 是流式字节，`--json` 明确拒绝。
-  `project` 没有 `list` 子命令，项目 id 要么问人，要么从既有 verdict 的 archive 路径读。
+- 项目 id 用 `pve-ci project list` 取（非 org 管理员只看到自己参与的项目）。别用
+  `run list --project <名字>` 判断项目是否存在：未知项目名同样返回 `[]`、exit 0（服务端 ListRuns
+  不校验项目），打错名字会被读成「没有 run 在跑、通道空闲」。
+- `run submit --config-sha` 填 `pve-ci config publish` 输出的**第一个** sha（服务端记录号）；括号里
+  `(local ...)` 那个是 ci.json 的文件哈希，填它会 `config_invalid`。ci.json 由有 publish_config 角色的人
+  发布，runner PAT 发不出去（403 是有意边界，别绕）。
+- 本机 agent 的凭据在 `~/.config/pve-ci/agent.env`（0600：`PVE_CI_SERVER` / `PVE_CI_TOKEN` /
+  `PVE_CI_CACERT`）：用 `set -a; . ~/.config/pve-ci/agent.env; set +a` 注入，别 cat、别回显、也别把
+  token 值写进 `--token` 命令行（`ps` 看得到）。PAT 与会话并存时 PAT 优先，会话凭据不会外发到别的 server。
+- 跨 harness 的 skill 位置：源在 `~/.agents/skills/pve-ci`（软链到仓库 `skill/`），`~/.claude/skills`
+  与 `~/.codex/skills` 各自软链过去；用 `pve-ci skill check --dir <路径>` 逐个验证。别在 harness 目录里
+  放副本（会跟仓库漂移）。
+- `pve-ci audit` 取服务端审计必须显式带 `--server <url>`：不带就落回 v1 本机/宿主路径，报
+  `ssh-audit: command not found` 并退 20，看起来像基础设施故障（`reap` 同理，远程目标必须显式给）。
+- 审计条目只记 `actor`（PAT 的主体）与 run id，不记 token id。多个 agent 共用一枚 PAT 时分不清是谁提的；
+  要按 agent 归因就各自发一枚项目 PAT（`token create --project <p> --role runner`），并保留签发记录。
 - guest 输出编码不假定 UTF-8：日志按声明编码解码；PS1 必须 UTF-8 BOM。
+
 - QGA exec-status 终态只可读一次；读到 rc=29/PID 不存在 = unknown，不得臆断通过。
 - qm guest exec 异步模板禁止 --timeout（qm 直接拒绝）。
 - pvesm path 只接受完整 volid（hdd:iso 会报 255）。

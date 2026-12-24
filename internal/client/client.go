@@ -429,6 +429,12 @@ func (c *Client) Cancel(ctx context.Context, id string) ([]byte, error) {
 	return c.json(ctx, http.MethodPost, runPath(id)+"/cancel", nil, nil)
 }
 
+// ListProjects 取调用方可见的项目（服务端对非 org 管理员只回自己参与的条目）。
+// agent 需要它来发现项目 id：`run list --project <拼错的名字>` 只回空数组，不报错。
+func (c *Client) ListProjects(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/projects", nil, nil)
+}
+
 func (c *Client) CreateProject(ctx context.Context, id, name string) ([]byte, error) {
 	return c.json(ctx, http.MethodPost, "/v1/projects", map[string]string{"id": id, "name": name}, nil)
 }

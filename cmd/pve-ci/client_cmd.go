@@ -164,7 +164,13 @@ func clientConfig(sess sessionFile, server, ca, pat string) (client.Config, erro
 	}
 	caExplicit := ca != ""
 	if ca == "" {
-		ca = sess.CACert
+		// agent/无人值守用 PVE_CI_CACERT 把 CA 固定在环境里，避免每条命令漏 --cacert
+		// 只报 x509 unknown authority（看起来像服务端故障）。显式旗标优先。
+		if envCA := os.Getenv("PVE_CI_CACERT"); envCA != "" {
+			ca, caExplicit = envCA, true
+		} else {
+			ca = sess.CACert
+		}
 	}
 	bearer := pat
 	if bearer == "" {
@@ -477,10 +483,28 @@ func runUserAdd(args []string) int {
 
 func runProject(args []string) int {
 	if len(args) == 0 {
-		eprintln("usage: pve-ci project create|delete")
+		eprintln("usage: pve-ci project create|list|delete")
 		return 30
 	}
 	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("project list", flag.ExitOnError)
+		server, pat, cacert := remoteFlags(fs)
+		fs.Parse(args[1:])
+		if rejectPositional(fs) {
+			return 30
+		}
+		c, _, err := newClient(server, cacert, pat)
+		if err != nil {
+			eprintln(err)
+			return 30
+		}
+		b, err := c.ListProjects(context.Background())
+		if err != nil {
+			eprintln("project list:", err)
+			return serverErrorExit(err)
+		}
+		return printJSON(b)
 	case "create":
 		fs := flag.NewFlagSet("project create", flag.ExitOnError)
 		id := fs.String("id", "", "project id")

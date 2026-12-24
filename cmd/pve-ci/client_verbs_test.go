@@ -242,6 +242,77 @@ func TestClustersAndCapacityVerbs(t *testing.T) {
 	}
 }
 
+// Agent 必须能自己发现项目 id：`run list --project <拼错的名字>` 返回 []、exit 0
+// （服务端 ListRuns 不校验项目存在），agent 会把「项目名打错」读成「没有 run 在跑」。
+// 服务端已有 GET /v1/projects（非 org 管理员只回自己参与的条目），CLI 之前只有 create|delete。
+func TestProjectListVerb(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[{"id":"hello-win","name":"hello-win"}]`))
+	out := captureStdout(t, func() {
+		if code := runProject([]string{"list", "--server", rs.url()}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/projects") {
+		t.Fatalf("requests = %v, want GET /v1/projects", rs.requests())
+	}
+	if !strings.Contains(out, "hello-win") {
+		t.Errorf("stdout = %q, want the project list body", out)
+	}
+}
+
+// 未认证/无权限时不能退化成空列表——那正是上面要避免的误读。
+func TestProjectListPropagatesServerError(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"login required"}`))
+	})
+	captureStderr(t, func() {
+		if code := runProject([]string{"list", "--server", rs.url()}); code != 30 {
+			t.Errorf("exit = %d, want 30 (server 4xx)", code)
+		}
+	})
+	if !rs.seen("GET /v1/projects") {
+		t.Fatalf("requests = %v, want the verb to call GET /v1/projects", rs.requests())
+	}
+}
+
+// Agent 侧要能零旗标调用：PAT + server + CA 全部走环境变量，否则每条命令都得记得补
+// --cacert，漏了就只是 x509 unknown authority（看起来像服务端坏了）。
+func TestClientConfigCacertEnv(t *testing.T) {
+	isolateClientEnv(t)
+	sess := sessionFile{Server: "https://saved:8165", Token: "t", CSRF: "c", CACert: "/tmp/saved-ca.pem"}
+
+	t.Setenv("PVE_CI_CACERT", "/tmp/env-ca.pem")
+	cfg, err := clientConfig(sess, "", "", "pat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CACert != "/tmp/env-ca.pem" {
+		t.Errorf("CACert = %q, want the PVE_CI_CACERT value", cfg.CACert)
+	}
+
+	// 显式 --cacert 优先于环境变量。
+	cfg, err = clientConfig(sess, "", "/tmp/flag-ca.pem", "pat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CACert != "/tmp/flag-ca.pem" {
+		t.Errorf("CACert = %q, want the --cacert value to win", cfg.CACert)
+	}
+
+	// 没设环境变量时仍回落到登录时记下的 CA（不改变现有行为）。
+	os.Unsetenv("PVE_CI_CACERT")
+	cfg, err = clientConfig(sess, "", "", "pat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CACert != "/tmp/saved-ca.pem" {
+		t.Errorf("CACert = %q, want the session CA", cfg.CACert)
+	}
+}
+
 // CLI-P3-6：run 的动词共用一个 FlagSet，此前 `run cancel --no-destroy` 会被静默接受，
 // 用户以为失败现场被保留了。
 func TestRunVerbRejectsForeignFlags(t *testing.T) {

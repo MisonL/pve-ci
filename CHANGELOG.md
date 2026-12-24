@@ -6,6 +6,12 @@
 
 ### Added
 
+- agent 接入缺的两件：`pve-ci project list`（走已有的 `GET /v1/projects`，非 org 管理员只回自己参与的
+  项目）与 `PVE_CI_CACERT` 环境变量（显式 `--cacert` 优先）。此前项目 id 只能靠人口述——
+  `run list --project <打错的名字>` 返回空数组且 exit 0（服务端 ListRuns 不校验项目存在），agent 会把
+  「名字打错」读成「通道空闲」；CA 也只能每条命令补 `--cacert`，漏了只报 x509，看起来像服务端故障。
+  测试：`TestProjectListVerb`、`TestProjectListPropagatesServerError`、`TestClientConfigCacertEnv`。
+
 - 账号与运维的 CLI 入口（一期缺口：只有 HTTP 路由，运维只能按 install.md 直连数据库）：
   `pve-ci user list|disable|enable|password`、`pve-ci clusters`、`pve-ci capacity`、`pve-ci logout`、
   `pve-ci reap --server <url>`、`pve-ci audit --server <url> [--project <p>]`、`pve-ci run list --limit N`。
@@ -39,6 +45,12 @@
 
 ### Changed
 
+- skill 与 README 补齐 agent 侧的凭据口径：runner PAT 的权限边界（实测 403 `publish_config required` /
+  `org admin required`，即 agent 能提交/等待/读日志/取消自己的 run，但不能发 ci.json、不能管账号）、
+  `--config-sha` 取 `config publish` 输出的第一个 sha（服务端记录号，不是括号里的文件哈希）、
+  本机 agent 用 0600 环境文件注入 `PVE_CI_SERVER` / `PVE_CI_TOKEN` / `PVE_CI_CACERT`（只 source、
+  不回显，不把 token 写进命令行参数），以及跨 harness 的 skill 布局（源在 `~/.agents/skills/pve-ci`，
+  各 harness 目录软链过去，`skill check --dir` 验证）。
 - agent skill 与 README 按 v3 server 一期实现收口（文档口径与实现不一致，实测复现）：
   `skill/SKILL.md` 开场协议原先写「任何操作前先跑 `preflight`」，但 v3 生产把宿主动词只开在控制器到
   宿主的 `pve-ci@host` 强制命令通道上，工作站跑 preflight 必然 exit 40 并报
