@@ -168,7 +168,16 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	runs, err := s.cfg.Store.ListRuns(r.Context(), project, limit)
+	offset := 0
+	if ostr := r.URL.Query().Get("offset"); ostr != "" {
+		n, oerr := strconv.Atoi(ostr)
+		if oerr != nil || n < 0 {
+			s.writeErr(w, http.StatusBadRequest, "invalid_args", "offset must be a non-negative integer")
+			return
+		}
+		offset = n
+	}
+	runs, err := s.cfg.Store.ListRunsPage(r.Context(), project, limit, offset)
 	if err != nil {
 		s.internalErr(w, r, "listRuns", err)
 		return

@@ -58,7 +58,7 @@ server 模式的开场检查是 `pve-ci clusters` / `capacity` / `run list --pro
 | 命令 | 作用 |
 | --- | --- |
 | `run` | 本地（v1）模式跑一轮完整回归，输出 verdict JSON |
-| `run list --project <p>` | server（v3）模式列出该项目的 run |
+| `run list --project <p>` | server（v3）模式列出该项目的 run；默认最近 50 条，翻页用 `--limit <1..200>` 配 `--offset <n>` |
 | `run get --run-id <id>` | server（v3）模式查看单个 run |
 | `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本。server 模式下别用它取现状：拒绝只在控制器的状态目录成立，工作站上它会 exit 0 返回陈旧的本机账本 |
 | `logs --run-id <id>` | 本地（v1）模式读归档日志（默认脱敏视图） |
@@ -72,8 +72,12 @@ server 模式的开场检查是 `pve-ci clusters` / `capacity` / `run list --pro
 | `skill install\|where\|check` | 安装随仓库分发的 agent skill |
 | `snapshot upload --project <p>` | 上传源码快照（server 模式，stdin 或 `--file`） |
 | `config publish --project <p>` | 发布 ci.json（server 模式，服务端校验并返回 sha） |
-| `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式） |
+| `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式）：`create --out <文件>` 把明文写进 0600 文件、stdout 只留 id；`list --all` 清点全组织 PAT（需 org 管理员） |
 | `project create\|list\|delete` | 项目创建/列出/删除（server 模式，需相应角色；`list` 只回调用方可见的项目） |
+| `project member list\|add\|remove --project <p>` | 项目成员与角色（server 模式，需项目 admin；`add` 用 `--user <id> --role viewer\|runner\|maintainer\|admin`） |
+| `whoami` | 当前凭据的身份与 PAT 作用域（server 模式；审计只记 actor，共用凭据时用它确认「我是谁」） |
+| `info` | server 握手：版本、契约号、`degraded`（server 模式；无需凭据，新机器上第一条该跑的命令） |
+| `passwd` | 自助改口令（server 模式；成功后当前会话与该账号全部 PAT 立即吊销） |
 | `user add\|list\|disable\|enable\|password` | 本地账号管理（server 模式，需 org 管理员） |
 | `cluster add` / `clusters` | 注册集群 / 列出集群（server 模式，需 org 管理员） |
 | `capacity` | 查看各集群的 VM 容量水位（server 模式） |
@@ -88,9 +92,12 @@ server 模式使用 state 目录中的 SQLite `ci.db`。先登录，再通过远
 
 ```bash
 pve-ci login --server https://<host>:8165 --name <account> --cacert <server-ca.pem>
-pve-ci clusters                     # 开场检查：服务端可达、凭据有效
+pve-ci info                         # 开场检查第一条：版本、契约号、degraded（无需凭据）
+pve-ci project list                 # 有哪些项目、核对项目名拼写
+pve-ci clusters                     # 服务端可达、凭据有效
 pve-ci capacity                     # 容量水位（allocations 为 null 表示当前没有分配）
 pve-ci run list --project <project> # 有没有 run 在跑或排队
+pve-ci run list --project <project> --limit 20 --offset 20   # 翻更早的 run
 pve-ci config publish --project <project> --file <ci.json>
 pve-ci snapshot upload --project <project> --file /tmp/src.tar
 pve-ci run submit --project <project> --tar-sha <sha> --config-sha <sha>
@@ -105,9 +112,14 @@ pve-ci run get --run-id <id>
 服务端是自签证书，`login` 与其余远程命令都要带 `--cacert <server-ca.pem>`（或把证书装进系统信任库），
 否则报 `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
 登录得到的会话 12 小时到期、空闲 2 小时失效，`401 unauthenticated` 就重新登录。给 agent 或
-无人值守用应签发项目 PAT：管理员 `pve-ci token create --project <project> --role runner`（默认 90 天），
-再用 `--token <pat>` 或环境变量 `PVE_CI_TOKEN` 认证。`clusters` / `capacity` / `user list` / `token list`
+无人值守用应签发项目 PAT：管理员 `pve-ci token create --project <project> --role runner --out <文件>`
+（默认 90 天；明文只写进那个 0600 文件，不带 `--out` 才会打到 stdout——它会进终端记录和 agent
+transcript，别那样用），再用 `--token <pat>` 或环境变量 `PVE_CI_TOKEN` 认证。
+成员与角色由项目 admin 维护：`pve-ci project member add --project <project> --user <id> --role runner`。
+改自己的口令用 `pve-ci passwd`，它会把该账号的会话和全部 PAT 一起吊销，agent 侧要重发 PAT。
+`clusters` / `capacity` / `user list` / `token list`
 的输出本身已是 JSON，不接受 `--json`；`run logs` / `run artifacts` 是流式字节，也不适用 `--json`。
+每份 run 只有一份归档（`run artifacts` 取的就是它），没有第二个附件序号可取。
 
 CA 也可以用环境变量固定：`PVE_CI_CACERT=<server-ca.pem>`（显式 `--cacert` 优先）。项目 id 用
 `pve-ci project list` 确认——`run list --project <名字>` 对未知项目同样回空数组、退出码 0，不能拿它

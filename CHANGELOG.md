@@ -6,6 +6,31 @@
 
 ### Added
 
+- 成员/身份/口令的入口（一期只有 HTTP 路由，没有 CLI，也没有 UI 落点）：`pve-ci project member list|add|remove`
+  （按动词收旗标，`list` 带 `--role` 属用法错误）、`pve-ci whoami`（当前凭据身份与 PAT 作用域——审计只记
+  actor、不记 token id，共用凭据时必须能自己问出「我是谁、scoped 到哪个项目」）、`pve-ci passwd`
+  （自助轮换口令）。配套的 `POST /v1/me/password` 是新路由：此前只有管理员能改口令，被邀请的账号
+  永远换不掉初始口令。它先校验当前口令（已认证的会话证明的是凭据、不是本人意愿），再复用
+  `ChangePasswordTx` 原子吊销该账号的全部会话与 PAT；CLI 把服务端 JSON 发到 stdout、把「旧凭据已失效」
+  的处置提示发到 stderr，绝不回显口令。测试：`TestProjectMemberVerbs`、
+  `TestProjectMemberAddSendsUserIDAndRole`、`TestSelfPasswordChangeRotatesAndRevokesOldCredentials`、
+  `TestWhoAmIVerb`、`TestPasswdVerbSendsCurrentAndNew`。
+
+- 发布前补齐的客户端入口与服务端可见信息：
+  `pve-ci run list --project <p> --limit N --offset M`（服务端 `GET /v1/runs` 此前只有 limit，
+  默认 50 条以外的事件无法通过任何官方入口取回；分页排序定为 `created_at DESC, rowid DESC`，
+  同一时间戳的 run 也有稳定次序）、`pve-ci token list --all`（走已有但无人可达的
+  `GET /v1/admin/tokens`，org 管理员能清点全组织 PAT）、`pve-ci token create --out <文件>`
+  （明文 PAT 以 0600 + O_EXCL 落文件、stdout 只留 `id=`；不带 `--out` 时保留原行为但补一条 stderr 提示。
+  真实诱因：本机签发首枚 runner PAT 时明文进了 transcript，当场吊销重铸）、
+  `pve-ci info`（`GET /readyz` 的 CLI 入口）。`/healthz` 与 `/readyz` 现在回 `version` 与 `contract`，
+  接入方能在提交任何 run 之前判断客户端与服务端是否同代；契约号不一致时 `info` 只在 stderr 告警、
+  不改退出码。测试：`TestListRunsPageOffsetsAreDeterministic`、`TestListRunsOffsetPaging`、
+  `TestRunListSendsOffset`、`TestTokenListAllCallsAdminEndpoint`、`TestServerInfoReportsContractMismatch`、
+  `TestTokenCreateOutFileKeepsSecretOffStdout`、`TestTokenCreateWarnsWhenPrintingSecret`。
+  同期核查后**不加** `run artifacts --index`：服务端 `getArtifact` 只服务 index 1（每份 run 一份归档），
+  一个只有合法取值的旗标是假完备，路由的 `{n}` 留给真正的多附件阶段。
+
 - agent 接入缺的两件：`pve-ci project list`（走已有的 `GET /v1/projects`，非 org 管理员只回自己参与的
   项目）与 `PVE_CI_CACERT` 环境变量（显式 `--cacert` 优先）。此前项目 id 只能靠人口述——
   `run list --project <打错的名字>` 返回空数组且 exit 0（服务端 ListRuns 不校验项目存在），agent 会把
@@ -44,6 +69,12 @@
   删项目会顺带回收它遗留的孤儿文件；回收失败只记日志与审计，不影响删除结果。
 
 ### Changed
+
+- `Store.ListRuns` 的排序从 `created_at DESC` 改成 `created_at DESC, rowid DESC`：同一秒内提交的 run
+  次序原本不确定，加了 `OFFSET` 翻页后同一条记录可能在两页里都出现或都不出现。分层语义要分清：
+  store 层 `limit <= 0` 表示「不限条数」，HTTP 层则把省略的 `limit` 落到默认 50、并拒绝 1..200 以外的值
+  （`internal/server/handlers_runs.go` 的 `runsDefaultLimit` / `runsMaxLimit`），所以 CLI 不传 `--limit`
+  时拿到的是 50 条而不是全表。
 
 - skill 与 README 补齐 agent 侧的凭据口径：runner PAT 的权限边界（实测 403 `publish_config required` /
   `org admin required`，即 agent 能提交/等待/读日志/取消自己的 run，但不能发 ci.json、不能管账号）、

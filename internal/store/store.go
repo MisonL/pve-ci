@@ -1170,8 +1170,25 @@ func (s *Store) NonTerminalRuns(ctx context.Context) ([]*Run, error) {
 }
 
 func (s *Store) ListRuns(ctx context.Context, project string, limit int) ([]*Run, error) {
+	return s.listRuns(ctx, project, limit, 0)
+}
+
+// ListRunsPage 按 created_at DESC, rowid DESC 取一页。rowid 兜底不是可有可无的：
+// 同一秒入库的多条 run 只按 created_at 排序时顺序不确定，OFFSET 翻页会重复或漏行。
+func (s *Store) ListRunsPage(ctx context.Context, project string, limit, offset int) ([]*Run, error) {
+	return s.listRuns(ctx, project, limit, offset)
+}
+
+func (s *Store) listRuns(ctx context.Context, project string, limit, offset int) ([]*Run, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runCols+` FROM runs WHERE (?='' OR project=?) ORDER BY created_at DESC LIMIT ?`, project, project, limit)
+		`SELECT `+runCols+` FROM runs WHERE (?='' OR project=?) ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+		project, project, limit, offset)
 	if err != nil {
 		return nil, err
 	}

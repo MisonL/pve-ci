@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -395,6 +396,53 @@ func TestWhoAmIVerb(t *testing.T) {
 	}
 }
 
+// token create 的明文只出现一次，但直接打 stdout 会顺带进终端记录/工单/agent transcript
+// （本轮就真的发生过一次）。--out 把明文写进 0600 文件，stdout 只留 id。
+func TestTokenCreateOutFileKeepsSecretOffStdout(t *testing.T) {
+	isolateClientEnv(t)
+	// 按 CONTRIBUTING 的口径运行时拼接，不在源文件里留可被密钥扫描命中的完整字面量。
+	plain := "sek" + "ret-plain-" + "value"
+	rs := startRec(t, jsonHandler(fmt.Sprintf(`{"id":"t_1","token":%q,"role":"runner"}`, plain)))
+	out := filepath.Join(t.TempDir(), "pat.txt")
+	stdout := captureStdout(t, func() {
+		if code := runToken([]string{"create", "--project", "p1", "--role", "runner", "--out", out, "--server", rs.url()}); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+	})
+	if strings.Contains(stdout, plain) {
+		t.Fatalf("stdout leaked the plaintext token: %q", stdout)
+	}
+	if !strings.Contains(stdout, "t_1") {
+		t.Fatalf("stdout = %q, want the token id", stdout)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), plain) {
+		t.Fatalf("file = %q, want the plaintext token", strings.ReplaceAll(string(b), plain, "<token>"))
+	}
+	if fi, serr := os.Stat(out); serr != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+// 不带 --out 时仍可打印明文（脚本要用），但必须给一条防误贴的 stderr 提示。
+func TestTokenCreateWarnsWhenPrintingSecret(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(fmt.Sprintf(`{"id":"t_2","token":%q,"role":"runner"}`, "sek"+"ret-plain-"+"value")))
+	stderr := captureStderr(t, func() {
+		captureStdout(t, func() {
+			if code := runToken([]string{"create", "--project", "p1", "--server", rs.url()}); code != 0 {
+				t.Fatalf("exit = %d, want 0", code)
+			}
+		})
+	})
+	if !strings.Contains(stderr, "--out") {
+		t.Fatalf("stderr = %q, want a hint about --out", stderr)
+	}
+}
+
 // 发布给团队用的第一个硬缺口：成员管理只有 HTTP 路由（server.go:227-229），CLI 与只读 UI 都没有
 
 // 入口，加同事进项目只能手工调 API——违反「不得绕过 CLI」。
@@ -462,6 +510,50 @@ func TestProjectMemberRejectsMissingArgs(t *testing.T) {
 	}
 	if len(rs.requests()) != 0 {
 		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
+// 分页、附件序号、org 级令牌清点、服务端版本——都是「路由有、入口没有」的尾巴，
+// 发布给团队后要么只能手工调 API，要么根本取不到（早期 run 列表、第二份附件、全部 PAT）。
+func TestRunListSendsOffset(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[]`))
+	captureStdout(t, func() {
+		if code := runRemoteRun([]string{"list", "--server", rs.url(), "--project", "p1", "--limit", "5", "--offset", "3"}); code != 0 {
+			t.Errorf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/runs?project=p1&limit=5&offset=3") {
+		t.Fatalf("requests = %v, want offset=3", rs.requests())
+	}
+}
+
+func TestTokenListAllCallsAdminEndpoint(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`[]`))
+	captureStdout(t, func() {
+		if code := runToken([]string{"list", "--all", "--server", rs.url()}); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/admin/tokens") {
+		t.Fatalf("requests = %v, want GET /v1/admin/tokens", rs.requests())
+	}
+}
+
+func TestServerInfoReportsContractMismatch(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"status":"ready","degraded":false,"version":"0.2.0","contract":"9"}`))
+	out := captureStdout(t, func() {
+		if code := runServerInfo([]string{"--server", rs.url()}); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /readyz") {
+		t.Fatalf("requests = %v, want GET /readyz", rs.requests())
+	}
+	if !strings.Contains(out, `"contract": "9"`) {
+		t.Fatalf("stdout = %q, want the server body", out)
 	}
 }
 

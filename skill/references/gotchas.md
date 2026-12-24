@@ -1,6 +1,6 @@
 # 环境坑
 
-- 开场检查按模式分：v3 server 模式用 `pve-ci project list` / `pve-ci clusters` / `pve-ci capacity` /
+- 开场检查按模式分：v3 server 模式用 `pve-ci info` / `pve-ci project list` / `pve-ci clusters` / `pve-ci capacity` /
   `pve-ci run list --project <p>`；
   `pve-ci preflight` 只属于 v1 本地流程，在工作站上跑它必然 exit 40（`pvesh-get: command not found`，
   宿主动词只在控制器到宿主的 `pve-ci@host` 强制命令通道里可见），别当环境故障去修。
@@ -28,7 +28,18 @@
 - `pve-ci audit` 取服务端审计必须显式带 `--server <url>`：不带就落回 v1 本机/宿主路径，报
   `ssh-audit: command not found` 并退 20，看起来像基础设施故障（`reap` 同理，远程目标必须显式给）。
 - 审计条目只记 `actor`（PAT 的主体）与 run id，不记 token id。多个 agent 共用一枚 PAT 时分不清是谁提的；
-  要按 agent 归因就各自发一枚项目 PAT（`token create --project <p> --role runner`），并保留签发记录。
+  要按 agent 归因就各自发一枚项目 PAT（`pve-ci token create --project <p> --role runner --out <文件>`），并保留签发记录。
+- `pve-ci token create` 不带 `--out` 会把 PAT 明文打到 stdout——它会进终端记录、工单和 agent transcript
+  （本机发生过一次，那枚令牌当场吊销重铸）。给 agent 发凭据一律用 `--out`：写 0600 文件、stdout 只留
+  `id=`；`--out` 用 O_EXCL，目标文件已存在就 exit 30 不覆盖，换路径或先移走，别加 `>` 重定向绕过它。
+- `pve-ci passwd` 成功后**该账号的会话和全部 PAT 当场失效**（服务端原子吊销）：自己会被踢出，agent 侧必须
+  重发 PAT，否则下一条命令 exit 30 `unauthenticated`。别把它当成「改个口令而已」。
+- `pve-ci run list` 默认只给最近 50 条（服务端上限 200，`--limit` 只能在 1..200 里调）：更早的记录用
+  `--limit` 配 `--offset` 翻页，排序是 `created_at DESC` + 入库序。列表里没有 ≠ 没跑过，先翻够或按 run id 直查。
+- `pve-ci info` 的 `degraded:true` 表示服务端自己认定后端不可用（store 或宿主对账失败）。这时提交 run
+  大概率 `infra_failed`——先报人，别用重试把队列填满。它无需凭据，是新机器上验证连通性的第一条命令。
+- 一期每份 run 只有一份归档：`GET /v1/runs/{id}/artifacts/{n}` 的路由带序号，但服务端只服务 `n=1`
+  （其余 404）。CLI 因此不暴露 `--index`——一个只有合法取值的旗标是假完备，别在文档或脚本里写它。
 - guest 输出编码不假定 UTF-8：日志按声明编码解码；PS1 必须 UTF-8 BOM。
 
 - QGA exec-status 终态只可读一次；读到 rc=29/PID 不存在 = unknown，不得臆断通过。

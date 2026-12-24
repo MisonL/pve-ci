@@ -27,6 +27,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/auth"
 	"github.com/MisonL/pve-ci/internal/source"
 	"github.com/MisonL/pve-ci/internal/store"
+	"github.com/MisonL/pve-ci/internal/version"
 	"github.com/MisonL/pve-ci/internal/worker"
 	"github.com/MisonL/pve-ci/web"
 )
@@ -574,8 +575,13 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	// server 仍在线、仍能收 run（只是排队等收敛恢复），所以就绪判定不变，
 	// 但状态必须显式可见——此前它只活在 worker 进程内，运维看不到。
 	degraded := s.cfg.Worker != nil && s.cfg.Worker.Degraded()
+	// version/contract 必须公开可查：CLI 与服务端是分别升级的（本机 CLI 与 CT 里的 server
+	// 常来自不同提交），此前版本错配只会以 4xx 或 JSON 解析失败出现，运维无从判断该升哪一侧。
+	meta := map[string]any{"version": version.Version, "contract": version.ContractVersion}
 	if r.URL.Path == "/healthz" {
-		s.writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "degraded": degraded})
+		meta["status"] = "ok"
+		meta["degraded"] = degraded
+		s.writeJSON(w, http.StatusOK, meta)
 		return
 	}
 	// readyz 要求 store 可查询。
@@ -583,7 +589,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusServiceUnavailable, "not_ready", "store unavailable")
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "degraded": degraded})
+	meta["status"] = "ready"
+	meta["degraded"] = degraded
+	s.writeJSON(w, http.StatusOK, meta)
 }
 
 // ---------- login / logout ----------

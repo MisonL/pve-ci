@@ -27,6 +27,7 @@ import (
 	"github.com/MisonL/pve-ci/internal/paths"
 	"github.com/MisonL/pve-ci/internal/store"
 	"github.com/MisonL/pve-ci/internal/verdict"
+	"github.com/MisonL/pve-ci/internal/version"
 	"golang.org/x/term"
 )
 
@@ -906,6 +907,7 @@ func runRemoteRun(args []string) int {
 	step := fs.String("step", "", "step id for logs")
 	outFile := fs.String("out", "-", "artifact output path")
 	limit := fs.Int("limit", 0, "run list: 只看最近 N 条（服务端上限 200）")
+	offset := fs.Int("offset", 0, "run list: 跳过前 N 条（配合 --limit 翻页；排序按创建时间倒序 + 入库序）")
 	timeout := fs.Duration("timeout", defaultWaitTimeout, "总超时：客户端在此时长内轮询 /wait，服务端单次最多等待 2 分钟")
 	fs.Bool("json", false, "输出 JSON（logs/artifacts 是流式字节，不适用）")
 	fs.Parse(rest)
@@ -931,6 +933,10 @@ func runRemoteRun(args []string) int {
 	}
 	if verb == "list" && *project == "" {
 		eprintln("run list: 需要 --project <project>（服务端按项目列 run）")
+		return 30
+	}
+	if flagWasSet(fs, "offset") && *offset < 0 {
+		eprintln("run list: --offset 不能为负")
 		return 30
 	}
 	if verb == "get" && *runID == "" {
@@ -971,7 +977,7 @@ func runRemoteRun(args []string) int {
 		b, _ := json.Marshal(ref)
 		return printJSON(b)
 	case "list":
-		b, err := c.ListRuns(ctx, *project, *limit)
+		b, err := c.ListRunsPage(ctx, *project, *limit, *offset)
 		if err != nil {
 			eprintln("run list:", err)
 			return serverErrorExit(err)
@@ -1098,7 +1104,7 @@ func runRemoteRun(args []string) int {
 // 以前被静默接受，用户会以为失败现场被保留了。
 var remoteRunFlags = map[string][]string{
 	"submit":    {"server", "token", "cacert", "project", "tar-sha", "config-sha", "force", "keep-on-failure", "no-destroy", "coalesce", "idempotency-key", "json"},
-	"list":      {"server", "token", "cacert", "project", "limit", "json"},
+	"list":      {"server", "token", "cacert", "project", "limit", "offset", "json"},
 	"get":       {"server", "token", "cacert", "run-id", "json"},
 	"wait":      {"server", "token", "cacert", "run-id", "timeout", "json"},
 	"logs":      {"server", "token", "cacert", "run-id", "step", "json"},
@@ -1180,7 +1186,7 @@ func remoteSubmitFlags(force, keepOnFailure, noDestroy, coalesce bool) map[strin
 
 func runToken(args []string) int {
 	if len(args) == 0 {
-		eprintln("usage: pve-ci token create|revoke|list --project <p>")
+		eprintln("usage: pve-ci token create --project <p> [--out <file>] | revoke --project <p> --id <t> | list --project <p> | list --all")
 		return 30
 	}
 	verb, rest := args[0], args[1:]
@@ -1195,6 +1201,8 @@ func runToken(args []string) int {
 	project := fs.String("project", "", "project id")
 	role := fs.String("role", "runner", "token role")
 	id := fs.String("id", "", "token id (revoke)")
+	out := fs.String("out", "", "token create: 把明文写进该文件（0600），stdout 只留 id")
+	all := fs.Bool("all", false, "token list: 清点全组织的 PAT（需 org 管理员，忽略 --project）")
 	server := fs.String("server", "", "")
 	pat := patFlag(fs)
 	cacert := fs.String("cacert", "", "")
@@ -1214,8 +1222,8 @@ func runToken(args []string) int {
 			return 30
 		}
 	case "list":
-		if *project == "" {
-			eprintln("token list: --project required")
+		if *project == "" && !*all {
+			eprintln("token list: --project required（或 --all：org 管理员清点全组织 PAT）")
 			return 30
 		}
 	}
@@ -1232,7 +1240,34 @@ func runToken(args []string) int {
 			eprintln("token create:", err)
 			return serverErrorExit(err)
 		}
+		if *out != "" {
+			// 明文进文件（0600）而不是 stdout：贴进终端记录、工单或 agent transcript 的
+			// 事故就是这么发生的。文件已存在时不覆盖——覆盖会悄悄丢掉上一枚凭据的副本。
+			if _, serr := os.Stat(*out); serr == nil {
+				eprintf("token create: %s 已存在，不覆盖（换一个路径或先移走）\n", *out)
+				return 30
+			}
+			f, ferr := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if ferr != nil {
+				eprintln("token create:", ferr)
+				return 20
+			}
+			_, werr := fmt.Fprintf(f, "PVE_CI_TOKEN=%s\n", plain)
+			if werr != nil {
+				f.Close()
+				eprintln("token create: write:", werr)
+				return 20
+			}
+			if cerr := f.Close(); cerr != nil {
+				eprintln("token create: close:", cerr)
+				return 20
+			}
+			eprintf("token create: 明文已写入 %s（0600）；id=%s，作用域 project=%s role=%s\n", *out, tid, *project, *role)
+			fmt.Printf("id=%s\n", tid)
+			return 0
+		}
 		fmt.Printf("id=%s token=%s\n", tid, plain)
+		eprintln("token create: 明文只出现这一次。别贴进日志/工单/agent 输出——用 --out <文件> 直接落 0600")
 		return 0
 	case "revoke":
 		if err := c.RevokeToken(ctx, *project, *id); err != nil {
@@ -1242,7 +1277,13 @@ func runToken(args []string) int {
 		fmt.Println("revoked")
 		return 0
 	case "list":
-		b, err := c.ListTokens(ctx, *project)
+		var b []byte
+		var err error
+		if *all {
+			b, err = c.AdminTokens(ctx)
+		} else {
+			b, err = c.ListTokens(ctx, *project)
+		}
 		if err != nil {
 			eprintln("token list:", err)
 			return serverErrorExit(err)
@@ -1332,6 +1373,37 @@ func runWhoami(args []string) int {
 	if err != nil {
 		eprintln("whoami:", err)
 		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+// runServerInfo 打印 server 的版本、契约号与 degraded 状态（GET /readyz，无需凭据）。
+// 契约号不一致时只在 stderr 告警、不改退出码：让 agent 知道「服务端比你手里的 CLI 新/旧」
+// 是有用的现场信息，但不是这次查询的失败。
+func runServerInfo(args []string) int {
+	fs := flag.NewFlagSet("info", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	c, _, cfg, err := newClientWithConfig(server, cacert, pat)
+	if err != nil {
+		eprintln("info:", err)
+		return 30
+	}
+	b, err := c.ServerInfo(context.Background())
+	if err != nil {
+		eprintln("info:", err)
+		return serverErrorExit(err)
+	}
+	var meta struct {
+		Contract string `json:"contract"`
+		Version  string `json:"version"`
+	}
+	if json.Unmarshal(b, &meta) == nil && meta.Contract != "" && meta.Contract != version.ContractVersion {
+		eprintf("warning: server %s 的契约号 %s 与本地 CLI %s 不一致（%s）；先 `pve-ci skill check`，再按 docs/operations.md 对齐版本\n",
+			cfg.BaseURL, meta.Contract, version.ContractVersion, meta.Version)
 	}
 	return printJSON(b)
 }

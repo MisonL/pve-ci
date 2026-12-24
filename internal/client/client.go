@@ -328,9 +328,17 @@ func projectPath(id string) string { return "/v1/projects/" + url.PathEscape(id)
 
 // ListRuns 按项目列 run；limit<=0 时不带参数，由服务端用自己的默认窗口。
 func (c *Client) ListRuns(ctx context.Context, project string, limit int) ([]byte, error) {
+	return c.ListRunsPage(ctx, project, limit, 0)
+}
+
+// ListRunsPage 取一页 run 列表；offset<0 视为 0。
+func (c *Client) ListRunsPage(ctx context.Context, project string, limit, offset int) ([]byte, error) {
 	path := "/v1/runs?project=" + url.QueryEscape(project)
 	if limit > 0 {
 		path += "&limit=" + strconv.Itoa(limit)
+	}
+	if offset > 0 {
+		path += "&offset=" + strconv.Itoa(offset)
 	}
 	return c.json(ctx, http.MethodGet, path, nil, nil)
 }
@@ -587,6 +595,18 @@ func (c *Client) Audit(ctx context.Context, project string) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, path, nil, nil)
 }
 
+// AdminTokens 清点全组织的项目 PAT（仅 org 管理员）；`token list --all` 用它回答
+// 「一共发了几枚、属于谁、什么时候过期」。
+func (c *Client) AdminTokens(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/admin/tokens", nil, nil)
+}
+
+// ServerInfo 读服务端的就绪探针（版本、契约号、degraded）。它不需要凭据：agent 接入
+// 的第一步、以及排障时「先确认对的是哪台 server」都走它。
+func (c *Client) ServerInfo(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/readyz", nil, nil)
+}
+
 func (c *Client) Clusters(ctx context.Context) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/clusters", nil, nil)
 }
@@ -611,6 +631,8 @@ func (c *Client) StreamLogs(ctx context.Context, id, step string) (io.ReadCloser
 }
 
 // StreamArtifact 流式读取归档 tar；第二个返回值是脱敏后 tar 流的摘要（响应头）。
+// 一期每份 run 只有一份归档，服务端也只服务 index 1（handlers_runs.go 的 getArtifact），
+// 所以这里不暴露序号参数——一个只有合法取值的旗标是假完备。
 func (c *Client) StreamArtifact(ctx context.Context, id string) (io.ReadCloser, string, error) {
 	req, err := c.newReq(ctx, http.MethodGet, runPath(id)+"/artifacts/1", nil, "", nil)
 	if err != nil {
