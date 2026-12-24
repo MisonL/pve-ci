@@ -40,12 +40,16 @@ mkdir -p ~/.config/pve-ci && chmod 700 ~/.config/pve-ci
 $EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等；权限 0600
 ```
 
-拿一个示例项目试跑：
+拿一个示例项目试跑（下面是 **v1 本地流程**；一期部署用的是 server 模式，见「server 模式（v3）」）：
 
 ```bash
 dist/pve-ci preflight --json --ci-file examples/hello-win/ci.json
 dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 ```
+
+`preflight` 直连宿主执行动词，所以只在 v1 本地流程里可用：server 部署把动词开在控制器到宿主的
+`pve-ci@host` 强制命令通道上，在工作站跑 preflight 只会 exit 40 并报 `pvesh-get: command not found`。
+server 模式的开场检查是 `pve-ci clusters` / `capacity` / `run list --project <p>`。
 
 `run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），退出码与 `failureClass` 一一对应。
 
@@ -56,10 +60,10 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 | `run` | 本地（v1）模式跑一轮完整回归，输出 verdict JSON |
 | `run list --project <p>` | server（v3）模式列出该项目的 run |
 | `run get --run-id <id>` | server（v3）模式查看单个 run |
-| `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本 |
+| `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本。server 模式下别用它取现状：拒绝只在控制器的状态目录成立，工作站上它会 exit 0 返回陈旧的本机账本 |
 | `logs --run-id <id>` | 本地（v1）模式读归档日志（默认脱敏视图） |
 | `reap` | 回收泄漏的 VM/锁：本地（v1）模式直接跑，server（v3）模式加 `--server <url>`；`--execute` 有代码级门禁：交互会话直接拒绝（exit 20），非交互还需 `PVE_CI_SCHEDULER_ROLE=scheduler` |
-| `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议 |
+| `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议；**只用于 v1 本地流程**（server 模式用 `clusters` / `capacity` / `run list`） |
 | `precheck-wrapper` | 调度链前置：只有退出码 0 才触发真正的 run |
 | `template verify` | 核对模板 VM 的驱动/防火墙/无人值守状态 |
 | `spare status\|provision` | 预热 spare VM |
@@ -83,16 +87,27 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 server 模式使用 state 目录中的 SQLite `ci.db`。先登录，再通过远程 run 命令操作服务端：
 
 ```bash
-pve-ci login --server https://<host>:8165 --name <account>
+pve-ci login --server https://<host>:8165 --name <account> --cacert <server-ca.pem>
+pve-ci clusters                     # 开场检查：服务端可达、凭据有效
+pve-ci capacity                     # 容量水位（allocations 为 null 表示当前没有分配）
+pve-ci run list --project <project> # 有没有 run 在跑或排队
+pve-ci config publish --project <project> --file <ci.json>
+pve-ci snapshot upload --project <project> --file /tmp/src.tar
 pve-ci run submit --project <project> --tar-sha <sha> --config-sha <sha>
 pve-ci run wait --run-id <id> --timeout 15m
 pve-ci run logs --run-id <id> --step <step-id>
 pve-ci run events --run-id <id>
 pve-ci run artifacts --run-id <id> --out <archive.tar>
 pve-ci run cancel --run-id <id>
-pve-ci run list --project <project>
 pve-ci run get --run-id <id>
 ```
+
+服务端是自签证书，`login` 与其余远程命令都要带 `--cacert <server-ca.pem>`（或把证书装进系统信任库），
+否则报 `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
+登录得到的会话 12 小时到期、空闲 2 小时失效，`401 unauthenticated` 就重新登录。给 agent 或
+无人值守用应签发项目 PAT：管理员 `pve-ci token create --project <project> --role runner`（默认 90 天），
+再用 `--token <pat>` 或环境变量 `PVE_CI_TOKEN` 认证。`clusters` / `capacity` / `user list` / `token list`
+的输出本身已是 JSON，不接受 `--json`；`run logs` / `run artifacts` 是流式字节，也不适用 `--json`。
 
 `run wait` 的退出码与 verdict 的 `failureClass` 使用同一张 failureClass 语义表，但 `cancelled` 有入口差异：本地 `run` 进程收到 SIGINT 返回 130，服务端记录的取消（`run wait` 的 `cancelled` 结论）返回 20；`run cancel` 本身只发出取消请求，成功返回 0，取消结果由之后的 `run wait` / `run get` 反映。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
 

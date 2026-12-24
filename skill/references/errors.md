@@ -22,3 +22,15 @@
 | 1 | (wrapper/tool) | false | 工具自身的就绪/自检不通过：precheck-wrapper 不就绪（已写 durable alert）/ skill check 失败 / supervisor audit 有发现；看 stderr 与 alert，按 preflight.md 或报告处置 |
 | 2 | (usage) | false | 命令行旗标解析失败（未知旗标、旗标缺值）：修命令行后重试，不是 run 结论 |
 | 30 | (usage) | false | 必填旗标缺失或值非法（如缺 `--id`、`--name`、`--node`，角色拼错）：修命令行后重试（与 schema 校验失败同码） |
+
+## server 模式的命令行错误（不是 run verdict）
+
+`run submit` / `run list` / `clusters` / `capacity` / `snapshot upload` 这类远程动词的失败由 HTTP 状态
+映射而来，跟 verdict 里的 failureClass 无关（`cmd/pve-ci/client_exit.go`）：
+
+| 现象 | exit | 动作 |
+|---|---|---|
+| `unauthenticated: login required (HTTP 401)`、403/404/409 等其余 4xx | 30 | 重新 `pve-ci login --server <url> --name <account> --cacert <ca>`，或改用 PAT（`--token`/`PVE_CI_TOKEN`）；403 是角色不够，别重试 |
+| HTTP 408 / 429，以及 5xx、连不上、TLS 校验失败 | 20 | 会话与凭据没问题就等服务端恢复；`x509: certificate signed by unknown authority` 是漏了 `--cacert`，不要关证书校验 |
+| 需要 `--project` / `--run-id` / `--step` / `--tar-sha` 之类缺失 | 30 | 补旗标；`run logs` 不带 `--step` 时必须先从 `run get` 的 verdict.steps 或 `run events` 取 step id |
+| 未知旗标（如对 `capacity` 加 `--json`） | 2 | 这些命令的输出本身已是 JSON，去掉 `--json` 即可 |

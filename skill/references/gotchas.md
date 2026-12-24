@@ -1,5 +1,18 @@
 # 环境坑
 
+- 开场检查按模式分：v3 server 模式用 `pve-ci clusters` / `pve-ci capacity` / `pve-ci run list --project <p>`；
+  `pve-ci preflight` 只属于 v1 本地流程，在工作站上跑它必然 exit 40（`pvesh-get: command not found`，
+  宿主动词只在控制器到宿主的 `pve-ci@host` 强制命令通道里可见），别当环境故障去修。
+- `pve-ci status` / `logs` / `vm destroy` / `spare` 的拒绝只在控制器状态目录成立（判据是同时存在
+  `ci.db` 与 `logs/server.log`）。工作站上 `status` 会 exit 0 返回本机已退休的 v1 账本（旧项目的 run
+  看着像现状），server 模式一律不要用它取状态。
+- 凭据时效：会话 12h 到期、空闲 2h 失效（`internal/auth/auth.go`），PAT 默认 90 天。agent/无人值守走
+  PAT（`--token` 或 `PVE_CI_TOKEN`）；撞 401 是重新登录或换 PAT，不是服务端坏了。
+- `pve-ci login` 必须带 `--cacert <server-ca.pem>`（自签证书），否则 exit 20 报
+  `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
+- server 模式几个命令的旗标不一致，照抄会 exit 2：`clusters` / `capacity` / `user list` / `token list`
+  输出本身就是 JSON，**不接受** `--json`；`run logs` / `run artifacts` 是流式字节，`--json` 明确拒绝。
+  `project` 没有 `list` 子命令，项目 id 要么问人，要么从既有 verdict 的 archive 路径读。
 - guest 输出编码不假定 UTF-8：日志按声明编码解码；PS1 必须 UTF-8 BOM。
 - QGA exec-status 终态只可读一次；读到 rc=29/PID 不存在 = unknown，不得臆断通过。
 - qm guest exec 异步模板禁止 --timeout（qm 直接拒绝）。

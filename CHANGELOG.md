@@ -39,6 +39,21 @@
 
 ### Changed
 
+- agent skill 与 README 按 v3 server 一期实现收口（文档口径与实现不一致，实测复现）：
+  `skill/SKILL.md` 开场协议原先写「任何操作前先跑 `preflight`」，但 v3 生产把宿主动词只开在控制器到
+  宿主的 `pve-ci@host` 强制命令通道上，工作站跑 preflight 必然 exit 40 并报
+  `pvesh-get: command not found`，而 `references/preflight.md` 的处置动作会把 agent 引向查 SSH 别名、
+  keyrefresh、查存储——等于让 agent 去动宿主。现在 §0 按模式分流：server 模式开场用
+  `clusters` / `capacity` / `run list --project <p>`，preflight 标注为 v1 专用并说明该 exit 40 属预期；
+  同时改掉「server 模式下 `status` 会直接拒绝」的说法——拒绝只在控制器状态目录（`ci.db` +
+  `logs/server.log`）成立，工作站上 `status` 是 exit 0 返回陈旧的本机 v1 账本，agent 会把它当现状。
+  新增凭据口径：`login` 必须带 `--cacert`（自签证书，否则 exit 20 `x509: unknown authority`）、
+  会话 12h/空闲 2h、agent 与无人值守应改用 runner PAT（`token create` + `--token`/`PVE_CI_TOKEN`）；
+  §4 路由表补上 server 模式的 `config publish` → `snapshot upload` → `run submit` → `run wait` 链路，
+  `references/gotchas.md` 与 `references/errors.md` 同步（含 `capacity`/`clusters`/`user list`/
+  `token list` 不接受 `--json`、server 4xx→exit 30 等旗标与错误码口径），README 的 v1 快速开始、
+  `preflight`/`status` 行与 server 模式示例同步修正。新增 `TestSkillOpeningProtocolMatchesV3ServerMode`
+  钉住这些口径，防再漂回 v1。
 - CI 测试网络拓扑进仓库（P1-B/P2-1）：新增 `deploy/network/`——PVE 宿主的 `vmbr-ci.interfaces`
   片段、网关 CT 的 `nftables.conf`（`forward` 默认 drop，只放行控制器/PVE 宿主 → 测试网 + 回包，
   `eth0` 上 masquerade）、`dnsmasq-pve-ci.conf`（`interface=eth1` + `bind-interfaces`，DHCP/DNS 只在

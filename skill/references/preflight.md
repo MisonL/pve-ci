@@ -1,8 +1,18 @@
-# preflight id → 动作
+# preflight id → 动作（v1 本地流程）
+
+**适用范围**：只有 v1 本地流程（`pve-ci run --ci-file <ci.json>`，状态目录里是本地 ledger）需要先跑
+`pve-ci preflight`。v3 server 模式的开场检查用 `pve-ci clusters` / `pve-ci capacity` /
+`pve-ci run list --project <p>`，别用本表。
+
+**server 拓扑下的必然失败**：preflight 直接对宿主执行动词，而 v3 生产只把动词开在控制器到宿主的
+`pve-ci@host` 强制命令通道（`command="sudo /usr/local/sbin/pve-ci-host"`）上。在工作站或任何用
+别的账号直连宿主的场合跑它，会 exit 40 并报 `bash: line 1: pvesh-get: command not found`
+（`ssh`/`template`/`storage-vm`/`thin-water`/`hmac-key`/`log-mirror` 随之全 fail）。这是拓扑如此，
+不是环境坏了：不要按下面的 `ssh`/`storage-iso` 行去查别名、keyrefresh 或挂载，改走 server 开场检查。
 
 | id | 失败动作 |
 |---|---|
-| ssh | 跑 pve-ci-keyrefresh；仍失败查 SSH 别名与网络 |
+| ssh | v1：跑 pve-ci-keyrefresh；仍失败查 SSH 别名与网络。（server 模式里这条 fail 属预期，见上方说明） |
 | pve-version | 确认 PVE 未被大版本升级；版本漂移先人工核对再跑 |
 | template | 跑 pve-ci template verify 看逐项；模板问题阻断，不得绕过 |
 | storage-vm | 查 pvesm status；存储 inactive 属运维事故 |

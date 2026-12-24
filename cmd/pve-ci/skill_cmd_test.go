@@ -63,6 +63,50 @@ func TestInstallSymlinkLayout(t *testing.T) {
 	}
 }
 
+// Round-5：skill 的开场协议必须匹配 v3 server 一期部署。此前它写「任何操作前先跑 preflight」，
+// 而 v3 的宿主动词只经控制器到宿主的强制命令通道暴露——工作站上 preflight 必然 exit 40
+// （pvesh-get: command not found），agent 会把它当环境故障去修 SSH/存储；同时「server 模式下
+// status 会直接拒绝」也只在控制器状态目录成立，工作站上 status 会 exit 0 返回陈旧的本地账本。
+func TestSkillOpeningProtocolMatchesV3ServerMode(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "skill", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	start := strings.Index(s, "## 0 开场协议")
+	end := strings.Index(s, "## 1 输出协议")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatal("SKILL.md must keep the 开场协议 section between ## 0 and ## 1")
+	}
+	opening := s[start:end]
+	for _, must := range []string{
+		"pve-ci clusters", "pve-ci capacity", "pve-ci run list --project", // server 模式的开场检查
+		"--cacert",     // 自签证书：login 不带它只会拿到 x509 错误
+		"PVE_CI_TOKEN", // agent 长任务用 PAT，而不是 12h 会话
+	} {
+		if !strings.Contains(opening, must) {
+			t.Errorf("开场协议缺少 v3 server 模式必需内容 %q", must)
+		}
+	}
+	if strings.Contains(opening, "任何操作前先跑 `pve-ci preflight") {
+		t.Error("开场协议不得再把 preflight 当成通用第一步（它是 v1 本地流程的自检）")
+	}
+	for _, line := range strings.Split(opening, "\n") {
+		if strings.Contains(line, "`pve-ci preflight") && !strings.Contains(line, "v1") {
+			t.Errorf("提到 preflight 的行必须限定为 v1 本地流程：%s", strings.TrimSpace(line))
+		}
+	}
+
+	pf, err := os.ReadFile(filepath.Join("..", "..", "skill", "references", "preflight.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfs := string(pf)
+	if !strings.Contains(pfs, "v1") || !strings.Contains(pfs, "pvesh-get") {
+		t.Error("preflight.md 必须写明它是 v1 本地流程自检，以及 v3 server 拓扑下 exit 40（pvesh-get 不可见）属预期")
+	}
+}
+
 // P3：SKILL.md 中出现的 pve-ci 旗标必须真实存在于命令定义（防文档引用不存在的旗标）。
 func TestSkillFlagsExist(t *testing.T) {
 	flagRe := regexp.MustCompile(`fs\.(?:Bool|String|Duration|Int)\(\s*"([a-z-]+)"`)
