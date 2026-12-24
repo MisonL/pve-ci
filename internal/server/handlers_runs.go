@@ -586,7 +586,9 @@ func (s *Server) listClusters(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, http.StatusUnauthorized, "unauthenticated", "login required")
 		return
 	}
-	// 集群清单是全局基础设施元数据（节点地址），与 capacity 同口径只对组织管理员开放。
+	// 集群清单是全局基础设施元数据（节点地址），只对组织管理员开放。
+	// 注意与 capacity 不同：容量视图对项目角色可见（只保留其有权项目的分配行），
+	// 所以 runner 凭据的自检用 capacity，不是 clusters。
 	if !s.isOrgAdmin(sub) {
 		s.deny(w, r, sub.ID, "list_clusters", "clusters", "org admin required")
 		return

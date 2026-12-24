@@ -11,11 +11,13 @@ skill_contract_version: 1
 先分清模式：**server 模式（v3 一期，当前部署形态）**是用 HTTPS 连控制器；**v1 本地流程**
 （`pve-ci run --ci-file`）只在状态目录里还留着本地 ledger 的单机上跑。开场检查按模式走，别串用。
 
-1. server 模式开场五件：`pve-ci info`（确认连的是哪台 server：版本、契约号、`degraded`；契约号与本地
-   CLI 版本行里的 contract 不一致时先 `pve-ci skill check`，别拿旧客户端打新服务端）、`pve-ci project list`
-   （有哪些项目、核对项目名拼写）、`pve-ci clusters`
-   （服务端可达且凭据有效）、`pve-ci capacity`（容量水位；`"allocations":{"<cluster>":[]}` 就是当前没有分配）、
+1. server 模式开场四件（runner PAT 就能跑完）：`pve-ci info`（确认连的是哪台 server：版本、契约号、
+   `degraded`；契约号与本地 CLI 版本行里的 contract 不一致时先 `pve-ci skill check`，别拿旧客户端打新服务端）、
+   `pve-ci project list`（有哪些项目、核对项目名拼写）、`pve-ci capacity`
+   （容量水位，同时证明服务端可达且凭据有效；`"allocations":{"<cluster>":[]}` 就是当前没有分配）、
    `pve-ci run list --project <p>`（有没有 run 在跑或排队）。被占用时按 attach/queue 处理，不要强抢。
+   `pve-ci clusters` 是 **org 管理员**专用（集群清单含节点地址），runner PAT 跑它必然 403
+   `org admin required`——别把它当凭据自检，用 `capacity`。
    注意 `run list` 对**未知项目名同样返回空数组、exit 0**（服务端不校验项目存在）——项目名一律先用
    `project list` 核对，别把「名字打错」读成「通道空闲」。
    `run list` 默认只给最近 50 条（服务端上限 200）：翻更早的记录用 `--limit` 配 `--offset`，
@@ -78,7 +80,7 @@ skill_contract_version: 1
 | 跑一轮回归（server/v3） | `pve-ci config publish --project <p> --file <ci.json>` → `pve-ci snapshot upload --project <p> --file <src.tar>` → `run submit --project <p> --tar-sha <tarSha> --config-sha <configSha>` → `run wait --run-id <id> --timeout 15m`（快照 tar 的根目录就是项目目录，完整顺序与取值见 `examples/README.md`） |
 | 跑一轮回归（v1 本地） | `caffeinate -dimsu pve-ci run --json --ci-file <ci.json>` |
 | 夜间回归 | v1：scheduler 触发 `precheck-wrapper` →（0 才）`run`；v3 一期没有内置调度器，由外部 cron/CI 走上面那条 server 流程 |
-| 看状态 | server：`pve-ci info` / `project list` / `clusters` / `capacity` / `run list --project <p>` / `run get --run-id <id>`；v1：`pve-ci status --json`（工作站上读到的是本机旧账本，见 §0 第 5 条） |
+| 看状态 | server：`pve-ci info` / `project list` / `capacity` / `run list --project <p>` / `run get --run-id <id>`（`clusters` 需 org 管理员）；v1：`pve-ci status --json`（工作站上读到的是本机旧账本，见 §0 第 5 条） |
 | 读日志 | server：`pve-ci run logs --run-id <id> --step <id>`（step id 取自 `run get` 的 verdict.steps 或 `run events`）；v1：`pve-ci logs --run-id <id> [--step <id>]` |
 | 失败排障 | verdict → `run logs` / `run events`（只读脱敏视图）→ 用户同意后才 `--keep-on-failure` 重跑 |
 | 取归档 | `pve-ci run artifacts --run-id <id> --out <file|->`（一期每份 run 只有一份归档 tar，服务端只服务 index 1；取不到第二份不是丢件） |

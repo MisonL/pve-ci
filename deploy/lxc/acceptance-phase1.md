@@ -320,3 +320,21 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   `net-gateway` exit 0、`egress-blocked` exit 1、`run-exe` exit 0（asserts 2，输出
   `hello-win ok: 10.0.26300 arch=amd64`）；事件含 `clone_started`/`destroy_issued`/`destroyed`/
   `iso_delete_issued`/`iso_deleted`；归档 `run artifacts` sha `25c9b090…` 与服务端一致，无 `PVEAPIToken=`。
+
+## 7. 残余风险（验收时已知并接受，不是未修的缺陷）
+
+验收覆盖的是"按一期设计跑对不对"，下面几条是设计本身留下的边界。每条都写了补偿措施和
+什么情况下必须重新评审，运维按"已知会坏"对待（详细运维口径见 `docs/operations.md`）。
+
+| 风险 | 现状 | 补偿措施 | 什么时候必须重新评审 |
+| --- | --- | --- | --- |
+| 单控制器、单 SQLite，无热备 | 控制器进程或 LXC 挂了 CI 就停 | 每日备份集 + 定期恢复演练（§5、`restore-drill.sh`） | 需要多集群或跨机房时（二期） |
+| 串行 lane（一期 `maxParallel=1`） | 一个长 run 拖住整条队列；无优先级与公平调度 | 外部 cron/CI 控制提交节奏；`--queue-deadline` 给排队上限 | 出现"排队时间影响交付"的实际投诉 |
+| 一期没有内置调度器 | 夜间回归靠外部触发，触发链不在本仓库保证范围内 | `deploy/scheduler/` 的 v1 链路可复用；文档明确写"由外部调度" | 需要内置调度/优先级时（二期） |
+| 构建机走 `lan` 模式且自身防火墙关闭 | 共享开发机在局域网内可被 SSH/RDP；构建 key 与每轮独立目录只降低互相污染 | 测试 VM 单独隔离网段（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；每轮 `net-gateway` + `egress-blocked` 断言实测 | 构建机换到非受控网络，或需要多租户构建 |
+| 网关/宿主规则被改动即失去隔离 | 隔离依赖宿主 nftables 与网关转发配置，不是构建机能自证的 | 每轮 run 的 `egress-blocked` 断言；网络资产入仓库（`deploy/network/`）由 `TestNetworkAssetsContract` 固定 | 有人绕过仓库改宿主配置 |
+| TLS 自签、无吊销通道 | 证书默认 825 天，没有 CRL/OCSP；泄露只能靠重签 | CA 只落控制器；客户端凭 `--cacert`/`PVE_CI_CACERT` 显式信任 | 需要接入企业 CA 或跨站点互信时 |
+| 告警链路自身没有监控 | `pve-ci-watch.timer` 没跑或投递通道坏掉时不会有人知道 | 巡检结果以非零退出码进 journal；`PVE_CI_ALERT_CMD` 的投递失败写进当次 JSON 的 `alertError` | 接入值班系统后，给 timer 存活加外部检查 |
+| 审计与归档的脱敏只在写入口径 | `audit_log` 是 append-only，修复前写入的旧行不回填（旧 `target` 可能是原始 IP） | 新写入统一脱敏；清旧行走"备份→重建表"的受控变更 | 需要对外提供审计导出时 |
+| v1 账本与 `ci.db` 是两套时点 | `server migrate` 不导入 v1 JSONL 历史；备份仍带 `ledger.jsonl` | 存量 v1 机器自留旧账本；README 附录说明 v1 已退休 | 有人要求"一条时间线看历史结论"时 |
+| 无 Windows 客户端 | 状态锁用 POSIX `flock`，Windows 构建直接失败 | 发布产物明确只出 macOS/Linux；文档写明不支持 | 出现真实的 Windows 控制机需求 |

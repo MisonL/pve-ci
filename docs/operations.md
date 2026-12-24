@@ -1,0 +1,92 @@
+# 运维手册
+
+一期部署形态是一台 LXC 里的 `pve-ci server` 单进程（SQLite 状态库）+ 一台 PVE 宿主 + 一台 Windows
+构建机。**安装、备份、升级、恢复演练的具体命令不在这里**——它们的唯一出处是
+`deploy/lxc/install.md`（升级见其 §6，恢复见 §5 与 `deploy/lxc/restore-drill.sh`，安全边界见 §7）。
+这份文档只回答 day-2 的四件事：看什么、多久看一次、出问题先动哪里、哪些风险是设计上接受的。
+
+## 1 每天要看的东西
+
+| 信号 | 怎么取 | 说明 |
+| --- | --- | --- |
+| 服务端是否健康 | `pve-ci info`（或 `systemctl start pve-ci-watch.service` 看它的 JSON） | `degraded:true` 表示 worker 的宿主对账/后端未收敛；此时提交 run 多半以 infra 类失败收场 |
+| 备份有没有在长 | `watch` 的 `backupAgeSeconds`，或 `ls /var/backups/pve-ci/sets/` | 备份进程失败会立刻走 `OnFailure`；**watch 抓的是另一种坏法**：进程"成功"但 sets 不再新增（盘满、timer 没装、保留期把历史清光了） |
+| 队列有没有堆积 | `pve-ci capacity`、`pve-ci run list --project <p>` | 一期是串行 lane，排队是常态（见 §3） |
+| 版本与契约 | `pve-ci info` 的 `version`/`contract` vs `pve-ci --version` | 见 §4 |
+| 单元是否活着 | `systemctl is-active pve-ci.service`、`systemctl list-timers pve-ci-*.timer` | timer 没 active 等于没有备份也没有巡检 |
+
+巡检单元：`deploy/lxc/pve-ci-watch.service` + `.timer`（每 5 分钟，起机后 2 分钟先跑一次）。
+findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_missing` / `backup_stale`
+是 fail（退出码 20，会触发 `OnFailure` 并按 `PVE_CI_ALERT_CMD` 投递）；`contract_mismatch` 只是 warn
+（升级期两端不同代是正常状态，不该变成告警风暴）。投递按故障去重：持续异常默认每 6 小时重投一次
+（`--repeat`），恢复后状态翻回 `ok`，下一次故障立刻再报——所以「好久没收到告警」不等于「一切正常」，
+配一条 timer 本身的存活检查（`systemctl list-timers` 或看 `pve-ci-watch.service` 的最近退出码）。
+
+## 2 备份的判据
+
+不是"备份任务退出码 0"就算数，要能回答"上周三那台构建机的现场还在不在"：
+
+- 备份集是 `/var/backups/pve-ci/sets/<UTC时间戳>/`，`ci.db`（`sqlite3 .backup`）与 `state/` 同处一包；
+  目录 0700、文件 0600。裸 DB 副本不够——它不含 TLS 私钥与 `reap-hmac.key`。
+- 落点必须在独立卷/宿主文件系统，不要留在 CT 根卷里（做法见 install.md §5）。
+- 加密备份的 age 收件人配在 `/etc/pve-ci/backup.env`；私钥**必须**放在容器之外，否则备份等于明文。
+- 定期做恢复演练：`deploy/lxc/restore-drill.sh <备份集>`（它会做完整性校验、迁移校验、就绪探测，
+  失败自动回滚并留 `pve-ci.failed-restore-*` 现场）。没演练过的备份按没有备份处理。
+- 保留期由 `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）决定；调小之前先确认没有人需要更早的现场。
+
+## 3 容量与串行 lane
+
+一期 `maxParallel = 1`（设计文档 2026-12-16 的环境复核记录：一期单集群按 hello-win 实际
+`maxParallel=1`，两个 agent 并发提交时合并/排队）：一个控制器同一时刻只跑一个 run，其余排队。这意味着：
+
+- 吞吐上限就是"一轮完整回归的时长"，不是机器核数。想要并行要么加控制器实例，要么等二期的调度器
+  （一期**没有内置调度器**，夜间回归由外部 cron/CI 触发）。
+- 排队超时判 `queue_refused`（退出码 22）。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限，
+  `0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。
+- 单个 run 的总预算是 `--run-deadline`（默认 2h）；`stop pve-ci.service` 会等当前 run 收尾
+  （`--stop-grace`，默认 5 分钟），超时就以退出码 20 结束并触发告警——这是故意的，现场可能没收干净。
+- 磁盘水位低于阈值时 infra 类失败并带 `capacity:*`，先清归档而不是重试。
+
+## 4 版本与契约
+
+- `pve-ci --version` 形如 `0.1.0 (contract 1, commit 21aaee7)`：contract 是 CLI/skill/服务端的兼容位，
+  skill 的 `skill_contract_version` 与它同源（`pve-ci skill check` 会比对）。
+- 服务端在 `/readyz` 与 `/healthz` 里回 `version` 与 `contract`。**旧版服务端没有这两个字段**：
+  `info` / `watch` 不会因此判故障，但也确实拿不到版本，别把"没有 contract 字段"读成"契约不一致"。
+- 升级顺序固定为：排空队列 → 快照/备份 → 换二进制 → `server migrate` → 启动 → `info` 核对。
+  细节与回滚边界见 `deploy/lxc/install.md` §6；schema 一旦被 migrate 抬高，旧二进制会拒绝启动，
+  回滚必须连状态一起恢复。
+
+## 5 凭据
+
+- 口令策略：至少 8 个字符（`internal/auth/auth.go`）；改口令会**原子吊销**该账号的全部会话与 PAT，
+  agent 侧必须重发（`pve-ci passwd` 的 stderr 会提醒）。
+- PAT 默认 90 天。清点：`pve-ci token list --project <p>`，全组织：`token list --all`。
+  发现疑似外泄就立刻 `token revoke`，再发新的——不要指望"短 TTL 会自己救你"。
+- org 管理员只剩一个且口令丢了：停服务后用离线路径建号
+  （`pve-ci user add --offline`，需 `--state-dir` / `PVE_CI_STATE_DIR` 指向控制器状态目录，服务必须停着，
+  否则会被写锁拒绝）。这条路径会持有状态目录写锁，属于受控变更，做完记得重启服务。
+- 审计条目只记 `actor`，不记 token id：多个 agent 共用一枚 PAT 时分不清是谁提的。按 agent 归因就
+  一人/一 agent 一枚 PAT，并把 `token create` 输出的 id 记在台账里。
+
+## 6 残余风险（一期设计上接受、二期处理）
+
+这些不是待修的 bug，是明确的边界，运维时要按"已知会坏"来对待：
+
+1. **单控制器、单 SQLite**：控制器进程或 LXC 挂了就没有 CI，没有热备。缓解是备份 + 恢复演练，
+   不是复制。
+2. **串行 lane**：一个长 run 会拖住所有人的队列（见 §3），且一期没有优先级/公平调度。
+3. **构建机网络**：示例拓扑里构建机走 `lan` 模式且自身防火墙关闭，靠宿主网桥隔离与网关 nftables
+   做边界——网关或宿主配置被改动时，构建机是可达内网的。共享网络上的暴露面见 `SECURITY.md`
+   与 `deploy/lxc/acceptance-phase1.md` §7。
+4. **v1 账本轮转**：v1 的 JSONL 账本与 server 的 `ci.db` 是两套时点，`server migrate` 不搬 v1 历史；
+   还在跑 v1 的机器要自己保留旧账本（见 README 附录）。
+5. **审计不可逆但也不回填**：`audit_log` 是 append-only，脱敏修复之前写入的旧行不会原地回填
+   （旧行 `target` 可能仍是原始 IP）。清旧行只能走"备份→重建表"，属受控变更。
+6. **告警链路自身没有告警**：`PVE_CI_ALERT_CMD` 投递失败只在当次巡检的 JSON/stderr 里留痕
+   （`alertError`）。按 §1 的建议给 timer 存活本身留一条外部检查。
+7. **无 Windows 客户端**：状态锁用 POSIX `flock`，Windows 上跑不了 CLI（见 README「安装」）。
+   需要时先把 `internal/lock`、`internal/source`、`internal/pipeline` 的锁换成跨平台实现。
+8. **`auth.Action` 里的 `reap` / `destroy` / `manage_clusters` 目前没有引用点**：这些门禁实际由
+   "是否 org 管理员"的直接判断实现（`internal/server/handlers_admin.go`）。行为是对的，但读角色表
+   会误以为它们按项目角色授予——改这块时先看 handler，别按常量表推断。

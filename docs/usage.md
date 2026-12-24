@@ -1,0 +1,172 @@
+# 使用者手册
+
+面向两类人：把项目接上 pve-ci 的**维护者**，以及每天提交/读结论的**提交者与 agent**。
+部署控制器本身不在这里（见 `deploy/lxc/install.md`），日常运维在 `docs/operations.md`。
+
+命令都假设你已经能用零旗标打到服务端：要么 `pve-ci login` 过（会话 12 小时到期、空闲 2 小时失效），
+要么环境里有 PAT（`PVE_CI_SERVER` / `PVE_CI_TOKEN` / `PVE_CI_CACERT`）。
+
+## 1 先弄清角色
+
+服务端有两层角色：**组织角色**（账号本身）和**项目角色**（你在某个项目里能干什么）。
+PAT 的有效权限是 `min(令牌角色, 项目角色)`，org 管理员不受项目角色下限约束。
+
+| 项目角色 | 能做什么（`internal/auth/roles.go`） |
+| --- | --- |
+| `viewer` | 读 run、读日志 |
+| `runner` | + 提交 run、取消自己的 run |
+| `maintainer` | + 取消别人的 run、发布 ci.json、读审计 |
+| `admin` | + 管理成员、管理项目 PAT、延长现场保留（`--no-destroy` / `--keep-on-failure`） |
+
+组织角色只有 `viewer|runner|admin` 三种（`user add --org` 会拒其它值）；`maintainer` 只是项目角色，
+拿它建号会得到一个组织权限全空的账号。**runner 不能发布 ci.json**——这条边界故意挡住
+「agent 自己改断言再跑绿」，配置由人发布，agent 只拿 sha 提交。
+
+有几件事不是项目角色管的，走 org 管理员：`user *`、`project create|delete`、`cluster add`、
+`clusters`（清单含节点地址）、`token list --all`、`reap`、`audit` 的服务端读权限（需 `read_audit`，
+maintainer/admin 有）。
+
+## 2 接入一个新项目
+
+按顺序做，每步都有可核对的输出：
+
+1. 建项目（org 管理员）：
+
+   ```sh
+   pve-ci project create --id hello-win --name hello-win
+   pve-ci project list          # 期望：列表里出现该 id
+   ```
+
+2. 把人/agent 加进项目：
+
+   ```sh
+   pve-ci user list                          # 拿到 user id
+   pve-ci project member add --project hello-win --user <id> --role runner
+   pve-ci project member list --project hello-win
+   ```
+
+   账号不存在就先建：`pve-ci user add --name <account> --org runner`（口令从 stdin 读，至少 8 个字符）。
+   停用/启用：`user disable|enable --id <id>`。停用会连带吊销该账号的会话与 PAT。
+
+3. 发一枚项目 PAT 给 agent：
+
+   ```sh
+   pve-ci token create --project hello-win --role runner --out /etc/pve-ci/agent-runner.env
+   ```
+
+   `--out` 以 0600 + O_EXCL 写文件，stdout 只打印 `id=`。不带 `--out` 会把明文打到终端——
+   它会进 transcript 和工单，别那样用。清点与吊销：
+
+   ```sh
+   pve-ci token list --project hello-win
+   pve-ci token revoke --project hello-win --id <t_id>
+   ```
+
+4. 准备 `ci.json`（一份项目一份，见 `examples/hello-win/ci.json` 与 `examples/README.md`）
+   和源码 tar。**tar 的根目录必须是被测项目目录**：
+
+   ```sh
+   tar -C examples/hello-win -cf /tmp/src.tar .
+   ```
+
+5. 发布配置：
+
+   ```sh
+   pve-ci config publish --project hello-win --file examples/hello-win/ci.json
+   # 输出：<服务端记录 sha> (local <文件 sha>)
+   ```
+
+   下一步的 `--config-sha` 填**第一个** sha（服务端记录号）。填括号里那个会得到
+   `config_invalid`——这是最常见的接错点。
+
+6. 上传快照并提交：
+
+   ```sh
+   pve-ci snapshot upload --project hello-win --file /tmp/src.tar
+   # 输出：tarSha=<…> contentSha=<…>
+   pve-ci run submit --project hello-win --tar-sha <tarSha> --config-sha <服务端 sha>
+   ```
+
+   提交必须带幂等键（CLI 每次随机生成，`--idempotency-key` 可显式指定以便安全重试同一笔提交）。
+   同一份 tar+config 且已有 run 在排队或运行时，worker 会把它合并到同一个执行上：后来的 run 作为
+   follower 挂靠（`run get` 里能看到 `attachedTo`），leader 结束时把同一份 verdict 复制给它；
+   要关掉合并就 `--coalesce=false`。
+   另一方面，若 ci.json 开了 `policy.reuse.resultCache` 且产物一致，worker 会在**建 VM 之前**直接判
+   `no_change`（退出码 5、不克隆 VM）；要看真实执行就加 `--force`（只绕缓存，不绕断言）。
+
+7. 取结论：
+
+   ```sh
+   pve-ci run wait --run-id <id> --timeout 15m
+   pve-ci run get --run-id <id>
+   ```
+
+   `passed` 退出码 0；失败分类见 §5。
+
+## 3 日常使用
+
+```sh
+pve-ci run list --project hello-win                      # 默认最近 50 条
+pve-ci run list --project hello-win --limit 20 --offset 20   # 翻更早的
+pve-ci run get --run-id <id>                             # verdict（含 steps 与 failureClass）
+pve-ci run events --run-id <id>                          # 事件流（含状态迁移）
+pve-ci run logs --run-id <id> --step <step-id>           # 服务端已脱敏的步骤日志
+pve-ci run artifacts --run-id <id> --out /tmp/a.tar      # 归档 tar（每份 run 一份）
+pve-ci run cancel --run-id <id>                          # 发取消请求，结论由 run wait/get 反映
+pve-ci capacity                                          # 水位与在跑的分配
+```
+
+step id 从 `run get` 的 `verdict.steps` 或 `run events` 里取。归档与日志都有保留期（失败归档按天保留、
+日志轮转 50MiB/5 份/14 天，源码快照无引用且超 7 天回收），要长期留存就把 tar 拉走。
+
+## 4 给 agent / CI 接入
+
+```sh
+install -d -m 700 ~/.config/pve-ci
+# 内容：PVE_CI_SERVER / PVE_CI_TOKEN / PVE_CI_CACERT，来自 token create --out
+chmod 600 ~/.config/pve-ci/agent.env
+set -a; . ~/.config/pve-ci/agent.env; set +a
+```
+
+之后所有命令零旗标可用。agent 侧的开场检查（四条，runner PAT 全部跑得通）：
+
+```sh
+pve-ci info          # 版本/契约号/degraded
+pve-ci project list  # 项目名以这里为准
+pve-ci capacity      # 凭据有效 + 水位
+pve-ci run list --project <p>
+```
+
+注意事项（都实测过）：
+
+- `run list` 对**不存在的项目名也返回空数组、退出码 0**。项目名一律先 `project list` 核对。
+- 一期 worker 是**串行**的：一次只认领一个 run，其余排队。`capacity` 里看到自己的分配在跑、
+  别的项目在排队是正常状态，不是卡死。排队超时会判 `queue_refused`（退出码 22）。
+- 不要用 `pve-ci status` 判断服务端现状：它读的是本机 v1 账本，工作站上会 exit 0 返回陈旧数据。
+- 不要为了「先跑通」绕过 CLI 直接调 HTTP/ssh/qm/pvesh——审计与脱敏都在 CLI 与服务端出口上。
+- 随仓库分发的 agent skill（`skill/SKILL.md`）可以直接装：`pve-ci skill install`，
+  跨 harness 用软链（源目录一份，别放副本）。装完 `pve-ci skill check --dir <路径>` 验证契约号。
+
+## 5 退出码与结论怎么读
+
+| 退出码 | 含义 | 该怎么办 |
+| --- | --- | --- |
+| 0 | `passed`，或命令成功 | — |
+| 5 | `no_change`（命中缓存） | 结论是上次那轮的，需要真实执行就 `--force` |
+| 10 | `test_failed` / `test_timeout` / `build_failed` | 断言或构建真失败了；`test_failed` 永不自动重跑 |
+| 20 | `infra_failed` / `infra_timeout` / `aborted` / `build_infra_failed` / `cancelled` | infra 类会按预算自动重试；先看 `run logs`，不要盲目重提 |
+| 22 | `queue_refused`（排队超时） | 看 `capacity` 与串行 lane，必要时改 `queueDeadline` |
+| 30 | 用法错误、`config_invalid`、HTTP 4xx | 参数/权限问题，重试不会变好 |
+| 40 | v1 `preflight` 未就绪 | server 模式下这个码属预期（见 skill 的 preflight 说明） |
+| 50 | 服务端 `internal` | 报 issue，附 run id 与 `run events` |
+
+401 `unauthenticated` 是凭据过期，403 `forbidden` 是角色不够：两者都要**换凭据或找人**，
+不是重试。完整码表与 failureClass 语义见 `skill/references/errors.md`。
+
+## 6 现场保留与危险动作
+
+- `--no-destroy` / `--keep-on-failure` 需要项目 `admin` 的 `extend_retention`，并且要用户明确同意后才用：
+  保留的 VM 会占住 lane，现场只读日志、不要登进去操作。
+- 回收泄漏资源：`pve-ci reap --server <url> --dry-run` 预览；`--execute` 有代码级门禁
+  （交互会话直接拒绝，非交互需 `PVE_CI_SCHEDULER_ROLE=scheduler`）。
+- 归档内容默认脱敏（主机地址、MAC、SID、token、口令不落原文）。贴给别人之前自己再看一遍。

@@ -6,6 +6,14 @@
 
 ### Added
 
+- 面向发布的使用与运维文档：`docs/usage.md`（角色矩阵与两层角色的关系、新项目接入的七步含每步判据、
+  日常命令、agent 零旗标接入与四条开场检查、退出码表、现场保留的门禁）、`docs/operations.md`
+  （每天看什么、备份的判据不是"任务退出码 0"、串行 lane 的吞吐含义、版本与契约、凭据轮换与
+  org 管理员丢失的离线路径、残余风险清单）。`deploy/lxc/acceptance-phase1.md` 新增 §7 残余风险表
+  （单控制器、串行 lane、无调度器、构建机 `lan` + 防火墙关闭、隔离依赖宿主规则、自签 TLS 无吊销、
+  告警链路自身没监控、审计不回填、v1 账本与 `ci.db` 两套时点、无 Windows 客户端），
+  每条写现状/补偿措施/什么时候必须重新评审。
+
 - 生产告警的生产者：`pve-ci watch`（`deploy/lxc/pve-ci-watch.timer` 每 5 分钟跑）。一期部署里唯一会
   自动报出来的东西是 systemd 的 `OnFailure=`（单元失败记一行 journal），`/readyz` 的 `degraded` 和
   「今晚的备份到底成没成」都没人看——install.md 当时也明说 LXC 没有告警通道。`watch` 把这两件事变成
@@ -94,6 +102,20 @@
   删项目会顺带回收它遗留的孤儿文件；回收失败只记日志与审计，不影响删除结果。
 
 ### Changed
+
+- README 快速开始改成 server 模式优先：先「连到现有 server」（login → `info` / `project list` /
+  `capacity` / 提交一轮），再「从零部署」指向 install.md；v1 本地流程整段移到文末附录并写明已退休。
+  此前第一屏教的是 `preflight --ci-file` + `run --ci-file`，而工作站上这两条在 v3 部署里必然失败
+  （preflight exit 40），新读者照抄第一步就撞墙。新增「安装」一节说明 Release 产物、校验和与
+  为什么没有 Windows 二进制。
+- 修正 skill/README 里把 `pve-ci clusters` 当 agent 开场检查的说法：`GET /v1/clusters` 是 org 管理员
+  专用（清单含节点地址，`internal/server/handlers_runs.go:589`），runner PAT 跑它必然
+  403 `org admin required`。凭据自检改用 `pve-ci capacity`（项目角色可见）。`TestSkillOpeningProtocolMatchesV3ServerMode`
+  原来把 "pve-ci clusters" 写成必需项——守卫在固定一个错的口径，现在改成：开场检查必须含 `info`，
+  且任何提到 `clusters` 的行都要写明需要 org 管理员。gotchas 同时补了「runner PAT 一定撞 403 的清单」
+  与「旧 server 的 /readyz 没有 version/contract 字段，不等于契约不一致」。顺带修掉
+  `listClusters` 上那句「与 capacity 同口径只对组织管理员开放」的注释——capacity 对项目角色可见，
+  正是 runner 自检该用的那条；留着会把下一个人引回同一个 403。
 
 - `Store.ListRuns` 的排序从 `created_at DESC` 改成 `created_at DESC, rowid DESC`：同一秒内提交的 run
   次序原本不确定，加了 `OFFSET` 翻页后同一条记录可能在两页里都出现或都不出现。分层语义要分清：

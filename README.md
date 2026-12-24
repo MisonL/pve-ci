@@ -45,31 +45,47 @@ dist/pve-ci --version
 
 ## 快速开始
 
-前置：
+先挑对路径：
 
-- Go 1.27+（源码构建时）
-- 一台 Proxmox VE 节点，已建好 Windows 模板 VM，并按 `deploy/pve-host/README.md` 装好受限的宿主 wrapper
-- 控制机（macOS 或 Linux）能经 SSH 连到该节点（所有 PVE 操作都走 wrapper 动词，不经 8006 API）
+- **已经有控制器**（server 模式，v3，一期部署形态）→ 看下面的 A
+- **还没有控制器，要自己搭** → 按 `deploy/lxc/install.md` 装控制器（LXC、systemd、TLS、备份、告警），再回到 A
+- **单机 v1 本地流程**（已退休，只剩存量机器）→ 见文末「附录：v1 本地流程」
 
-配置与凭据只落在本机，不进仓库：
+### A. 连到现有 server
 
-```bash
-mkdir -p ~/.config/pve-ci && chmod 700 ~/.config/pve-ci
-$EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等；权限 0600
-```
-
-拿一个示例项目试跑（下面是 **v1 本地流程**；一期部署用的是 server 模式，见「server 模式（v3）」）：
+前置只有三样：控制器地址、它的 CA 证书（服务端是自签的）、一枚凭据。项目名用 `project list` 查，别靠记忆。
 
 ```bash
-dist/pve-ci preflight --json --ci-file examples/hello-win/ci.json
-dist/pve-ci run --json --ci-file examples/hello-win/ci.json
+pve-ci login --server https://<host>:8165 --name <account> --cacert <server-ca.pem>
+pve-ci info                      # 版本 / 契约号 / degraded（这条不需要凭据）
+pve-ci project list              # 有哪些项目
+pve-ci capacity                  # 容量水位；同时证明凭据有效
 ```
 
-`preflight` 直连宿主执行动词，所以只在 v1 本地流程里可用：server 部署把动词开在控制器到宿主的
-`pve-ci@host` 强制命令通道上，在工作站跑 preflight 只会 exit 40 并报 `pvesh-get: command not found`。
-server 模式的开场检查是 `pve-ci clusters` / `capacity` / `run list --project <p>`。
+跑一轮回归。`ci.json` 由有 `publish_config` 角色的人发布，agent 只拿 sha 提交——这条边界是故意的，
+agent 拿不到改断言的能力就不会把红跑成绿：
 
-`run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），退出码与 `failureClass` 一一对应。
+```bash
+pve-ci config publish --project <p> --file examples/hello-win/ci.json    # 输出里第一个 sha 就是 --config-sha
+tar -C examples/hello-win -cf /tmp/src.tar .                            # tar 的根目录必须是被测项目目录
+pve-ci snapshot upload --project <p> --file /tmp/src.tar                 # 输出 tarSha
+pve-ci run submit --project <p> --tar-sha <tarSha> --config-sha <configSha>
+pve-ci run wait --run-id <id> --timeout 15m
+pve-ci run logs --run-id <id> --step <step-id>
+pve-ci run artifacts --run-id <id> --out /tmp/archive.tar
+```
+
+新项目怎么建、成员和 PAT 怎么发、每步的验收判据见 [`docs/usage.md`](docs/usage.md)；
+升级、备份恢复、告警与容量预期（一期是**串行** lane，一次只跑一个 run）见
+[`docs/operations.md`](docs/operations.md)。给 agent 用的零旗标接入方式在下一节。
+
+### B. 从零部署控制器
+
+```bash
+git clone https://github.com/MisonL/pve-ci.git && cd pve-ci
+# 部署 runbook：deploy/lxc/install.md（宿主 wrapper 见 deploy/pve-host/README.md，
+# 模板 VM 构建见 scripts/guestbuild/README.md）
+```
 
 ## 命令
 
@@ -113,8 +129,8 @@ server 模式使用 state 目录中的 SQLite `ci.db`。先登录，再通过远
 pve-ci login --server https://<host>:8165 --name <account> --cacert <server-ca.pem>
 pve-ci info                         # 开场检查第一条：版本、契约号、degraded（无需凭据）
 pve-ci project list                 # 有哪些项目、核对项目名拼写
-pve-ci clusters                     # 服务端可达、凭据有效
-pve-ci capacity                     # 容量水位（allocations 为 null 表示当前没有分配）
+pve-ci capacity                     # 容量水位（allocations 为 null 表示当前没有分配）；也证明凭据有效
+pve-ci clusters                     # 集群清单（含节点地址）：仅 org 管理员，runner PAT 会 403
 pve-ci run list --project <project> # 有没有 run 在跑或排队
 pve-ci run list --project <project> --limit 20 --offset 20   # 翻更早的 run
 pve-ci config publish --project <project> --file <ci.json>
@@ -181,10 +197,11 @@ internal/verdict/    verdict schema
 internal/archive/    归档与脱敏
 scripts/guest/       guest 内执行的 PowerShell 步骤
 scripts/guestbuild/  模板构建期脚本（构建 runbook 见 scripts/guestbuild/README.md）
-deploy/              systemd/launchd/cron 与调度脚本
+deploy/              systemd/launchd/cron、LXC 部署单元与告警巡检（pve-ci-watch）
 skill/               随仓库分发的 agent skill
 examples/            示例项目（Windows 专属小程序 + ci.json）
-docs/superpowers/   设计与实施计划
+docs/                使用者（usage.md）与运维（operations.md）手册
+docs/superpowers/    设计与实施计划
 ```
 
 ## 状态
@@ -199,6 +216,9 @@ docs/superpowers/   设计与实施计划
   - 验收记录：`deploy/lxc/acceptance-phase1.md`
   - 评审：2026-12-24 完成多轮全维度复评（代码/资产/测试、基础设施与生产、文档与仓库卫生），
     P0–P3 清零；问题与处置见 `CHANGELOG.md`，真机复验见 `deploy/lxc/acceptance-phase1.md` §6。
+  - 已知边界与残余风险：见 `deploy/lxc/acceptance-phase1.md` §7 与 `docs/operations.md`。
+- 发布：`v0.1.0` 起在 GitHub Releases 提供各平台二进制与 `SHA256SUMS`（推 `v*` tag 由
+  `.github/workflows/release.yml` 构建、校验后发布）。
 
 ## 约定
 
@@ -206,6 +226,34 @@ docs/superpowers/   设计与实施计划
 - 不提供"改断言/改账本/跳步"的旗标。失败就是失败。
 - 归档默认脱敏：主机地址、MAC、SID、token、口令不会原样落盘或回显。
 - 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+## 附录：v1 本地流程（已退休，仅存量机器）
+
+v1 是一期之前的形态：控制机上直接放一份 `ci.json` 与 JSONL 账本，CLI 经 SSH 直连 PVE 宿主执行受限
+wrapper 动词，没有 server、没有多项目。新的部署一律走 server 模式；这一节只保留给还在跑 v1 的机器。
+
+前置：Go 1.27+（源码构建时）；一台 Proxmox VE 节点已建好 Windows 模板 VM，并按
+`deploy/pve-host/README.md` 装好受限的宿主 wrapper；控制机（macOS 或 Linux）能经 SSH 连到该节点。
+
+配置与凭据只落在本机，不进仓库：
+
+```bash
+mkdir -p ~/.config/pve-ci && chmod 700 ~/.config/pve-ci
+$EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等；权限 0600
+```
+
+拿示例项目试跑：
+
+```bash
+dist/pve-ci preflight --json --ci-file examples/hello-win/ci.json
+dist/pve-ci run --json --ci-file examples/hello-win/ci.json
+```
+
+`preflight` 直连宿主执行动词，所以只在 v1 本地流程里可用：server 部署把动词开在控制器到宿主的
+`pve-ci@host` 强制命令通道上，在工作站跑 preflight 只会 exit 40 并报 `pvesh-get: command not found`。
+v1 的 `pve-ci status` / `logs` / `spare` / `supervisor` 读的都是本机账本，server 模式下别拿它们
+判断服务端现状（见「server 模式（v3）」）。`run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），
+退出码与 `failureClass` 一一对应。
 
 ## 许可证
 

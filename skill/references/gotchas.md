@@ -1,7 +1,7 @@
 # 环境坑
 
-- 开场检查按模式分：v3 server 模式用 `pve-ci info` / `pve-ci project list` / `pve-ci clusters` / `pve-ci capacity` /
-  `pve-ci run list --project <p>`；
+- 开场检查按模式分：v3 server 模式用 `pve-ci info` / `pve-ci project list` / `pve-ci capacity` /
+  `pve-ci run list --project <p>`（runner PAT 跑得通的就是这四件）；
   `pve-ci preflight` 只属于 v1 本地流程，在工作站上跑它必然 exit 40（`pvesh-get: command not found`，
   宿主动词只在控制器到宿主的 `pve-ci@host` 强制命令通道里可见），别当环境故障去修。
 - `pve-ci status` / `logs` / `vm destroy` / `spare` 的拒绝只在控制器状态目录成立（判据是同时存在
@@ -38,6 +38,11 @@
   `--limit` 配 `--offset` 翻页，排序是 `created_at DESC` + 入库序。列表里没有 ≠ 没跑过，先翻够或按 run id 直查。
 - `pve-ci info` 的 `degraded:true` 表示服务端自己认定后端不可用（store 或宿主对账失败）。这时提交 run
   大概率 `infra_failed`——先报人，别用重试把队列填满。它无需凭据，是新机器上验证连通性的第一条命令。
+  旧版 server 的 `/readyz` 只有 `status`/`degraded`，没有 `version`/`contract`：`info` 与 `watch` 都
+  不会因此判故障，但也确实拿不到版本——别把「没有 contract 字段」读成「契约不一致」。
+- 哪些命令 runner PAT 一定撞 403（这些是设计边界，不是故障）：`clusters`（集群清单含节点地址，org 管理员
+  专用）、`user list`、`token *`、`project create|delete`、`config publish`（需 publish_config）。
+  能用的发现类命令是 `info` / `project list` / `capacity` / `run list` / `whoami`。
 - 一期每份 run 只有一份归档：`GET /v1/runs/{id}/artifacts/{n}` 的路由带序号，但服务端只服务 `n=1`
   （其余 404）。CLI 因此不暴露 `--index`——一个只有合法取值的旗标是假完备，别在文档或脚本里写它。
 - guest 输出编码不假定 UTF-8：日志按声明编码解码；PS1 必须 UTF-8 BOM。

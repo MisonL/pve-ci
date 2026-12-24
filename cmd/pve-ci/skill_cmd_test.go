@@ -80,7 +80,7 @@ func TestSkillOpeningProtocolMatchesV3ServerMode(t *testing.T) {
 	}
 	opening := s[start:end]
 	for _, must := range []string{
-		"pve-ci clusters", "pve-ci capacity", "pve-ci run list --project", // server 模式的开场检查
+		"pve-ci info", "pve-ci capacity", "pve-ci run list --project", // server 模式的开场检查
 		"pve-ci project list", // 项目发现：未知项目名的 run list 只回空数组
 		"--cacert",            // 自签证书：login 不带它只会拿到 x509 错误
 		"PVE_CI_TOKEN",        // agent 长任务用 PAT，而不是 12h 会话
@@ -88,6 +88,13 @@ func TestSkillOpeningProtocolMatchesV3ServerMode(t *testing.T) {
 	} {
 		if !strings.Contains(opening, must) {
 			t.Errorf("开场协议缺少 v3 server 模式必需内容 %q", must)
+		}
+	}
+	// GET /v1/clusters 是 org 管理员专用（集群清单含节点地址，handlers_runs.go:589），
+	// runner PAT 跑它会 403。把它写成 agent 的开场检查就是让 agent 去撞墙再误判成故障。
+	for _, line := range strings.Split(opening, "\n") {
+		if strings.Contains(line, "`pve-ci clusters") && !strings.Contains(line, "管理员") {
+			t.Errorf("提到 clusters 的行必须写明需要 org 管理员：%s", strings.TrimSpace(line))
 		}
 	}
 	if strings.Contains(opening, "任何操作前先跑 `pve-ci preflight") {
