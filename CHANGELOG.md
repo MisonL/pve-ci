@@ -6,6 +6,19 @@
 
 ### Added
 
+- 生产告警的生产者：`pve-ci watch`（`deploy/lxc/pve-ci-watch.timer` 每 5 分钟跑）。一期部署里唯一会
+  自动报出来的东西是 systemd 的 `OnFailure=`（单元失败记一行 journal），`/readyz` 的 `degraded` 和
+  「今晚的备份到底成没成」都没人看——install.md 当时也明说 LXC 没有告警通道。`watch` 把这两件事变成
+  一次带退出码的巡检：`degraded`/`not_ready`/`server_unreachable`/`backup_missing`/`backup_stale` 是
+  `fail`（退出码 20），契约号不一致只是 `warn`（升级期两端不同代是正常状态，不该变成告警风暴）。
+  输出是一份 JSON（含 `backupAgeSeconds`），异常时按 `PVE_CI_ALERT_CMD` 投递同一份载荷到 stdin，
+  沿用 v1 `watch-alerts.sh` 的投递约定；去重记在状态文件里，持续故障默认每 6 小时重投一次
+  （`--repeat 0` 每次都投，便于排障），恢复后状态翻回 `ok`，下一次故障立刻再报。命令按空白切分直接
+  exec、不经 shell，所以通道里不能用变量展开或管道——`watch.env.example` 把这条写在注释里。
+  单元本身不含任何凭据（`/readyz` 免认证），也不 `Wants=pve-ci.service`：巡检不能把停掉的 controller
+  拉起来，那正是它要报的故障。测试：`TestWatch*`（12 条，含「健康时 `findings` 必须是空数组而不是
+  null」这条由测试先抓到的实现缺陷）、`TestLXCUnitsContract` 与 `TestOnFailureIsInUnitSection` 覆盖新单元。
+
 - 发布链路（此前仓库没有任何对外发布入口：无 tag、无 Release、无产物，`make` 只有 build/test/vet）：
   `make dist` 交叉编译 darwin/amd64、darwin/arm64、linux/amd64、linux/arm64 四份自包含二进制
   （`CGO_ENABLED=0`、`-trimpath`、版本号经 ldflags 注入）并生成 `dist/SHA256SUMS`；

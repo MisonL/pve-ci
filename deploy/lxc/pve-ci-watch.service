@@ -1,0 +1,33 @@
+[Unit]
+Description=pve-ci health and backup watch
+Documentation=https://github.com/MisonL/pve-ci
+# 不写 After=/Wants=pve-ci.service：健康巡检不能把停掉的 controller 拉起来。
+# server 停了要报 server_unreachable（这才是它的职责），救活进程是人的决定。
+OnFailure=pve-ci-alert@pve-ci-watch.service
+
+[Service]
+Type=oneshot
+User=pve-ci
+Group=pve-ci
+Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
+# 只放投递通道（PVE_CI_ALERT_CMD）。/readyz 不需要凭据，所以这个单元里没有 secret；
+# 缺这个文件也能跑——异常照样以非零退出码进入 journal 与 OnFailure。
+EnvironmentFile=-/etc/pve-ci/watch.env
+# 目标与 `config.example.json` 的 addr/tlsCert 对齐；改过监听地址或证书路径时必须同步这里
+# （建议用 systemctl edit pve-ci-watch.service 写 override，别改包内文件）。
+ExecStart=/usr/local/bin/pve-ci watch --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt --backups /var/backups/pve-ci
+# 探测本身有 20s 超时；给整体留 120s，投递通道慢也不会挂成永久 active。
+TimeoutStartSec=120
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# 去重状态文件写在状态目录里，其余按只读看。UMask=0077 保证它是 0600。
+ReadWritePaths=/var/lib/pve-ci
+UMask=0077
+CapabilityBoundingSet=
+# 只访问回环与（改过 addr 后的）管理地址。AF_NETLINK 保留：Go 的 net 会枚举网卡，
+# 缺它会让拨号出现难以定位的失败（同 pve-ci.service 的教训）。
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes

@@ -68,6 +68,38 @@ func TestLXCUnitsContract(t *testing.T) {
 			"TimeoutStartSec=1h"},
 		"pve-ci-backup.timer":   {"Persistent=true"},
 		"pve-ci-alert@.service": {"journalctl -u %i.service"},
+		// watch 是一期唯一的生产告警生产者：readyz 的 degraded 与「备份集还在不在长」
+		// 原本都没人看。单元里不放任何凭据（/readyz 不需要认证），投递通道在 watch.env。
+		"pve-ci-watch.service": {
+			"Type=oneshot",
+			"ExecStart=/usr/local/bin/pve-ci watch --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt --backups /var/backups/pve-ci",
+			"User=pve-ci", "Group=pve-ci",
+			"Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci",
+			"EnvironmentFile=-/etc/pve-ci/watch.env",
+			"OnFailure=pve-ci-alert@pve-ci-watch.service",
+			"TimeoutStartSec=120",
+			"NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=yes",
+			"UMask=0077", "ReadWritePaths=/var/lib/pve-ci", "CapabilityBoundingSet=",
+			"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
+			"RestrictSUIDSGID=yes", "LockPersonality=yes",
+		},
+		"pve-ci-watch.timer": {
+			"OnUnitActiveSec=5min", "OnBootSec=2min", "Persistent=true", "RandomizedDelaySec=20s",
+			"WantedBy=timers.target",
+		},
+	}
+	// 健康巡检单元不得依赖 controller 起着（Wants/After 会把停掉的 controller 拉起来，
+	// 与 pve-ci.service 的 stop 语义打架）：server 停了时它要报 server_unreachable，而不是救活它。
+	for _, name := range []string{"pve-ci-watch.service", "pve-ci-backup.service"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, line := range strings.Split(activeLines(b), "\n") {
+			if strings.HasPrefix(line, "Wants=pve-ci.service") || strings.HasPrefix(line, "Requires=pve-ci.service") {
+				t.Errorf("%s must not pull the controller up: %q", name, line)
+			}
+		}
 	}
 	for name, needles := range musts {
 		p := filepath.Join("..", "..", "deploy", "lxc", name)
@@ -105,7 +137,7 @@ func TestLXCUnitsContract(t *testing.T) {
 // 告警实例名用失败单元的真实名字（pve-ci / pve-ci-backup），
 // 这样模板里的 journalctl -u %i.service 指向真实存在的单元。
 func TestOnFailureIsInUnitSection(t *testing.T) {
-	for _, name := range []string{"pve-ci-backup.service", "pve-ci.service"} {
+	for _, name := range []string{"pve-ci-backup.service", "pve-ci.service", "pve-ci-watch.service"} {
 		b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", name))
 		if err != nil {
 			t.Fatal(err)

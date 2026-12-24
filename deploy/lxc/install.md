@@ -59,7 +59,12 @@ install -o pve-ci -g pve-ci -m 0600 deploy/lxc/config.example.json /etc/pve-ci/d
 install -m 0644 deploy/lxc/pve-ci.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-backup.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-backup.timer /etc/systemd/system/
+install -m 0644 deploy/lxc/pve-ci-watch.service /etc/systemd/system/
+install -m 0644 deploy/lxc/pve-ci-watch.timer /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-alert@.service /etc/systemd/system/
+# 告警投递通道（可选，但没它就只能靠 journal 与 OnFailure 的一行记录）。
+# 里面不放凭据：/readyz 不需要认证。已存在时别覆盖。
+test -e /etc/pve-ci/watch.env || install -m 0600 deploy/lxc/watch.env.example /etc/pve-ci/watch.env
 install -m 0755 deploy/lxc/backup.sh deploy/lxc/tls.sh deploy/lxc/restore-drill.sh /usr/local/lib/pve-ci/
 ```
 
@@ -129,7 +134,11 @@ sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci \
 systemctl daemon-reload
 systemctl enable --now pve-ci.service
 systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
+systemctl enable --now pve-ci-watch.timer    # 每 5 分钟巡检 readyz 与备份集新鲜度（见 §4.1）
 # 03:30 按容器本地时区（Debian 容器默认 UTC，即北京时间 11:30）；需要别的时区先设容器时区。
+
+# 装完手跑一次巡检，确认目标地址/证书路径对得上（异常时退出码 20，输出是一份 JSON）：
+systemctl start pve-ci-watch.service && journalctl -u pve-ci-watch.service -n 20 --no-pager
 
 # 服务默认只监听 127.0.0.1（`addr`），证书 SAN 含 IP:127.0.0.1：本机就用 127.0.0.1 访问。
 # 远端客户端需先把 `addr` 改成可达地址再接 DNS/证书名（见 §2），否则会 connection refused。
@@ -165,8 +174,17 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
 - `systemctl stop pve-ci.service` 会等正在跑的 run 收尾（`--stop-grace`，默认 5 分钟）。收尾超时后进程以退出码 20 退出，systemd 把单元记为 failed 并触发上面那条告警——这是故意的：teardown 可能没做完、VM 可能留在宿主上，需要人看一眼。正常收尾完成时退出码是 0，单元是干净的 inactive。
 - run 失败的 verdict 可用 `pve-ci run wait --run-id <id>` 查看，归档步骤日志用 `pve-ci run logs --run-id <id> --step <step-id>`，Web UI 根路径 `/` 也显示 run 状态与 verdict。
 - server 模式的就绪探针是 `GET /readyz`（200 且 `{"degraded":false,"status":"ready"}`）；别拿 `pve-ci status --json` 判断 server 就绪——那是 v1 本地账本动词，在控制器上以 root 直接跑时读的是 root 自己的本地账本（若残留空 ledger 会返回 `{"runs":[]}` 且 exit 0），和 server 队列无关。
+- server 模式的告警生产者是 `pve-ci-watch.timer`（每 5 分钟跑 `pve-ci watch`）：它查 `GET /readyz` 的
+  `degraded`/`status`，并检查 `/var/backups/pve-ci/sets/` 里最新备份集的年龄（默认上限 26h，所以备份连续
+  失败会在下一个窗口后被报出来；当晚备份**进程失败**由 `OnFailure=pve-ci-alert@pve-ci-backup.service` 立刻记）。
+  任一项不合格就以退出码 20 结束——单元进 journal 并触发 `pve-ci-alert@pve-ci-watch.service`，同时把
+  一条 JSON 投递给 `PVE_CI_ALERT_CMD`（若有）。投递去重由状态文件记：故障持续期间默认每 6h 再投一次
+  （`--repeat`），恢复后状态翻回 `ok`，下一次故障会立刻再投。契约号不一致只记 `warn`、不影响退出码，
+  因为升级期客户端与服务端不同代是正常状态。手工跑一次：`systemctl start pve-ci-watch.service`
+  或直接 `sudo -u pve-ci pve-ci watch --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt`。
 - 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
-- LXC 默认没有告警投递通道。`deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；需要外部通道时自行配置 `PVE_CI_ALERT_CMD`（例如 `curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- https://ops.example.test/alert`）；
+- LXC 默认没有外部投递通道，要自己配 `/etc/pve-ci/watch.env`（`deploy/lxc/watch.env.example`）。
+  `deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；两条路共用同一个约定：**投递命令从 stdin 读告警 JSON**。
 投递命令的 stdin 是告警 JSON 内容，不读 stdin 的命令会投出空正文却仍记成 delivered。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
 
 ## 5. 备份与恢复
@@ -294,17 +312,18 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 ## 8. 卸载与凭据处置
 
 ```sh
-systemctl disable --now pve-ci.service pve-ci-backup.timer pve-ci-route.service
+systemctl disable --now pve-ci.service pve-ci-backup.timer pve-ci-watch.timer pve-ci-route.service
 rm -f /etc/systemd/system/pve-ci.service /etc/systemd/system/pve-ci-backup.service \
       /etc/systemd/system/pve-ci-backup.timer /etc/systemd/system/pve-ci-alert@.service \
+      /etc/systemd/system/pve-ci-watch.service /etc/systemd/system/pve-ci-watch.timer \
       /etc/systemd/system/pve-ci-route.service
 systemctl daemon-reload
 rm -rf /usr/local/lib/pve-ci
 rm -f /usr/local/bin/pve-ci
 ```
 
-- 状态目录 `/var/lib/pve-ci`（含 `ci.db`、归档、`reap-hmac.key`）、`/etc/pve-ci`（配置、TLS 私钥/证书、
-  `known_hosts`、`backup.env`）与备份集**都不是卸载的一部分**：确认不再需要后手工删除，
+- 状态目录 `/var/lib/pve-ci`（含 `ci.db`、归档、`reap-hmac.key`、去重状态 `watch.state`）、`/etc/pve-ci`（配置、TLS 私钥/证书、
+  `known_hosts`、`backup.env`、`watch.env`）与备份集**都不是卸载的一部分**：确认不再需要后手工删除，
   或先按 §5 留一份备份归档。删除 `/etc/pve-ci` 前确认里面没有别的东西。
 - `pve-ci` 系统账户：`userdel pve-ci`（先确认没有残留进程/定时任务）；它的 home 就是状态目录。
 - 凭据去留：宿主 sudoers 条目、宿主

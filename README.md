@@ -95,6 +95,7 @@ server 模式的开场检查是 `pve-ci clusters` / `capacity` / `run list --pro
 | `project member list\|add\|remove --project <p>` | 项目成员与角色（server 模式，需项目 admin；`add` 用 `--user <id> --role viewer\|runner\|maintainer\|admin`） |
 | `whoami` | 当前凭据的身份与 PAT 作用域（server 模式；审计只记 actor，共用凭据时用它确认「我是谁」） |
 | `info` | server 握手：版本、契约号、`degraded`（server 模式；无需凭据，新机器上第一条该跑的命令） |
+| `watch` | 健康巡检（server 模式）：查 `/readyz` 的 `degraded`/`status` 与备份集新鲜度，异常退 20 并按 `PVE_CI_ALERT_CMD` 投递去重后的告警；由 `deploy/lxc/pve-ci-watch.timer` 每 5 分钟跑 |
 | `passwd` | 自助改口令（server 模式；成功后当前会话与该账号全部 PAT 立即吊销） |
 | `user add\|list\|disable\|enable\|password` | 本地账号管理（server 模式，需 org 管理员） |
 | `cluster add` / `clusters` | 注册集群 / 列出集群（server 模式，需 org 管理员） |

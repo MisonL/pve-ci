@@ -1,0 +1,14 @@
+[Unit]
+Description=every-5-minute pve-ci health and backup watch
+
+[Timer]
+# 起机后 2 分钟先跑一次（覆盖「重启完没人看」的窗口），之后按活跃间隔轮询。
+OnBootSec=2min
+OnUnitActiveSec=5min
+# 抖动避免与 03:30 的备份整点对齐、也避免多实例同时打 readyz。
+RandomizedDelaySec=20s
+AccuracySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
