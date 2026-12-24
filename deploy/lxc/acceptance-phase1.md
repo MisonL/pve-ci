@@ -305,10 +305,18 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 - 终跑 `20261223T233818-hellowin-a625a1b8`（二进制 commit `dee3de9`，`--force`）：
   `state=done`、`status=passed`；`timings={build:2,boot:71,steps:52,teardown:14}`；
   `cleanup={destroyed:true,isoDeleted:true}`、`checks` 全 true；`attestation.preChecksSha=44117fff…`
-  （该值是 guest 上 `C:\ci\evidence\prechecks.json` 的内容哈希，与旧 run 的 `3183ca9d…` 不同；
-  `prechecks.json` 由部署的 `dee3de9` 二进制内嵌的新 `pre-checks.ps1` 生成）；步骤：
+  （该值是 guest 上 `C:\ci\evidence\prechecks.json` 的内容哈希，文件含 nonce 与 LastBootUpTime 等
+  运行期证据，每个 run 不同，不是脚本哈希；新 `pre-checks.ps1` 内嵌于 `dee3de9` 二进制）；步骤：
   `net-gateway` exit 0（ping 198.51.100.1 2/2 应答，验证 input ICMP 规则与新 guest 防火墙）、
   `egress-blocked` exit 1（ping 223.5.5.5 2 发 0 收；跑前宿主已确认管理网可达 223.5.5.5）、
   `run-exe` exit 0（`hello-win ok: 10.0.26300 arch=amd64`，asserts 2）。
   事件含 `clone_started`/`destroy_issued`/`destroyed`/`iso_delete_issued`/`iso_deleted`；
   归档 `run artifacts` 下载 sha `e44a87ff…` 与服务端一致，归档内无 `PVEAPIToken=` 原文。
+
+- 终版二进制 `df38c10`（回评修复：步骤脚本 `rm -f`、超时诊断按耗时判定、拒绝 <1s timeout、
+  `version.DisplayLine`；sha `b2b0a668…`，前版 `dee3de9` 备份为 `/usr/local/bin/pve-ci.before-final`）
+  重部署后复跑 `20261224T003455-hellowin-15c12317`：同样 `passed`；`timings={build:2,boot:71,steps:53,teardown:14}`；
+  `cleanup={destroyed:true,isoDeleted:true}`、`checks` 全 true；`preChecksSha=ea282b96…`；步骤
+  `net-gateway` exit 0、`egress-blocked` exit 1、`run-exe` exit 0（asserts 2，输出
+  `hello-win ok: 10.0.26300 arch=amd64`）；事件含 `clone_started`/`destroy_issued`/`destroyed`/
+  `iso_delete_issued`/`iso_deleted`；归档 `run artifacts` sha `25c9b090…` 与服务端一致，无 `PVEAPIToken=`。
