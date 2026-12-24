@@ -427,9 +427,12 @@ func buildScript(doc *ciDoc) (string, error) {
 		num := fmt.Sprintf("%d", i+1)
 		marker := "PVECI_STEP_EOF_" + num + "_" + hex.EncodeToString(sum[:4])
 		b.WriteString("_rc=0\n")
+		b.WriteString("_t0=$SECONDS\n")
 		fmt.Fprintf(&b, "cat > .pve-ci-step-%s.sh <<'%s'\n%s\n%s\n", num, marker, step, marker)
 		fmt.Fprintf(&b, "timeout -k 5 %d bash .pve-ci-step-%s.sh || _rc=$?\n", secs, num)
-		fmt.Fprintf(&b, "if [ $_rc -eq 124 ] || [ $_rc -eq 137 ]; then echo 'pve-ci: build step %s timed out after %ds' >&2; fi\n", id, secs)
+		fmt.Fprintf(&b, "if [ $_rc -eq 124 ] || [ $_rc -eq 137 ]; then\n")
+		fmt.Fprintf(&b, "  if [ $((SECONDS - _t0)) -ge %d ]; then echo 'pve-ci: build step %s timed out after %ds' >&2; else echo 'pve-ci: build step %s exited with code '\"$_rc\" >&2; fi\n", secs, id, secs, id)
+		b.WriteString("fi\n")
 		fmt.Fprintf(&b, "rm -f .pve-ci-step-%s.sh\n", num)
 		b.WriteString("if [ $_rc -eq 0 ]; then :; else exit $_rc; fi\n")
 	}
@@ -449,7 +452,7 @@ func sanitizeStepID(id string) string {
 }
 
 // stepTimeoutSeconds 把 ci.json 的 build[].timeout 换算成脚本里的秒数。
-// 非正数或解析不了的写法一律按配置错误拒绝：静默忽略等于给用户一个假的超时保证。
+// 小于 1s 或解析不了的写法一律按配置错误拒绝：静默忽略等于给用户一个假的超时保证。
 func stepTimeoutSeconds(raw string) (int, error) {
 	d, err := time.ParseDuration(raw)
 	if err != nil {

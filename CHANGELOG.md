@@ -138,7 +138,8 @@
 - Round-4 回评收尾：`stepTimeoutSeconds` 拒绝 <1s 的超时（`int(d.Seconds())` 会把 `500ms` 取整成
   0，而 `timeout 0` 反而禁用超时）；限时步骤执行后删掉 `.pve-ci-step-<n>.sh`；`--version` 输出抽到
   `version.DisplayLine` 并补测试；验收记录去掉真实网关 FQDN（改 `<domain>` 占位）、修正 §6.7 引用与
-  `preChecksSha` 口径，测试夹具改用通用私网地址。
+  `preChecksSha` 口径，测试夹具改用通用私网地址；超时诊断结合运行时长——只有实际耗时达到预算才报
+  `timed out after <n>s`，步骤自退 124/137 报 `exited with code <n>`。
 - 构建步骤超时回归（Round-3 `f60d1c4` 引入，Round-4 真机验收暴露）：`buildScript` 给
   `build[].timeout` 套的 Git Bash 后台 `sleep` 监视器会让 Windows OpenSSH 等到该子进程退出才
   关闭会话，每次限时构建都拖满整段预算（真机：`go build` 533ms 完成后 ssh 仍挂 180s，verdict

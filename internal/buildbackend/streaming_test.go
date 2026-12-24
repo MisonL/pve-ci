@@ -450,3 +450,38 @@ func TestDownloadProductsDrainsTrailingTarPadding(t *testing.T) {
 		t.Fatalf("product = %q, want %q", got, payload)
 	}
 }
+
+// 步骤自身以 124/137 退出（或外部 SIGKILL）时不能被说成 timed out：
+// 只有实际耗时达到预算才报 timed out，否则如实报 exited with code。
+func TestBuildScriptQuickExit124IsNotReportedAsTimeout(t *testing.T) {
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("no coreutils timeout on this host")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var doc ciDoc
+	if err := json.Unmarshal([]byte(`{"build":[{"id":"self124","cmd":"exit 124","timeout":"90s"}]}`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	script, err := buildScript(&doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "build.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "build.sh")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("step exiting 124 must fail the script, output:\n%s", out)
+	}
+	if strings.Contains(string(out), "timed out after") {
+		t.Fatalf("quick exit 124 mislabeled as timeout:\n%s", out)
+	}
+	if !strings.Contains(string(out), "exited with code 124") {
+		t.Fatalf("missing accurate exit-code diagnostic:\n%s", out)
+	}
+}
