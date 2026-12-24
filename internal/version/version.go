@@ -1,7 +1,10 @@
 // Package version 由 Makefile 经 ldflags 注入 Version；ContractVersion 是 skill/CLI 契约自检位。
 package version
 
-import "runtime/debug"
+import (
+	"fmt"
+	"runtime/debug"
+)
 
 var Version = "dev"
 
@@ -20,4 +23,13 @@ func Commit() string {
 		}
 	}
 	return ""
+}
+
+// DisplayLine 是 `pve-ci --version` 的唯一输出格式：有 commit 时附 7 位 commit，
+// 无 vcs 信息（外部源码 go run 等）则只到 contract。
+func DisplayLine(commit string) string {
+	if commit != "" {
+		return fmt.Sprintf("%s (contract %s, commit %s)", Version, ContractVersion, commit)
+	}
+	return fmt.Sprintf("%s (contract %s)", Version, ContractVersion)
 }

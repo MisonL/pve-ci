@@ -887,7 +887,7 @@ func TestPrivateRangeREsRespectOctetBoundaries(t *testing.T) {
 		}
 	}
 	// 测试夹具运行时拼接：仓库审计/本扫描不允许源码里出现内网地址字面量。
-	for _, want := range []string{"10." + "0.0.1", "10." + "1.2", "172.16." + "84.251", "192.168." + "1.1",
+	for _, want := range []string{"10." + "0.0.1", "10." + "1.2", "172.20." + "0.1", "192.168." + "1.1",
 		"10." + "*.1.2", "100.64." + "0.1", "fd" + "00::1", "fe80" + "::1"} {
 		matched := false
 		for _, re := range res {

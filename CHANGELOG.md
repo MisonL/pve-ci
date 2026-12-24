@@ -135,17 +135,21 @@
 
 ### Fixed
 
+- Round-4 回评收尾：`stepTimeoutSeconds` 拒绝 <1s 的超时（`int(d.Seconds())` 会把 `500ms` 取整成
+  0，而 `timeout 0` 反而禁用超时）；限时步骤执行后删掉 `.pve-ci-step-<n>.sh`；`--version` 输出抽到
+  `version.DisplayLine` 并补测试；验收记录去掉真实网关 FQDN（改 `<domain>` 占位）、修正 §6.7 引用与
+  `preChecksSha` 口径，测试夹具改用通用私网地址。
 - 构建步骤超时回归（Round-3 `f60d1c4` 引入，Round-4 真机验收暴露）：`buildScript` 给
   `build[].timeout` 套的 Git Bash 后台 `sleep` 监视器会让 Windows OpenSSH 等到该子进程退出才
   关闭会话，每次限时构建都拖满整段预算（真机：`go build` 533ms 完成后 ssh 仍挂 180s，verdict
-  被误判 `build_infra_failed` 重试 3 次）。改为前台 coreutils `timeout -k 5 <secs>` 包装
+  被误判 `build_infra_failed`，3 次 attempt（重试 2 次））。改为前台 coreutils `timeout -k 5 <secs>` 包装
   （限时步骤体写进 `.pve-ci-step-<n>.sh`，heredoc 终止符带步骤体哈希），超时按进程组结束并输出
   `pve-ci: build step <id> timed out after <n>s`；`TestBuildScriptTimeoutKillsHungStep` 实跑验证按时
   终止，脚本契约不再允许后台监视器。
 - 产物下载闭合管道竞态（Round-4 真机验收暴露）：`downloadProducts` 在 `extractProducts` 读到 tar
   EOF 后立刻关读端，而 Windows 系统 tar 会把归档补齐到 10KiB 记录边界；写侧写填充字节时拿到
   `io.ErrClosedPipe`，整次构建被误判 `build_infra_failed`（真机 `20261223T181001-hellowin-5632ac75`：
-  构建 1s 成功却报 closed pipe）。成功路径先 `io.Copy(io.Discard, pr)` 排空余量再关读端；
+  构建约 2s（timings.build=2）完成却报 closed pipe）。成功路径先 `io.Copy(io.Discard, pr)` 排空余量再关读端；
   `TestDownloadProductsDrainsTrailingTarPadding` 以延迟写填充复现（先红后绿）。
 - 第四轮全维度复评（infra 网络 / 控制器宿主备份 / 文档账本 / 测试强度，Claude Code 四路独立评审）：
   - 网关隔离再收口：`nftables.conf` 的 `input` eth1 放行改为 IPv4-only，DNS/ICMP echo 限定目标

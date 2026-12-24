@@ -245,7 +245,7 @@ func TestBuildScriptWrapsStepWithItsOwnTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"timeout -k 5 90 bash .pve-ci-step-1.sh", "build step compile timed out after 90s", "exit $_rc"} {
+	for _, want := range []string{"timeout -k 5 90 bash .pve-ci-step-1.sh", "rm -f .pve-ci-step-1.sh", "build step compile timed out after 90s", "exit $_rc"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
 		}
@@ -313,7 +313,7 @@ func TestBuildScriptTimeoutKillsHungStep(t *testing.T) {
 
 // 解析不了的/非正的超时值必须报错（按配置问题归类），不能退回「不限」。
 func TestBuildScriptRejectsBadTimeout(t *testing.T) {
-	for _, raw := range []string{"0s", "-5m", "twelve"} {
+	for _, raw := range []string{"0s", "-5m", "500ms", "12ns", "twelve"} {
 		var doc ciDoc
 		if err := json.Unmarshal([]byte(`{"build":[{"id":"compile","cmd":"go build","timeout":"`+raw+`"}]}`), &doc); err != nil {
 			t.Fatal(err)
@@ -408,7 +408,7 @@ func TestWindowsBuildCleanupResidueNotSwallowedOnBuildFailure(t *testing.T) {
 // bsdtar（Windows 系统 tar）把产物 tar 补齐到 10KiB 记录边界；Go 的 tar.Reader
 // 在两道 EOF 零块处就停，剩下的填充字节还在管道里。downloadProducts 此前读完 tar
 // 立刻关读端，写侧 goroutine 下一笔填充写进已关管道得到 io.ErrClosedPipe，整次构建
-// 被误判成 build_infra_failed（真机 20261223T181001 复现：构建本身 1s 成功）。
+// 被误判成 build_infra_failed（真机 20261223T181001 复现：构建本身约 2s 成功）。
 func TestDownloadProductsDrainsTrailingTarPadding(t *testing.T) {
 	payload := []byte("payload")
 	buf := &bytes.Buffer{}

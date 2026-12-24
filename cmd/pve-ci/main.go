@@ -44,11 +44,7 @@ func main() {
 	args := flag.Args()
 	switch {
 	case *showVersion:
-		if c := version.Commit(); c != "" {
-			fmt.Printf("%s (contract %s, commit %s)\n", version.Version, version.ContractVersion, c)
-		} else {
-			fmt.Printf("%s (contract %s)\n", version.Version, version.ContractVersion)
-		}
+		fmt.Println(version.DisplayLine(version.Commit()))
 	case len(args) >= 2 && args[0] == "template" && args[1] == "verify":
 		os.Exit(runTemplateVerify(args[2:]))
 	case len(args) >= 1 && args[0] == "skill":

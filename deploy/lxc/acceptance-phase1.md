@@ -157,7 +157,7 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 部署 `b775eeb` 后核对状态目录：`ci-*.iso` 与 `work/` 条目已被扫掉；
 崩溃时留下的三个**旧格式** `staging-<随机>` 目录（04:44 / 05:05 / 06:23）仍在，
 这正是设计如此——名字里没有 runID，程序不会去猜它属于谁。它们是一次性的历史残留，
-由验收收尾手工删除（见 §6.5）；此后任何崩溃都会留下可归属的名字，由 `Reconcile` 自动回收。
+由验收收尾手工删除（见 §6.7）；此后任何崩溃都会留下可归属的名字，由 `Reconcile` 自动回收。
 
 ### 6.4 补测两行矩阵暴露的三个缺陷（2026-12-17 下午）
 
@@ -276,8 +276,8 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   `ip saddr { controller, host } ip daddr 198.51.100.0/24`）、`dnsmasq-pve-ci.conf`（加
   `no-hosts`）、`99-pve-ci.conf`（eth1 `disable_ipv6=1`、`all.forwarding=0`）。验证：
   `nft list chain inet filter input/forward` 与仓库一致；`sysctl net.ipv6.conf.eth1.disable_ipv6=1`、
-  `ip -6 addr show eth1` 空；dnsmasq 仅 IPv4 绑定（`198.51.100.1:53`、`0.0.0.0%eth1:67` 与 loopback）；
-  `nslookup pve-ci-gw.mison.local 198.51.100.1` 返回 REFUSED（`/etc/hosts` 不再泄漏给测试网）。
+  `ip -6 addr show eth1` 空；dnsmasq 非 loopback 只绑 IPv4（`198.51.100.1:53`、`0.0.0.0%eth1:67`；loopback 另有 `127.0.0.1:53` 与 `[::1]:53`）；
+  `nslookup pve-ci-gw.<domain> 198.51.100.1` 返回 REFUSED（`/etc/hosts` 不再泄漏给测试网）。
   备份：`/root/pre-r4b-20261224/{nftables.conf,dnsmasq.conf,99-pve-ci.conf}`。
 - PVE 宿主：`/etc/network/interfaces` 的 vmbr-ci 段加
   `post-up sysctl -q -w net.ipv6.conf.vmbr-ci.disable_ipv6=1` 并立即生效（`ip -6 addr show vmbr-ci` 无
@@ -305,7 +305,8 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 - 终跑 `20261223T233818-hellowin-a625a1b8`（二进制 commit `dee3de9`，`--force`）：
   `state=done`、`status=passed`；`timings={build:2,boot:71,steps:52,teardown:14}`；
   `cleanup={destroyed:true,isoDeleted:true}`、`checks` 全 true；`attestation.preChecksSha=44117fff…`
-  （新 `pre-checks.ps1`，含 `pve-ci-icmp-echo` 规则）；步骤：
+  （该值是 guest 上 `C:\ci\evidence\prechecks.json` 的内容哈希，与旧 run 的 `3183ca9d…` 不同；
+  `prechecks.json` 由部署的 `dee3de9` 二进制内嵌的新 `pre-checks.ps1` 生成）；步骤：
   `net-gateway` exit 0（ping 198.51.100.1 2/2 应答，验证 input ICMP 规则与新 guest 防火墙）、
   `egress-blocked` exit 1（ping 223.5.5.5 2 发 0 收；跑前宿主已确认管理网可达 223.5.5.5）、
   `run-exe` exit 0（`hello-win ok: 10.0.26300 arch=amd64`，asserts 2）。

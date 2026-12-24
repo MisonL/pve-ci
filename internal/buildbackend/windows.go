@@ -430,6 +430,7 @@ func buildScript(doc *ciDoc) (string, error) {
 		fmt.Fprintf(&b, "cat > .pve-ci-step-%s.sh <<'%s'\n%s\n%s\n", num, marker, step, marker)
 		fmt.Fprintf(&b, "timeout -k 5 %d bash .pve-ci-step-%s.sh || _rc=$?\n", secs, num)
 		fmt.Fprintf(&b, "if [ $_rc -eq 124 ] || [ $_rc -eq 137 ]; then echo 'pve-ci: build step %s timed out after %ds' >&2; fi\n", id, secs)
+		fmt.Fprintf(&b, "rm -f .pve-ci-step-%s.sh\n", num)
 		b.WriteString("if [ $_rc -eq 0 ]; then :; else exit $_rc; fi\n")
 	}
 	return b.String(), nil
@@ -454,8 +455,9 @@ func stepTimeoutSeconds(raw string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%w: build step timeout %q: %v", ErrConfigInvalid, raw, err)
 	}
-	if d <= 0 {
-		return 0, fmt.Errorf("%w: build step timeout %q must be positive", ErrConfigInvalid, raw)
+	if d < time.Second {
+		// 子秒值会被 int() 取整成 0，而 `timeout 0` 表示禁用超时——必须拒绝，不能静默失守。
+		return 0, fmt.Errorf("%w: build step timeout %q must be at least 1s", ErrConfigInvalid, raw)
 	}
 	return int(d.Seconds()), nil
 }
