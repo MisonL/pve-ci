@@ -108,7 +108,7 @@ git clone https://github.com/MisonL/pve-ci.git && cd pve-ci
 | `config publish --project <p>` | 发布 ci.json（server 模式，服务端校验并返回 sha） |
 | `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式）：`create --out <文件>` 把明文写进 0600 文件、stdout 只留 id；`list --all` 清点全组织 PAT（需 org 管理员） |
 | `project create\|list\|delete` | 项目创建/列出/删除（server 模式，需相应角色；`list` 只回调用方可见的项目） |
-| `project member list\|add\|remove --project <p>` | 项目成员与角色（server 模式，需项目 admin；`add` 用 `--user <id> --role viewer\|runner\|maintainer\|admin`） |
+| `project member list\|add\|remove --project <p>` | 项目成员与角色（server 模式，需该项目的 admin，org 管理员亦可；`add` 用 `--user <id> --role viewer\|runner\|maintainer\|admin`） |
 | `whoami` | 当前凭据的身份与 PAT 作用域（server 模式；审计只记 actor，共用凭据时用它确认「我是谁」） |
 | `info` | server 握手：版本、契约号、`degraded`（server 模式；无需凭据，新机器上第一条该跑的命令） |
 | `watch` | 健康巡检（server 模式）：查 `/readyz` 的 `degraded`/`status` 与备份集新鲜度，异常退 20 并按 `PVE_CI_ALERT_CMD` 投递去重后的告警；由 `deploy/lxc/pve-ci-watch.timer` 每 5 分钟跑 |
@@ -144,35 +144,28 @@ pve-ci run cancel --run-id <id>
 pve-ci run get --run-id <id>
 ```
 
-服务端是自签证书，`login` 与其余远程命令都要带 `--cacert <server-ca.pem>`（或把证书装进系统信任库），
-否则报 `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
-登录得到的会话 12 小时到期、空闲 2 小时失效，`401 unauthenticated` 就重新登录。给 agent 或
-无人值守用应签发项目 PAT：管理员 `pve-ci token create --project <project> --role runner --out <文件>`
-（默认 90 天；明文只写进那个 0600 文件，不带 `--out` 才会打到 stdout——它会进终端记录和 agent
-transcript，别那样用），再用 `--token <pat>` 或环境变量 `PVE_CI_TOKEN` 认证。
-成员与角色由项目 admin 维护：`pve-ci project member add --project <project> --user <id> --role runner`。
-改自己的口令用 `pve-ci passwd`，它会把该账号的会话和全部 PAT 一起吊销，agent 侧要重发 PAT。
-`clusters` / `capacity` / `user list` / `token list`
-的输出本身已是 JSON，不接受 `--json`；`run logs` / `run artifacts` 是流式字节，也不适用 `--json`。
-每份 run 只有一份归档（`run artifacts` 取的就是它），没有第二个附件序号可取。
-
-CA 也可以用环境变量固定：`PVE_CI_CACERT=<server-ca.pem>`（显式 `--cacert` 优先）。项目 id 用
-`pve-ci project list` 确认——`run list --project <名字>` 对未知项目同样回空数组、退出码 0，不能拿它
-判断项目是否存在。`capacity` 的 `allocations` 值：org 管理员在没有分配时看到 `null`，其余角色看到 `[]`。
-
-给 agent 或无人值守接入时，把三件凭据放进进程环境，命令就不用再带旗标：
+服务端是自签证书，远程命令都要带 `--cacert <server-ca.pem>`（或环境变量 `PVE_CI_CACERT`，显式旗标优先），
+否则只报 `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
+会话 12 小时到期、空闲 2 小时失效；agent 与无人值守应签发项目 PAT：
+`pve-ci token create --project <project> --role runner --out <文件>`——明文只落进那个 0600 文件，
+不带 `--out` 才会打到 stdout（它会进终端记录和 agent transcript，别那样用）。三件凭据进了环境，
+命令就零旗标：
 
 ```bash
 set -a; . ~/.config/pve-ci/agent.env; set +a   # PVE_CI_SERVER / PVE_CI_TOKEN / PVE_CI_CACERT，文件 0600
-pve-ci project list
 pve-ci snapshot upload --project <project> --file /tmp/src.tar
 pve-ci run submit --project <project> --tar-sha <tarSha> --config-sha <服务端返回的 sha>
 pve-ci run wait --run-id <id> --timeout 15m
 ```
 
-runner 角色的 PAT 可以提交、等待、读日志、取消自己的 run，但**发布 ci.json 与账号管理会被拒（403）**：
-配置由有 `publish_config` 角色的人发布，`--config-sha` 取 `config publish` 输出的第一个 sha（服务端记录号，
-不是括号里那个 local 文件哈希）。这条边界是故意的——agent 拿不到改断言的能力，就不会把红跑成绿。
+两条最容易踩的口径：`--config-sha` 取 `config publish` 输出的**第一个** sha（服务端记录号，不是括号里
+那个 local 文件哈希）；`run list --project <名字>` 对不存在的项目同样回空数组、退出码 0，项目名一律用
+`pve-ci project list` 查。runner 角色的 PAT 可以提交、等待、读日志、取消自己的 run，但**发布 ci.json
+与账号管理会被拒（403）**——这条边界是故意的，agent 拿不到改断言的能力，就不会把红跑成绿。
+
+角色矩阵、新项目接入七步、成员管理与 `passwd` 的连带吊销见 [`docs/usage.md`](docs/usage.md)。
+`clusters` / `capacity` / `user list` / `token list` 的输出本身已是 JSON，不接受 `--json`；
+`run logs` / `run artifacts` 是流式字节，也不适用 `--json`。每份 run 只有一份归档，没有第二个附件序号可取。
 
 `run wait` 的退出码与 verdict 的 `failureClass` 使用同一张 failureClass 语义表，但 `cancelled` 有入口差异：本地 `run` 进程收到 SIGINT 返回 130，服务端记录的取消（`run wait` 的 `cancelled` 结论）返回 20；`run cancel` 本身只发出取消请求，成功返回 0，取消结果由之后的 `run wait` / `run get` 反映。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
 

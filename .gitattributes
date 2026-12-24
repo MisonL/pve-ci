@@ -22,6 +22,9 @@ scripts/audit-local.txt text eol=lf
 # CRLF 会让 systemd 解析时带上 \r，也会让 YAML/TOML 解析器在 CI 上行为不同。
 *.service text eol=lf
 *.timer text eol=lf
+# systemd EnvironmentFile 按行取值：CRLF 会把 \r 带进变量值（curl 目标、命令串都会多一个尾字符），
+# 而且报错很难看（403/连接失败而不是"配置有 \r"）。示例与真实 env 文件一律钉 LF。
+*.env.example text eol=lf
 # 网络资产（nftables/dnsmasq/sysctl/网桥片段）由 Linux 侧按行解析，CRLF 会让它们解析失败。
 deploy/network/** text eol=lf
 *.tmpl text eol=lf

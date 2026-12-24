@@ -85,7 +85,7 @@ skill_contract_version: 2
 | 失败排障 | verdict → `run logs` / `run events`（只读脱敏视图）→ 用户同意后才 `--keep-on-failure` 重跑 |
 | 取归档 | `pve-ci run artifacts --run-id <id> --out <file|->`（一期每份 run 只有一份归档 tar，服务端只服务 index 1；取不到第二份不是丢件） |
 | 回收 | server：`pve-ci reap --server <url> --dry-run`（预览）；v1：`pve-ci reap --local`。`--execute --yes` 仅调度器角色（非交互 + `PVE_CI_SCHEDULER_ROLE=scheduler`） |
-| 身份与成员 | 我是谁、这枚 PAT scoped 到哪：`pve-ci whoami`；改自己口令：`pve-ci passwd`（会吊销全部旧凭据）；项目成员：`pve-ci project member list --project <p>` / `project member add --project <p> --user <u> --role <r>` / `project member remove --project <p> --user <u>`（需项目 admin） |
+| 身份与成员 | 我是谁、这枚 PAT scoped 到哪：`pve-ci whoami`；改自己口令：`pve-ci passwd`（会吊销全部旧凭据）；项目成员：`pve-ci project member list --project <p>` / `project member add --project <p> --user <u> --role <r>` / `project member remove --project <p> --user <u>`（需该项目 admin，org 管理员亦可） |
 | 账号/令牌/审计 | 账号 `pve-ci user list\|disable\|enable\|password`、PAT `pve-ci token create --project <p> --out <文件>`、`token list --project <p>`、`token list --all`、`token revoke --project <p> --id <t>`（均需 org 管理员）；`pve-ci audit --server <url> [--project <p>] --json`（需 read_audit，管理员默认有）；`pve-ci logout` 是当前账号自己的会话，不需要管理员 |
 
 ## 5 配方

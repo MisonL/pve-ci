@@ -90,6 +90,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
    （`alertError`）。按 §1 的建议给 timer 存活本身留一条外部检查。
 7. **无 Windows 客户端**：状态锁用 POSIX `flock`，Windows 上跑不了 CLI（见 README「安装」）。
    需要时先把 `internal/lock`、`internal/source`、`internal/pipeline` 的锁换成跨平台实现。
-8. **`auth.Action` 里的 `reap` / `destroy` / `manage_clusters` 目前没有引用点**：这些门禁实际由
+8. **产物只有校验和，没有签名或构建溯源**：`SHA256SUMS` 与二进制由同一条流水线产出，能挡下载损坏、
+   截断和"附件被换了一半"，挡不住整条 Release（含 `SHA256SUMS`）被替换。要更强的供应链保证需要
+   cosign/sigstore 签名或 SLSA attestation，一期不做；对完整性有硬要求的使用方在此之前应自行
+   固定 commit（`pve-ci --version` 里的 commit 号）并从自己信任的镜像取包。
+9. **`auth.Action` 里的 `reap` / `destroy` / `manage_clusters` 目前没有引用点**：这些门禁实际由
    "是否 org 管理员"的直接判断实现（`internal/server/handlers_admin.go`）。行为是对的，但读角色表
    会误以为它们按项目角色授予——改这块时先看 handler，别按常量表推断。

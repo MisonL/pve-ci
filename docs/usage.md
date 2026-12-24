@@ -21,6 +21,8 @@ PAT 的有效权限是 `min(令牌角色, 项目角色)`，org 管理员不受�
 组织角色只有 `viewer|runner|admin` 三种（`user add --org` 会拒其它值）；`maintainer` 只是项目角色，
 拿它建号会得到一个组织权限全空的账号。**runner 不能发布 ci.json**——这条边界故意挡住
 「agent 自己改断言再跑绿」，配置由人发布，agent 只拿 sha 提交。
+**org 管理员绕过项目角色**：鉴权先看 org 角色，是 admin 就放行所有项目动作（`internal/server/server.go` 的 `can`），
+所以上表里的「项目 admin 才能做」的事，org 管理员不做成员也能做。
 
 有几件事不是项目角色管的，走 org 管理员：`user *`、`project create|delete`、`cluster add`、
 `clusters`（清单含节点地址）、`token list --all`、`reap`、`audit` 的服务端读权限（需 `read_audit`，
@@ -116,7 +118,9 @@ pve-ci run cancel --run-id <id>                          # 发取消请求，结
 pve-ci capacity                                          # 水位与在跑的分配
 ```
 
-step id 从 `run get` 的 `verdict.steps` 或 `run events` 里取。归档与日志都有保留期（失败归档按天保留、
+step id 从 `run get` 的 `verdict.steps` 或 `run events` 里取。`capacity` 的 `allocations` 有两种空值：
+org 管理员在没有分配时看到 `null`，其余角色看到 `[]`——按长度判断时别把两者当不同状态。
+归档与日志都有保留期（失败归档按天保留、
 日志轮转 50MiB/5 份/14 天，源码快照无引用且超 7 天回收），要长期留存就把 tar 拉走。
 
 ## 4 给 agent / CI 接入
