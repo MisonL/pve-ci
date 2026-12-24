@@ -439,6 +439,23 @@ func (c *Client) CreateProject(ctx context.Context, id, name string) ([]byte, er
 	return c.json(ctx, http.MethodPost, "/v1/projects", map[string]string{"id": id, "name": name}, nil)
 }
 
+// ListMembers 列项目成员（需 manage_members 或 org 管理员）。
+func (c *Client) ListMembers(ctx context.Context, project string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, projectPath(project)+"/members", nil, nil)
+}
+
+// AddMember 把账号加进项目并给项目角色。
+func (c *Client) AddMember(ctx context.Context, project, userID, role string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, projectPath(project)+"/members",
+		map[string]string{"userId": userID, "role": role}, nil)
+}
+
+// RemoveMember 把账号移出项目；它的 PAT 不会因此作废，但要等令牌到期或显式吊销。
+func (c *Client) RemoveMember(ctx context.Context, project, userID string) error {
+	_, _, err := c.do(ctx, http.MethodDelete, projectPath(project)+"/members/"+url.PathEscape(userID), nil, "", nil)
+	return err
+}
+
 func (c *Client) DeleteProject(ctx context.Context, id string) error {
 	_, _, err := c.do(ctx, http.MethodDelete, projectPath(id), nil, "", nil)
 	return err
@@ -519,6 +536,17 @@ func (c *Client) AdminCreateUser(ctx context.Context, name, password, role strin
 func userPath(id string) string { return "/v1/admin/users/" + url.PathEscape(id) }
 
 // ListUsers 列组织账号（仅组织管理员）。
+// WhoAmI 取当前凭据的身份（PAT 时含 scoped 项目与角色）。
+func (c *Client) WhoAmI(ctx context.Context) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, "/v1/me", nil, nil)
+}
+
+// ChangeOwnPassword 自助轮换口令；成功后当前会话与该账号的全部 PAT 都会被服务端吊销。
+func (c *Client) ChangeOwnPassword(ctx context.Context, current, password string) ([]byte, error) {
+	return c.json(ctx, http.MethodPost, "/v1/me/password",
+		map[string]string{"currentPassword": current, "password": password}, nil)
+}
+
 func (c *Client) ListUsers(ctx context.Context) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/admin/users", nil, nil)
 }

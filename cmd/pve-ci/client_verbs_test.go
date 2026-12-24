@@ -313,6 +313,158 @@ func TestClientConfigCacertEnv(t *testing.T) {
 	}
 }
 
+// 自助改口令的 CLI 入口：当前口令与新口令都从 stdin 读（不进 argv，`ps` 看不到），
+// 弱口令在本地就拦下，省一次往返也让操作者立刻看到原因。
+func TestPasswdVerbSendsCurrentAndNew(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"id":"u_admin","sessionsRevoked":true}`))
+	feedStdin(t, "old-password-123\nnew-password-456\n")
+	var stderr string
+	stdout := captureStdout(t, func() {
+		stderr = captureStderr(t, func() {
+			if code := runPasswd([]string{"--server", rs.url()}); code != 0 {
+				t.Fatalf("exit = %d, want 0", code)
+			}
+		})
+	})
+	if !rs.seen("POST /v1/me/password") {
+		t.Fatalf("requests = %v, want POST /v1/me/password", rs.requests())
+	}
+	rs.mu.Lock()
+	body := rs.bodies[0]
+	rs.mu.Unlock()
+	if !strings.Contains(body, "old-password-123") || !strings.Contains(body, "new-password-456") {
+		t.Fatalf("body = %q, want currentPassword and password", body)
+	}
+	// stdout 只留机器可读的 JSON；提示走 stderr。改完旧凭据全失效，不提示的话用户会以为会话还在。
+	if !strings.Contains(stdout, "sessionsRevoked") {
+		t.Fatalf("stdout = %q, want the server JSON body only", stdout)
+	}
+	if !strings.Contains(stderr, "login") {
+		t.Fatalf("stderr = %q, want a re-login hint", stderr)
+	}
+}
+
+func TestPasswdRejectsWeakLocally(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, nil)
+	feedStdin(t, "old-password-123\nshort\n")
+	stderr := captureStderr(t, func() {
+		if code := runPasswd([]string{"--server", rs.url()}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+	if !strings.Contains(stderr, "8") {
+		t.Fatalf("stderr = %q, want the minimum length stated", stderr)
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
+// 服务端拒绝（当前口令不对，403）必须透成非零退出并说明原因，不能报成功。
+func TestPasswdPropagatesBadCredentials(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"code":"bad_credentials","message":"current password is wrong"}`))
+	})
+	feedStdin(t, "wrong-old-1234\nnew-password-456\n")
+	captureStderr(t, func() {
+		if code := runPasswd([]string{"--server", rs.url()}); code != 30 {
+			t.Errorf("exit = %d, want 30", code)
+		}
+	})
+}
+
+// 审计只记 actor，不记 token id：拿 PAT 的 agent 必须先能问出「我是谁、这枚令牌 scoped 到哪」，
+// 否则多个 agent 共用凭据时归因只能靠猜。
+func TestWhoAmIVerb(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"id":"u_svc","name":"svc-ci","credential":"token","tokenProject":"hello-win","tokenRole":"runner"}`))
+	out := captureStdout(t, func() {
+		if code := runWhoami([]string{"--server", rs.url()}); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+	})
+	if !rs.seen("GET /v1/me") {
+		t.Fatalf("requests = %v, want GET /v1/me", rs.requests())
+	}
+	if !strings.Contains(out, "svc-ci") || !strings.Contains(out, "hello-win") {
+		t.Fatalf("stdout = %q, want the identity body", out)
+	}
+}
+
+// 发布给团队用的第一个硬缺口：成员管理只有 HTTP 路由（server.go:227-229），CLI 与只读 UI 都没有
+
+// 入口，加同事进项目只能手工调 API——违反「不得绕过 CLI」。
+func TestProjectMemberVerbs(t *testing.T) {
+	isolateClientEnv(t)
+	cases := []struct {
+		name string
+		call func(url string) int
+		want string
+	}{
+		{"list", func(u string) int { return runProject([]string{"member", "list", "--project", "p1", "--server", u}) }, "GET /v1/projects/p1/members"},
+		{"add", func(u string) int {
+			return runProject([]string{"member", "add", "--project", "p1", "--user", "u_runner", "--role", "runner", "--server", u})
+		}, "POST /v1/projects/p1/members"},
+		{"remove", func(u string) int {
+			return runProject([]string{"member", "remove", "--project", "p1", "--user", "u_runner", "--server", u})
+		}, "DELETE /v1/projects/p1/members/u_runner"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := startRec(t, jsonHandler(`{"ok":true}`))
+			captureStdout(t, func() {
+				if code := tc.call(rs.url()); code != 0 {
+					t.Fatalf("exit = %d, want 0", code)
+				}
+			})
+			if !rs.seen(tc.want) {
+				t.Fatalf("requests = %v, want %s", rs.requests(), tc.want)
+			}
+		})
+	}
+}
+
+// add 的 body 必须是服务端读的字段名（userId/role），拼错就是 422 bad_member。
+func TestProjectMemberAddSendsUserIDAndRole(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{"ok":true}`))
+	captureStdout(t, func() {
+		if code := runProject([]string{"member", "add", "--project", "p1", "--user", "u_runner", "--role", "maintainer", "--server", rs.url()}); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+	})
+	rs.mu.Lock()
+	body := rs.bodies[0]
+	rs.mu.Unlock()
+	if !strings.Contains(body, `"userId":"u_runner"`) || !strings.Contains(body, `"role":"maintainer"`) {
+		t.Fatalf("body = %q, want userId and role", body)
+	}
+}
+
+// 缺 --project / --user 时不发请求：否则会把「忘了写项目」变成一次 404。
+func TestProjectMemberRejectsMissingArgs(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, nil)
+	for _, args := range [][]string{
+		{"member", "list", "--server", rs.url()},
+		{"member", "add", "--project", "p1", "--server", rs.url()},
+		{"member", "remove", "--server", rs.url()},
+	} {
+		captureStderr(t, func() {
+			if code := runProject(args); code != 30 {
+				t.Errorf("%v: exit = %d, want 30", args, code)
+			}
+		})
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
 // CLI-P3-6：run 的动词共用一个 FlagSet，此前 `run cancel --no-destroy` 会被静默接受，
 // 用户以为失败现场被保留了。
 func TestRunVerbRejectsForeignFlags(t *testing.T) {

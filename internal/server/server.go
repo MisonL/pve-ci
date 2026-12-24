@@ -208,6 +208,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/logout", s.logout)
+	// 自助身份与口令轮换（任何已认证账号，无需 org 管理员）。
+	s.mux.HandleFunc("GET /v1/me", s.whoami)
+	s.mux.HandleFunc("POST /v1/me/password", s.selfSetPassword)
 	s.mux.HandleFunc("POST /v1/source-snapshots", s.uploadSnapshot)
 	s.mux.HandleFunc("GET /v1/limits", s.limits)
 

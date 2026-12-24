@@ -200,3 +200,71 @@ func (s *Server) adminEnableUser(w http.ResponseWriter, r *http.Request) {
 	s.audit(r.Context(), sub.ID, "enable_user", u.Name, "ok", nil)
 	s.writeJSON(w, http.StatusOK, map[string]string{"id": u.ID, "status": "active"})
 }
+
+// whoami 让调用方确认自己的身份与凭据形态：审计只按 actor 记账，拿 PAT 的 agent 需要先知道
+// 「我是谁、这枚令牌 scoped 到哪个项目」，否则归因只能靠猜。
+func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	via := "session"
+	if sub.TokenProject != "" || sub.TokenRole != "" {
+		via = "token"
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"id": sub.ID, "name": sub.Name, "orgRole": sub.OrgRole,
+		"credential": via, "tokenProject": sub.TokenProject, "tokenRole": sub.TokenRole,
+	})
+}
+
+// selfSetPassword 是账号自助轮换口令的入口。一期账号形态是「bootstrap 管理员 + 邀请账号」
+// （spec §221），但只有 admin 能改口令，等于每次轮换都要找人。这里必须带当前口令：
+// 已认证只证明「拿到了凭据」，不证明「本人愿意换」。改完旧会话与旧 PAT 一并吊销
+// （Authenticator.ChangePassword → ChangePasswordTx），响应里显式说明要重新登录。
+func (s *Server) selfSetPassword(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	var body struct {
+		Current  string `json:"currentPassword"`
+		Password string `json:"password"`
+	}
+	if !s.readJSON(w, r, &body) {
+		return
+	}
+	if body.Current == "" {
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_request", "currentPassword is required")
+		return
+	}
+	u, err := s.cfg.Store.GetUserByID(r.Context(), sub.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeErr(w, http.StatusNotFound, "not_found", "user not found")
+		return
+	} else if err != nil {
+		s.internalErr(w, r, "selfSetPassword", err)
+		return
+	}
+	if verr := auth.VerifyPassword(u.PasswordHash, body.Current); verr != nil {
+		// 不写「旧口令是什么」的任何片段，只记发生了被拒的轮换尝试。
+		s.audit(r.Context(), sub.ID, "change_password_self", u.Name, "denied", nil)
+		s.writeErr(w, http.StatusForbidden, "bad_credentials", "current password is wrong")
+		return
+	}
+	if len(body.Password) < auth.MinPasswordLen {
+		s.writeErr(w, http.StatusUnprocessableEntity, "weak_password",
+			fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
+		return
+	}
+	if err := s.cfg.Auth.ChangePassword(r.Context(), u.ID, body.Password); err != nil {
+		switch {
+		case errors.Is(err, auth.ErrForbidden):
+			s.writeErr(w, http.StatusConflict, "user_disabled", "user is disabled")
+			return
+		case errors.Is(err, auth.ErrWeakPassword):
+			s.writeErr(w, http.StatusUnprocessableEntity, "weak_password",
+				fmt.Sprintf("password must be at least %d characters", auth.MinPasswordLen))
+			return
+		}
+		s.internalErr(w, r, "selfSetPassword", err)
+		return
+	}
+	s.audit(r.Context(), sub.ID, "change_password_self", u.Name, "ok", map[string]any{"credentialsRevoked": true})
+	s.writeJSON(w, http.StatusOK, map[string]any{"id": u.ID, "sessionsRevoked": true, "tokensRevoked": true,
+		"next": "re-login or issue a new PAT: pve-ci login --server <url> --name <account> --cacert <ca>"})
+}

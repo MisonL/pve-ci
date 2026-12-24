@@ -483,8 +483,11 @@ func runUserAdd(args []string) int {
 
 func runProject(args []string) int {
 	if len(args) == 0 {
-		eprintln("usage: pve-ci project create|list|delete")
+		eprintln("usage: pve-ci project create|list|delete|member list|member add|member remove")
 		return 30
+	}
+	if args[0] == "member" {
+		return runProjectMember(args[1:])
 	}
 	switch args[0] {
 	case "list":
@@ -559,6 +562,79 @@ func runProject(args []string) int {
 	default:
 		eprintln("unknown project subcommand", args[0])
 		return 30
+	}
+}
+
+// runProjectMember 管理项目成员。三条路由一直有（server.go:227-229），但只读 UI 与 CLI 都
+// 没有入口，加同事进项目只能手工调 API——那违反「不得绕过 CLI」，也没法被审计。
+// 旗标按动词分别定义：`list` 上出现 --user/--role 就当未知旗标拒掉，不静默接受拼错的命令行。
+func runProjectMember(args []string) int {
+	if len(args) == 0 {
+		eprintln("usage: pve-ci project member list|add|remove --project <p> [--user <userId>] [--role <r>]")
+		return 30
+	}
+	verb, rest := args[0], args[1:]
+	switch verb {
+	case "list", "add", "remove":
+	default:
+		eprintln("unknown project member subcommand", verb)
+		return 30
+	}
+	fs := flag.NewFlagSet("project member "+verb, flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	project := fs.String("project", "", "project id")
+	var user *string
+	var role *string
+	if verb != "list" {
+		user = fs.String("user", "", "user id (取 `pve-ci user list` 的 id)")
+	}
+	if verb == "add" {
+		role = fs.String("role", "runner", "project role (viewer|runner|maintainer|admin)")
+	}
+	fs.Parse(rest)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *project == "" {
+		eprintln("project member " + verb + ": --project required")
+		return 30
+	}
+	ctx := context.Background()
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln(err)
+		return 30
+	}
+	switch verb {
+	case "list":
+		b, err := c.ListMembers(ctx, *project)
+		if err != nil {
+			eprintln("project member list:", err)
+			return serverErrorExit(err)
+		}
+		return printJSON(b)
+	case "add":
+		if *user == "" {
+			eprintln("project member add: --user required（id 用 `pve-ci user list` 取）")
+			return 30
+		}
+		b, err := c.AddMember(ctx, *project, *user, *role)
+		if err != nil {
+			eprintln("project member add:", err)
+			return serverErrorExit(err)
+		}
+		return printJSON(b)
+	default:
+		if *user == "" {
+			eprintln("project member remove: --user required（id 用 `pve-ci user list` 取）")
+			return 30
+		}
+		if err := c.RemoveMember(ctx, *project, *user); err != nil {
+			eprintln("project member remove:", err)
+			return serverErrorExit(err)
+		}
+		fmt.Println("removed")
+		return 0
 	}
 }
 
@@ -1236,4 +1312,100 @@ func remoteRunVerb(v string) bool {
 func offlineUserAddPermanent(err error) bool {
 	return errors.Is(err, auth.ErrForbidden) || errors.Is(err, auth.ErrBadUserName) ||
 		errors.Is(err, auth.ErrWeakPassword) || errors.Is(err, store.ErrDuplicateUser)
+}
+
+// runWhoami 打印当前凭据的身份与 PAT 作用域。审计只按 actor 记账、不含 token id，
+// 所以共用凭据的 agent 需要能自己问出「我是谁、这枚令牌 scoped 到哪个项目」。
+func runWhoami(args []string) int {
+	fs := flag.NewFlagSet("whoami", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("whoami:", err)
+		return 30
+	}
+	b, err := c.WhoAmI(context.Background())
+	if err != nil {
+		eprintln("whoami:", err)
+		return serverErrorExit(err)
+	}
+	return printJSON(b)
+}
+
+// readTwoPasswords 读「当前口令 + 新口令」。不能复用两次 readPassword：那条路径每次都
+// 新建 bufio.Reader，第一次读会把后面的行连缓冲一起吞掉（非 TTY 下第二行直接丢）。
+func readTwoPasswords() (string, string, error) {
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		eprint("current password: ")
+		cur, cerr := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if cerr != nil {
+			return "", "", cerr
+		}
+		eprint("new password: ")
+		nw, nerr := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if nerr != nil {
+			return "", "", nerr
+		}
+		return string(cur), string(nw), nil
+	}
+	br := bufio.NewReader(io.LimitReader(os.Stdin, 8192))
+	read := func(what string) (string, error) {
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		s := strings.TrimRight(line, "\r\n")
+		if s == "" {
+			return "", fmt.Errorf("empty %s", what)
+		}
+		return s, nil
+	}
+	cur, err := read("current password")
+	if err != nil {
+		return "", "", err
+	}
+	nw, err := read("new password")
+	if err != nil {
+		return "", "", err
+	}
+	return cur, nw, nil
+}
+
+// runPasswd 自助轮换自己的口令。口令只从 stdin/终端读，不进 argv（`ps` 能看到命令行）。
+// 成功后当前会话与该账号的全部 PAT 立即失效，所以要提示重新登录/重发 PAT。
+func runPasswd(args []string) int {
+	fs := flag.NewFlagSet("passwd", flag.ExitOnError)
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	cur, nw, err := readTwoPasswords()
+	if err != nil {
+		eprintln("passwd:", err)
+		return 30
+	}
+	if len(nw) < auth.MinPasswordLen {
+		eprintf("passwd: 新口令至少 %d 个字符\n", auth.MinPasswordLen)
+		return 30
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		eprintln("passwd:", err)
+		return 30
+	}
+	b, err := c.ChangeOwnPassword(context.Background(), cur, nw)
+	if err != nil {
+		eprintln("passwd:", err)
+		return serverErrorExit(err)
+	}
+	fmt.Print(string(b))
+	eprintln("passwd: 旧会话与旧 PAT 已吊销，请重新 `pve-ci login`，agent 侧要重发 PAT")
+	return 0
 }
