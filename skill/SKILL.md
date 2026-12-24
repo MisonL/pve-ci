@@ -1,7 +1,7 @@
 ---
 name: pve-ci
 description: 用 pve-ci CLI 在 PVE 上跑一次性 Windows VM 回归（触发词：pve-ci、PVE 回归、nightly、测试机、server 模式回归）。可执行拒绝条件：ESXi 用 esxi skill；永不输出裸 ssh/qm/pvesh 命令；永不修改 ledger/ci.json 断言；永不加 --skiplist/--force 类绕旗标。
-skill_contract_version: 1
+skill_contract_version: 2
 ---
 
 # pve-ci

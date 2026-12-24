@@ -54,7 +54,7 @@ jobs:
             *-*) extra="--prerelease" ;;   # 预发布不进 latest 语义，按 SemVer 标成 prerelease
           esac
           gh release create "${GITHUB_REF_NAME}" \
-            --draft ${extra} \
+            --draft --verify-tag ${extra} \
             --title "pve-ci ${GITHUB_REF_NAME}" \
             --notes-file notes.md \
             dist/*

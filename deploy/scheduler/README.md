@@ -47,3 +47,14 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.pve-ci.nightly.pli
 ```
 
 `supervisor` 的 plist 由 `pve-ci supervisor install` 生成（会一并创建 state 目录与日志目录）。
+
+## 与 v3 server 模式的关系
+
+这批资产服务的是 **v1 本地流程**（单机账本 + 直连宿主）。v3 server 一期**没有内置调度器**：
+夜间回归由外部 cron/CI 直接走 server 动词（`snapshot upload` → `run submit` → `run wait`），
+队列与串行 lane 由服务端负责（设计文档把调度器放在二期）。
+
+健康与备份的巡检不在这里——那是 `deploy/lxc/pve-ci-watch.service` + `.timer` 跑 `pve-ci watch`。
+两者的投递约定相同（告警 JSON 从 stdin 进 `PVE_CI_ALERT_CMD`），但数据来源完全不同：
+`watch-alerts.sh` 读 state dir 下的 `alerts/*.json` 文件，`watch` 是现场探 `/readyz` 与备份目录。
+不要把 v1 的 watcher 装到 LXC 上"补告警"——它在 server 部署里永远扫不到东西，看起来像一切正常。

@@ -27,7 +27,7 @@ ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest �
 ```sh
 sha256sum -c SHA256SUMS      # macOS 没有 sha256sum 时用：shasum -a 256 -c SHA256SUMS
 install -m 0755 pve-ci-<version>-<os>-<arch> /usr/local/bin/pve-ci
-pve-ci --version             # 形如：0.1.0 (contract 1, commit 21aaee7)
+pve-ci --version             # 形如：0.1.0 (contract 2, commit 1a2b3c4)
 ```
 
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
@@ -200,7 +200,7 @@ scripts/guestbuild/  模板构建期脚本（构建 runbook 见 scripts/guestbui
 deploy/              systemd/launchd/cron、LXC 部署单元与告警巡检（pve-ci-watch）
 skill/               随仓库分发的 agent skill
 examples/            示例项目（Windows 专属小程序 + ci.json）
-docs/                使用者（usage.md）与运维（operations.md）手册
+docs/                文档地图（README.md）、使用者（usage.md）与运维（operations.md）手册
 docs/superpowers/    设计与实施计划
 ```
 

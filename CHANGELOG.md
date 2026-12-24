@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-24
+
+第一个公开发布版。形态是 v3 一期的 server 模式：`pve-ci server` 单进程 + SQLite 状态库 + 本地账号与
+项目角色 + HTTP API + 只读 Web UI，后端是一台 Windows CI 构建机与一台 PVE 宿主；随仓库分发 agent skill。
+破坏性变更：无（此前没有对外发布过版本，`0.1.0` 之前只有内部使用）。v1 本地流程（单机账本 + 直连
+宿主 SSH）保留可用但已标记退休，见 README 附录；两者不要共用状态目录。
+产物：`pve-ci-0.1.0-darwin-amd64`、`-darwin-arm64`、`-linux-amd64`、`-linux-arm64` 与 `SHA256SUMS`；
+不提供 Windows 二进制（原因见下）。
+
 ### Added
 
 - 发布文档与依赖巡检补齐：`SECURITY.md` 加「受支持版本」表（0.x 预发布不支持安全修复、契约号怎么看）、
@@ -109,6 +118,15 @@
 
 ### Changed
 
+- 契约号 `1` → `2`（`internal/version.ContractVersion` 与 skill 的 `skill_contract_version`）。
+  理由不是协议变了——HTTP 侧只做了加法（`/readyz` 多两个字段、`GET /v1/runs` 多一个 `offset`），
+  旧客户端打新服务端仍然可用；理由是 **skill 手册开始写旧构建上不存在的旗标与动词**
+  （`info` / `watch` / `project member` / `whoami` / `passwd` / `run list --offset` /
+  `token create --out` / `token list --all`）。让 agent 拿新手册去撞 `flag provided but not defined`
+  正是这个位要挡的事：不匹配时 `pve-ci skill check` 直接拒绝配对。
+  `internal/version/version_test.go` 里硬编码的 contract 值按设计要随 bump 手改——那是有意的
+  「改一次要 conscious」门禁。生产控制器若还在跑旧二进制，`info`/`watch` 读不到 `contract` 字段，
+  不会误报不一致（见 §5 的说明），升级控制器后自然对齐。
 - README 快速开始改成 server 模式优先：先「连到现有 server」（login → `info` / `project list` /
   `capacity` / 提交一轮），再「从零部署」指向 install.md；v1 本地流程整段移到文末附录并写明已退休。
   此前第一屏教的是 `preflight --ci-file` + `run --ci-file`，而工作站上这两条在 v3 部署里必然失败

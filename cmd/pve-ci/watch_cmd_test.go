@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MisonL/pve-ci/internal/version"
 )
 
 // 一期部署里唯一的生产告警是 systemd 的 OnFailure（单元失败才记一行 journal），
@@ -16,10 +18,12 @@ import (
 // 变成一次带退出码的巡检，异常时按 PVE_CI_ALERT_CMD 投递，由 timer 定期跑。
 
 // readyzBody 造 /readyz 响应；contract 为空表示服务端没这个字段（旧版本）。
-func readyzBody(status string, degraded bool, contract string, version string) string {
+// 健康用例传 version.ContractVersion：契约号会随发布递增，写死会让这些用例在下一次
+// bump 时静默变成「契约不一致」的用例。
+func readyzBody(status string, degraded bool, contract string, ver string) string {
 	extra := ""
 	if contract != "" {
-		extra = `,"version":"` + version + `","contract":"` + contract + `"`
+		extra = `,"version":"` + ver + `","contract":"` + contract + `"`
 	}
 	return `{"status":"` + status + `","degraded":` + boolLit(degraded) + extra + `}`
 }
@@ -62,7 +66,7 @@ func touchMarker(t *testing.T) (cmd string, marker string) {
 
 func TestWatchHealthyExitsZeroAndDoesNotAlert(t *testing.T) {
 	isolateClientEnv(t)
-	rs := startRec(t, jsonHandler(readyzBody("ready", false, "1", "0.1.0")))
+	rs := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
 	cmd, marker := touchMarker(t)
 	t.Setenv("PVE_CI_ALERT_CMD", cmd)
 	var code int
@@ -85,7 +89,7 @@ func TestWatchHealthyExitsZeroAndDoesNotAlert(t *testing.T) {
 
 func TestWatchReportsDegradedAndAlerts(t *testing.T) {
 	isolateClientEnv(t)
-	rs := startRec(t, jsonHandler(readyzBody("ready", true, "1", "0.1.0")))
+	rs := startRec(t, jsonHandler(readyzBody("ready", true, version.ContractVersion, "0.1.0")))
 	cmd, marker := touchMarker(t)
 	t.Setenv("PVE_CI_ALERT_CMD", cmd)
 	var code int
@@ -112,7 +116,7 @@ func TestWatchReportsDegradedAndAlerts(t *testing.T) {
 func TestWatchWithoutAlertCmdStillFails(t *testing.T) {
 	isolateClientEnv(t)
 	t.Setenv("PVE_CI_ALERT_CMD", "")
-	rs := startRec(t, jsonHandler(readyzBody("ready", true, "1", "0.1.0")))
+	rs := startRec(t, jsonHandler(readyzBody("ready", true, version.ContractVersion, "0.1.0")))
 	var code int
 	var stdout string
 	stderr := captureStderr(t, func() {
@@ -172,7 +176,7 @@ func TestWatchServerUnreachableIsFailure(t *testing.T) {
 // 备份集过期是「静默失去恢复能力」，必须比 run 失败更早被发现。
 func TestWatchStaleBackupIsFailure(t *testing.T) {
 	isolateClientEnv(t)
-	rs := startRec(t, jsonHandler(readyzBody("ready", false, "1", "0.1.0")))
+	rs := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
 	var code int
 	out := captureStdout(t, func() {
 		code = runWatch([]string{"--server", rs.url(), "--backups", freshBackups(t, 48*time.Hour), "--max-age", "26h"})
@@ -190,7 +194,7 @@ func TestWatchStaleBackupIsFailure(t *testing.T) {
 
 func TestWatchMissingBackupDirIsFailure(t *testing.T) {
 	isolateClientEnv(t)
-	rs := startRec(t, jsonHandler(readyzBody("ready", false, "1", "0.1.0")))
+	rs := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
 	var code int
 	out := captureStdout(t, func() {
 		code = runWatch([]string{"--server", rs.url(), "--backups", filepath.Join(t.TempDir(), "nope")})
@@ -241,7 +245,7 @@ func TestWatchAlertIsDedupedThenRepeated(t *testing.T) {
 	isolateClientEnv(t)
 	cmd, _ := touchMarker(t)
 	t.Setenv("PVE_CI_ALERT_CMD", cmd)
-	rs := startRec(t, jsonHandler(readyzBody("ready", true, "1", "0.1.0")))
+	rs := startRec(t, jsonHandler(readyzBody("ready", true, version.ContractVersion, "0.1.0")))
 	backups := freshBackups(t, time.Minute)
 	var first, second, third int
 	firstOut := captureStdout(t, func() {
@@ -271,8 +275,8 @@ func TestWatchAlertIsDedupedThenRepeated(t *testing.T) {
 func TestWatchResetsStateWhenHealthyAgain(t *testing.T) {
 	isolateClientEnv(t)
 	backups := freshBackups(t, time.Minute)
-	bad := startRec(t, jsonHandler(readyzBody("ready", true, "1", "0.1.0")))
-	good := startRec(t, jsonHandler(readyzBody("ready", false, "1", "0.1.0")))
+	bad := startRec(t, jsonHandler(readyzBody("ready", true, version.ContractVersion, "0.1.0")))
+	good := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
 	t.Setenv("PVE_CI_ALERT_CMD", "")
 	captureStdout(t, func() { _ = runWatch([]string{"--server", bad.url(), "--backups", backups}) })
 	var code int

@@ -9,10 +9,10 @@ func TestDisplayLine(t *testing.T) {
 	old := Version
 	Version = "0.1.0"
 	defer func() { Version = old }()
-	if got, want := DisplayLine("abcdef1"), "0.1.0 (contract 1, commit abcdef1)"; got != want {
+	if got, want := DisplayLine("abcdef1"), "0.1.0 (contract 2, commit abcdef1)"; got != want {
 		t.Fatalf("DisplayLine(commit) = %q, want %q", got, want)
 	}
-	if got, want := DisplayLine(""), "0.1.0 (contract 1)"; got != want {
+	if got, want := DisplayLine(""), "0.1.0 (contract 2)"; got != want {
 		t.Fatalf("DisplayLine(no commit) = %q, want %q", got, want)
 	}
 }
