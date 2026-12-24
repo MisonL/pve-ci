@@ -28,6 +28,10 @@ paths = [
   '''^internal/archive/stream_equiv_test\.go$''',
   '''^internal/archive/upid_redact_test\.go$''',
   '''^cmd/pve-ci/client_token_test\.go$''',
+  # 历史夹具：e149ab8 的 r2srv_test.go、3317e0e 的 account_rules_test.go 曾字面量写假口令
+  # （之后改成运行时拼接），这两条只为让历史提交的扫描放行，跟下面两条 regexes 配对。
+  '''^internal/server/r2srv_test\.go$''',
+  '''^internal/server/account_rules_test\.go$''',
   # v3 计划文档里的合成示例（脱敏规则演示用），只放行下面 regexes 命中的那一类字面量。
   '''^docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1\.md$''',
 ]
@@ -43,4 +47,7 @@ regexes = [
   # 历史夹具：d8ef47e 之前 redact_test.go 用字面量假 reap token 写在这里，
   # 之后改成运行时 strings.Repeat。当前树已不含该字面量，这条只为让历史扫描放行。
   '''0123456789abcdef0123456789abcdef''',
+  # 历史夹具字面量（与上面两条 paths 配对）：当前树已不含，只为让历史提交的扫描放行。
+  '''pw-second-123''',
+  '''pw-long-12345''',
 ]

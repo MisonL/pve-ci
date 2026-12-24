@@ -135,6 +135,10 @@
 
 ### Fixed
 
+- 密钥扫描误报收口：`internal/server/r2srv_test.go` 与 `account_rules_test.go` 的假口令夹具改为
+  运行时拼接（不再整段字面量），`.gitleaks.toml` 的 AND allowlist 为历史提交（e149ab8、3317e0e）
+  补上对应路径与字面量配对；此前集中推送后 CI 的 secrets job 报 `generic-api-key` 误报，
+  修复后全历史扫描 0 命中。
 - Round-4 回评收尾：`stepTimeoutSeconds` 拒绝 <1s 的超时（`int(d.Seconds())` 会把 `500ms` 取整成
   0，而 `timeout 0` 反而禁用超时）；限时步骤执行后删掉 `.pve-ci-step-<n>.sh`；`--version` 输出抽到
   `version.DisplayLine` 并补测试；验收记录去掉真实网关 FQDN（改 `<domain>` 占位）、修正 §6.7 引用与
