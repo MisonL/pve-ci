@@ -133,6 +133,8 @@ docs/superpowers/   设计与实施计划
   - 计划：`docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`
   - 部署：`deploy/lxc/README.md`、`deploy/lxc/install.md`
   - 验收记录：`deploy/lxc/acceptance-phase1.md`
+  - 评审：2026-12-24 完成多轮全维度复评（代码/资产/测试、基础设施与生产、文档与仓库卫生），
+    P0–P3 清零；问题与处置见 `CHANGELOG.md`，真机复验见 `deploy/lxc/acceptance-phase1.md` §6。
 
 ## 约定
 

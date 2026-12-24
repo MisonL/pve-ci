@@ -8,6 +8,11 @@
 - destroy 后 config 消失不代表卷已回收；以卷清单核对为准。
 - 别在 Mac 睡眠/断电窗口跑长任务；supervisor 每分钟兜底，但 run 优先。
 - 同一步骤集内禁止多步共用同一 logPath：见证头可校验，但正文串味会污染 notContains 断言（引擎无法区分内容归属）。
+- 构建步骤的限时在构建机上生效：步骤体写成 `.pve-ci-step-<n>.sh` 由前台 coreutils `timeout -k 5 <secs>`
+  执行、跑完即删；`build[].timeout` 必须 ≥1s，更小或解析不了的写法判 `config_invalid`（不重试）。
+  别改回后台 `sleep` 监视器——Windows OpenSSH 要等所有子进程退出才关会话，挂住的步骤会把连接占到整步
+  超时并被误判 `build_infra_failed`（真机 180s 假超时）。未跑满时限就以 124/137 退出时报
+  `exited with code`，不自称超时。
 - guest 路径命名契约分两套谓词，不要混用：
   - `logPath`、`stdoutLog`、`assert.fileExists`/`fileAbsent`、`assert.recordProbe`（拼在
     `C:\ci\evidence\` 下）、`assert.powershell.script`（拼在 `C:\ci\` 下）与 guest 读路径

@@ -14,7 +14,7 @@
 | 20 | build_infra_failed | true | 构建机不可达/超时/回传失败；CLI 按预算自动重试（预留 VMID 不变，未进 VM） |
 | 22 | (queue/lock) | false | 已有 leader；mode=attach 等结果或排队 |
 | 30 | (schema) | false | ci.json/参数校验失败；按 stderr 修配置，不应重试 |
-| 30 | config_invalid | false | 服务端解析/校验 ci.json 失败；不占 VM，修配置后重新提交 |
+| 30 | config_invalid | false | 服务端解析/校验 ci.json 失败（含 `build[].timeout` 小于 1s 或解析不了的写法）；不占 VM，修配置后重新提交 |
 | 40 | (preflight) | false | 按 references/preflight.md 逐项处置 |
 | 130 | cancelled | false | 本地 run 进程收到 SIGINT；确认 teardown 完成后重跑 |
 | 4 | (escape) | false | 逃生舱预览；需 --execute --yes 才执行 |
