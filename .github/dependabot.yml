@@ -4,3 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+  # Go 依赖也要有更新可见性：CI 里跑 gitleaks/审计，但不跑漏洞扫描，
+  # 至少让 dependabot 把 modernc.org/sqlite 这类底层库的新版本摆到眼前。
+  # open-pull-requests-limit 压小，避免小仓库被 PR 淹没；合并与否由人判断。
+  - package-ecosystem: "gom"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3

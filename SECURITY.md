@@ -22,6 +22,34 @@
 - **宿主动作只走 wrapper**：客户端不得绕过 CLI 直接 `ssh`/`qm`/`pvesh`；`pve-ci-host` 白名单动词 +
   sudoers `env_keep SSH_ORIGINAL_COMMAND` 是整套约束的前提，改动 wrapper 需同步契约测试。
 - **回收证据**：只有 900–999 且标记 HMAC 有效、绑定本 vmid 的 VM 才会被销毁；标记对不上时保留现场。
+- **告警通道是一次命令执行**：`pve-ci-watch.service` 以 `pve-ci` 身份执行 `PVE_CI_ALERT_CMD`
+  （命令串按空白切分成 argv 直接 exec，不经 shell）。它属于**运维配置**而不是用户输入：谁能写
+  `/etc/pve-ci/watch.env`，谁就能让巡检每次异常时执行一条命令——所以该文件必须 0600、属主 root 或
+  `pve-ci`，且不要把带凭据的 URL 写进去（`ps` 与 journal 都可能看到参数）。投递载荷只含巡检自身的
+  JSON（findings/版本/备份年龄），不含 run 原文或日志内容。
+
+## 受支持版本
+
+| 版本 | 状态 | 安全修复 |
+| --- | --- | --- |
+| 最新稳定版（见 Releases 与 `CHANGELOG.md`） | 支持 | 是 |
+| 上一个次版本 | 尽力 | 仅在未发布破坏性变更且修复可回填时 |
+| `0.x` 的预发布（`-beta.N`） | 不支持 | 否，直接升到最新预发布或稳定版 |
+
+0.x 阶段接口可能变（`CHANGELOG.md` 会写清影响与迁移）；契约兼容位由 `pve-ci info` 的 `contract`
+与 `pve-ci skill check` 暴露，不一致时先对齐版本再排障。
+
+## 取产物与校验
+
+只从 GitHub Releases 取二进制，附件里带 `SHA256SUMS`：
+
+```sh
+sha256sum -c SHA256SUMS          # macOS: shasum -a 256 -c SHA256SUMS
+```
+
+`.github/workflows/release.yml` 在发布前会先建 draft、再从 Release **逐份回读**附件重算校验和，
+对不上就不 publish。校验失败或附件缺失时不要"先装上试试"——按供应链事件处理：停部署、留下来源链接与
+下载时间，按上面的私密渠道报告。
 
 ## 已知残余风险
 
