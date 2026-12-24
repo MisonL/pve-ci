@@ -6,6 +6,18 @@
 
 ### Added
 
+- 发布链路（此前仓库没有任何对外发布入口：无 tag、无 Release、无产物，`make` 只有 build/test/vet）：
+  `make dist` 交叉编译 darwin/amd64、darwin/arm64、linux/amd64、linux/arm64 四份自包含二进制
+  （`CGO_ENABLED=0`、`-trimpath`、版本号经 ldflags 注入）并生成 `dist/SHA256SUMS`；
+  `.github/workflows/release.yml` 在推 `v*` tag 时依次跑测试、通用化审计、tag 与 `VERSION` 一致性核对、
+  构建、本地校验和、生成 Release Notes，**先建 draft**，再逐份从 Release 回读附件重算校验和，全部对上才
+  publish（附件集合与 `dist/` 不一致就停下）。`scripts/release-notes.sh` 从 `CHANGELOG.md` 取该版本段落，
+  段落缺失即退出 1——宁可发布失败，也不发一个没有变更说明的 Release。
+  issue 模板（bug 报告要复现/期望/实际/退出码/影响范围，功能请求要场景/不做什么/验收判据）、
+  PR 模板（验证清单含逐项退出码）与 `.github/ISSUE_TEMPLATE/config.yml`（安全漏洞走私密渠道）一并补上。
+  一期**不出 Windows 二进制**：`internal/lock`、`internal/source`、`internal/pipeline` 的状态锁用 POSIX
+  `syscall.Flock`，Windows 没有该符号（交叉编译直接失败），控制机按 README 前置是 macOS/Linux。
+
 - 成员/身份/口令的入口（一期只有 HTTP 路由，没有 CLI，也没有 UI 落点）：`pve-ci project member list|add|remove`
   （按动词收旗标，`list` 带 `--role` 属用法错误）、`pve-ci whoami`（当前凭据身份与 PAT 作用域——审计只记
   actor、不记 token id，共用凭据时必须能自己问出「我是谁、scoped 到哪个项目」）、`pve-ci passwd`

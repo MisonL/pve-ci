@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞
+    url: https://github.com/MisonL/pve-ci/security/advisories/new
+    about: 凭据泄露、越权、归档脱敏失效等走私密报告，不要开公开 issue（见 SECURITY.md）
+  - name: 部署与运维说明
+    url: https://github.com/MisonL/pve-ci/blob/main/deploy/lxc/install.md
+    about: 控制器安装、备份恢复、TLS 与告警的 runbook；先按它排查，仍不通再提 issue

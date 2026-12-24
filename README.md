@@ -18,20 +18,38 @@ ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest �
 - **销毁证明**：成功路径断言 VM 与临时 ISO 都已被删除并留痕；`--keep-on-failure` 才保留现场。
 - **结果缓存与 spare**：同源同配置命中缓存直接出结论；空闲时预热 spare VM 缩短冷启动。
 
-## 快速开始
+## 安装
 
-前置：
+发布产物挂在 GitHub Releases 上：每个版本给出 `pve-ci-<version>-darwin-amd64`、`-darwin-arm64`、
+`-linux-amd64`、`-linux-arm64` 四份自包含二进制（`CGO_ENABLED=0` 静态构建，无运行时依赖）与 `SHA256SUMS`。
+取本机这一份和校验文件下来，先验再装：
 
-- Go 1.27+
-- 一台 Proxmox VE 节点，已建好 Windows 模板 VM，并按 `deploy/pve-host/README.md` 装好受限的宿主 wrapper
-- 控制机（macOS 或 Linux）能经 SSH 连到该节点（所有 PVE 操作都走 wrapper 动词，不经 8006 API）
+```sh
+sha256sum -c SHA256SUMS      # macOS 没有 sha256sum 时用：shasum -a 256 -c SHA256SUMS
+install -m 0755 pve-ci-<version>-<os>-<arch> /usr/local/bin/pve-ci
+pve-ci --version             # 形如：0.1.0 (contract 1, commit 21aaee7)
+```
+
+一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
+`internal/pipeline`），Windows 上没有该符号。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
+
+源码构建（Go 1.27+）：
 
 ```bash
 git clone https://github.com/MisonL/pve-ci.git
 cd pve-ci
-make build                     # 产出 dist/pve-ci
+make build                   # 产出 dist/pve-ci（本机平台一份）
+make dist                    # 产出上面四个平台的二进制 + dist/SHA256SUMS
 dist/pve-ci --version
 ```
+
+## 快速开始
+
+前置：
+
+- Go 1.27+（源码构建时）
+- 一台 Proxmox VE 节点，已建好 Windows 模板 VM，并按 `deploy/pve-host/README.md` 装好受限的宿主 wrapper
+- 控制机（macOS 或 Linux）能经 SSH 连到该节点（所有 PVE 操作都走 wrapper 动词，不经 8006 API）
 
 配置与凭据只落在本机，不进仓库：
 

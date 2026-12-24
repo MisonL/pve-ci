@@ -1,0 +1,83 @@
+name: release
+
+# 推 v* tag 即触发：打 tag 是人的动作，等于发布批准；这条流水线负责把产物构建一次、
+# 校验一次、先存 draft、逐份回读校验通过后才 publish。任何一步失败就停，不带半成品上线。
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: test
+        run: go test ./...
+      - name: genericness audit
+        run: scripts/audit-generic.sh
+      - name: tag must match VERSION
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$(cat VERSION)" ]; then
+            echo "release blocked: tag ${GITHUB_REF_NAME} 指向 ${version}，VERSION 是 $(cat VERSION)" >&2
+            echo "  先改 VERSION 并提交，再打 tag；不要移动或复用已发布的 tag。" >&2
+            exit 1
+          fi
+      - name: build artifacts
+        run: make dist
+      - name: verify checksums before upload
+        run: |
+          set -eu
+          cd dist
+          sha256sum -c SHA256SUMS
+      - name: release notes
+        run: scripts/release-notes.sh "${GITHUB_REF_NAME}" > notes.md
+      - name: create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          extra=""
+          case "${GITHUB_REF_NAME}" in
+            *-*) extra="--prerelease" ;;   # 预发布不进 latest 语义，按 SemVer 标成 prerelease
+          esac
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft ${extra} \
+            --title "pve-ci ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            dist/*
+      - name: verify published assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          cd "${GITHUB_WORKSPACE}"
+          ls dist | sort > /tmp/want.txt
+          gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[].name' | sort > /tmp/got.txt
+          if ! diff -u /tmp/want.txt /tmp/got.txt; then
+            echo "release blocked: Release 附件与 dist/ 不一致" >&2
+            exit 1
+          fi
+          # 回读校验：确认 Release 上存下来的字节与 make dist 的产物一致（不是本地文件自证）。
+          rm -rf /tmp/from-release && mkdir -p /tmp/from-release
+          gh release download "${GITHUB_REF_NAME}" --pattern '*' --dir /tmp/from-release
+          (cd /tmp/from-release && sha256sum -c "${GITHUB_WORKSPACE}/dist/SHA256SUMS")
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release edit "${GITHUB_REF_NAME}" --draft=false
+          echo "published ${GITHUB_REF_NAME}: $(gh release view "${GITHUB_REF_NAME}" --json url --jq .url)"

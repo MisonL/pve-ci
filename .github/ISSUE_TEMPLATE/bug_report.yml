@@ -1,0 +1,74 @@
+name: Bug 报告
+description: 命令、服务端或部署流程的行为与文档或期望不一致
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提单前先搜一遍既有 issue，别重复。安全漏洞走 `SECURITY.md` 的私密渠道，不要在这里写利用细节。
+        **贴日志/verdict 前先脱敏**：PAT、口令、内网主机名、归档原文都不要原样贴（`run logs` 的默认视图已脱敏，
+        直接贴那个）。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 运行 `pve-ci --version` 并整行粘贴（含 contract 与 commit，缺 commit 说明是源码构建）
+      placeholder: 0.1.0 (contract 1, commit abc1234)
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 使用的模式
+      options:
+        - server 模式（v3，连控制器）
+        - 本地模式（v1，单机账本）
+        - 部署/运维（LXC、systemd、备份、TLS）
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 控制机环境
+      description: OS 与架构，以及是人工终端还是 agent/CI 无人值守
+      placeholder: macOS 26.5 arm64，Claude Code agent 会话
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 怎么复现
+      description: 从干净状态开始的完整命令序列，一条一行；能给最小复现最好
+      value: |
+        1. `pve-ci ...`
+        2. `pve-ci ...`
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望是什么
+      description: 按文档应当发生什么（写清引用哪份文档/哪一节）
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际是什么
+      description: 退出码 + stdout/stderr 原文（脱敏后）。只说"报错了"无法定位
+      value: |
+        退出码：
+        输出：
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: 影响范围
+      description: 影响谁、多频繁、有没有绕过的办法（绕过办法写出来能帮后来人）
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 日志与证据
+      description: run id、verdict JSON、归档摘要（`X-Archive-SHA256`）等可核对的标识；贴内容前先脱敏

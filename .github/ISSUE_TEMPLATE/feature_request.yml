@@ -1,0 +1,52 @@
+name: 功能请求
+description: 想让 pve-ci 支持的新能力
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        写清楚场景，而不只是"加个旗标"。一期（server 模式）刻意不含调度器、多集群、webhook/SSE、
+        OIDC 与配额（见 `docs/superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md`），
+        请求落在这些上面时请注明你的替代方案，否则容易被归到"设计上不做"。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 什么场景
+      description: 谁在什么环境下遇到这件事，现在怎么绕过
+    validations:
+      required: true
+  - type: textarea
+    id: want
+    attributes:
+      label: 想达到什么
+      description: 期望的入口（CLI 动词 / HTTP 路由 / UI / 部署脚本）与最终效果
+    validations:
+      required: true
+  - type: textarea
+    id: notdoing
+    attributes:
+      label: 不做什么
+      description: 明确排除的部分，避免实现时把范围越铺越大
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 有没有替代方案
+      description: 不加这个能力时你能怎么做（外部 cron、手工步骤、别的工具）
+  - type: textarea
+    id: accept
+    attributes:
+      label: 怎么算验收通过
+      description: 可执行的判据——命令、期望输出、退出码；能写成测试的更好
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及的部分
+      options:
+        - CLI（客户端命令）
+        - server（HTTP API / 账号 / 角色）
+        - worker 与流水线
+        - 部署（LXC / systemd / 备份 / TLS）
+        - 文档与 agent skill
+        - 构建后端（Windows 构建机）
