@@ -708,6 +708,47 @@ func runConfigPublish(args []string) int {
 	return 0
 }
 
+// config list 是 runner 取 --config-sha 的入口：提交 run 一定要这个值，而发布配置是
+// maintainer 的动作，agent 发不了。服务端只在我方可发布配置时才回 ci.json 原文，
+// 这里因此通常只看到 sha 与时间——这正是 runner 需要的全部。
+func runConfigList(args []string) int {
+	fs := flag.NewFlagSet("config list", flag.ExitOnError)
+	project := fs.String("project", "", "project id")
+	limit := fs.Int("limit", 0, "只看最近 N 条（服务端上限 200）")
+	offset := fs.Int("offset", 0, "跳过前 N 条")
+	server, pat, cacert := remoteFlags(fs)
+	fs.Parse(args)
+	if rejectPositional(fs) {
+		return 30
+	}
+	if *project == "" {
+		eprintln("config list: --project required")
+		return 30
+	}
+	if *limit < 0 || *offset < 0 {
+		eprintln("config list: --limit/--offset 不能为负")
+		return 30
+	}
+	c, _, _, err := newClientWithConfig(server, cacert, pat)
+	if err != nil {
+		eprintln("config list:", err)
+		return 30
+	}
+	b, err := c.ListConfigs(context.Background(), *project, *limit, *offset)
+	if err != nil {
+		eprintln("config list:", err)
+		return serverErrorExit(err)
+	}
+	os.Stdout.Write(b)
+	if !strings.HasSuffix(string(b), "\n") {
+		fmt.Println()
+	}
+	// 服务端按 created_at DESC 返回，第一条才是当前生效的配置。漏了这句，
+	// 拿列表的人有相当概率挑到旧的一条，随后每轮 run 都以 config_invalid 收场。
+	eprintln("config list: 按发布时间倒序，第一条即当前生效配置——`run submit --config-sha` 用它")
+	return 0
+}
+
 func runSnapshotUpload(args []string) int {
 	fs := flag.NewFlagSet("snapshot upload", flag.ExitOnError)
 	project := fs.String("project", "", "project id")

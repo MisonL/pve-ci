@@ -16,9 +16,10 @@
 - 项目 id 用 `pve-ci project list` 取（非 org 管理员只看到自己参与的项目）。别用
   `run list --project <名字>` 判断项目是否存在：未知项目名同样返回 `[]`、exit 0（服务端 ListRuns
   不校验项目），打错名字会被读成「没有 run 在跑、通道空闲」。
-- `run submit --config-sha` 填 `pve-ci config publish` 输出的**第一个** sha（服务端记录号）；括号里
-  `(local ...)` 那个是 ci.json 的文件哈希，填它会 `config_invalid`。ci.json 由有 publish_config 角色的人
-  发布，runner PAT 发不出去（403 是有意边界，别绕）。
+- `run submit --config-sha` 取 `pve-ci config list --project <p>` 的**第一条**（服务端按发布时间倒序，
+  第一条就是当前生效配置）。自己算哈希是错的：`config publish` 输出括号里 `(local ...)` 那个是 ci.json 的
+  文件哈希、不是服务端记录号，填它会 `config_invalid`。ci.json 由有 publish_config 角色的人发布，
+  runner PAT 发不出去（403 是有意边界，别绕）——但 runner **读得到 sha**，不需要人把值口头传过来。
 - 本机 agent 的凭据在 `~/.config/pve-ci/agent.env`（0600：`PVE_CI_SERVER` / `PVE_CI_TOKEN` /
   `PVE_CI_CACERT`）：用 `set -a; . ~/.config/pve-ci/agent.env; set +a` 注入，别 cat、别回显、也别把
   token 值写进 `--token` 命令行（`ps` 看得到）。PAT 与会话并存时 PAT 优先，会话凭据不会外发到别的 server。
@@ -42,7 +43,8 @@
   不会因此判故障，但也确实拿不到版本——别把「没有 contract 字段」读成「契约不一致」。
 - 哪些命令 runner PAT 一定撞 403（这些是设计边界，不是故障）：`clusters`（集群清单含节点地址，org 管理员
   专用）、`user list`、`token *`、`project create|delete`、`config publish`（需 publish_config）。
-  能用的发现类命令是 `info` / `project list` / `capacity` / `run list` / `whoami`。
+  能用的发现类命令是 `info` / `project list` / `capacity` / `run list` / `whoami` / `config list`
+  （后者只回 sha 与时间，配置原文 `raw` 仍要 publish_config 才看得到）。
 - 一期每份 run 只有一份归档：`GET /v1/runs/{id}/artifacts/{n}` 的路由带序号，但服务端只服务 `n=1`
   （其余 404）。CLI 因此不暴露 `--index`——一个只有合法取值的旗标是假完备，别在文档或脚本里写它。
 - guest 输出编码不假定 UTF-8：日志按声明编码解码；PS1 必须 UTF-8 BOM。

@@ -288,10 +288,14 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	id := r.PathValue("id")
-	// ci.json 内含 env 等运行配置：只对可发布配置的角色（maintainer+）开放原文。
-	if !s.can(r.Context(), sub, id, auth.ActionPublishConfig) {
+	// 列表本身放宽到 read_run：runner 提交 run 必须带 --config-sha，若只有能发布配置的角色
+	// 才读得到，agent 链路就在这一步断掉（只能靠人把 sha 口头传过去）。
+	// ci.json **原文**仍是敏感物（env、内网地址、构建命令都在里面），继续要求 publish_config。
+	canRead := s.can(r.Context(), sub, id, auth.ActionReadRun)
+	canPublish := s.can(r.Context(), sub, id, auth.ActionPublishConfig)
+	if !canRead && !canPublish {
 		s.auditDenied(r, sub.ID, "list_configs", id)
-		s.writeErr(w, http.StatusForbidden, "forbidden", "publish_config required")
+		s.writeErr(w, http.StatusForbidden, "forbidden", "read_run required")
 		return
 	}
 	// 分页上限：项目可能积累了成百上千份历史配置，每份带 raw 原文。
@@ -329,10 +333,14 @@ func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(cfgs))
 	for _, c := range cfgs {
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"project": c.Project, "sha": c.SHA, "schemaVersion": c.SchemaVersion,
-			"raw": json.RawMessage(c.Raw), "createdAt": c.CreatedAt,
-		})
+			"createdAt": c.CreatedAt,
+		}
+		if canPublish {
+			row["raw"] = json.RawMessage(c.Raw)
+		}
+		out = append(out, row)
 	}
 	s.writeJSON(w, http.StatusOK, out)
 }

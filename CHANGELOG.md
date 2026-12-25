@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- `pve-ci config list --project <p> [--limit N] [--offset M]`：列出已发布 ci.json 的 sha 与时间，
+  并把 `GET /v1/projects/{id}/ci-configs` 的门禁从 `publish_config` 放宽到 `read_run`。
+  动机是一个会卡死 agent 的断链：`run submit` 强制要 `--config-sha`，而此前唯一的官方取法是
+  先 `config publish`——那是 maintainer 动作，runner PAT 必然 403，于是 runner 角色**没有任何入口
+  能取到自己必须提交的那个值**，只能靠人把 sha 口头传过去（升级控制器后跑通链路时实测卡在这一步）。
+  sha 与发布时间不是敏感物；ci.json **原文**（`env`、内网地址、构建命令都在里面）继续要求
+  `publish_config`，所以这条不削弱「agent 改不了断言」的边界。拒绝仍写 `list_configs` 审计行。
+  契约号 2→3（新增了 skill 会写的动词，旧构建上没有）。
+
 ### Fixed
 
 - `pve-ci-watch.service` 的目标地址不再写死：`ExecStart` 原来是 `watch --server https://127.0.0.1:8165

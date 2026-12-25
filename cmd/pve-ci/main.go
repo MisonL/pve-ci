@@ -37,7 +37,7 @@ func main() {
 	}
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap [--server <url>|--local] | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit [--server <url>] | skill install|where|check | server [migrate] | login | logout | whoami | info | watch | passwd | user add|list|disable|enable|password | project create|list|delete|member | cluster add | clusters | capacity | config publish | snapshot upload | token create|revoke|list\n")
+		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap [--server <url>|--local] | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit [--server <url>] | skill install|where|check | server [migrate] | login | logout | whoami | info | watch | passwd | user add|list|disable|enable|password | project create|list|delete|member | cluster add | clusters | capacity | config publish|list | snapshot upload | token create|revoke|list\n")
 	}
 	flag.Parse()
 
@@ -91,6 +91,8 @@ func main() {
 		os.Exit(runCluster(args[1:]))
 	case len(args) >= 2 && args[0] == "config" && args[1] == "publish":
 		os.Exit(runConfigPublish(args[2:]))
+	case len(args) >= 2 && args[0] == "config" && args[1] == "list":
+		os.Exit(runConfigList(args[2:]))
 	case len(args) >= 2 && args[0] == "snapshot" && args[1] == "upload":
 		os.Exit(runSnapshotUpload(args[2:]))
 	case len(args) >= 1 && args[0] == "token":

@@ -27,7 +27,7 @@ ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest �
 ```sh
 sha256sum -c SHA256SUMS      # macOS 没有 sha256sum 时用：shasum -a 256 -c SHA256SUMS
 install -m 0755 pve-ci-<version>-<os>-<arch> /usr/local/bin/pve-ci
-pve-ci --version             # 形如：0.1.0 (contract 2, commit 1a2b3c4)
+pve-ci --version             # 形如：0.1.0 (contract 3, commit 1a2b3c4)
 ```
 
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
@@ -106,6 +106,7 @@ git clone https://github.com/MisonL/pve-ci.git && cd pve-ci
 | `skill install\|where\|check` | 安装随仓库分发的 agent skill |
 | `snapshot upload --project <p>` | 上传源码快照（server 模式，stdin 或 `--file`） |
 | `config publish --project <p>` | 发布 ci.json（server 模式，服务端校验并返回 sha） |
+| `config list --project <p>` | 列已发布配置的 sha（倒序，第一条即生效配置；runner 也能读，配置原文需 publish_config） |
 | `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式）：`create --out <文件>` 把明文写进 0600 文件、stdout 只留 id；`list --all` 清点全组织 PAT（需 org 管理员） |
 | `project create\|list\|delete` | 项目创建/列出/删除（server 模式，需相应角色；`list` 只回调用方可见的项目） |
 | `project member list\|add\|remove --project <p>` | 项目成员与角色（server 模式，需该项目的 admin，org 管理员亦可；`add` 用 `--user <id> --role viewer\|runner\|maintainer\|admin`） |
@@ -153,15 +154,17 @@ pve-ci run get --run-id <id>
 
 ```bash
 set -a; . ~/.config/pve-ci/agent.env; set +a   # PVE_CI_SERVER / PVE_CI_TOKEN / PVE_CI_CACERT，文件 0600
+pve-ci config list --project <project>            # 第一条 sha 就是 --config-sha 要填的
 pve-ci snapshot upload --project <project> --file /tmp/src.tar
-pve-ci run submit --project <project> --tar-sha <tarSha> --config-sha <服务端返回的 sha>
+pve-ci run submit --project <project> --tar-sha <tarSha> --config-sha <config list 第一条>
 pve-ci run wait --run-id <id> --timeout 15m
 ```
 
-两条最容易踩的口径：`--config-sha` 取 `config publish` 输出的**第一个** sha（服务端记录号，不是括号里
-那个 local 文件哈希）；`run list --project <名字>` 对不存在的项目同样回空数组、退出码 0，项目名一律用
-`pve-ci project list` 查。runner 角色的 PAT 可以提交、等待、读日志、取消自己的 run，但**发布 ci.json
-与账号管理会被拒（403）**——这条边界是故意的，agent 拿不到改断言的能力，就不会把红跑成绿。
+两条最容易踩的口径：`--config-sha` 取 `pve-ci config list --project <project>` 的**第一条**（服务端按
+发布时间倒序，第一条即当前生效配置；自己算文件哈希会得到括号里那个 local 值，填进去必然
+`config_invalid`）；`run list --project <名字>` 对不存在的项目同样回空数组、退出码 0，项目名一律用
+`pve-ci project list` 查。runner 角色的 PAT 可以提交、等待、读日志、取消自己的 run、读配置 sha 列表，
+但**发布 ci.json 与账号管理会被拒（403）**——这条边界是故意的，agent 拿不到改断言的能力，就不会把红跑成绿。
 
 角色矩阵、新项目接入七步、成员管理与 `passwd` 的连带吊销见 [`docs/usage.md`](docs/usage.md)。
 `clusters` / `capacity` / `user list` / `token list` 的输出本身已是 JSON，不接受 `--json`；

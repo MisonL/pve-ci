@@ -601,6 +601,23 @@ func (c *Client) AdminTokens(ctx context.Context) ([]byte, error) {
 	return c.json(ctx, http.MethodGet, "/v1/admin/tokens", nil, nil)
 }
 
+// ListConfigs 列出项目已发布的 ci.json 版本（sha 与时间）。runner 提交 run 必须带
+// configSha，而它读不到配置原文也不需要——服务端只在调用者可发布配置时才回 raw。
+func (c *Client) ListConfigs(ctx context.Context, project string, limit, offset int) ([]byte, error) {
+	path := projectPath(project) + "/ci-configs"
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		q.Set("offset", strconv.Itoa(offset))
+	}
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	return c.json(ctx, http.MethodGet, path, nil, nil)
+}
+
 // ServerInfo 读服务端的就绪探针（版本、契约号、degraded）。它不需要凭据：agent 接入
 // 的第一步、以及排障时「先确认对的是哪台 server」都走它。
 func (c *Client) ServerInfo(ctx context.Context) ([]byte, error) {

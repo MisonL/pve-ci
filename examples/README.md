@@ -25,7 +25,7 @@ pve-ci config publish --project hello-win --file examples/hello-win/ci.json
 tar -C examples/hello-win -cf /tmp/src.tar .
 pve-ci snapshot upload --project hello-win --file /tmp/src.tar
 pve-ci run submit --project hello-win --tar-sha <upload 输出的 tarSha> \
-  --config-sha <publish 输出的 sha> --force
+  --config-sha <publish 输出的 sha，或 config list 第一条> --force
 pve-ci run wait --run-id <id> --timeout 15m
 ```
 

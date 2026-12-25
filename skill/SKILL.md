@@ -1,7 +1,7 @@
 ---
 name: pve-ci
 description: 用 pve-ci CLI 在 PVE 上跑一次性 Windows VM 回归（触发词：pve-ci、PVE 回归、nightly、测试机、server 模式回归）。可执行拒绝条件：ESXi 用 esxi skill；永不输出裸 ssh/qm/pvesh 命令；永不修改 ledger/ci.json 断言；永不加 --skiplist/--force 类绕旗标。
-skill_contract_version: 2
+skill_contract_version: 3
 ---
 
 # pve-ci
@@ -36,10 +36,13 @@ skill_contract_version: 2
      真发生过一次误落屏（该令牌已吊销重铸），不要这样用。
      清点用 `pve-ci token list --project <p>`，或 `pve-ci token list --all`（org 管理员看全组织）。
      改自己的口令用 `pve-ci passwd`——成功后**当前会话和该账号全部 PAT 立即失效**，要重新登录并重发 PAT。
-3. 凭据边界（实测，别绕）：runner PAT 能提交、等待、读日志、取消自己的 run；但 `config publish` 与
-   `user list` 会 403（`publish_config required` / `org admin required`，exit 30）。也就是说
-   **ci.json 由人发布**，agent 只拿 sha 提交——这条同时挡住了「agent 自己改断言再跑绿」。
-   `--config-sha` 用 `pve-ci config publish` 输出的**第一个** sha（服务端记录号），不是括号里那个 local 文件哈希。
+3. 凭据边界（实测，别绕）：runner PAT 能提交、等待、读日志、取消自己的 run，也能 `config list`
+   读已发布配置的 sha；但 `config publish` 与 `user list` 会 403（`publish_config required` /
+   `org admin required`，exit 30）。也就是说 **ci.json 由人发布**，agent 只读 sha 提交——
+   这条同时挡住了「agent 自己改断言再跑绿」。
+   `--config-sha` 取 `pve-ci config list --project <p>` 的**第一条**（服务端按发布时间倒序，
+   第一条即当前生效配置）。别自己算：`config publish` 输出的第二个 sha 是本地文件哈希，
+   服务端不认；配置原文（`raw` 字段）只有 maintainer+ 看得到，runner 拿到的是 sha 与时间，够用。
 4. `pve-ci preflight` 是 **v1 本地流程**的自检：它直连宿主执行动词，而 v3 生产只把动词开在控制器到
    宿主的 `pve-ci@host` 强制命令通道上——在工作站上跑必然 exit 40 并报
    `pvesh-get: command not found`。这是拓扑如此，不是环境故障，别去改 SSH、挂载或存储来「修好」它；
@@ -77,7 +80,7 @@ skill_contract_version: 2
 
 | 想做 | 命令 |
 |---|---|
-| 跑一轮回归（server/v3） | `pve-ci config publish --project <p> --file <ci.json>` → `pve-ci snapshot upload --project <p> --file <src.tar>` → `run submit --project <p> --tar-sha <tarSha> --config-sha <configSha>` → `run wait --run-id <id> --timeout 15m`（快照 tar 的根目录就是项目目录，完整顺序与取值见 `examples/README.md`） |
+| 跑一轮回归（server/v3） | 配置已由人发布时先 `pve-ci config list --project <p>` 取当前 sha；否则 `pve-ci config publish --project <p> --file <ci.json>` → `pve-ci snapshot upload --project <p> --file <src.tar>` → `run submit --project <p> --tar-sha <tarSha> --config-sha <configSha>` → `run wait --run-id <id> --timeout 15m`（快照 tar 的根目录就是项目目录，完整顺序与取值见 `examples/README.md`） |
 | 跑一轮回归（v1 本地） | `caffeinate -dimsu pve-ci run --json --ci-file <ci.json>` |
 | 夜间回归 | v1：scheduler 触发 `precheck-wrapper` →（0 才）`run`；v3 一期没有内置调度器，由外部 cron/CI 走上面那条 server 流程 |
 | 看状态 | server：`pve-ci info` / `project list` / `capacity` / `run list --project <p>` / `run get --run-id <id>`（`clusters` 需 org 管理员）；v1：`pve-ci status --json`（工作站上读到的是本机旧账本，见 §0 第 5 条） |

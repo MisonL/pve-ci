@@ -81,6 +81,10 @@ maintainer/admin 有）。
    下一步的 `--config-sha` 填**第一个** sha（服务端记录号）。填括号里那个会得到
    `config_invalid`——这是最常见的接错点。
 
+   配置已经由人发布过时，agent 不必也不该去发布：`pve-ci config list --project hello-win`
+   按发布时间倒序列出 sha，**第一条**就是要填的那个。runner PAT 能读这份列表，读不到配置原文
+   （`raw` 字段需要 publish_config），所以既拿得到提交所需的信息，也改不了断言。
+
 6. 上传快照并提交：
 
    ```sh

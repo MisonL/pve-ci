@@ -53,7 +53,7 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 
 ## 4 版本与契约
 
-- `pve-ci --version` 形如 `0.1.0 (contract 2, commit 1a2b3c4)`：contract 是 CLI/skill/服务端的兼容位，
+- `pve-ci --version` 形如 `0.1.0 (contract 3, commit 1a2b3c4)`：contract 是 CLI/skill/服务端的兼容位，
   skill 的 `skill_contract_version` 与它同源（`pve-ci skill check` 会比对）。
   **skill 与 CLI 必须一起升**：旧 CLI 拿到新 skill 会打印
   `skill_contract_version drift: want "skill_contract_version: 2" (CLI contract 1)` 并以非零退出——

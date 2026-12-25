@@ -880,3 +880,43 @@ func TestSnapshotUploadStdinOverLimitIsSchemaExit(t *testing.T) {
 		t.Fatalf("stderr = %q, want the over-limit explanation", out)
 	}
 }
+
+// runner 提交 run 必须带 --config-sha，所以「读得到 sha」是 agent 链路的入口，
+// 不是管理员专属。CLI 必须把已有的列表路由接上，否则只能靠人把 sha 口头传过去。
+func TestConfigListFetchesShasAndPointsAtTheNewest(t *testing.T) {
+	isolateClientEnv(t)
+	body := `[{"project":"p1","sha":"aaaa1111","schemaVersion":"2","createdAt":"2026-12-25T00:00:00Z"},` +
+		`{"project":"p1","sha":"bbbb2222","schemaVersion":"2","createdAt":"2026-12-24T00:00:00Z"}]`
+	rs := startRec(t, jsonHandler(body))
+	stdout := ""
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			if code := runConfigList([]string{"--project", "p1", "--server", rs.url()}); code != 0 {
+				t.Fatalf("exit = %d, want 0", code)
+			}
+		})
+	})
+	if !rs.seen("GET /v1/projects/p1/ci-configs") {
+		t.Fatalf("requests = %v, want GET /v1/projects/p1/ci-configs", rs.requests())
+	}
+	if !strings.Contains(stdout, "aaaa1111") || !strings.Contains(stdout, "bbbb2222") {
+		t.Fatalf("sha 没打出来：%s", stdout)
+	}
+	// 服务端按时间倒序，所以第一条才是要传给 --config-sha 的那个——不写这句提示，
+	// 拿到列表的人有相当概率挑错一条，然后 run 以 config_invalid 收场。
+	if !strings.Contains(stderr, "第一条") || !strings.Contains(stderr, "生效") {
+		t.Errorf("没指出哪一条是当前生效的配置：%s", stderr)
+	}
+}
+
+func TestConfigListRequiresProject(t *testing.T) {
+	isolateClientEnv(t)
+	out := captureStderr(t, func() {
+		if code := runConfigList([]string{"--server", "https://x.example.test:8165"}); code != 30 {
+			t.Fatalf("exit = %d, want 30", code)
+		}
+	})
+	if !strings.Contains(out, "--project required") {
+		t.Errorf("报错没点名缺 --project：%s", out)
+	}
+}
