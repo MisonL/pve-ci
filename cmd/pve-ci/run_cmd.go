@@ -50,10 +50,17 @@ func runMain(args []string) int {
 	jsonOut := fs.Bool("json", false, "output JSON verdict on stdout (always the case; flag accepted for scheduler/skill compatibility)")
 	wait := fs.Duration("wait", 0, "queue wait limit")
 	cfgPath := fs.String("config", filepath.Join(paths.ConfigDir(), "default.json"), "config path")
+	local := fs.Bool("local", false, "走 v1 本地路径（server 部署下必须显式加）")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		eprintf("run: unexpected argument %q (remote run subcommands: %s)\n", fs.Arg(0), strings.Join(remoteRunVerbs, "|"))
 		return cliexit.SchemaInvalid
+	}
+	// v1 的 run 会按本机 config 直连宿主 clone VM。在 server 部署上这会绕过 server 的归属视图
+	// 与车道记账（同一台 VM 被两边认领），所以它必须比只读动词更早失败关闭——且在读配置之前，
+	// 拒绝路径不产生任何外部副作用。
+	if !*local && refuseV1VerbInServerMode("run", "`pve-ci run submit --project <p> --tar-sha <sha> --config-sha <sha>`（由 server 执行）；确认要走 v1 本地路径才加 --local") {
+		return 30
 	}
 	_ = jsonOut
 

@@ -268,25 +268,50 @@ func serverModeDetected() bool {
 	return lerr == nil && logFile.Mode().IsRegular()
 }
 
+// clientSessionPresent 报告这台机器是否接入过 server：存过会话（client.json 里有 server）、
+// 或环境里设了 PVE_CI_SERVER（agent 侧最常见的配法），都说明事实来源在 server，本机 state
+// 目录里那份 ledger 只是 v1 的历史残留。
+func clientSessionPresent() bool {
+	if strings.TrimSpace(os.Getenv("PVE_CI_SERVER")) != "" {
+		return true
+	}
+	s, err := loadSessionChecked()
+	if err != nil {
+		// 会话文件损坏不能当成「没登录过」：那样最坏的输入反倒回到已退休的旧路径。
+		eprintf("client: 会话文件不可读（%v）；按 server 部署处理，v1 动词已停用\n", err)
+		return true
+	}
+	return strings.TrimSpace(s.Server) != ""
+}
+
+// serverDeploymentDetected 判定「这台机器的 run 事实来源是 server」。两个信号任一成立即可：
+// 本机就是 server 宿主（state 目录里有 ci.db + server 日志），或这台机器接入过某个 server
+// （存过会话 / 设了 PVE_CI_SERVER）。只看前者会让工作站上的 v1 动词读出陈旧账本还退 0——
+// agent 会把 12 天前的 v1 run 列表当成生产现状。
+func serverDeploymentDetected() bool { return serverModeDetected() || clientSessionPresent() }
+
 // printServerModeLedgerHint 给「在 server 模式下仍能跑、但读的是本地/宿主状态」的诊断
 // 动词（preflight、template verify、spare status）提示：这里的结论不代表 server 的队列。
 // 本地留着旧 ledger 更要提示——那份账本比空账本更容易被人当成现状。
 func printServerModeLedgerHint(command string) {
-	if !serverModeDetected() {
+	if !serverDeploymentDetected() {
 		return
 	}
 	eprintf("%s: 当前是 v3 server 模式，本命令看的是本机/宿主直连状态，不代表 server 的队列与账本；"+
 		"run 视图请用 `pve-ci run list`/`run get` 或登录后看 Web UI（`/`）\n", command)
 }
 
-// refuseV1VerbInServerMode 让已退休的 v1 动词在 server 模式下失败关闭：它们读的是本地
-// ledger，而 server 模式的事实来源在 SQLite（继续跑只会给出「空账本」的假结论）；销毁类
-// 动词还会绕过 server 的归属视图直接动 PVE。返回 true 表示已拒绝，调用方直接返回退出码。
+// refuseV1VerbInServerMode 让已退休的 v1 动词在 server 部署下失败关闭：它们读的是本地
+// ledger，而 server 模式的事实来源在 SQLite（继续跑只会给出「空账本」或陈旧账本的假结论）；
+// 销毁类动词还会绕过 server 的归属视图直接动 PVE。返回 true 表示已拒绝，调用方直接返回退出码。
+// 判定用 serverDeploymentDetected()（本机是宿主 **或** 这台机器接入过 server），只看宿主
+// 标记会把工作站漏掉——那里同样有 ledger，且它读到的是退役前的旧 run。
 func refuseV1VerbInServerMode(command, replacement string) bool {
-	if !serverModeDetected() {
+	if !serverDeploymentDetected() {
 		return false
 	}
-	eprintf("%s: v3 server 模式下不可用（本地 ledger 已退休）；请改用 %s\n", command, replacement)
+	eprintf("%s: v3 server 模式下不可用（本地 ledger 已退休）；请改用 %s\n"+
+		"（确在 v1 单机模式：先 `pve-ci logout` 清掉保存的会话，或 unset PVE_CI_SERVER）\n", command, replacement)
 	return true
 }
 
@@ -357,7 +382,7 @@ func runReap(args []string) int {
 	if *server != "" {
 		return runReapRemote(*server, *cacert, *pat, *execute, *yes, *dryRunFlag)
 	}
-	if !*local && serverModeDetected() {
+	if !*local && serverDeploymentDetected() {
 		eprintln("reap: 当前是 v3 server 模式，本地 ledger 已退休。请用 `pve-ci reap --server <url>`；" +
 			"确认要走 v1 本地路径才加 --local")
 		return 30

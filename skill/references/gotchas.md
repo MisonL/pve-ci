@@ -4,9 +4,11 @@
   `pve-ci run list --project <p>`（runner PAT 跑得通的就是这四件）；
   `pve-ci preflight` 只属于 v1 本地流程，在工作站上跑它必然 exit 40（`pvesh-get: command not found`，
   宿主动词只在控制器到宿主的 `pve-ci@host` 强制命令通道里可见），别当环境故障去修。
-- `pve-ci status` / `logs` / `vm destroy` / `spare` 的拒绝只在控制器状态目录成立（判据是同时存在
-  `ci.db` 与 `logs/server.log`）。工作站上 `status` 会 exit 0 返回本机已退休的 v1 账本（旧项目的 run
-  看着像现状），server 模式一律不要用它取状态。
+- `pve-ci status` / `logs` / `vm destroy` / `spare` 在 server 部署下 exit 30 失败关闭，并给出对应的 server
+  动词；`pve-ci run` 不带 `--local` 同样被拒（它按本机 config 直连宿主 clone VM，会绕过 server 的归属视图
+  与车道记账）。判定条件是「本机是 server 宿主」**或**「这台机器接入过 server」（`client.json` 存过会话，或环境里有
+  `PVE_CI_SERVER`）——0.1.3 及之前只判前者，所以工作站上 `status` 会 exit 0 把本机陈旧账本（旧项目的 run）
+  当成现状。确需走 v1 本地路径：`run --local` / `reap --local`，或 `pve-ci logout` 清掉会话、unset `PVE_CI_SERVER`。
 - 凭据时效：会话 12h 到期、空闲 2h 失效（`internal/auth/auth.go`），PAT 默认 90 天。agent/无人值守走
   PAT（`--token` 或 `PVE_CI_TOKEN`）；撞 401 是重新登录或换 PAT，不是服务端坏了。
 - `pve-ci login` 必须带 `--cacert <server-ca.pem>`（自签证书），否则 exit 20 报

@@ -136,9 +136,9 @@ server 模式（v3，一期部署形态）常用的动词：
 | `server` | 启动 server（`migrate` 子命令做版本化结构迁移） |
 | `reap` / `vm destroy --vmid <9xx>` | 回收泄漏 VM/锁（`--execute` 有角色门禁）/ 单台 9xx VM 的销毁预览 |
 
-v1 本地流程的动词（`run`、`status`、`logs`、`preflight`、`spare`、`supervisor`、
+v1 本地流程的动词（`run --local`、`status`、`logs`、`preflight`、`spare`、`supervisor`、
 `precheck-wrapper`、`template verify`）见 [`docs/v1-legacy.md`](docs/v1-legacy.md)——那条路已退休，
-新的部署不要走它。
+在 server 部署上会被失败关闭，新的部署不要走它。
 
 ## server 模式要点
 

@@ -2,6 +2,34 @@
 
 （此处放已完成、尚未发布的改动。发布时改写成 "## [<version>] - YYYY-MM-DD" 并补一句导语。）
 
+### Fixed
+
+- **已退休的 v1 动词不再在工作站上返回陈旧账本**。`refuseV1VerbInServerMode` 的判据此前只有
+  「本机 state 目录里同时有 `ci.db` 与 `logs/server.log`」，也就是只有**站在控制器上**才会拒；
+  工作站上这些动词照旧读本机那份 v1 残留，还退 0。实测（本机 `~/.local/state/pve-ci/ledger.jsonl`
+  留着 12-14 的 v1 run）：`pve-ci status --json` 返回 5 条早已退休的 run 并 exit 0——agent 按旧
+  skill 文本拿它做开场检查，就会把十二天前的账本当成生产现状；`pve-ci logs` 报的是
+  `archive not found under <本地 state 目录>`，把人往「归档被 GC」上带；`pve-ci vm destroy --vmid 950`
+  直接进销毁预览（绕过 server 的归属视图）。现在判据是「本机是 server 宿主 **或** 这台机器接入过
+  server」，接入信号取两条：存着会话（`client.json` 里有 server 地址）与环境变量 `PVE_CI_SERVER`
+  （agent 侧最常见的配法，凭据文件里根本没有 `client.json`）。四种动词一律 exit 30 并点名替代动词，
+  拒绝时不吐 JSON 帧；只读诊断类（`preflight` / `template verify` / `spare status` / `audit`）的
+  「本命令不代表 server 队列」提示同口径放宽到工作站。会话文件损坏也按 server 部署处理（失败关闭，
+  不让最坏的输入反倒回到旧路径）。**v1 的 `pve-ci run` 也纳进来**：它按本机 config 直连宿主 clone VM，
+  在 server 部署上会绕过 server 的归属视图与车道记账（同一台 VM 被两边认领），所以默认 exit 30，
+  要真走本地路径得显式加 `--local`——与 `reap --local` 同一个口径，且拒绝发生在读配置之前。
+  确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，或 unset
+  `PVE_CI_SERVER`——这条退路写进了拒绝消息与 `docs/v1-legacy.md`。
+
+### Changed
+
+- `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
+  `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
+  （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，
+  或更糟——静默读到陈旧 ledger 却判成通过。用例仍可自己 `t.Setenv("HOME", …)` 覆盖。
+
+**契约号仍是 3**：改的全在客户端侧，服务端与 skill 契约未动；控制器不必为本版升级。
+
 ## [0.1.3] - 2026-12-25
 
 一期发布后的第三个补丁版，只做一件对部署有意义的事：**让告警真能出这台机器**。
