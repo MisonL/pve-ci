@@ -43,6 +43,11 @@
 
 ### Fixed
 
+- `go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1` 装出来的二进制此前自称 `dev (contract 3)`：
+  版本号只由 Makefile 经 ldflags 注入，而 `go install` 不经过 Makefile。现在按
+  「注入值 > Go 构建信息里的主模块版本 > dev」解析（剥掉 tag 的 `v` 前缀，与发布产物同形），
+  本地 `go build` 的 `(devel)` 仍如实报 `dev`，不假装是发布版。README「安装」补上这条路径与
+  它的两个差别（不带 commit、不在 Release 校验与 attestation 覆盖范围内）。
 - `pve-ci-watch.service` 的目标地址不再写死：`ExecStart` 原来是 `watch --server https://127.0.0.1:8165
   --cacert …`，而 `install.md` §2 教的部署是把 server 的 `addr` 绑成 LXC 自身地址——标准安装上服务完全正常、
   巡检却每 5 分钟报一次 `server_unreachable`（升级 v0.1.0 到控制器时实测撞到，`/readyz` 直连返回

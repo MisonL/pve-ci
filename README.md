@@ -53,6 +53,19 @@ make dist                    # 产出上面四个平台的二进制 + dist/SHA25
 dist/pve-ci --version
 ```
 
+一条命令装（Go 1.27+，经 module proxy，不需要 clone）：
+
+```bash
+go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1     # 固定版本；@latest 取最近 tag，不是 main
+"$(go env GOPATH)/bin"/pve-ci --version                   # 形如：0.1.1 (contract 3)
+```
+
+这条路径的两个差别要知道：它不经过 Makefile，所以版本号从 Go 构建信息里取，且没有 `vcs.revision`，
+`--version` 就不带 commit；它也不在发布流水线的范围内——Release 的 `SHA256SUMS` 与 build provenance
+只覆盖 Releases 上那四份附件，`go install` 装出来的字节是你自己机器上编译的，要溯源请按源码构建那节
+自己比对。给 agent 配环境时建议钉版本号而不是 `@latest`：契约位一变，`pve-ci skill check` 就会拒配，
+`@latest` 会把这件事变成一次随机的早上。
+
 ## 快速开始
 
 先挑对路径：

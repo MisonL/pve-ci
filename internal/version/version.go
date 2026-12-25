@@ -1,9 +1,11 @@
-// Package version 由 Makefile 经 ldflags 注入 Version；ContractVersion 是 skill/CLI 契约自检位。
+// Package version 暴露 CLI/skill 的契约位与展示版本号。Version 由 Makefile 经 ldflags 注入；
+// 没注入时（如 go install）回退到 Go 构建信息里的主模块版本，见 displayVersion。
 package version
 
 import (
 	"fmt"
 	"runtime/debug"
+	"strings"
 )
 
 var Version = "dev"
@@ -30,11 +32,36 @@ func Commit() string {
 	return ""
 }
 
-// DisplayLine 是 `pve-ci --version` 的唯一输出格式：有 commit 时附 7 位 commit，
-// 无 vcs 信息（外部源码 go run 等）则只到 contract。
-func DisplayLine(commit string) string {
-	if commit != "" {
-		return fmt.Sprintf("%s (contract %s, commit %s)", Version, ContractVersion, commit)
+// displayVersion 解析展示用的版本号，顺序固定：
+//  1. Makefile 经 ldflags 注入的 Version（发布产物走这条）；
+//  2. Go 构建信息里的主模块版本——`go install <mod>/cmd/pve-ci@v0.1.1` 不经过 Makefile，
+//     版本只能从这里取，否则装上发布版也被印成 "dev"，排查时判断不了手上是哪一版；
+//     tag 的 v 前缀在这里剥掉，与注入值同形；
+//  3. "dev"：仓库里直接 go build 的 "(devel)"、无版本依赖、或读不到构建信息。
+func displayVersion(injected string, info *debug.BuildInfo) string {
+	if v := strings.TrimSpace(injected); v != "" && v != "dev" {
+		return v
 	}
-	return fmt.Sprintf("%s (contract %s)", Version, ContractVersion)
+	if info == nil {
+		return "dev"
+	}
+	mv := strings.TrimSpace(info.Main.Version)
+	if mv == "" || mv == "(devel)" || mv == "none" {
+		return "dev"
+	}
+	return strings.TrimPrefix(mv, "v")
+}
+
+func displayLine(version string, commit string) string {
+	if commit != "" {
+		return fmt.Sprintf("%s (contract %s, commit %s)", version, ContractVersion, commit)
+	}
+	return fmt.Sprintf("%s (contract %s)", version, ContractVersion)
+}
+
+// DisplayLine 是 `pve-ci --version` 的唯一输出格式：有 commit 时附 7 位 commit，
+// 无 vcs 信息（外部源码 go run、从 module proxy 装的 go install）则只到 contract。
+func DisplayLine(commit string) string {
+	bi, _ := debug.ReadBuildInfo()
+	return displayLine(displayVersion(Version, bi), commit)
 }
