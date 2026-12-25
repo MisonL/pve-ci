@@ -30,6 +30,16 @@ install -m 0755 pve-ci-<version>-<os>-<arch> /usr/local/bin/pve-ci
 pve-ci --version             # 形如：0.1.0 (contract 3, commit 1a2b3c4)
 ```
 
+从 `v0.1.1` 起每份二进制还带 SLSA build provenance（由发布流水线用 OIDC 签发，不发签名文件），
+所以除了"字节没坏"还能问"是谁建的"：
+
+```sh
+gh attestation verify ./pve-ci-<version>-<os>-<arch> --repo MisonL/pve-ci \
+  --signer-workflow MisonL/pve-ci/.github/workflows/release.yml --deny-self-hosted-runners
+```
+
+它证明到哪一步、证不到哪一步，写在 `SECURITY.md`「构建溯源」——别把 attestation 读成可信构建或密闭构建。
+
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
 `internal/pipeline`），Windows 上没有该符号。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
 

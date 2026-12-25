@@ -31,6 +31,15 @@
   finding `alert_channel_missing`）。默认不带这个旗标——findings 为空即健康的读法不该被
   「没通道」污染，去重逻辑也会把它当一次持续故障反复投递。但通道没配时告警只进本机 journal，
   真出事那天什么都出不了这台机器，而日志里一路 `ok:true`，所以必须有一个能显式问的入口。
+- 发布产物带 SLSA build provenance：`release.yml` 在 `make dist` 之后用
+  `actions/attest`（OIDC 换 Sigstore 短期证书）为每份二进制签一份构建溯源，存进仓库的
+  attestation API；发布前的回读步骤改成**对从 Release 下载回来的字节**跑
+  `gh attestation verify --signer-workflow … --deny-self-hosted-runners`，验不过就不 publish。
+  动机是原来那句边界：`SHA256SUMS` 与二进制由同一条流水线产出，能挡下载损坏，挡不住整条 Release
+  （含校验文件）被替换。选 attest 而不是 cosign keyless：前者不需要谁生成并保管私钥、不需要往
+  Release 里多塞签名文件，使用方用已有的 `gh` 就能验。范围说清：这只证明"谁建的"，不证明
+  "构建是密闭的"，也不覆盖 predicate 内容本身的可伪造性——写进 `SECURITY.md`「构建溯源」与
+  `docs/operations.md` §6.8，不做过度承诺。`v0.1.0` 的产物没有 attestation，从 `v0.1.1` 起才有。
 
 ### Fixed
 

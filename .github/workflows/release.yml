@@ -10,6 +10,9 @@ on:
 
 permissions:
   contents: write
+  # attest 要用 OIDC 换 Sigstore 短期证书，并把 attestation 存进仓库的 attestation API。
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -42,6 +45,13 @@ jobs:
           set -eu
           cd dist
           sha256sum -c SHA256SUMS
+      # 构建溯源：把每个产物的字节绑到「本仓库这条 workflow 在这个 commit 上跑的」这条事实上。
+      # subject 名取 basename（见 actions/attest src/subject.ts: path.parse(file).base），
+      # 所以 attestation 里的名字就是 Release 附件名，使用方下载后可以直接对。
+      - name: attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'dist/pve-ci-*'
       - name: release notes
         run: scripts/release-notes.sh "${GITHUB_REF_NAME}" > notes.md
       - name: create draft release
@@ -74,6 +84,15 @@ jobs:
           rm -rf /tmp/from-release && mkdir -p /tmp/from-release
           gh release download "${GITHUB_REF_NAME}" --pattern '*' --dir /tmp/from-release
           (cd /tmp/from-release && sha256sum -c "${GITHUB_WORKSPACE}/dist/SHA256SUMS")
+          # 溯源回读：验的是从 Release 下载回来的那份字节，签名人必须是本仓库这条 workflow。
+          # 只验签名链与签名人，不验 predicate 里的构建细节——那部分由本次运行自己写，
+          # 拿到 runner 上下文就能改（见 gh attestation verify --help 的 IMPORTANT 段）。
+          for f in /tmp/from-release/pve-ci-*; do
+            gh attestation verify "$f" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --deny-self-hosted-runners
+          done
       - name: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -51,6 +51,33 @@ sha256sum -c SHA256SUMS          # macOS: shasum -a 256 -c SHA256SUMS
 对不上就不 publish。校验失败或附件缺失时不要"先装上试试"——按供应链事件处理：停部署、留下来源链接与
 下载时间，按上面的私密渠道报告。
 
+### 构建溯源（从 0.1.1 起）
+
+`SHA256SUMS` 与二进制由同一条流水线产出，所以它只能证明"下载没坏"，证明不了"这字节是谁建的"。
+从 `v0.1.1` 起，发布流水线在 build 之后用 OIDC 换 Sigstore 短期证书，为每份二进制签一份
+SLSA build provenance attestation，存在仓库的 attestation API 里（不额外发签名文件，也不需要谁保管私钥）。
+装之前多验一步：
+
+```sh
+gh auth login                                        # 或 GH_TOKEN=…
+gh attestation verify ./pve-ci-<version>-<os>-<arch> \
+  --repo MisonL/pve-ci \
+  --signer-workflow MisonL/pve-ci/.github/workflows/release.yml \
+  --deny-self-hosted-runners
+```
+
+它证明的是：这份字节的摘要，是由 `MisonL/pve-ci` 的 `release.yml` 在 GitHub 托管 runner 上产出并签发的。
+边界要说清，别把它当"可信构建"：
+
+- 只验签名链与签名人身份。`--format=json` 里 `statement.predicate` 的内容（构建参数、依赖清单）是那次
+  运行自己写的，拿到 runner 上下文就能伪造——`gh attestation verify --help` 的 IMPORTANT 段就是这个意思。
+  要更强的保证得用"受信构建者"（可复用 workflow），一期没有。
+- 它不保证构建是密闭的：`go build` 会按 `go.mod`/`go.sum` 取模块，runner 的网络与缓存不在证明范围内。
+  对可重复构建有硬要求的使用方仍应自行从源码 `make dist` 并比对字节。
+- `v0.1.0` 及更早的产物**没有** attestation，那条 `gh attestation verify` 会以"找不到证明"失败——
+  这是预期，不是攻击信号。需要证明请从 `v0.1.1` 起取。
+- 用 `--bundle` 离线验时，命令无法确认仓库名有没有被改名或转移（见同 help）。联网验就别加这个旗标。
+
 ## 已知残余风险
 
 - **构建机防火墙**：`build.windowsCI.firewallMode=off` 是默认值（内网专用构建机）。若构建机与其它业务
