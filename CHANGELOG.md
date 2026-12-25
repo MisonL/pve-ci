@@ -79,6 +79,9 @@ SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置�
 
 ### Changed
 
+- README 首屏补上四枚徽章（CI / release / license / go 版本，URL 逐条 curl 验过 200）与一段
+  **真机 verdict 输出**（取自 2026-12-25 通过的那次 run，含 `egress-blocked` 为何 `exitCode:1`
+  却判 `passed` 的说明），满足"能复制粘贴、有一行期望输出"的首屏标准；总行数收在 200 行。
 - README 瘦身到 193 行（原先 281 行，超出仓库约定的 200 行上限），把"每次会话都要用的"与
   "只在某类任务里用的"分开：命令表只留 server 模式的动词，v1 那一套连同退休说明搬到新的
   `docs/v1-legacy.md`；`--config-sha` 取第一条、`run list` 对未知项目回空数组、串行 lane 三条

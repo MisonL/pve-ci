@@ -1,5 +1,10 @@
 # pve-ci
 
+![ci](https://img.shields.io/github/actions/workflow/status/MisonL/pve-ci/ci.yml?branch=main)
+![release](https://img.shields.io/github/v/release/MisonL/pve-ci)
+![license](https://img.shields.io/github/license/MisonL/pve-ci)
+![go](https://img.shields.io/github/go-mod/go-version/MisonL/pve-ci)
+
 在 Proxmox VE 上跑一次性 Windows 虚拟机的机器级回归：一条命令完成"构建 -> 克隆模板 VM -> guest 内跑步骤 -> 出 verdict -> 销毁 -> 归档"，失败时保留现场取证，成功时证明环境已被销毁。
 
 目标是替代"手动开一台测试机、装好、跑一遍、再手工清理"的流程，让每次回归都有可核对的证据，而不是一句"我这边试过了"。
@@ -46,9 +51,8 @@ make build                                                  # 仓库内构建，
 go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1        # 钉版本；别用 @latest——契约位一变 skill check 就拒配
 ```
 
-`go install` 那条不经过 Makefile：版本号从 Go 构建信息里取、没有 `vcs.revision`，所以 `--version`
-不带 commit；它也不在 Release 校验与 attestation 的覆盖范围内（那四份附件才是），要溯源就按源码
-构建自己比对字节。
+`go install` 那条不经过 Makefile：版本号从 Go 构建信息取、没有 `vcs.revision`，所以 `--version` 不带
+commit；它也不在 Release 校验与 attestation 的覆盖范围内（那四份附件才是），要溯源就按源码构建比对字节。
 
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
 `internal/pipeline`）。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
@@ -85,17 +89,26 @@ pve-ci run logs --run-id <id> --step <step-id>
 pve-ci run artifacts --run-id <id> --out /tmp/archive.tar
 ```
 
-新项目怎么建、成员和 PAT 怎么发、每步的验收判据见 [`docs/usage.md`](docs/usage.md)；
-升级、备份恢复、告警与容量预期（一期是**串行** lane，一次只跑一个 run）见
-[`docs/operations.md`](docs/operations.md)。给 agent 用的零旗标接入方式在下一节。
+`run wait` 的 stdout 是一帧 verdict JSON（进度在 stderr），退出码即结论。真机一次通过长这样：
+
+```jsonc
+{"schemaVersion":2,"runId":"20261225T004558-hellowin-ce508eac","status":"passed",
+ "steps":[{"id":"net-gateway","state":"passed","durationMs":6105,"exitCode":0},
+          {"id":"egress-blocked","state":"passed","durationMs":8562,"exitCode":1},
+          {"id":"run-exe","state":"passed","durationMs":28597,"assertsPassed":2}],
+ "cleanup":{"destroyed":true,"isoDeleted":true},
+ "checks":{"hashReconcile":true,"preChecks":true,"teardown":true}}   // 退出码 0
+```
+
+`egress-blocked` 的 `exitCode: 1` 是被拦下的那条出站命令本身——步骤判 `passed`，正因为"出不去"才对。
+
+新项目怎么建、成员与 PAT 怎么发、每步的验收判据见 [`docs/usage.md`](docs/usage.md)；升级、备份恢复、
+告警与容量预期见 [`docs/operations.md`](docs/operations.md)（一期是**串行** lane，一次只跑一个 run）。
 
 ### B. 从零部署控制器
 
-```bash
-git clone https://github.com/MisonL/pve-ci.git && cd pve-ci
-# 部署 runbook：deploy/lxc/install.md（宿主 wrapper 见 deploy/pve-host/README.md，
-# 模板 VM 构建见 scripts/guestbuild/README.md）
-```
+clone 本仓库后按 [`deploy/lxc/install.md`](deploy/lxc/install.md) 走；LXC 前置见 `deploy/lxc/README.md`、
+宿主受限 wrapper 见 `deploy/pve-host/README.md`、模板 VM 构建见 `scripts/guestbuild/README.md`。
 
 ## 命令
 
@@ -141,9 +154,7 @@ v1 本地流程的动词（`run`、`status`、`logs`、`preflight`、`spare`、`
 
 ## 项目配置
 
-一个项目一份 `ci.json`，描述构建步骤、guest 步骤、VM 规格与断言。示例是 [`examples/hello-win/`](examples/hello-win)：一个只能在 Windows 上构建的十几行 Go 程序，用 `RtlGetVersion` 读真实内核版本；构建产物由 `peSubsystem` 守卫确认为 PE32+ 控制台程序，再在 guest 里跑一遍并断言输出。
-
-核心不绑定任何具体项目：`ci.json` 从目标仓库或 `examples/` 传入，`run` 的 ID 由项目名派生。仓库里没有真实项目名、内网地址或凭据。
+一个项目一份 `ci.json`，描述构建步骤、guest 步骤、VM 规格与断言。示例是 [`examples/hello-win/`](examples/hello-win)：一个只能在 Windows 上构建的十几行 Go 程序，用 `RtlGetVersion` 读真实内核版本；构建产物由 `peSubsystem` 守卫确认为 PE32+ 控制台程序，再在 guest 里跑一遍并断言输出。核心不绑定任何具体项目：`ci.json` 从目标仓库或 `examples/` 传入，`run` 的 ID 由项目名派生。仓库里没有真实项目名、内网地址或凭据。
 
 ## 仓库结构
 
@@ -152,28 +163,24 @@ cmd/pve-ci/          CLI 入口与各子命令
 internal/pipeline/   流水线编排、裁决、租约、reap
 internal/pvetransport/ PVE API 与受限主机通道（含参数白名单）
 internal/guestassets/ guest 侧脚本与素材
-internal/verdict/    verdict schema
-internal/archive/    归档与脱敏
+internal/verdict/    verdict schema；internal/archive/ 归档与脱敏
 scripts/guest/       guest 内执行的 PowerShell 步骤
 scripts/guestbuild/  模板构建期脚本（构建 runbook 见 scripts/guestbuild/README.md）
-deploy/              systemd/launchd/cron、LXC 部署单元与告警巡检（pve-ci-watch）
+deploy/              systemd/launchd/cron、LXC 部署单元、告警巡检与夜间回归 timer
 skill/               随仓库分发的 agent skill
 examples/            示例项目（Windows 专属小程序 + ci.json）
-docs/                文档地图（README.md）、使用者（usage.md）与运维（operations.md）手册
-docs/superpowers/    设计与实施计划
+docs/                文档地图（README.md）、使用者（usage.md）、运维（operations.md）、v1 遗留
 ```
 
 ## 状态
 
-- v3 一期（`pve-ci server` 单进程、SQLite、本地账号、多项目/多 agent、`windows-ci` 构建后端）已实现，
-  并在真实 PVE + LXC 控制器 + Windows 构建机上完成全链路验收（正向、负向矩阵、崩溃接管、备份恢复、
-  升级回滚）；2026-12-24 多轮全维度复评 P0–P3 清零。设计见
-  `docs/superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md`，计划见
-  `docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`，验收记录与残余风险见
-  `deploy/lxc/acceptance-phase1.md` §6–§7 与 `docs/operations.md` §6。
-- v1（CLI + 单机账本 + 调度链）同样在真机跑通过端到端，现已退休，见上面的附录。
-- 发布：`v0.1.0` 起在 GitHub Releases 提供各平台二进制与 `SHA256SUMS`；`v0.1.1` 起每份额外带
-  SLSA build provenance（推 `v*` tag 触发 `.github/workflows/release.yml`，先 draft、回读校验通过才 publish）。
+- v3 一期已实现，并在真机（PVE + LXC 控制器 + Windows 构建机）完成全链路验收：正向、负向矩阵、
+  崩溃接管、备份恢复、升级回滚；2026-12-24 多轮全维度复评 P0–P3 清零。设计与计划见
+  `docs/superpowers/`，验收记录与残余风险见 `deploy/lxc/acceptance-phase1.md` §6–§7 与
+  `docs/operations.md` §6。
+- v1（CLI + 单机账本 + 调度链）也在真机跑通过端到端，现已退休，见文末附录。
+- 发布：`v0.1.0` 起 Releases 提供各平台二进制与 `SHA256SUMS`，`v0.1.1` 起再加 SLSA build
+  provenance（推 `v*` tag 触发 `.github/workflows/release.yml`，先 draft、回读校验通过才 publish）。
 
 ## 约定
 
@@ -184,9 +191,9 @@ docs/superpowers/    设计与实施计划
 
 ## 附录：v1 本地流程（已退休）
 
-v1 是控制机上直接放 `ci.json` + JSONL 账本、CLI 经 SSH 直连 PVE 宿主的旧形态。新部署一律走
-server 模式；还在跑 v1 的机器（含 macOS 上的 launchd/scheduler 资产、`preflight` 为什么在工作站
-必然 exit 40、以及 v1 动词一览）见 [`docs/v1-legacy.md`](docs/v1-legacy.md)。
+v1 是控制机上直接放 `ci.json` + JSONL 账本、CLI 经 SSH 直连 PVE 宿主的旧形态，新部署一律走 server 模式。
+还在跑 v1 的机器（macOS launchd/scheduler 资产、`preflight` 为何在工作站必然 exit 40、v1 动词一览）
+见 [`docs/v1-legacy.md`](docs/v1-legacy.md)。
 
 ## 许可证
 
