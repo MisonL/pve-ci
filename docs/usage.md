@@ -178,8 +178,12 @@ pve-ci run list --project <p>
   别的项目在排队是正常状态，不是卡死。排队超时会判 `queue_refused`（退出码 22）。
 - 不要用 `pve-ci status` 判断服务端现状：它读的是本机 v1 账本，工作站上会 exit 0 返回陈旧数据。
 - 不要为了「先跑通」绕过 CLI 直接调 HTTP/ssh/qm/pvesh——审计与脱敏都在 CLI 与服务端出口上。
-- 随仓库分发的 agent skill（`skill/SKILL.md`）可以直接装：`pve-ci skill install`，
-  跨 harness 用软链（源目录一份，别放副本）。装完 `pve-ci skill check --dir <路径>` 验证契约号。
+- 随仓库分发的 agent skill（`skill/SKILL.md`）可以直接装：`pve-ci skill install` 会在
+  `~/.claude/skills/pve-ci` 建一个**指向仓库 `skill/` 的软链**（`--agent codex` 则落到
+  `~/.codex/skills/pve-ci`）。要一份源给多个 harness 共用，就显式指定落点：
+  `pve-ci skill install --target-dir ~/.agents/skills/pve-ci`，再从各 harness 的 skills 目录软链过去
+  ——别在每个 harness 里放副本，否则版本会各自漂。装完用 `pve-ci skill check --dir <路径>` 验契约号
+  （不带 `--dir` 时它检查的是当前目录下的 `skill/`）。`skill where` 打印它找到的源目录。
 
 ## 5 退出码与结论怎么读
 

@@ -79,6 +79,12 @@ SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置�
 
 ### Changed
 
+- `docs/usage.md` 把 skill 的安装口径写实：`skill install` 建的是**指向仓库 `skill/` 的软链**，
+  默认落 `~/.claude/skills/pve-ci`（`--agent codex` 换目录），要一份源共用就
+  `--target-dir ~/.agents/skills/pve-ci`，再从各 harness 目录软链。原文只写"可以直接装 + 跨 harness
+  用软链"，没给旗标名，照着敲的人不知道 `--dir` 是 `check` 的旗标而不是 `install` 的
+  （`install --dir` 会以 exit 2 拒绝）。冷启动核验：干净 clone → `make build` →
+  上面四条命令逐个跑过。
 - README 首屏补上四枚徽章（CI / release / license / go 版本，URL 逐条 curl 验过 200）与一段
   **真机 verdict 输出**（取自 2026-12-25 通过的那次 run，含 `egress-blocked` 为何 `exitCode:1`
   却判 `passed` 的说明），满足"能复制粘贴、有一行期望输出"的首屏标准；总行数收在 200 行。
