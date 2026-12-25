@@ -34,7 +34,8 @@ skill_contract_version: 3
      （默认 90 天）——明文只写进那个 0600 文件，stdout 只留 `id=`，落屏只有一行。
      不带 `--out` 才会把明文打到 stdout：那是给脚本用的，会进终端记录/工单/agent transcript，
      真发生过一次误落屏（该令牌已吊销重铸），不要这样用。
-     清点用 `pve-ci token list --project <p>`，或 `pve-ci token list --all`（org 管理员看全组织）。
+     清点用 `pve-ci token list --project <p>`，或 `pve-ci token list --all`（org 管理员看全组织）：
+     行里带 `revokedAt` 的是已吊销，`lastUsed` 缺失的是从未用过的——后者该收掉，别计进「在用凭据」。
      改自己的口令用 `pve-ci passwd`——成功后**当前会话和该账号全部 PAT 立即失效**，要重新登录并重发 PAT。
 3. 凭据边界（实测，别绕）：runner PAT 能提交、等待、读日志、取消自己的 run，也能 `config list`
    读已发布配置的 sha；但 `config publish` 与 `user list` 会 403（`publish_config required` /

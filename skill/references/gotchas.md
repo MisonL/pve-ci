@@ -13,6 +13,16 @@
   `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
 - server 模式几个命令的旗标不一致，照抄会 exit 2：`clusters` / `capacity` / `user list` / `token list`
   输出本身就是 JSON，**不接受** `--json`；`run logs` / `run artifacts` 是流式字节，`--json` 明确拒绝。
+- 源码快照有体积上限：服务端 `maxSourceBytes`，默认 **256 MiB**。`pve-ci snapshot upload` 先取上限
+  （`GET /v1/limits`）再传，超限在本地就报「超过服务端上限…；未上传」并 exit 30（不是 20，重试不会变好）。
+  一个带版本库的目录很容易越线，所以打 tar 时要排除，而不是把上限调大：
+  `tar -C <项目> --exclude .git --exclude node_modules --exclude dist --exclude build -cf /tmp/src.tar .`
+  （`deploy/lxc/nightly.sh` 用的就是这组排除项）。上限护着控制器磁盘与快照回收，调大要改服务端配置并重启。
+- skill 只随仓库分发：**GitHub Release 里是裸二进制，不含 `skill/`**。在没有仓库检出的机器上跑
+  `pve-ci skill install` 或 `skill where` 会 exit 30 并给出获取方式，`skill check` exit 1——这不是环境坏了。
+  取源码两条路：`git clone https://github.com/MisonL/pve-ci`，或下载 Release 的 Source code 归档
+  （`https://github.com/MisonL/pve-ci/archive/refs/tags/v<版本>.tar.gz`，里面有 `skill/`），
+  再 `pve-ci skill install --source <解出来的 skill 目录>`。装完用 `pve-ci skill check --dir <落点>` 确认契约号。
 - 项目 id 用 `pve-ci project list` 取（非 org 管理员只看到自己参与的项目）。别用
   `run list --project <名字>` 判断项目是否存在：未知项目名同样返回 `[]`、exit 0（服务端 ListRuns
   不校验项目），打错名字会被读成「没有 run 在跑、通道空闲」。

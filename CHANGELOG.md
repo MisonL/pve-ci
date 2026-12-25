@@ -1,7 +1,28 @@
 ## [Unreleased]
 
+（此处放已完成、尚未发布的改动。发布时改写成 "## [<version>] - YYYY-MM-DD" 并补一句导语。）
+
+## [0.1.2] - 2026-12-25
+
+一期发布后的第二个补丁版，收的都是「按文档走会在半途拿到假成功」的那类问题：只装发布二进制的
+机器上没有 `skill/`，而 `skill install` 此前会建一条指向不存在目录的悬空软链、打印 `installed` 并
+退 0；源码快照的 256 MiB 上限和 tar 该排除什么只写在 spec 里，用户文档一句没提。另外把两条
+发布后才修的条目从 `[0.1.1]` 段落里挪回本版——那份发布记录当时并不含它们。
+
+**契约号仍是 3**：本版没有服务端行为变更，控制器可以继续跑 0.1.1；换 CLI 不必换服务端。
+
 ### Added
 
+- `pve-ci skill install --source <skill 目录>`：不 cd 进仓库也能把已经取到手的 skill 装上，配合
+  Release 的 Source code 归档使用。`--source` 指向的目录里没有 `SKILL.md` 就拒绝安装——不能从这扇
+  新门再造一次悬空软链。
+- `docs/usage.md` 写清源码快照的体积口径：服务端 `maxSourceBytes` 默认 **256 MiB**，
+  `snapshot upload` 先问 `GET /v1/limits` 再传，超限在本地就拒（exit 30；绕过 CLI 直传是 413），
+  处置是把 `.git` / `node_modules` / 构建产物排除在 tar 外，而不是调大上限。
+  `skill/references/gotchas.md` 同步这条，并给出与 `deploy/lxc/nightly.sh` 一致的那组排除项。
+- `docs/operations.md` §5 与 `skill/SKILL.md` 写明 `token list` 的读法：行里带 `revokedAt` 的是
+  已吊销（该字段只在吊销时出现），在用行里 `lastUsed` 缺失的是从未被使用过的凭据——数「有几枚在用」
+  要先把前者剔掉，后者（尤其 admin 角色）没有理由留着。
 - `docs/operations.md` §6.10 登记一条二期缺口：**PAT 只能自铸、不能代铸**。服务端 `token create`
   按调用方 subject 建令牌（`internal/server/handlers_admin.go` 的 `createProjectToken`），CLI 没有
   `--user`，而它又要求调用方有 `manage_tokens`。实测：runner 账号自助签发 403
@@ -9,19 +30,42 @@
 
 ### Changed
 
+- README 动词表与 `docs/usage.md` §4 明确 **skill 只随仓库分发**、发布二进制不含 `skill/`，并给出
+  `git clone` 与 Release Source code 归档两条获取路径。
+- 修正 `docs/usage.md` 里 `--json` 被拒的退出码口径（逐条实测）：`info` / `capacity` / `clusters` /
+  `user list` / `token list` / `project list` 在旗标解析层就被拒，是 **exit 2**；`run logs` /
+  `run artifacts` 有自己的明确拒绝，是 **exit 30**。原文写「2 或 30，取决于走哪条解析路径」，
+  把 exit 2 说得像用法之外的信号。
 - README 的 verdict 示例补一句口径：`steps` 里有哪些 id 完全由项目那份 `ci.json` 决定。
   示例取的是控制器上 `hello-win` 实际发布的**验收变体**（含 `net-gateway` / `egress-blocked`
   两条网络断言），而仓库自带的 `examples/hello-win/ci.json` 只声明 `run-exe`——照示例去核对
   自己项目的步骤会以为少了两条。builtin 步骤（`pre-checks`）不占 `steps`，结论在 `checks.preChecks`。
   这是第二次接入新项目时实测出来的差异（`hello-win2` 用同一份示例配置跑，`steps` 只有一条）。
-
-### Changed
-
 - 修正 `docs/usage.md` §2.3 与 `docs/operations.md` §5 里"一人/一 agent 一枚 PAT"的说法：它隐含了
   "能给别人的账号铸令牌"，而一期做不到。现在写清可行的两条路——每 agent 一个账号走会话（实测两个
   账号各自提交，`run get` 的 `actor` 分别是 `u_admin` 与 `u_ci-agent-b`），或接受代铸 PAT 归因到
   管理员；install.md §4.2 同步说明夜间回归用管理员代铸的 runner PAT 时 `actor` 记的是管理员。
 
+### Fixed
+
+- `pve-ci skill where` / `skill install` 找不到仓库 `skill/` 时不再假装成功。此前
+  `skillSourceDir()` 回退成相对路径 `"skill"`，install 照着它 `RemoveAll` 目标目录、建一条**悬空
+  软链**、打印 `installed …` 并退 0，`where` 也退 0——只有 `skill check` 会露馅。现在 where 与
+  install 退 30、check 退 1，三条都把取源码的路径写进报错，install 在定下源目录之前不碰目标目录。
+  新增 `TestSkillVerbsFailWithoutRepoCheckout` 与 `TestSkillInstallSourceFlag`；分别摘掉 `where`
+  与 `install` 的守卫各跑一次变异，两次都让对应断言变红（第一次变异因缩进没匹配上、实际没改到，
+  重做后才是真信号）。
+- `install.md` §2 装 `watch.env` 时用 `install -m 0600`（root:root），§4.1 却又教
+  `sudo -u pve-ci sh -c '. /etc/pve-ci/watch.env; pve-ci watch'` 做手工验收——这两句互相矛盾：
+  systemd 以 root 读 `EnvironmentFile`，单元正常起，但服务用户自己读不到那个文件，验收命令
+  直接 `Permission denied`（控制器上实测撞到，文件当时就是 600 root:root）。改成
+  `-g pve-ci -m 0640`（该文件按设计不含凭据），带 PAT 的 `nightly.env` 保持 `-o pve-ci -m 0600`，
+  并由 `TestWatchEnvInstallGrantsServiceUserRead` 钉住两行的属主与模式。
+- `pve-ci audit` 不带 `--server` 时在客户端机器上只剩一句
+  `read journal: SSHAudit: ssh ssh-audit failed: exit status 127`（v3 部署没在工作站开放到宿主的
+  SSH 通道，这条失败是常态）。只报失败不报出路，容易被读成"环境坏了"去装包或改 SSH；现在补一行
+  点名 `pve-ci audit --server <url> [--project <p>] --json`（退出码仍是 20，语义不变）。
+  实测工作站复现 + 新提示；`TestAuditLocalFailureHintNamesServerFlag` 钉住措辞。
 
 ## [0.1.1] - 2026-12-25
 
@@ -81,23 +125,6 @@ SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置�
   Release 里多塞签名文件，使用方用已有的 `gh` 就能验。范围说清：这只证明"谁建的"，不证明
   "构建是密闭的"，也不覆盖 predicate 内容本身的可伪造性——写进 `SECURITY.md`「构建溯源」与
   `docs/operations.md` §6.8，不做过度承诺。`v0.1.0` 的产物没有 attestation，从 `v0.1.1` 起才有。
-
-### Fixed
-
-- `install.md` §2 装 `watch.env` 时用 `install -m 0600`（root:root），§4.1 却又教
-  `sudo -u pve-ci sh -c '. /etc/pve-ci/watch.env; pve-ci watch'` 做手工验收——这两句互相矛盾：
-  systemd 以 root 读 `EnvironmentFile`，单元正常起，但服务用户自己读不到那个文件，验收命令
-  直接 `Permission denied`（控制器上实测撞到，文件当时就是 600 root:root）。改成
-  `-g pve-ci -m 0640`（该文件按设计不含凭据），带 PAT 的 `nightly.env` 保持 `-o pve-ci -m 0600`，
-  并由 `TestWatchEnvInstallGrantsServiceUserRead` 钉住两行的属主与模式。
-
-### Fixed
-
-- `pve-ci audit` 不带 `--server` 时在客户端机器上只剩一句
-  `read journal: SSHAudit: ssh ssh-audit failed: exit status 127`（v3 部署没在工作站开放到宿主的
-  SSH 通道，这条失败是常态）。只报失败不报出路，容易被读成"环境坏了"去装包或改 SSH；现在补一行
-  点名 `pve-ci audit --server <url> [--project <p>] --json`（退出码仍是 20，语义不变）。
-  实测工作站复现 + 新提示；`TestAuditLocalFailureHintNamesServerFlag` 钉住措辞。
 
 ### Fixed
 

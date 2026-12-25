@@ -216,6 +216,80 @@ func TestSkillInstallRefusesSourceDirTarget(t *testing.T) {
 	}
 }
 
+// 只装发布二进制（GitHub Release 里是裸二进制，不带 skill/）的机器上，skillSourceDir() 原先
+// 回退成相对路径 "skill"：install 照着它建一条悬空软链、打印 "installed …" 并退 0，
+// agent 据此以为 skill 装好了；where 也一样退 0。只有 check 会露馅。这三条现在都要失败关闭，
+// 并说清怎么取到 skill。
+func TestSkillVerbsFailWithoutRepoCheckout(t *testing.T) {
+	t.Chdir(t.TempDir()) // 没有 ./skill
+	oldArg0 := os.Args[0]
+	os.Args[0] = filepath.Join(t.TempDir(), "pve-ci") // 模拟装在 PATH 里的发布二进制
+	t.Cleanup(func() { os.Args[0] = oldArg0 })
+
+	var code int
+	out := captureStderr(t, func() { code = runSkill([]string{"where"}) })
+	if code != 30 {
+		t.Fatalf("skill where exit = %d, want 30 (stderr %s)", code, out)
+	}
+	if !strings.Contains(out, "git clone") {
+		t.Errorf("skill where 要说清怎么取到 skill，got %s", out)
+	}
+
+	target := filepath.Join(t.TempDir(), "skills", "pve-ci")
+	out = captureStderr(t, func() { code = runSkill([]string{"install", "--target-dir", target}) })
+	if code != 30 {
+		t.Fatalf("skill install exit = %d, want 30 (stderr %s)", code, out)
+	}
+	if _, lerr := os.Lstat(target); lerr == nil {
+		t.Errorf("没有源目录时不能留下软链（悬空链接会让 agent 以为装好了）")
+	}
+
+	out = captureStderr(t, func() { code = runSkill([]string{"check"}) })
+	if code != 1 {
+		t.Fatalf("skill check exit = %d, want 1 (stderr %s)", code, out)
+	}
+	if !strings.Contains(out, "git clone") {
+		t.Errorf("skill check 也要给获取方式，got %s", out)
+	}
+}
+
+// --source 是「有源码检出但没 cd 进去」时的入口：从别的目录把仓库 skill 装上，
+// 装完必须能用（软链可达、契约自检通过）。指向不含 SKILL.md 的目录要拒绝，
+// 否则就从这条新路又造出一个悬空软链。
+func TestSkillInstallSourceFlag(t *testing.T) {
+	repoSkill, err := filepath.Abs(filepath.Join("..", "..", "skill"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	oldArg0 := os.Args[0]
+	os.Args[0] = filepath.Join(t.TempDir(), "pve-ci")
+	t.Cleanup(func() { os.Args[0] = oldArg0 })
+
+	target := filepath.Join(t.TempDir(), "skills", "pve-ci")
+	var code int
+	out := captureStdout(t, func() {
+		code = runSkill([]string{"install", "--source", repoSkill, "--target-dir", target})
+	})
+	if code != 0 {
+		t.Fatalf("install --source exit = %d, want 0 (out %s)", code, out)
+	}
+	if err := checkSkill(target); err != nil {
+		t.Fatalf("装好的 skill 自检不过: %v", err)
+	}
+
+	bad := t.TempDir()
+	out = captureStderr(t, func() {
+		code = runSkill([]string{"install", "--source", bad, "--target-dir", target})
+	})
+	if code != 30 {
+		t.Fatalf("install --source <空目录> exit = %d, want 30 (stderr %s)", code, out)
+	}
+	if _, lerr := os.Lstat(filepath.Join(target, "SKILL.md")); lerr != nil {
+		t.Errorf("拒绝安装时不能破坏上一次装好的 skill: %v", lerr)
+	}
+}
+
 // --help 是"问怎么用"，不是"用错了"：顶层与 run 的 --help 都退 0，skill 不能例外。
 // 混在 30 里会让脚本把一次帮助查询当成失败，也会让 agent 以为命令坏了。
 func TestSkillHelpExitsZero(t *testing.T) {

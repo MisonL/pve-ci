@@ -31,7 +31,7 @@ ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest �
 ```sh
 sha256sum -c SHA256SUMS      # macOS 没有 sha256sum 时用：shasum -a 256 -c SHA256SUMS
 install -m 0755 pve-ci-<version>-<os>-<arch> /usr/local/bin/pve-ci
-pve-ci --version             # 形如：0.1.1 (contract 3, commit 1a2b3c4)
+pve-ci --version             # 形如：0.1.2 (contract 3, commit 1a2b3c4)
 ```
 
 从 `v0.1.1` 起每份二进制还带 SLSA build provenance（发布流水线用 OIDC 签发，不额外发签名文件），
@@ -48,11 +48,13 @@ gh attestation verify ./pve-ci-<version>-<os>-<arch> --repo MisonL/pve-ci \
 
 ```sh
 make build                                                  # 仓库内构建，产出 dist/pve-ci；make dist 出上面四个平台
-go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1        # 钉版本；别用 @latest——契约位一变 skill check 就拒配
+go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.2        # 钉版本；别用 @latest——契约位一变 skill check 就拒配
 ```
 
 `go install` 不经过 Makefile：版本号从 Go 构建信息取、没有 `vcs.revision`，所以 `--version` 不带 commit；
 它也不在 Release 校验与 attestation 的覆盖范围内（那四份附件才是），要溯源就按源码构建比对字节。
+
+给 agent 用还要装 skill，而 **skill 只随仓库分发**（Release 的二进制里没有 `skill/`）：找不到源时 `pve-ci skill install` 退 30 并给出 clone 或 `--source` 两条路，见 `docs/usage.md` §4。
 
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
 `internal/pipeline`）。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
@@ -129,7 +131,7 @@ server 模式（v3，一期部署形态）常用的动词：
 | `cluster add` / `clusters` / `capacity` | 注册集群、集群清单（两者仅 org 管理员）/ 各集群 VM 水位 |
 | `watch` | 健康巡检：查 `/readyz` 与备份集新鲜度，异常退 20 并按 `PVE_CI_ALERT_CMD` 投递去重后的告警 |
 | `audit` | 读服务端审计流水（需 read_audit） |
-| `skill install\|where\|check` | 安装随仓库分发的 agent skill |
+| `skill install\|where\|check` | 装 agent skill。**skill 只随仓库分发**：发布二进制里没有，先 clone 或用 `--source <skill 目录>`；找不到源时这三条失败关闭（30/30/1） |
 | `server` | 启动 server（`migrate` 子命令做版本化结构迁移） |
 | `reap` / `vm destroy --vmid <9xx>` | 回收泄漏 VM/锁（`--execute` 有角色门禁）/ 单台 9xx VM 的销毁预览 |
 
@@ -175,13 +177,9 @@ docs/                文档地图（README.md）、使用者（usage.md）、运
 
 ## 状态
 
-- v3 一期已实现，并在真机（PVE + LXC 控制器 + Windows 构建机）完成全链路验收：正向、负向矩阵、
-  崩溃接管、备份恢复、升级回滚；2026-12-24 多轮全维度复评 P0–P3 清零。设计与计划见
-  `docs/superpowers/`，验收记录与残余风险见 `deploy/lxc/acceptance-phase1.md` §6–§7 与
-  `docs/operations.md` §6。
+- v3 一期已实现，并在真机（PVE + LXC 控制器 + Windows 构建机）完成全链路验收：正向、负向矩阵、崩溃接管、备份恢复、升级回滚；2026-12-24 多轮全维度复评 P0–P3 清零。设计与计划见 `docs/superpowers/`，验收记录与残余风险见 `deploy/lxc/acceptance-phase1.md` §6–§7 与 `docs/operations.md` §6。
 - v1（CLI + 单机账本 + 调度链）也在真机跑通过端到端，现已退休，见文末附录。
-- 发布：`v0.1.0` 起 Releases 提供各平台二进制与 `SHA256SUMS`，`v0.1.1` 起再加 SLSA build
-  provenance（推 `v*` tag 触发 `.github/workflows/release.yml`，先 draft、回读校验通过才 publish）。
+- 发布：`v0.1.0` 起 Releases 提供各平台二进制与 `SHA256SUMS`，`v0.1.1` 起再加 SLSA build provenance（推 `v*` tag 触发 `.github/workflows/release.yml`，先 draft、回读校验通过才 publish）。
 
 ## 约定
 

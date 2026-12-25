@@ -97,6 +97,9 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 - 口令策略：至少 8 个字符（`internal/auth/auth.go`）；改口令会**原子吊销**该账号的全部会话与 PAT，
   agent 侧必须重发（`pve-ci passwd` 的 stderr 会提醒）。
 - PAT 默认 90 天。清点：`pve-ci token list --project <p>`，全组织：`token list --all`。
+  读输出要按字段判，别只看条数：**有 `revokedAt` 的是已吊销**（这个字段只在吊销时出现），
+  没有的才是在用；在用里 **`lastUsed` 缺失 = 从未被使用过**，这种凭据（尤其是 admin 角色的）
+  没有理由留着，直接 `token revoke`。数「有几枚在用」要把已吊销的行剔掉再数。
   发现疑似外泄就立刻 `token revoke`，再发新的——不要指望"短 TTL 会自己救你"。
 - org 管理员只剩一个且口令丢了：停服务后用离线路径建号
   （`pve-ci user add --offline`，需 `--state-dir` / `PVE_CI_STATE_DIR` 指向控制器状态目录，服务必须停着，

@@ -34,3 +34,4 @@
 | HTTP 408 / 429，以及 5xx、连不上、TLS 校验失败 | 20 | 会话与凭据没问题就等服务端恢复；`x509: certificate signed by unknown authority` 是漏了 `--cacert`，不要关证书校验 |
 | 需要 `--project` / `--run-id` / `--step` / `--tar-sha` 之类缺失 | 30 | 补旗标；`run logs` 不带 `--step` 时必须先从 `run get` 的 verdict.steps 或 `run events` 取 step id |
 | 未知旗标（如对 `capacity` 加 `--json`） | 2 | 这些命令的输出本身已是 JSON，去掉 `--json` 即可 |
+| `skill install` / `skill where` 报「没找到仓库自带的 skill/」 | 30 | 不是环境坏了：skill 只随仓库分发，发布二进制里没有。`git clone https://github.com/MisonL/pve-ci` 后在仓库根跑，或取 Release 的 Source code 归档再 `pve-ci skill install --source <skill 目录>`，装完 `pve-ci skill check --dir <落点>` |

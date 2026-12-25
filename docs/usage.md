@@ -11,8 +11,9 @@
 非交互登录时口令从 stdin 读，别写进命令行（`ps` 能看到）。
 
 有几条命令的输出**已经是 JSON**，不接受 `--json`：`info`、`capacity`、`clusters`、`user list`、
-`token list`、`project list`；`run logs` 与 `run artifacts` 是流式字节，同样不适用。加上去会被拒，
-退出码是 2 或 30（取决于该动词是走通用旗标解析还是自带 usage 打印），两者都表示"改命令行"，
+`token list`、`project list`——这六条都在旗标解析层被拒，退出码 **2**（stderr 是
+`flag provided but not defined: -json`）。`run logs` 与 `run artifacts` 是流式字节，它们自己
+拒绝 `--json`，退出码 **30**、提示写「输出是流式字节，没有 JSON 形态」。两个码都表示「改命令行」，
 不是 run 的结论——码表见 `skill/references/errors.md`。
 
 ## 1 先弄清角色
@@ -83,11 +84,17 @@ maintainer/admin 有）。
    ```
 
 4. 准备 `ci.json`（一份项目一份，见 `examples/hello-win/ci.json` 与 `examples/README.md`）
-   和源码 tar。**tar 的根目录必须是被测项目目录**：
+   和源码 tar。**tar 的根目录必须是被测项目目录**，而且不要把版本库与构建产物打进去：
 
    ```sh
-   tar -C examples/hello-win -cf /tmp/src.tar .
+   tar -C examples/hello-win --exclude .git --exclude node_modules \
+       --exclude dist --exclude build -cf /tmp/src.tar .
    ```
+
+   快照有体积上限：服务端配置 `maxSourceBytes`，默认 **256 MiB**。`snapshot upload` 先向服务端取
+   上限（`GET /v1/limits`）再传，超限就在本地报「…超过服务端上限…；未上传」并退 30（stdin 喂进去
+   的按流计数，同样退 30），绕过 CLI 直传则是 413。一个带 `.git` 的目录很容易越线——**处置是把这些
+   排除项留在 tar 命令里，而不是去调大上限**：上限同时护着控制器的磁盘和快照回收。
 
 5. 发布配置：
 
@@ -187,12 +194,24 @@ pve-ci run list --project <p>
   别的项目在排队是正常状态，不是卡死。排队超时会判 `queue_refused`（退出码 22）。
 - 不要用 `pve-ci status` 判断服务端现状：它读的是本机 v1 账本，工作站上会 exit 0 返回陈旧数据。
 - 不要为了「先跑通」绕过 CLI 直接调 HTTP/ssh/qm/pvesh——审计与脱敏都在 CLI 与服务端出口上。
-- 随仓库分发的 agent skill（`skill/SKILL.md`）可以直接装：`pve-ci skill install` 会在
-  `~/.claude/skills/pve-ci` 建一个**指向仓库 `skill/` 的软链**（`--agent codex` 则落到
-  `~/.codex/skills/pve-ci`）。要一份源给多个 harness 共用，就显式指定落点：
+- **agent skill 只随仓库分发**：GitHub Release 里是裸二进制，不带 `skill/`。所以装 skill 之前
+  必须先取到源码，两条路：
+
+  ```sh
+  git clone https://github.com/MisonL/pve-ci && cd pve-ci && pve-ci skill install
+  # 或只要一份源码归档（Release 页的 Source code，含 skill/）；<版本> 用你要配的 CLI 版本：
+  curl -fsSL -o /tmp/s.tar.gz https://github.com/MisonL/pve-ci/archive/refs/tags/v<版本>.tar.gz
+  tar -xzf /tmp/s.tar.gz -C /tmp && pve-ci skill install --source /tmp/pve-ci-<版本>/skill
+  ```
+
+  `pve-ci skill install` 在 `~/.claude/skills/pve-ci` 建一个**指向源目录的软链**
+  （`--agent codex` 则落到 `~/.codex/skills/pve-ci`）。要一份源给多个 harness 共用，就显式指定落点：
   `pve-ci skill install --target-dir ~/.agents/skills/pve-ci`，再从各 harness 的 skills 目录软链过去
   ——别在每个 harness 里放副本，否则版本会各自漂。装完用 `pve-ci skill check --dir <路径>` 验契约号
-  （不带 `--dir` 时它检查的是当前目录下的 `skill/`）。`skill where` 打印它找到的源目录。
+  （不带 `--dir` 时它检查自动找到的仓库 `skill/`），`skill where` 打印那个源目录。
+  找不到源目录时这三条都不再报成功：`skill where` / `skill install` 退 30 并给出上面两条取源码的路，
+  `skill check` 退 1 并把同样的提示拼进报错。此前 `skill install` 会建一条指向不存在目录的悬空软链、
+  打印 `installed` 然后退 0——只有 `skill check` 会露馅。
 
 ## 5 退出码与结论怎么读
 
