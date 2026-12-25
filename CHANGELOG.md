@@ -9,6 +9,14 @@
 
 ### Changed
 
+- README 的 verdict 示例补一句口径：`steps` 里有哪些 id 完全由项目那份 `ci.json` 决定。
+  示例取的是控制器上 `hello-win` 实际发布的**验收变体**（含 `net-gateway` / `egress-blocked`
+  两条网络断言），而仓库自带的 `examples/hello-win/ci.json` 只声明 `run-exe`——照示例去核对
+  自己项目的步骤会以为少了两条。builtin 步骤（`pre-checks`）不占 `steps`，结论在 `checks.preChecks`。
+  这是第二次接入新项目时实测出来的差异（`hello-win2` 用同一份示例配置跑，`steps` 只有一条）。
+
+### Changed
+
 - 修正 `docs/usage.md` §2.3 与 `docs/operations.md` §5 里"一人/一 agent 一枚 PAT"的说法：它隐含了
   "能给别人的账号铸令牌"，而一期做不到。现在写清可行的两条路——每 agent 一个账号走会话（实测两个
   账号各自提交，`run get` 的 `actor` 分别是 `u_admin` 与 `u_ci-agent-b`），或接受代铸 PAT 归因到

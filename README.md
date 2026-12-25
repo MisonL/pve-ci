@@ -51,8 +51,8 @@ make build                                                  # 仓库内构建，
 go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1        # 钉版本；别用 @latest——契约位一变 skill check 就拒配
 ```
 
-`go install` 那条不经过 Makefile：版本号从 Go 构建信息取、没有 `vcs.revision`，所以 `--version` 不带
-commit；它也不在 Release 校验与 attestation 的覆盖范围内（那四份附件才是），要溯源就按源码构建比对字节。
+`go install` 不经过 Makefile：版本号从 Go 构建信息取、没有 `vcs.revision`，所以 `--version` 不带 commit；
+它也不在 Release 校验与 attestation 的覆盖范围内（那四份附件才是），要溯源就按源码构建比对字节。
 
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
 `internal/pipeline`）。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
@@ -96,11 +96,12 @@ pve-ci run artifacts --run-id <id> --out /tmp/archive.tar
  "steps":[{"id":"net-gateway","state":"passed","durationMs":6105,"exitCode":0},
           {"id":"egress-blocked","state":"passed","durationMs":8562,"exitCode":1},
           {"id":"run-exe","state":"passed","durationMs":28597,"assertsPassed":2}],
- "cleanup":{"destroyed":true,"isoDeleted":true},
- "checks":{"hashReconcile":true,"preChecks":true,"teardown":true}}   // 退出码 0
+ "cleanup":{"destroyed":true,"isoDeleted":true},"checks":{"preChecks":true,"teardown":true}}  // 退出码 0
 ```
 
 `egress-blocked` 的 `exitCode: 1` 是被拦下的那条出站命令本身——步骤判 `passed`，正因为"出不去"才对。
+`steps` 里有哪些 id 完全由项目那份 `ci.json` 决定：上面是控制器上 `hello-win` 发布的验收变体（含两条
+网络断言），`examples/hello-win/ci.json` 只声明 `run-exe`。builtin 步骤不占 `steps`，结论在 `checks`。
 
 新项目怎么建、成员与 PAT 怎么发、每步的验收判据见 [`docs/usage.md`](docs/usage.md)；升级、备份恢复、
 告警与容量预期见 [`docs/operations.md`](docs/operations.md)（一期是**串行** lane，一次只跑一个 run）。
@@ -184,10 +185,9 @@ docs/                文档地图（README.md）、使用者（usage.md）、运
 
 ## 约定
 
-- 不提供绕过 CLI 直接 `ssh`/`qm`/`pvesh` 的路径：所有 PVE 调用都经过参数白名单校验。
-- 不提供"改断言/改账本/跳步"的旗标。失败就是失败。
-- 归档默认脱敏：主机地址、MAC、SID、token、口令不会原样落盘或回显。
-- 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+- 不提供绕过 CLI 直接 `ssh`/`qm`/`pvesh` 的路径：所有 PVE 调用都经过参数白名单校验；也不提供
+  "改断言/改账本/跳步"的旗标。失败就是失败。
+- 归档默认脱敏：主机地址、MAC、SID、token、口令不会原样落盘或回显。变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 附录：v1 本地流程（已退休）
 
