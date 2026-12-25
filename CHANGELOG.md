@@ -84,6 +84,15 @@ SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置�
 
 ### Fixed
 
+- `install.md` §2 装 `watch.env` 时用 `install -m 0600`（root:root），§4.1 却又教
+  `sudo -u pve-ci sh -c '. /etc/pve-ci/watch.env; pve-ci watch'` 做手工验收——这两句互相矛盾：
+  systemd 以 root 读 `EnvironmentFile`，单元正常起，但服务用户自己读不到那个文件，验收命令
+  直接 `Permission denied`（控制器上实测撞到，文件当时就是 600 root:root）。改成
+  `-g pve-ci -m 0640`（该文件按设计不含凭据），带 PAT 的 `nightly.env` 保持 `-o pve-ci -m 0600`，
+  并由 `TestWatchEnvInstallGrantsServiceUserRead` 钉住两行的属主与模式。
+
+### Fixed
+
 - `pve-ci audit` 不带 `--server` 时在客户端机器上只剩一句
   `read journal: SSHAudit: ssh ssh-audit failed: exit status 127`（v3 部署没在工作站开放到宿主的
   SSH 通道，这条失败是常态）。只报失败不报出路，容易被读成"环境坏了"去装包或改 SSH；现在补一行

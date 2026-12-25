@@ -1302,3 +1302,47 @@ func TestMirrorRootExampleConsistency(t *testing.T) {
 		t.Error("install.md still describes mirrorRoot as a subdirectory or logs as <mirrorRoot>/logs")
 	}
 }
+
+// watch.env 的属主要能被服务用户读到。systemd 的 EnvironmentFile 由 PID 1（root）读取，
+// 所以 0600 root:root 也能让单元正常跑起来——但 install.md §4.1 教的
+// `sudo -u pve-ci sh -c '. /etc/pve-ci/watch.env; pve-ci watch'` 会直接 Permission denied，
+// 手工验收那一步就废了（2026-12-25 在控制器上实测撞到，文件当时是 600 root:root）。
+// 这个文件按设计不放凭据（/readyz 不需要认证），所以给组读是安全的；带 PAT 的 nightly.env
+// 仍是 0600 且属主是 pve-ci。
+func TestWatchEnvInstallGrantsServiceUserRead(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "install.md"))
+	if err != nil {
+		t.Fatalf("read install.md: %v", err)
+	}
+	line := ""
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.Contains(l, "watch.env.example") && strings.Contains(l, "install") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatal("install.md has no watch.env install line")
+	}
+	for _, want := range []string{"-g pve-ci", "-m 0640"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("watch.env install line missing %q: %s", want, line)
+		}
+	}
+	// nightly.env 带 PAT，必须更严：0600 且属主是服务用户。
+	nline := ""
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.Contains(l, "nightly.env.example") && strings.Contains(l, "install") {
+			nline = l
+			break
+		}
+	}
+	if nline == "" {
+		t.Fatal("install.md has no nightly.env install line")
+	}
+	for _, want := range []string{"-o pve-ci", "-m 0600"} {
+		if !strings.Contains(nline, want) {
+			t.Errorf("nightly.env install line missing %q: %s", want, nline)
+		}
+	}
+}

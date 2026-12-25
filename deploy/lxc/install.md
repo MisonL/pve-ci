@@ -67,9 +67,11 @@ install -m 0644 deploy/lxc/pve-ci-alert@.service /etc/systemd/system/
 # 告警投递通道 + 巡检目标地址。里面不放凭据：/readyz 不需要认证。已存在时别覆盖。
 # **PVE_CI_SERVER 必须与 default.json 的 addr 同址**（addr 改成管理地址后这里还写回环，
 # 巡检就永远报 server_unreachable，而服务本身是好的）——地址只写在这里，单元里没有。
-test -e /etc/pve-ci/watch.env || install -m 0600 deploy/lxc/watch.env.example /etc/pve-ci/watch.env
-# 夜间回归要 PAT，属于凭据文件：0600，且不要覆盖已存在的。项目/源码路径见 §4.2。
-test -e /etc/pve-ci/nightly.env || install -m 0600 deploy/lxc/nightly.env.example /etc/pve-ci/nightly.env
+# 属组要给 pve-ci 读：systemd 以 root 读 EnvironmentFile，单元照样起，但 §4.1 那句
+# `sudo -u pve-ci … . /etc/pve-ci/watch.env` 的手工验收会 Permission denied。
+test -e /etc/pve-ci/watch.env || install -g pve-ci -m 0640 deploy/lxc/watch.env.example /etc/pve-ci/watch.env
+# 夜间回归要 PAT，属于凭据文件：0600 且属主就是跑它的服务用户，已存在时别覆盖。
+test -e /etc/pve-ci/nightly.env || install -o pve-ci -g pve-ci -m 0600 deploy/lxc/nightly.env.example /etc/pve-ci/nightly.env
 install -m 0755 deploy/lxc/backup.sh deploy/lxc/tls.sh deploy/lxc/restore-drill.sh deploy/lxc/nightly.sh /usr/local/lib/pve-ci/
 ```
 
