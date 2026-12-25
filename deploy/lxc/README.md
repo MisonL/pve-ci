@@ -31,5 +31,12 @@ Phase 1 runs the controller as one unprivileged LXC on the PVE host.
   `backup.tar.gz.age` with both inside). Restore DB and state from the *same*
   set - a DB-only copy loses the reap HMAC key and ledger state. Procedure:
   `deploy/lxc/install.md` section 5.
+- Scheduled jobs: three systemd timers, all owned by the `pve-ci` user -
+  `pve-ci-backup.timer` (state sets), `pve-ci-watch.timer` (readiness + set
+  freshness, alerts via `PVE_CI_ALERT_CMD`), and `pve-ci-nightly.timer`
+  (a real regression run through the public CLI verbs, driven by
+  `deploy/lxc/nightly.sh` + `/etc/pve-ci/nightly.env` with a runner PAT).
+  The nightly job holds the single serial lane until it finishes, so enable it
+  only when that is acceptable; install.md sections 4.1-4.2 cover both.
 - Verification: `deploy/pve-host/selftest.sh [vmid]` as root on the host, then a
   one-off clone/start/stop/destroy inside 900-999.

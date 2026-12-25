@@ -87,10 +87,25 @@ func TestLXCUnitsContract(t *testing.T) {
 			"OnUnitActiveSec=5min", "OnBootSec=2min", "Persistent=true", "RandomizedDelaySec=20s",
 			"WantedBy=timers.target",
 		},
+		// v3 的夜间回归：一期没有内置调度器，所以这里给一份可直接装的 unit+timer+脚本，
+		// 而不是只在文档里写一句「由外部 cron 触发」。
+		"pve-ci-nightly.service": {
+			"Type=oneshot",
+			"ExecStart=/usr/local/lib/pve-ci/nightly.sh",
+			"User=pve-ci", "Group=pve-ci",
+			"EnvironmentFile=-/etc/pve-ci/nightly.env",
+			"OnFailure=pve-ci-alert@pve-ci-nightly.service",
+			"TimeoutStartSec=60m",
+			"NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=yes",
+		},
+		"pve-ci-nightly.timer": {
+			"OnCalendar=*-*-* 02:30:00", "Persistent=true", "RandomizedDelaySec=5min",
+			"WantedBy=timers.target",
+		},
 	}
 	// 健康巡检单元不得依赖 controller 起着（Wants/After 会把停掉的 controller 拉起来，
 	// 与 pve-ci.service 的 stop 语义打架）：server 停了时它要报 server_unreachable，而不是救活它。
-	for _, name := range []string{"pve-ci-watch.service", "pve-ci-backup.service"} {
+	for _, name := range []string{"pve-ci-watch.service", "pve-ci-backup.service", "pve-ci-nightly.service"} {
 		b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", name))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -114,22 +129,48 @@ func TestLXCUnitsContract(t *testing.T) {
 			}
 		}
 	}
-	// 巡检单元里不许出现任何地址字面量。install.md §2 把 server 的 addr 绑成 LXC 自身地址
+	// 巡检与夜间单元里都不许出现部署相关字面量。install.md §2 把 server 的 addr 绑成 LXC 自身地址
 	// 而不是回环，单元若硬编码 127.0.0.1 就在标准安装上必然报 server_unreachable
 	// （2026-12-25 升级 v0.1.0 时真踩过：readyz 正常，watch 永远连不上）。
-	// 地址只从 EnvironmentFile 的 PVE_CI_SERVER / PVE_CI_CACERT 来。
-	watchUnit, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci-watch.service"))
+	// 地址、CA、项目 id 一律来自 EnvironmentFile，改部署不用改单元。
+	for _, unitName := range []string{"pve-ci-watch.service", "pve-ci-nightly.service"} {
+		unit, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", unitName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(activeLines(unit), "\n") {
+			if !strings.HasPrefix(line, "ExecStart=") {
+				continue
+			}
+			for _, bad := range []string{"127.0.0.1", "://", "--server", "--cacert", "--project", "--token"} {
+				if strings.Contains(line, bad) {
+					t.Errorf("%s 的 ExecStart 含部署相关字面量 %q：%q（应交给 env 文件）", unitName, bad, line)
+				}
+			}
+		}
+	}
+	// nightly.sh 只用 v3 公开动词，且必须把重复触发挡住：
+	// 幂等键按提交生成、临时文件自己回收、不许出现 v1 的 --ci-file 与绕缓存的 --force。
+	nightly, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "nightly.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(activeLines(watchUnit), "\n") {
-		if !strings.HasPrefix(line, "ExecStart=") {
-			continue
+	nb := string(nightly)
+	for _, n := range []string{
+		"set -euo pipefail", "mktemp", "trap cleanup EXIT",
+		"snapshot upload", "config list", "run submit", "run wait", "--idempotency-key",
+		`--exclude .git`, "PVE_CI_NIGHTLY_PROJECT", "PVE_CI_TOKEN",
+	} {
+		if !strings.Contains(nb, n) {
+			t.Errorf("nightly.sh missing %q", n)
 		}
-		for _, bad := range []string{"127.0.0.1", "://", "--server", "--cacert"} {
-			if strings.Contains(line, bad) {
-				t.Errorf("pve-ci-watch.service 的 ExecStart 含部署相关字面量 %q：%q（应交给 watch.env 的 PVE_CI_SERVER/PVE_CI_CACERT）", bad, line)
-			}
+	}
+	// 禁则只看可执行行（activeLines 会剥掉整行与行尾注释）：脚本里的解释性注释本来就该写
+	// 「别用 --force 绕缓存」这种话，拿全文匹配会让守卫把说明当成行为，改不动文档。
+	nightlyCode := activeLines(nightly)
+	for _, bad := range []string{"--ci-file", "--force", "qm ", "pvesh", "ssh "} {
+		if strings.Contains(nightlyCode, bad) {
+			t.Errorf("nightly.sh must not use %q（v1 流程或绕过 CLI 直连宿主）", bad)
 		}
 	}
 	backup, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "backup.sh"))
@@ -155,7 +196,7 @@ func TestLXCUnitsContract(t *testing.T) {
 // 告警实例名用失败单元的真实名字（pve-ci / pve-ci-backup），
 // 这样模板里的 journalctl -u %i.service 指向真实存在的单元。
 func TestOnFailureIsInUnitSection(t *testing.T) {
-	for _, name := range []string{"pve-ci-backup.service", "pve-ci.service", "pve-ci-watch.service"} {
+	for _, name := range []string{"pve-ci-backup.service", "pve-ci.service", "pve-ci-watch.service", "pve-ci-nightly.service"} {
 		b, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", name))
 		if err != nil {
 			t.Fatal(err)

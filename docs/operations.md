@@ -26,6 +26,14 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 （`--repeat`），恢复后状态翻回 `ok`，下一次故障立刻再报——所以「好久没收到告警」不等于「一切正常」，
 配一条 timer 本身的存活检查（`systemctl list-timers` 或看 `pve-ci-watch.service` 的最近退出码）。
 
+夜间回归单元：`deploy/lxc/pve-ci-nightly.service` + `.timer`（每天 02:30，`RandomizedDelaySec=5min`，
+`Persistent=true` 会补跑容器停机期间错过的那一趟）。它跑的是 `deploy/lxc/nightly.sh`——真实的一轮回归，
+退出码即 verdict，失败走 `OnFailure=pve-ci-alert@pve-ci-nightly.service`。看结果：
+`journalctl -u pve-ci-nightly.service -n 30`，或 `pve-ci run list --project <p>` 里那条
+`nightly-<git sha>` 幂等键对应的 run。**它进 journal 就够，别指望还有别的地方**：脚本本身不投递告警，
+投递靠 `OnFailure` → `pve-ci-alert@`，而那条链路能不能出这台机器取决于 watch.env 里的 `PVE_CI_ALERT_CMD`
+（见 install.md §4.1）。timer 没 enable 时夜间回归静默不发生，和没有备份是同一类"看着装了"的坑。
+
 ## 2 备份的判据
 
 不是"备份任务退出码 0"就算数，要能回答"上周三那台构建机的现场还在不在"：
@@ -38,18 +46,35 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
   失败自动回滚并留 `pve-ci.failed-restore-*` 现场）。没演练过的备份按没有备份处理。
 - 保留期由 `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）决定；调小之前先确认没有人需要更早的现场。
 
-## 3 容量与串行 lane
+## 3 容量：串行 lane 的实测口径
 
 一期 `maxParallel = 1`（设计文档 2026-12-16 的环境复核记录：一期单集群按 hello-win 实际
-`maxParallel=1`，两个 agent 并发提交时合并/排队）：一个控制器同一时刻只跑一个 run，其余排队。这意味着：
+`maxParallel=1`，两个 agent 并发提交时合并/排队）：一个控制器同一时刻只跑一个 run，其余排队。
+这不是"可能慢"，而是一条有明确上限的车道。下面数字来自生产控制器 `hello-win` 的 20 次真实 run
+（`pve-ci run list --project hello-win --json`，2026-12-17 ~ 12-25），可直接当容量承诺引用：
 
-- 吞吐上限就是"一轮完整回归的时长"，不是机器核数。想要并行要么加控制器实例，要么等二期的调度器
-  （一期**没有内置调度器**，夜间回归由外部 cron/CI 触发）。
-- 排队超时判 `queue_refused`（退出码 22）。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限，
-  `0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。
+| 情形 | 实测耗时 | 说明 |
+| --- | --- | --- |
+| 完整回归（真建 VM、真跑断言） | 183–215 s，中位约 194 s | 13/20 次落在这个带；这就是"一轮"的成本 |
+| 命中结果缓存（同 tar + 同 config） | 8–30 s | 不建 VM、`destroyed:false`、verdict 带 `cachedFromRunId`；6/20 次 |
+| 失败或 infra 重试路径 | 最长观测 765 s（另有 714 s、329 s） | 约 12–13 分钟；一次坏 run 占车道的时长是好 run 的 4 倍 |
+
+由此得到的承诺与推论：
+
+- **吞吐上限 ≈ 18 个真构建 run/小时**（3600/194），命中缓存时高得多。上限由"一轮回归的时长"决定，
+  不是机器核数——加 CPU 不会让 lane 变宽，要么加控制器实例，要么等二期的调度器。
+- **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30，见 install.md §4.2）本身就占一轮真构建，
+  约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
+- **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
+  （示例配置默认 30m），`0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。
+  按实测最差 13 分钟算，30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
+  先把 `queueDeadline` 调到能覆盖"nightly + 一轮坏 run"。
 - 单个 run 的总预算是 `--run-deadline`（默认 2h）；`stop pve-ci.service` 会等当前 run 收尾
   （`--stop-grace`，默认 5 分钟），超时就以退出码 20 结束并触发告警——这是故意的，现场可能没收干净。
 - 磁盘水位低于阈值时 infra 类失败并带 `capacity:*`，先清归档而不是重试。
+- 想让第 N 个 agent 不等 3 分钟：先问它改的是不是同一份 tar + config。同提交重复提交会命中缓存，
+  秒级返回；真正排队的是内容变了的那些。
+
 
 ## 4 版本与契约
 

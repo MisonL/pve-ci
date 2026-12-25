@@ -19,7 +19,14 @@
   sha 与发布时间不是敏感物；ci.json **原文**（`env`、内网地址、构建命令都在里面）继续要求
   `publish_config`，所以这条不削弱「agent 改不了断言」的边界。拒绝仍写 `list_configs` 审计行。
   契约号 2→3（新增了 skill 会写的动词，旧构建上没有）。
-
+- 第一方夜间回归资产：`deploy/lxc/nightly.sh` + `pve-ci-nightly.service` + `.timer` +
+  `nightly.env.example`。此前 v3 只有备份与巡检两个 timer，"定时跑一轮真回归"这件事在仓库里
+  只有 install.md 一句「由外部 cron 触发」，没有可装的东西——而 v1 的 `deploy/scheduler/` 面向
+  已退役的本地流程，搬到 server 模式对不上。脚本只走公开动词：tar 源码 → `snapshot upload` →
+  `config list` 取生效 sha → `run submit`（幂等键 `nightly-<git sha>`）→ `run wait`，
+  退出码即 verdict；不含 `--force`/`--ci-file`，测的就是 agent 走的那同一条路。
+  凭据用 runner PAT，写在 0600 的 `/etc/pve-ci/nightly.env` 里，单元不含地址或项目字面量
+  （`TestLXCUnitsContract` 对 watch 与 nightly 两个单元同口径禁字面量）。
 ### Fixed
 
 - `pve-ci-watch.service` 的目标地址不再写死：`ExecStart` 原来是 `watch --server https://127.0.0.1:8165
@@ -40,6 +47,11 @@
   分类标题不再从 `###` 提升为 `##`——那会让 Added/Changed/Fixed 与父节「本版本包含」同级，
   读者的大纲里父节下面是空的。新增 `internal/config/release_notes_test.go` 钉住这些契约，
   含一条跑真实 `CHANGELOG.md` + `VERSION` 的回归（发布当天用的就是这两个文件）。
+- 串行 lane 从"残余风险"改写成有数字的容量承诺（`docs/operations.md` §3）：拿生产控制器
+  `hello-win` 的 20 次真实 run 算出带宽——完整回归 183–215 s（中位约 194 s，13/20 次）、
+  命中结果缓存 8–30 s（6/20 次）、失败或 infra 重试最长 765 s，由此得出上限约 18 个真构建 run/小时，
+  并说明 `queueDeadline=30m` 在这个分布下能吸收两轮坏 run、夜间回归那一趟要算进容量。
+  此前文档只写"吞吐上限就是一轮回归的时长"，等于把拍板要的数字留给读者自己猜。
 
 ## [0.1.0] - 2026-12-24
 

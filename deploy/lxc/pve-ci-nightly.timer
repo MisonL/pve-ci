@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily pve-ci nightly regression trigger
+
+[Timer]
+# 02:30 本地时区（与宿主 vzdump 窗口错开；低峰期跑，失败现场按默认时段保留）。
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=5min
+# 机器休眠/停机错过的夜间回归，开机后补投一次。重复触发不会重复排队：
+# nightly.sh 的幂等键按 git 提交生成，同一提交的重放命中服务端重放。
+Persistent=true
+
+[Install]
+WantedBy=timers.target

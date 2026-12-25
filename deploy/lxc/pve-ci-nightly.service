@@ -1,0 +1,27 @@
+[Unit]
+Description=pve-ci nightly regression (v3 server mode)
+Documentation=https://github.com/MisonL/pve-ci/blob/main/deploy/lxc/README.md
+# 失败要能被看见：oneshot 非零退出即进 failed，并由 OnFailure 记 journal。
+# 不写 After=pve-ci.service——夜间任务撞上控制器重启时，应该以 run submit 失败的形式暴露，
+# 而不是靠 ordering 把两个单元绑成一个故障域。
+OnFailure=pve-ci-alert@pve-ci-nightly.service
+
+[Service]
+Type=oneshot
+User=pve-ci
+Group=pve-ci
+# 部署事实全在这里：项目 id、被测目录、server/PAT/CA。单元里没有地址与项目名字面量。
+EnvironmentFile=-/etc/pve-ci/nightly.env
+ExecStart=/usr/local/lib/pve-ci/nightly.sh
+# 一轮真机回归 = 建 ISO + 开机 + 跑步骤 + 收尾；45m 的 run wait 之外再给整体留 60m。
+TimeoutStartSec=60m
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# 脚本只在 TMPDIR 里写临时 tar 与 verdict，状态目录不需要写。
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
