@@ -63,6 +63,9 @@ SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置�
 
 ### Fixed
 
+- `pve-ci skill --help` 此前退 30（走的是"未知子命令"分支），而 `pve-ci --help` 与
+  `run --help` 都退 0。问用法不是用错用法：脚本里 `pve-ci skill --help || die` 会把一次帮助查询
+  判成失败。现在 `skill -h|--help|help` 打印本动词的用法并退 0，未知子命令仍然退 30。
 - `go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1` 装出来的二进制此前自称 `dev (contract 3)`：
   版本号只由 Makefile 经 ldflags 注入，而 `go install` 不经过 Makefile。现在按
   「注入值 > Go 构建信息里的主模块版本 > dev」解析（剥掉 tag 的 `v` 前缀，与发布产物同形），

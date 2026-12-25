@@ -215,3 +215,17 @@ func TestSkillInstallRefusesSourceDirTarget(t *testing.T) {
 		t.Fatalf("skill source must stay intact: %v", err)
 	}
 }
+
+// --help 是"问怎么用"，不是"用错了"：顶层与 run 的 --help 都退 0，skill 不能例外。
+// 混在 30 里会让脚本把一次帮助查询当成失败，也会让 agent 以为命令坏了。
+func TestSkillHelpExitsZero(t *testing.T) {
+	for _, arg := range []string{"-h", "--help", "help"} {
+		if rc := runSkill([]string{arg}); rc != 0 {
+			t.Fatalf("runSkill(%q) = %d, want 0", arg, rc)
+		}
+	}
+	// 真正的用法错误仍然是 30，别把这条一起放宽。
+	if rc := runSkill([]string{"bogus-sub"}); rc != 30 {
+		t.Fatalf("runSkill(bogus-sub) = %d, want 30", rc)
+	}
+}

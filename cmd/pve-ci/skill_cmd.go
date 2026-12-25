@@ -57,6 +57,12 @@ func runSkill(args []string) int {
 		return 30
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		// 与顶层 `--help`、`run --help` 同口径：问用法不是用错用法。
+		eprintln("usage: pve-ci skill install [--agent claude|codex] [--target-dir <dir>]")
+		eprintln("       pve-ci skill where | pve-ci skill check [--dir <skill dir>] [--json]")
+		eprintln("  install 建指向仓库 skill/ 的软链（默认 ~/.claude/skills/pve-ci）；check 校验 frontmatter 与契约号")
+		return 0
 	case "where":
 		fmt.Println(skillSourceDir())
 		return 0
