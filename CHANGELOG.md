@@ -1,8 +1,18 @@
-# Changelog
-
-本项目遵循 Keep a Changelog 与 SemVer。
-
 ## [Unreleased]
+
+（此处放已完成、尚未发布的改动。发布时改写成 "## [<version>] - YYYY-MM-DD" 并补一句导语。）
+
+## [0.1.1] - 2026-12-25
+
+一期发布后的小版本，补的都是"文档说能用、实际链路断在某一步"的那类问题：runner 此前没有任何
+官方入口取到自己必须提交的 `--config-sha`（新增 `config list` 并把该读接口的门禁放宽到
+`read_run`）；v3 没有可装的第一方定时回归资产（新增 `pve-ci-nightly.timer` + `nightly.sh`）；
+告警通道没配时部署验收挡不住（`watch --require-channel`）。另外发布产物从本版本起带
+SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置。
+
+**契约号 2→3**：新增了 skill 会写的动词，换 CLI 必须同时换 skill（`pve-ci skill check` 会拒配对）。
+服务端要升到本版才支持 `config list`——0.1.0 的服务端上 runner 仍然 403。
+
 
 ### Added
 
