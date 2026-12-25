@@ -43,6 +43,10 @@ skill_contract_version: 3
    `--config-sha` 取 `pve-ci config list --project <p>` 的**第一条**（服务端按发布时间倒序，
    第一条即当前生效配置）。别自己算：`config publish` 输出的第二个 sha 是本地文件哈希，
    服务端不认；配置原文（`raw` 字段）只有 maintainer+ 看得到，runner 拿到的是 sha 与时间，够用。
+   这条边界的另一面要知道，别当成缺功能：**runner 在提交前看不到会跑哪些断言**（sha 不带步骤清单、
+   期望值与超时）。所以别凭记忆写"应该会过 X"——X 是不是 ci.json 里的步骤，只有跑完才知道；
+   事后核对走 `run get --json` 的 `verdict.steps` 或 `run events`，要提前确认就问 maintainer 要
+   `ci.json`（那是人的权限）。断言与配置不符表现为 `test_failed`（exit 10），不是提交被拒。
 4. `pve-ci preflight` 是 **v1 本地流程**的自检：它直连宿主执行动词，而 v3 生产只把动词开在控制器到
    宿主的 `pve-ci@host` 强制命令通道上——在工作站上跑必然 exit 40 并报
    `pvesh-get: command not found`。这是拓扑如此，不是环境故障，别去改 SSH、挂载或存储来「修好」它；
