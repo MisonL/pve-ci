@@ -212,6 +212,9 @@ pve-ci run list --project <p>
   找不到源目录时这三条都不再报成功：`skill where` / `skill install` 退 30 并给出上面两条取源码的路，
   `skill check` 退 1 并把同样的提示拼进报错。此前 `skill install` 会建一条指向不存在目录的悬空软链、
   打印 `installed` 然后退 0——只有 `skill check` 会露馅。
+  同一条坑在装完之后仍然成立：**装的是软链，源目录删了就等于 skill 没了**。用源码归档装时把归档
+  解在长期位置（例如 `/usr/local/share/pve-ci-<版本>`），别留在 `/tmp`；怀疑时装完立刻
+  `pve-ci skill check --dir <落点>` 验一次。
 
 ## 5 退出码与结论怎么读
 
