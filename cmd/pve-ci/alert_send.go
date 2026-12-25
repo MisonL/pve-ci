@@ -26,7 +26,8 @@ import (
 const (
 	alertMaxInput     = 1 << 20 // 1 MiB：告警正文该是小的结构化 JSON，超了说明接错了对象
 	alertMaxResponse  = 4 << 10
-	alertWecomContent = 4000 // 企微 markdown 正文上限 4096 字节，留出余量
+	alertWecomContent = 4000 // 企微正文上限 4096 字节（官方「消息推送配置说明」：
+	// https://developer.work.weixin.qq.com/document/path/99110，2026-12-25 取），留出余量
 )
 
 const alertEllipsis = "…"
