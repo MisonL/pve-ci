@@ -41,6 +41,18 @@ GitGuardian 对连续出现的合成凭据同样会报 "Generic High Entropy Sec
 - 与宿主的交互只新增白名单动词，并同时更新 `deploy/pve-host/pve-ci-host` 与 Go 侧动词表（契约测试会比对）。
 - 提交信息用 Conventional Commits；PR 描述写清做了什么、怎么验证、风险与回滚。
 
+## main 分支的保护规则
+
+`main` 上启用了分支保护，规则与后果：
+
+- 进 `main` 要走 PR：需要 `test` 与 `secrets` 两个检查通过（不要求额外审批人数，作者可以自己合）。
+- 禁止强推、禁止删除分支——已发布的 tag 与提交历史不会因为一次 `--force` 而错位。
+- 讨论未解决时不能合并（`required_conversation_resolution`）。
+- `enforce_admins` 关闭：仓库管理员保留直推能力，只作为事故处置的后门（比如 CI 自身挂了要救火），
+  日常改动一律走 PR。用它绕过评审不算紧急处置。
+- 这些设置只能在 GitHub 网页或 `gh api .../branches/main/protection` 改，改动本身要能被解释：
+  放宽任何一条都在 PR 里写清原因。
+
 ## 前端/UI
 
 内嵌 UI 是只读视图，数据只走 HTTP API（角色校验与脱敏同一出口）；不引入额外前端构建链。

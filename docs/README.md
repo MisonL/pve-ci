@@ -23,6 +23,7 @@
 | `../deploy/network/` | 测试网与网关的 nftables/dnsmasq/路由资产（由 `TestNetworkAssetsContract` 固定） |
 | `../scripts/guestbuild/README.md` | Windows 模板 VM 的构建 runbook |
 | `../examples/README.md` | 示例项目 `hello-win` 与 `ci.json` 各字段含义 |
+| `../scripts/social-preview.sh` | 仓库首屏图（GitHub Social preview）的生成脚本；产物在 `assets/social-preview.png`，GitHub 只能网页上传 |
 
 ## 设计与验收（历史，不是现行口径）
 

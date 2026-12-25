@@ -6,6 +6,11 @@
 
 ### Added
 
+- 仓库首屏图（GitHub Social preview）的可复现来源：`scripts/social-preview.sh` 生成
+  `docs/assets/social-preview.png`（1280x640，图上命令与耗时取真机验收 run，不是示意值）。
+  GitHub 没有开放这个上传的 REST 端点，只能网页传，所以把生成过程放进仓库而不是留一张来历不明的图。
+  CONTRIBUTING 补了 `main` 的保护规则（需 PR、需 `test`/`secrets` 通过、禁强推禁删分支、
+  管理员保留事故直推的后门），免得贡献者被一个看不见的仓库设置挡住。
 - `pve-ci config list --project <p> [--limit N] [--offset M]`：列出已发布 ci.json 的 sha 与时间，
   并把 `GET /v1/projects/{id}/ci-configs` 的门禁从 `publish_config` 放宽到 `read_run`。
   动机是一个会卡死 agent 的断链：`run submit` 强制要 `--config-sha`，而此前唯一的官方取法是
