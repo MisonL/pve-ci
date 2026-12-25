@@ -32,7 +32,13 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 `journalctl -u pve-ci-nightly.service -n 30`，或 `pve-ci run list --project <p>` 里那条
 `nightly-<git sha>` 幂等键对应的 run。**它进 journal 就够，别指望还有别的地方**：脚本本身不投递告警，
 投递靠 `OnFailure` → `pve-ci-alert@`，而那条链路能不能出这台机器取决于 watch.env 里的 `PVE_CI_ALERT_CMD`
-（见 install.md §4.1）。timer 没 enable 时夜间回归静默不发生，和没有备份是同一类"看着装了"的坑。
+（见 install.md §4.1）。接外部通道优先用内置动词 `pve-ci alert-send`（**自 v0.1.3 起提供**；老版本的控制器上这个动词不存在，
+配了也不会投递）：stdin 收 watch 的告警 JSON，
+`--format wecom` 包成企微群机器人正文（`json` 则原文透传），目标只从 `--url-file` 指定的 0600 文件读——
+**没有 `--url` 旗标是故意的**，带 key 的 URL 进 argv 就会被 `ps` 与 journal 记到。它还认通道 body 里的
+`errcode`：HTTP 200 而 key 已失效时按失败退 20，不会让 watch 把去重时间翻过去、把这条故障静音。出站正文
+再过一遍与本 CLI 出口同源的脱敏（`Redact`）：`server_unreachable` 的 detail 里带着控制器地址，
+不脱敏就等于给内网地址开了第二条出机器的路；结论码与「哪一项坏了」保留。timer 没 enable 时夜间回归静默不发生，和没有备份是同一类"看着装了"的坑。
 
 ## 2 备份的判据
 

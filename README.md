@@ -130,6 +130,7 @@ server 模式（v3，一期部署形态）常用的动词：
 | `run submit\|wait\|get\|list\|logs\|events\|artifacts\|cancel` | 提交与读结论；`run list` 默认最近 50 条，翻页配 `--limit`/`--offset` |
 | `cluster add` / `clusters` / `capacity` | 注册集群、集群清单（两者仅 org 管理员）/ 各集群 VM 水位 |
 | `watch` | 健康巡检：查 `/readyz` 与备份集新鲜度，异常退 20 并按 `PVE_CI_ALERT_CMD` 投递去重后的告警 |
+| `alert-send` | 告警投递器（stdin 收 watch 的 JSON）：`--format json\|wecom`，目标只从 `--url-file` 的 0600 文件读，故意没有 `--url` |
 | `audit` | 读服务端审计流水（需 read_audit） |
 | `skill install\|where\|check` | 装 agent skill。**skill 只随仓库分发**：发布二进制里没有，先 clone 或用 `--source <skill 目录>`；找不到源时这三条失败关闭（30/30/1） |
 | `server` | 启动 server（`migrate` 子命令做版本化结构迁移） |

@@ -194,6 +194,29 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   `sudo -u pve-ci sh -c 'set -a; . /etc/pve-ci/watch.env; set +a; pve-ci watch'`。
 - 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
 - LXC 默认没有外部投递通道，要自己配 `/etc/pve-ci/watch.env`（`deploy/lxc/watch.env.example`）。
+  推荐用内置动词投（**`alert-send` 从 v0.1.3 起才有**：控制器上的 CLI 没升到本版之前，
+  这条命令会以「未知动词」失败，投递等于没配）：
+  `PVE_CI_ALERT_CMD=/usr/local/bin/pve-ci alert-send --format wecom`，
+  并把目标 URL 单独放 `PVE_CI_ALERT_URL_FILE=/etc/pve-ci/alert-webhook.url`——**别把带 key 的 URL
+  写进 `PVE_CI_ALERT_CMD`**：那条命令按 argv 直接 exec，URL 会进 `ps` 与 journal，而 watch 本来就把
+  投递失败的原文写进日志。建这个文件（含凭据，0600 且属主是服务用户）：
+
+  ```sh
+  printf '%s\n' 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<KEY>' >/etc/pve-ci/alert-webhook.url
+  chown pve-ci:pve-ci /etc/pve-ci/alert-webhook.url && chmod 0600 /etc/pve-ci/alert-webhook.url
+  ```
+
+  `alert-send` 认通道 body 里的 `errcode`：企微这类通道 HTTP 200 但 key 已失效时，它按失败退出 20，
+  不会让 watch 把去重时间翻过去、把这条故障静音。出站正文会过一遍本 CLI 的脱敏出口，所以 IM 里看到的
+  是 `[REDACTED-IP]` 而不是控制器地址——结论码与坏在哪一项都保留。演练一条（不需要等真故障）：
+
+  ```sh
+  sudo -u pve-ci sh -c 'printf %s "{\"ok\":false,\"summary\":\"alert-send 演练\",\"findings\":[{\"code\":\"selftest\",\"level\":\"fail\",\"detail\":\"这条是部署演练\"}]}" \
+    | pve-ci alert-send --url-file /etc/pve-ci/alert-webhook.url --format wecom'
+  ```
+
+  期望输出 `alert-send: delivered` 并且群里真出现那条消息；只看到 delivered 而群里没有，就是通道侧
+  被吞了，按报错里的 scheme://host 查。
   `deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；两条路共用同一个约定：**投递命令从 stdin 读告警 JSON**。
 投递命令的 stdin 是告警 JSON 内容，不读 stdin 的命令会投出空正文却仍记成 delivered。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
 - 没配 `PVE_CI_ALERT_CMD` 时 `pve-ci watch` 默认**不算**故障（findings 为空 = 健康，这个读法不能被"没通道"污染）。

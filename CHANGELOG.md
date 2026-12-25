@@ -2,8 +2,30 @@
 
 （此处放已完成、尚未发布的改动。发布时改写成 "## [<version>] - YYYY-MM-DD" 并补一句导语。）
 
+## [0.1.3] - 2026-12-25
+
+一期发布后的第三个补丁版，只做一件对部署有意义的事：**让告警真能出这台机器**。
+`pve-ci watch` 从 0.1.1 起就有 `PVE_CI_ALERT_CMD` 这个挂载点，但仓库没有给任何可直接用的投递器，
+而 `watch.env.example` 里那句 curl 示例会把带 key 的 webhook URL 放进 argv（`ps` 与 journal 都记得到）——
+生产上最可能的通道（企微群机器人）恰好就是这种 URL。本版补上 `pve-ci alert-send`：目标只从 0600 文件读、
+认通道 body 里的 errcode、出站正文按本 CLI 既有规则脱敏。另外把 `watch.env.example` 头注释里残留的
+`0600` 口径改成与 install.md 一致的 `0640`（就是那次手工验收踩空的同一处矛盾），并加守卫防止再漂。
+
+**契约号仍是 3**：新增的是部署侧动词，skill 不写它，服务端代码一行没动。
+控制器要让告警生效需要把 CLI 升到本版（见 install.md §4.1）。
+
 ### Added
 
+- `pve-ci alert-send`：第一方的告警投递器，stdin 收 `pve-ci watch` 那帧结论，`--format json` 透传（出站前过脱敏）、
+  `--format wecom` 包成企微群机器人的 markdown（正文按 rune 边界截到 4000 字节）。投递目标**只从
+  `--url-file` / `PVE_CI_ALERT_URL_FILE` 指的 0600 文件读，没有 `--url` 旗标**——带 key 的 URL 走 argv
+  会被 `ps` 与 journal 记到，而 `watch.env.example` 原来那条 curl 示例正是这种写法。它还看通道 body 里的
+  `errcode`：HTTP 200 + `errcode!=0` 是「没人收得到」，按 20 退出，不能让 watch 翻去重时间把故障静音。
+  该动词**自 v0.1.3 起提供**，install.md §4.1 与 operations.md §1 都写了这条下限——控制器上的 CLI 没升级时
+  配 `PVE_CI_ALERT_CMD` 会以「未知动词」失败，等于通道没配。报错只回显 scheme://host，
+  **出站正文另过一遍 `archive.Redact`**：`server_unreachable` 的 detail 里带着
+  控制器地址，原样投给云上 IM 就是给内网地址开第二条出机器的路。install.md §4.1 给了建文件、接 watch.env
+  与不发真故障的演练命令。契约号仍是 3：这个动词由部署侧调用，skill 不写它。
 - `docs/usage.md` §4 补一条 v0.1.2 发布后想到的同一处坑：`skill install` 装的是**软链**，所以用
   Source code 归档装完后删掉归档，skill 就又没了。要求把归档解在长期位置，装完立刻
   `pve-ci skill check --dir <落点>` 验一次。

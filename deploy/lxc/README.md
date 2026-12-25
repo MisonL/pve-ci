@@ -36,6 +36,9 @@ Phase 1 runs the controller as one unprivileged LXC on the PVE host.
   freshness, alerts via `PVE_CI_ALERT_CMD`), and `pve-ci-nightly.timer`
   (a real regression run through the public CLI verbs, driven by
   `deploy/lxc/nightly.sh` + `/etc/pve-ci/nightly.env` with a runner PAT).
+  For the delivery side there is `pve-ci alert-send` (from v0.1.3): it reads the
+  alert JSON on stdin, takes the webhook URL only from a 0600 file, and treats a
+  channel `errcode` as failure - see install.md section 4.1 for the wiring.
   The nightly job holds the single serial lane until it finishes, so enable it
   only when that is acceptable; install.md sections 4.1-4.2 cover both.
 - Verification: `deploy/pve-host/selftest.sh [vmid]` as root on the host, then a

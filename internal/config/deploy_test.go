@@ -1345,4 +1345,19 @@ func TestWatchEnvInstallGrantsServiceUserRead(t *testing.T) {
 			t.Errorf("nightly.env install line missing %q: %s", want, nline)
 		}
 	}
+
+	// 同一条口径要在 watch.env.example 自己的头注释里也成立：它一度写着「权限 0600 /
+	// install -m 0600」，而 install.md 与 §4.1 的手工验收要的是组可读的 0640。两处说法不一致
+	// 就是那次踩空的形状——照例子文件装的人不会再被 §4.1 挡回来才发现。
+	eb, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "watch.env.example"))
+	if err != nil {
+		t.Fatalf("read watch.env.example: %v", err)
+	}
+	eh := string(eb)
+	if !strings.Contains(eh, "-g pve-ci -m 0640") {
+		t.Error("watch.env.example 头注释没写组可读的 0640 装法，与 install.md 不一致")
+	}
+	if strings.Contains(eh, "权限 0600") || strings.Contains(eh, "install -m 0600 deploy/lxc/watch.env.example") {
+		t.Error("watch.env.example 仍把 watch.env 说成 0600 root:root")
+	}
 }
