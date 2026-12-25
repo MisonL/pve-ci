@@ -326,6 +326,10 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 3. 回滚：本次升级若没跑新的结构迁移，把 `pve-ci.prev` 换回 `/usr/local/bin/pve-ci` 重新启动即可。
    一旦 `server migrate` 抬高了 schema 版本，旧二进制会因「库版本比本二进制新」拒绝启动——
    此时回滚必须先恢复第 2 步的快照（或按 §5 从升级前的备份集恢复），再换回上一版二进制。
+   升级只换二进制，**不会带上新的 systemd 单元**：某个版本新增的 unit（如 `pve-ci-nightly.service/.timer`
+   与 `/usr/local/lib/pve-ci/nightly.sh`）要按 §2 重新 `install`、按 §4 `enable`，否则服务升了、
+   新功能却静默不跑。回滚时同理：旧二进制配新单元会缺动词（如 0.1.0 的 CLI 没有 `config list`），
+   所以退回上一版也要把 nightly 这类新增单元停掉。
 4. macOS 上的 v1 launchd/scheduler 仅服务旧 CLI 流程，与 LXC server 无关；
    两者不要共用状态目录。
 
