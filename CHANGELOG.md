@@ -27,6 +27,11 @@
   退出码即 verdict；不含 `--force`/`--ci-file`，测的就是 agent 走的那同一条路。
   凭据用 runner PAT，写在 0600 的 `/etc/pve-ci/nightly.env` 里，单元不含地址或项目字面量
   （`TestLXCUnitsContract` 对 watch 与 nightly 两个单元同口径禁字面量）。
+- `pve-ci watch --require-channel`：部署验收时把「没配投递通道」变成硬失败（退出码 20，
+  finding `alert_channel_missing`）。默认不带这个旗标——findings 为空即健康的读法不该被
+  「没通道」污染，去重逻辑也会把它当一次持续故障反复投递。但通道没配时告警只进本机 journal，
+  真出事那天什么都出不了这台机器，而日志里一路 `ok:true`，所以必须有一个能显式问的入口。
+
 ### Fixed
 
 - `pve-ci-watch.service` 的目标地址不再写死：`ExecStart` 原来是 `watch --server https://127.0.0.1:8165

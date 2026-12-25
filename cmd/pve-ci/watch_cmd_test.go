@@ -338,3 +338,58 @@ func TestWatchWithoutServerNamesTheConfigKnob(t *testing.T) {
 		t.Errorf("提示让人去交互登录，定时任务里既做不到也不该做：%s", stdout)
 	}
 }
+
+// 没有投递通道时，健康巡检看起来一切正常，而真出事那天什么都出不了这台机器。
+// 默认不加 findings（否则「findings 为空即健康」这个读法被破坏、去重逻辑也会被牵动），
+// 但部署时必须能一句话把它变成硬失败：--require-channel。
+func TestWatchRequireChannelFailsWhenNoDelivery(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
+	t.Setenv("PVE_CI_ALERT_CMD", "")
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--backups", freshBackups(t, time.Minute),
+			"--require-channel"})
+	})
+	if code != 20 {
+		t.Fatalf("退出码 %d，期望 20（部署期要求通道就必须失败关闭）\n%s", code, out)
+	}
+	if !strings.Contains(out, "alert_channel_missing") {
+		t.Errorf("findings 缺少 alert_channel_missing：%s", out)
+	}
+}
+
+func TestWatchRequireChannelPassesWhenDeliverySet(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
+	cmd, _ := touchMarker(t)
+	t.Setenv("PVE_CI_ALERT_CMD", cmd)
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--backups", freshBackups(t, time.Minute),
+			"--require-channel"})
+	})
+	if code != 0 {
+		t.Fatalf("退出码 %d，期望 0\n%s", code, out)
+	}
+	if strings.Contains(out, "alert_channel_missing") {
+		t.Errorf("已配通道却报了缺通道：%s", out)
+	}
+}
+
+// 不带旗标时行为不变：健康仍是 findings 空数组、退出 0。
+func TestWatchWithoutRequireChannelStaysQuiet(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(readyzBody("ready", false, version.ContractVersion, "0.1.0")))
+	t.Setenv("PVE_CI_ALERT_CMD", "")
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--backups", freshBackups(t, time.Minute)})
+	})
+	if code != 0 {
+		t.Fatalf("退出码 %d，期望 0（默认不因缺通道判故障）\n%s", code, out)
+	}
+	if !strings.Contains(out, `"findings": []`) {
+		t.Errorf("默认行为变了，findings 不再为空：%s", out)
+	}
+}

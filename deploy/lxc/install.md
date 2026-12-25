@@ -194,6 +194,11 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
 - LXC 默认没有外部投递通道，要自己配 `/etc/pve-ci/watch.env`（`deploy/lxc/watch.env.example`）。
   `deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；两条路共用同一个约定：**投递命令从 stdin 读告警 JSON**。
 投递命令的 stdin 是告警 JSON 内容，不读 stdin 的命令会投出空正文却仍记成 delivered。脚本只清理已投递成功的告警文件（`PVE_CI_ALERT_RETAIN_COUNT` 默认 200 个、`PVE_CI_ALERT_RETAIN_DAYS` 默认 14 天），未投递的会一直保留待重试。两个上限最小按 1 处理：`0` 会一次清空已投递告警，现场全丢，脚本按 1 处理。文件名带换行的告警文件会被跳过（`.delivered` 按行记录，无法表示这种名字），并在 stderr 提示。
+- 没配 `PVE_CI_ALERT_CMD` 时 `pve-ci watch` 默认**不算**故障（findings 为空 = 健康，这个读法不能被"没通道"污染）。
+  但"装好了、通道没配、真出事那天什么都出不了这台机器"必须是部署验收能挡住的：验收那一次带上
+  `--require-channel`，它会在缺通道时以退出码 20 报 `alert_channel_missing`。日常 timer 跑的单元里不带这个旗标。
+  验收命令：`sudo -u pve-ci sh -c 'set -a; . /etc/pve-ci/watch.env; set +a; pve-ci watch --require-channel'`。
+
 ### 4.2 夜间回归（pve-ci-nightly.timer）
 
 `pve-ci watch` 只看服务是否活着，看不出流水线是否还跑得通——真装 VM、真跑断言的那一趟得有人定时触发。

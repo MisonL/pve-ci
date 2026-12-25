@@ -58,6 +58,7 @@ func runWatch(args []string) int {
 	maxAge := fs.Duration("max-age", watchDefaultMaxAge, "最新备份集允许的最大年龄；0 表示不检查备份")
 	repeat := fs.Duration("repeat", watchDefaultRepeat, "同一故障的重复投递间隔；0 表示每次都投")
 	statePath := fs.String("state", defaultWatchStatePath(), "去重状态文件（0600）")
+	requireChannel := fs.Bool("require-channel", false, "没配 PVE_CI_ALERT_CMD 时判故障（部署验收用）")
 	fs.Parse(args)
 	if rejectPositional(fs) {
 		return 30
@@ -115,6 +116,14 @@ func runWatch(args []string) int {
 					fmt.Sprintf("最新备份集年龄 %s，超过 %s", age.Truncate(time.Second), *maxAge)})
 			}
 		}
+	}
+
+	// 缺投递通道默认**不**算 findings：那会破坏「findings 为空即健康」这个读法，也会让
+	// 去重逻辑把「没通道」当成一次故障反复投递。但部署时必须能把它变成硬失败——否则
+	// 巡检装好了、通道没配，真出事那天什么都出不了这台机器，而日志里一路是 ok:true。
+	if *requireChannel && strings.TrimSpace(os.Getenv("PVE_CI_ALERT_CMD")) == "" {
+		findings = append(findings, watchFinding{"alert_channel_missing", "fail",
+			"未配 PVE_CI_ALERT_CMD：告警只进本单元 journal 与 OnFailure，出不了这台机器（见 deploy/lxc/watch.env.example）"})
 	}
 
 	fails := 0
