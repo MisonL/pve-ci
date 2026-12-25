@@ -214,6 +214,8 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   以及 `PVE_CI_TOKEN`——**放 runner PAT，不要放管理员凭据**，文件保持 0600。
   PAT 由管理员签发：`pve-ci token create --project <id> --role runner --out <文件>`，明文只落进那个
   0600 文件、stdout 只回 id；把其中的 `PVE_CI_TOKEN` 值抄进 nightly.env 后删掉临时文件。
+  归因要有预期：PAT 记的是**铸它的那个账号**（`token create` 没有 `--user`，见 `docs/usage.md` §2.3），
+  所以夜间 run 的 `actor` 会是管理员。想让夜间回归单独归因，就得给夜间任务单独建账号并改走会话凭据。
 - 幂等键是 `nightly-<git sha>`（源码目录不是 git 仓库时退回 `nightly-<日期>`）：同一提交被重复触发会
   收敛到同一个 run，不会再建一台 VM。服务端的结果缓存（按 tar + config 内容）也在这层兜一道。
 - 车道是串行的（`maxParallel=1`），这一趟会独占整条队列到它跑完，白天的 agent run 排在后面等

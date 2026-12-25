@@ -1,6 +1,19 @@
 ## [Unreleased]
 
-（此处放已完成、尚未发布的改动。发布时改写成 "## [<version>] - YYYY-MM-DD" 并补一句导语。）
+### Added
+
+- `docs/operations.md` §6.10 登记一条二期缺口：**PAT 只能自铸、不能代铸**。服务端 `token create`
+  按调用方 subject 建令牌（`internal/server/handlers_admin.go` 的 `createProjectToken`），CLI 没有
+  `--user`，而它又要求调用方有 `manage_tokens`。实测：runner 账号自助签发 403
+  `manage_tokens required`；管理员代铸的 5 枚 PAT 的 `subject` 全是 `u_admin`。
+
+### Changed
+
+- 修正 `docs/usage.md` §2.3 与 `docs/operations.md` §5 里"一人/一 agent 一枚 PAT"的说法：它隐含了
+  "能给别人的账号铸令牌"，而一期做不到。现在写清可行的两条路——每 agent 一个账号走会话（实测两个
+  账号各自提交，`run get` 的 `actor` 分别是 `u_admin` 与 `u_ci-agent-b`），或接受代铸 PAT 归因到
+  管理员；install.md §4.2 同步说明夜间回归用管理员代铸的 runner PAT 时 `actor` 记的是管理员。
+
 
 ## [0.1.1] - 2026-12-25
 

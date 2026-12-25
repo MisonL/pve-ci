@@ -66,7 +66,16 @@ maintainer/admin 有）。
    ```
 
    `--out` 以 0600 + O_EXCL 写文件，stdout 只打印 `id=`。不带 `--out` 会把明文打到终端——
-   它会进 transcript 和工单，别那样用。清点与吊销：
+   它会进 transcript 和工单，别那样用。
+
+   **这条命令只能给"你自己"铸 PAT**：服务端按调用方 subject 建令牌，没有 `--user`，而铸令牌又要求
+   调用方在该项目上有 `manage_tokens`（project admin 起）——所以 runner 账号无法自助签发，实测
+   403 `manage_tokens required`。后果是审计归因：**由管理员铸出的 PAT，它的 run 记在管理员名下**
+   （`run get` 的 `actor` 会是 `u_admin`），多个 agent 共用就分不出谁提的。
+   要每个 agent 独立归因，现在的路是给每个 agent 建账号、让它自己 `pve-ci login` 用会话提交
+   （实测两个账号各自提 run，`actor` 分别是 `u_admin` 与 `u_ci-agent-b`）；PAT 留给"一台机器/一个
+   服务身份"用。给别人的账号铸 PAT 需要 `token create --user`，一期没有，已登记为二期待办
+   （`docs/operations.md` §6.10）。清点与吊销：
 
    ```sh
    pve-ci token list --project hello-win

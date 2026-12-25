@@ -63,6 +63,9 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 
 - **吞吐上限 ≈ 18 个真构建 run/小时**（3600/194），命中缓存时高得多。上限由"一轮回归的时长"决定，
   不是机器核数——加 CPU 不会让 lane 变宽，要么加控制器实例，要么等二期的调度器。
+- **排队是真排队，不是并行**：2026-12-25 连提两份内容不同的源码（间隔 1 秒），前一条 queue 4.2 s /
+  exec 182.2 s，后一条 **queue 192.6 s** / exec 180.7 s——第二条的等待时间约等于第一条的整轮时长，
+  两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"，没有优先级与公平调度（见 §6.2）。
 - **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30，见 install.md §4.2）本身就占一轮真构建，
   约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
 - **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
@@ -100,6 +103,9 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
   否则会被写锁拒绝）。这条路径会持有状态目录写锁，属于受控变更，做完记得重启服务。
 - 审计条目只记 `actor`，不记 token id：多个 agent 共用一枚 PAT 时分不清是谁提的。按 agent 归因就
   一人/一 agent 一枚 PAT，并把 `token create` 输出的 id 记在台账里。
+  注意 `token create` 只能给**调用者自己**铸令牌（服务端没有 `--user`，且要求调用方有
+  `manage_tokens`）：管理员代铸的 PAT 一律记在管理员名下。要真按 agent 归因，给每个 agent 建账号并让它
+  自己 `pve-ci login` 用会话提交，PAT 只作为"一个服务身份一枚"来发（实测见 `docs/usage.md` §2.3）。
 
 ## 6 残余风险（一期设计上接受、二期处理）
 
@@ -129,3 +135,9 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 9. **`auth.Action` 里的 `reap` / `destroy` / `manage_clusters` 目前没有引用点**：这些门禁实际由
    "是否 org 管理员"的直接判断实现（`internal/server/handlers_admin.go`）。行为是对的，但读角色表
    会误以为它们按项目角色授予——改这块时先看 handler，别按常量表推断。
+10. **PAT 只能自铸，不能代铸**：`token create` 按调用方 subject 建令牌，没有 `--user`；而它又要求
+    调用方在该项目上有 `manage_tokens`，所以 runner 账号既拿不到别人的 PAT、也不能给自己发（实测
+    403 `manage_tokens required`）。结果是"多 agent 各自归因"目前只能靠**每 agent 一个账号 + 会话**，
+    或者接受管理员代铸 PAT 的 `actor` 全记在管理员名下。二期补 `token create --user <id>`
+    （仅 org 管理员，令牌角色上限按**目标账号**的项目角色算，审计同时记 issuer 与 subject）。
+
