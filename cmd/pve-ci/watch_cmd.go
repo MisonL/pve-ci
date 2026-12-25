@@ -77,7 +77,13 @@ func runWatch(args []string) int {
 	// `jq '.findings | length'` 直接报错，看起来像巡检本身失败。
 	findings := []watchFinding{}
 
-	if meta, err := probeServer(server, cacert, pat); err != nil {
+	// 单元里 watch 以 pve-ci 系统用户跑，没有登录会话，而 /readyz 本来就不需要凭据。
+	// 两个地址来源都为空时要点名 PVE_CI_SERVER：沿用 newClient 的提示会让人去给定时任务
+	// 建一个交互登录会话，既做不到也不该做。
+	if *server == "" && os.Getenv("PVE_CI_SERVER") == "" {
+		findings = append(findings, watchFinding{"server_unreachable", "fail",
+			"no server URL: set PVE_CI_SERVER (units: /etc/pve-ci/watch.env) or pass --server <url>; /readyz needs no credentials"})
+	} else if meta, err := probeServer(server, cacert, pat); err != nil {
 		findings = append(findings, err.finding())
 	} else {
 		srv = meta

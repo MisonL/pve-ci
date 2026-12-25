@@ -16,6 +16,10 @@
 | 单元是否活着 | `systemctl is-active pve-ci.service`、`systemctl list-timers pve-ci-*.timer` | timer 没 active 等于没有备份也没有巡检 |
 
 巡检单元：`deploy/lxc/pve-ci-watch.service` + `.timer`（每 5 分钟，起机后 2 分钟先跑一次）。
+目标地址来自 `/etc/pve-ci/watch.env` 的 `PVE_CI_SERVER`/`PVE_CI_CACERT`，单元本身不含地址字面量——
+它必须跟 `default.json` 里 server 的 `addr` 同址。`addr` 绑的是管理地址而这里留着回环时，服务完全正常
+而巡检每 5 分钟报一次 `server_unreachable`（升级 v0.1.0 时真撞上，排查顺序：先 `curl --cacert … /readyz`
+证明服务活着，再读 watch.env）。两项都没设时 `watch` 直接点名 `PVE_CI_SERVER`，不会猜回环、也不会退化成"去登录"。
 findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_missing` / `backup_stale`
 是 fail（退出码 20，会触发 `OnFailure` 并按 `PVE_CI_ALERT_CMD` 投递）；`contract_mismatch` 只是 warn
 （升级期两端不同代是正常状态，不该变成告警风暴）。投递按故障去重：持续异常默认每 6 小时重投一次

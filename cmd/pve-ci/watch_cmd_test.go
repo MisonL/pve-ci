@@ -310,3 +310,31 @@ func TestWatchRejectsNegativeMaxAge(t *testing.T) {
 		t.Fatalf("requests = %v, want none", rs.requests())
 	}
 }
+
+// 单元里跑 watch 时以 pve-ci 系统用户身份执行，没有登录会话。此时 PVE_CI_SERVER 是唯一
+// 地址来源；两个都没有就要报「该配什么」，不能退化成「先 pve-ci login」——运维照着提示
+// 去交互登录，等于把凭据塞进定时任务，而 /readyz 本来不需要任何凭据。
+func TestWatchWithoutServerNamesTheConfigKnob(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("PVE_CI_SERVER", "")
+	t.Setenv("PVE_CI_TOKEN", "")
+	t.Setenv("PVE_CI_ALERT_CMD", "")
+	t.Setenv("PVE_CI_CACERT", "")
+	code, stdout := 0, ""
+	captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			code = runWatch([]string{"--backups", filepath.Join(home, "no-backups"), "--max-age", "0"})
+		})
+	})
+	if code != 20 {
+		t.Fatalf("退出码 %d，期望 20（没有地址来源不是「巡检通过」）\n%s", code, stdout)
+	}
+	if !strings.Contains(stdout, "PVE_CI_SERVER") {
+		t.Errorf("findings 没点名 PVE_CI_SERVER，journal 里看不出该配什么：%s", stdout)
+	}
+	if strings.Contains(stdout, "pve-ci login") {
+		t.Errorf("提示让人去交互登录，定时任务里既做不到也不该做：%s", stdout)
+	}
+}

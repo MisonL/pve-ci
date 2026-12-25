@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `pve-ci-watch.service` 的目标地址不再写死：`ExecStart` 原来是 `watch --server https://127.0.0.1:8165
+  --cacert …`，而 `install.md` §2 教的部署是把 server 的 `addr` 绑成 LXC 自身地址——标准安装上服务完全正常、
+  巡检却每 5 分钟报一次 `server_unreachable`（升级 v0.1.0 到控制器时实测撞到，`/readyz` 直连返回
+  `{"contract":"2","status":"ready"}` 而 watch 连不上）。单元里去掉全部地址字面量，改由
+  `/etc/pve-ci/watch.env` 的 `PVE_CI_SERVER`/`PVE_CI_CACERT` 提供；`--backups` 用 CLI 默认值
+  （就是 §5 的约定路径）。地址与 CA 两项都没设时，`watch` 直接报「没有 server 地址：设 PVE_CI_SERVER」
+  并以 20 退出——不再沿用通用客户端那句「先 `pve-ci login`」，因为 `/readyz` 不需要凭据，照那句去给
+  定时任务建登录会话既做不到也不该做。`TestLXCUnitsContract` 现在禁止该单元的 `ExecStart` 出现地址字面量。
+
 ### Changed
 
 - Release 正文的摘要规则收紧（`scripts/release-notes.sh`）：每条变更以前只按「。」断句，遇到

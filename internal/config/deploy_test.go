@@ -72,7 +72,7 @@ func TestLXCUnitsContract(t *testing.T) {
 		// 原本都没人看。单元里不放任何凭据（/readyz 不需要认证），投递通道在 watch.env。
 		"pve-ci-watch.service": {
 			"Type=oneshot",
-			"ExecStart=/usr/local/bin/pve-ci watch --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt --backups /var/backups/pve-ci",
+			"ExecStart=/usr/local/bin/pve-ci watch",
 			"User=pve-ci", "Group=pve-ci",
 			"Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci",
 			"EnvironmentFile=-/etc/pve-ci/watch.env",
@@ -111,6 +111,24 @@ func TestLXCUnitsContract(t *testing.T) {
 		for _, n := range needles {
 			if !strings.Contains(active, n) {
 				t.Errorf("%s missing %q", name, n)
+			}
+		}
+	}
+	// 巡检单元里不许出现任何地址字面量。install.md §2 把 server 的 addr 绑成 LXC 自身地址
+	// 而不是回环，单元若硬编码 127.0.0.1 就在标准安装上必然报 server_unreachable
+	// （2026-12-25 升级 v0.1.0 时真踩过：readyz 正常，watch 永远连不上）。
+	// 地址只从 EnvironmentFile 的 PVE_CI_SERVER / PVE_CI_CACERT 来。
+	watchUnit, err := os.ReadFile(filepath.Join("..", "..", "deploy", "lxc", "pve-ci-watch.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(activeLines(watchUnit), "\n") {
+		if !strings.HasPrefix(line, "ExecStart=") {
+			continue
+		}
+		for _, bad := range []string{"127.0.0.1", "://", "--server", "--cacert"} {
+			if strings.Contains(line, bad) {
+				t.Errorf("pve-ci-watch.service 的 ExecStart 含部署相关字面量 %q：%q（应交给 watch.env 的 PVE_CI_SERVER/PVE_CI_CACERT）", bad, line)
 			}
 		}
 	}

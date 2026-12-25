@@ -62,8 +62,9 @@ install -m 0644 deploy/lxc/pve-ci-backup.timer /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-watch.service /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-watch.timer /etc/systemd/system/
 install -m 0644 deploy/lxc/pve-ci-alert@.service /etc/systemd/system/
-# 告警投递通道（可选，但没它就只能靠 journal 与 OnFailure 的一行记录）。
-# 里面不放凭据：/readyz 不需要认证。已存在时别覆盖。
+# 告警投递通道 + 巡检目标地址。里面不放凭据：/readyz 不需要认证。已存在时别覆盖。
+# **PVE_CI_SERVER 必须与 default.json 的 addr 同址**（addr 改成管理地址后这里还写回环，
+# 巡检就永远报 server_unreachable，而服务本身是好的）——地址只写在这里，单元里没有。
 test -e /etc/pve-ci/watch.env || install -m 0600 deploy/lxc/watch.env.example /etc/pve-ci/watch.env
 install -m 0755 deploy/lxc/backup.sh deploy/lxc/tls.sh deploy/lxc/restore-drill.sh /usr/local/lib/pve-ci/
 ```
@@ -180,8 +181,10 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   任一项不合格就以退出码 20 结束——单元进 journal 并触发 `pve-ci-alert@pve-ci-watch.service`，同时把
   一条 JSON 投递给 `PVE_CI_ALERT_CMD`（若有）。投递去重由状态文件记：故障持续期间默认每 6h 再投一次
   （`--repeat`），恢复后状态翻回 `ok`，下一次故障会立刻再投。契约号不一致只记 `warn`、不影响退出码，
-  因为升级期客户端与服务端不同代是正常状态。手工跑一次：`systemctl start pve-ci-watch.service`
-  或直接 `sudo -u pve-ci pve-ci watch --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt`。
+  因为升级期客户端与服务端不同代是正常状态。地址与 CA 一律来自 `/etc/pve-ci/watch.env`
+  （`PVE_CI_SERVER`/`PVE_CI_CACERT`），单元里没有地址字面量——`addr` 绑管理地址时写回环会永远误报。
+  手工跑一次：`systemctl start pve-ci-watch.service`，或直接
+  `sudo -u pve-ci sh -c 'set -a; . /etc/pve-ci/watch.env; set +a; pve-ci watch'`。
 - 磁盘水位等系统级告警目前只落 journal。要接邮件、IM 或值班系统，需要自行部署 journal 日志采集和外部投递。
 - LXC 默认没有外部投递通道，要自己配 `/etc/pve-ci/watch.env`（`deploy/lxc/watch.env.example`）。
   `deploy/scheduler/watch-alerts.sh` 面向 v1 本地模式，扫描 state dir 下的 `alerts/` 文件，默认不安装到 LXC；两条路共用同一个约定：**投递命令从 stdin 读告警 JSON**。

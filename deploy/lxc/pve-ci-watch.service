@@ -10,12 +10,14 @@ Type=oneshot
 User=pve-ci
 Group=pve-ci
 Environment=PVE_CI_STATE_DIR=/var/lib/pve-ci
-# 只放投递通道（PVE_CI_ALERT_CMD）。/readyz 不需要凭据，所以这个单元里没有 secret；
-# 缺这个文件也能跑——异常照样以非零退出码进入 journal 与 OnFailure。
+# 只放投递通道（PVE_CI_ALERT_CMD）与目标地址（PVE_CI_SERVER / PVE_CI_CACERT）。
+# /readyz 不需要凭据，所以这个单元里没有 secret；缺这个文件也能跑——异常照样以非零退出码
+# 进入 journal 与 OnFailure，但那时 watch 会报「没有 server 地址」而不是连错地方。
+#
+# 地址一律写在 watch.env 里，单元本身不含任何地址字面量：install.md §2 把 server 的 addr
+# 绑成 LXC 自身地址而不是回环，硬编码 127.0.0.1 会在标准安装上永远报 server_unreachable。
 EnvironmentFile=-/etc/pve-ci/watch.env
-# 目标与 `config.example.json` 的 addr/tlsCert 对齐；改过监听地址或证书路径时必须同步这里
-# （建议用 systemctl edit pve-ci-watch.service 写 override，别改包内文件）。
-ExecStart=/usr/local/bin/pve-ci watch --server https://127.0.0.1:8165 --cacert /etc/pve-ci/server.crt --backups /var/backups/pve-ci
+ExecStart=/usr/local/bin/pve-ci watch
 # 探测本身有 20s 超时；给整体留 120s，投递通道慢也不会挂成永久 active。
 TimeoutStartSec=120
 NoNewPrivileges=yes
