@@ -84,6 +84,14 @@ SLSA build provenance，只读 Web UI 能看到每条 run 用的是哪份配置�
 
 ### Fixed
 
+- `pve-ci audit` 不带 `--server` 时在客户端机器上只剩一句
+  `read journal: SSHAudit: ssh ssh-audit failed: exit status 127`（v3 部署没在工作站开放到宿主的
+  SSH 通道，这条失败是常态）。只报失败不报出路，容易被读成"环境坏了"去装包或改 SSH；现在补一行
+  点名 `pve-ci audit --server <url> [--project <p>] --json`（退出码仍是 20，语义不变）。
+  实测工作站复现 + 新提示；`TestAuditLocalFailureHintNamesServerFlag` 钉住措辞。
+
+### Fixed
+
 - `pve-ci skill --help` 此前退 30（走的是"未知子命令"分支），而 `pve-ci --help` 与
   `run --help` 都退 0。问用法不是用错用法：脚本里 `pve-ci skill --help || die` 会把一次帮助查询
   判成失败。现在 `skill -h|--help|help` 打印本动词的用法并退 0，未知子命令仍然退 30。

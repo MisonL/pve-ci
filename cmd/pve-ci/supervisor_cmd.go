@@ -240,6 +240,15 @@ func runAuditRemote(server, cacert, pat, project string) int {
 	return printJSON(b)
 }
 
+// auditLocalFailureHint 给本地核对失败补一句可执行的下一步。
+// v3 部署里工作站到宿主的 SSH 通道是不开放的（动词只在控制器到宿主的强制命令通道上跑），
+// 所以这条失败在客户端机器上是常态，不是环境坏了；服务端审计流水要用 --server 读。
+func auditLocalFailureHint(err error) string {
+	return "audit: 本机核对走的是 v1 的 SSH 会话时间线。若你在连 v3 server，" +
+		"服务端审计流水在库里，用 `pve-ci audit --server <url> [--project <p>] --json` 读" +
+		"（需 read_audit）；真要跑本机核对则按 deploy/pve-host 装好宿主侧通道"
+}
+
 // runAudit：拉 SSH 会话时间线 vs 账本窗口。
 func runAudit(args []string) int {
 	fs := flag.NewFlagSet("audit", flag.ExitOnError)
@@ -273,6 +282,7 @@ func runAudit(args []string) int {
 	out, err := tr.SSHAudit(context.Background(), *since)
 	if err != nil {
 		eprintln("audit: read journal:", err)
+		eprintln(auditLocalFailureHint(err))
 		return 20
 	}
 	var sessions []supervisor.Session
