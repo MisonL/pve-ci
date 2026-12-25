@@ -6,6 +6,11 @@
 
 ### Added
 
+- `.github/CODEOWNERS`：标出发布流水线、部署资产、agent skill、服务端授权面这几块的归属。
+  它现在只影响 PR 的 reviewer 路由，**不是门禁**——main 的保护规则里
+  `require_code_owner_reviews=false`、审批人数 0，把它变硬要先把审批人数设成 >=1，而单人仓库
+  那样做会锁死自己（作者不能批准自己的 PR）。这个边界同时写进 CONTRIBUTING，免得下一个人
+  以为 owner 批准是必需的。
 - 仓库首屏图（GitHub Social preview）的可复现来源：`scripts/social-preview.sh` 生成
   `docs/assets/social-preview.png`（1280x640，图上命令与耗时取真机验收 run，不是示意值）。
   GitHub 没有开放这个上传的 REST 端点，只能网页传，所以把生成过程放进仓库而不是留一张来历不明的图。

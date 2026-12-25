@@ -1,0 +1,25 @@
+# CODEOWNERS — 谁该看哪块改动。
+#
+# 先说清这份文件的效力边界，别把它当成门禁：本仓库 main 的保护规则目前是
+# 「必须走 PR + 必须过 test/secrets」，但 required_approving_review_count = 0 且
+# require_code_owner_reviews = false（`gh api repos/MisonL/pve-ci/branches/main/protection`
+# 可查）。所以这里只影响 PR 的 reviewer 路由与归属提示，**不会**自动拦住没有 owner 批准的合并。
+# 要把它变成硬门禁，得同时把 required_approving_review_count 设成 >=1——单人仓库那样做会把自己
+# 锁死（作者不能批准自己的 PR），所以在有第二个人之前不要开。
+#
+# 规则：后面的行覆盖前面的行；每行是「路径模式 负责人」。
+
+# 整体归属
+* @MisonL
+
+# 发布与门禁：改这里等于改"用户拿到什么字节"，务必单独看一遍
+/.github/ @MisonL
+
+# 部署资产与 agent skill：这两处的版本必须与 CLI 契约号同源（version.ContractVersion、
+# skill/SKILL.md 的 skill_contract_version），改一边不改另一边会让 pve-ci skill check 直接失败
+/deploy/ @MisonL
+/skill/ @MisonL
+
+# 服务端授权面：handler 与角色表一起看，放宽任何门禁都要留审计与回归测试
+/internal/server/ @MisonL
+/internal/auth/ @MisonL

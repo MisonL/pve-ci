@@ -52,6 +52,9 @@ GitGuardian 对连续出现的合成凭据同样会报 "Generic High Entropy Sec
   日常改动一律走 PR。用它绕过评审不算紧急处置。
 - 这些设置只能在 GitHub 网页或 `gh api .../branches/main/protection` 改，改动本身要能被解释：
   放宽任何一条都在 PR 里写清原因。
+- `.github/CODEOWNERS` 标出每块的归属，但它目前**不是门禁**：`require_code_owner_reviews` 关着，
+  审批人数是 0，所以 owner 不批也能合。把它变成硬门禁要同时把审批人数设成 >=1，而单人仓库那样做
+  会把自己锁死（作者不能批准自己的 PR）——等有第二个 contributor 再开，别提前上。
 
 ## 前端/UI
 
