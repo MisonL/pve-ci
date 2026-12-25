@@ -25,8 +25,12 @@ $EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等
 
 ```bash
 dist/pve-ci preflight --json --ci-file examples/hello-win/ci.json
-dist/pve-ci run --json --ci-file examples/hello-win/ci.json
+dist/pve-ci run --local --json --ci-file examples/hello-win/ci.json
 ```
+
+`run` 直连宿主 clone VM，所以在 server 部署上（本机是控制器，或存过会话 / 设了 `PVE_CI_SERVER`）
+它默认 exit 30 失败关闭——绕开 server 的归属视图会让同一台 VM 被两边认领。加 `--local` 才走这条
+本地路径，与 `reap --local` 同一个口径。
 
 `run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），退出码与 `failureClass` 一一对应
 （码表在 `skill/references/errors.md`）。取消的入口差异只存在于 v1：本地 `run` 进程收到 SIGINT
@@ -39,14 +43,18 @@ dist/pve-ci run --json --ci-file examples/hello-win/ci.json
 不要去改 SSH、挂载或存储来"修好"它。server 模式的自检走 `info` / `capacity` / `run list`
 （见 `docs/usage.md` §4）。
 
-同理，v1 的 `pve-ci status` / `logs` / `spare` / `supervisor` 读的都是**本机账本**：server 模式下
-用它们判断服务端现状会 exit 0 返回陈旧数据，而不是报错。
+同理，v1 的 `pve-ci status` / `logs` / `vm destroy` / `spare provision` 读的是**本机账本**或直接销毁 VM，
+在 server 部署下一律 exit 30 失败关闭并指向对应 server 动词（`preflight` / `template verify` /
+`spare status` / `audit` 这类只读诊断则打一条提示，仍然可用，但结论只代表本机/宿主直连状态）。
+判定的两种情形：本机是 server 宿主，或这台机器接入过 server（存着会话 / 环境里有 `PVE_CI_SERVER`）。
+0.1.3 及之前只判前者，所以工作站上 `status` 会 exit 0 把陈旧账本当现状。确实要在本机跑 v1：
+`pve-ci logout` 清掉保存的会话，或 unset `PVE_CI_SERVER`。
 
 ## v1 动词一览
 
 | 命令 | 作用 |
 | --- | --- |
-| `run` | 跑一轮完整回归，输出 verdict JSON |
+| `run [--local]` | 跑一轮完整回归，输出 verdict JSON；server 部署下必须显式加 `--local` |
 | `status [--reconcile]` | 看当前 run/租约；`--reconcile` 收敛账本 |
 | `logs --run-id <id>` | 读归档日志（默认脱敏视图） |
 | `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等） |

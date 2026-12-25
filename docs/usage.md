@@ -192,7 +192,9 @@ pve-ci run list --project <p>
 - `run list` 对**不存在的项目名也返回空数组、退出码 0**。项目名一律先 `project list` 核对。
 - 一期 worker 是**串行**的：一次只认领一个 run，其余排队。`capacity` 里看到自己的分配在跑、
   别的项目在排队是正常状态，不是卡死。排队超时会判 `queue_refused`（退出码 22）。
-- 不要用 `pve-ci status` 判断服务端现状：它读的是本机 v1 账本，工作站上会 exit 0 返回陈旧数据。
+- 不要用 `pve-ci status` 判断服务端现状：它读的是本机 v1 账本。server 部署下（本机是控制器，**或**存过
+  server 会话 / 设了 `PVE_CI_SERVER`）它会 exit 30 并指向 `run list`；0.1.3 及之前只在控制器上拒，
+  工作站上 exit 0 返回陈旧账本。
 - 不要为了「先跑通」绕过 CLI 直接调 HTTP/ssh/qm/pvesh——审计与脱敏都在 CLI 与服务端出口上。
 - **agent skill 只随仓库分发**：GitHub Release 里是裸二进制，不带 `skill/`。所以装 skill 之前
   必须先取到源码，两条路：

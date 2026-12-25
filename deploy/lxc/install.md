@@ -181,7 +181,7 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
 - `pve-ci.service` 失败会触发 `pve-ci-alert@pve-ci.service`（备份失败触发 `pve-ci-alert@pve-ci-backup.service`），该 oneshot 把失败单元名和 `journalctl -u %i.service` 排查入口写入 journal。
 - `systemctl stop pve-ci.service` 会等正在跑的 run 收尾（`--stop-grace`，默认 5 分钟）。收尾超时后进程以退出码 20 退出，systemd 把单元记为 failed 并触发上面那条告警——这是故意的：teardown 可能没做完、VM 可能留在宿主上，需要人看一眼。正常收尾完成时退出码是 0，单元是干净的 inactive。
 - run 失败的 verdict 可用 `pve-ci run wait --run-id <id>` 查看，归档步骤日志用 `pve-ci run logs --run-id <id> --step <step-id>`，Web UI 根路径 `/` 也显示 run 状态与 verdict。
-- server 模式的就绪探针是 `GET /readyz`（200 且 `{"degraded":false,"status":"ready"}`）；别拿 `pve-ci status --json` 判断 server 就绪——那是 v1 本地账本动词，在控制器上以 root 直接跑时读的是 root 自己的本地账本（若残留空 ledger 会返回 `{"runs":[]}` 且 exit 0），和 server 队列无关。
+- server 模式的就绪探针是 `GET /readyz`（200 且 `{"degraded":false,"status":"ready"}`），或 `pve-ci info`。别拿 `pve-ci status --json` 判断 server 就绪——那是 v1 本地账本动词，读的是当前用户自己的本地账本（若残留空 ledger 会返回 `{"runs":[]}` 且 exit 0），和 server 队列无关；0.1.4 起它在 server 部署下直接 exit 30 并指向 `run list`（工作站上存过会话也算 server 部署），控制器上以 root 跑同样被拒。
 - server 模式的告警生产者是 `pve-ci-watch.timer`（每 5 分钟跑 `pve-ci watch`）：它查 `GET /readyz` 的
   `degraded`/`status`，并检查 `/var/backups/pve-ci/sets/` 里最新备份集的年龄（默认上限 26h，所以备份连续
   失败会在下一个窗口后被报出来；当晚备份**进程失败**由 `OnFailure=pve-ci-alert@pve-ci-backup.service` 立刻记）。
