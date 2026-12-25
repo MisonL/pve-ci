@@ -112,7 +112,7 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
    做边界——网关或宿主配置被改动时，构建机是可达内网的。共享网络上的暴露面见 `SECURITY.md`
    与 `deploy/lxc/acceptance-phase1.md` §7。
 4. **v1 账本轮转**：v1 的 JSONL 账本与 server 的 `ci.db` 是两套时点，`server migrate` 不搬 v1 历史；
-   还在跑 v1 的机器要自己保留旧账本（见 README 附录）。
+   还在跑 v1 的机器要自己保留旧账本（见 `docs/v1-legacy.md`）。
 5. **审计不可逆但也不回填**：`audit_log` 是 append-only，脱敏修复之前写入的旧行不会原地回填
    （旧行 `target` 可能仍是原始 IP）。清旧行只能走"备份→重建表"，属受控变更。
 6. **告警链路自身没有告警**：`PVE_CI_ALERT_CMD` 投递失败只在当次巡检的 JSON/stderr 里留痕

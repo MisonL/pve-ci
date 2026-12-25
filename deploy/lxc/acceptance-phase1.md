@@ -163,7 +163,8 @@ TDD 新增 `TestAssembleTreeStagingDirCarriesRunID`、`TestReconcileSweepsLocalS
 
 负向矩阵里「步骤超时」与「编译失败」两行在首轮验收未跑到；补跑时各暴露一个真缺陷、
 外加一个证据缺口（服务端本地模式 `pve-ci run` 的退出码映射本身有测试，未受影响；
-`run wait` 也按 verdict 的 `failureClass` 映码，见 README 退出码表）。
+`run wait` 也按 verdict 的 `failureClass` 映码，码表见 `docs/usage.md` §5 与
+`skill/references/errors.md`——原先列在 README，0.1.1 的文档瘦身把它迁到了这两处）。
 
 1. **taskkill 参数用错，超时全被误判 poisoned**（commit `7694817`）。
    `killAndVerify` 发的是 `taskkill /T /F <pid>`——裸位置参数不是 taskkill 的语法
