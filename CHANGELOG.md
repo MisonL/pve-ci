@@ -6,6 +6,11 @@
 
 ### Added
 
+- run 摘要（`GET /v1/runs`、`GET /v1/runs/{id}`）带上 `tarSha` 与 `configSha`，只读 Web UI 的
+  运行表新增 `config` 列。此前"这条结论是哪份配置跑出来的"在 UI 与 `run get` 里都看不到，
+  于是同一个项目两条 run 结论不同时，只能靠 `audit` 或人回忆有没有换过配置。两个 sha 对
+  `read_run` 角色不是秘密（`config list` 本来就列 sha），配置原文继续留在 `publish_config` 后面。
+  旧服务端不回这两个字段，UI 显示 `-` 而不是整表报错。
 - `.github/CODEOWNERS`：标出发布流水线、部署资产、agent skill、服务端授权面这几块的归属。
   它现在只影响 PR 的 reviewer 路由，**不是门禁**——main 的保护规则里
   `require_code_owner_reviews=false`、审批人数 0，把它变硬要先把审批人数设成 >=1，而单人仓库

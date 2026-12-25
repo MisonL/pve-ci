@@ -14,7 +14,7 @@
     <p class="sub">只读视图 · 每个项目最近 50 条</p>
   </header>
   <table id="runs">
-    <thead><tr><th>run</th><th>project</th><th>state</th><th>result</th><th>started</th></tr></thead>
+    <thead><tr><th>run</th><th>project</th><th>state</th><th>result</th><th>config</th><th>started</th></tr></thead>
     <tbody></tbody>
   </table>
   <p id="empty" class="empty" hidden>暂无运行记录。</p>
@@ -55,6 +55,15 @@
       res.textContent = status;
       resTd.appendChild(res);
       tr.appendChild(resTd);
+      const cfgTd = document.createElement('td');
+      cfgTd.className = 'mono';
+      // 只印前 12 位、完整值放 title：列宽要让给 run id，而排查时要用的是完整 sha。
+      // 旧服务端不回这个字段（run 摘要在 0.1.1 才带上），这时显示 "-" 而不是报错——
+      // 页面本身是静态资产，不会因为后端代次不同而整表失效。
+      const cfg = String(r.configSha || '');
+      cfgTd.textContent = cfg ? cfg.slice(0, 12) : '-';
+      if (cfg) cfgTd.title = 'configSha ' + cfg;
+      tr.appendChild(cfgTd);
       const timeTd = document.createElement('td');
       timeTd.className = 'time';
       // 表头写的是 started：取 startedAt，不是 createdAt（排队中的 run 只有 createdAt，

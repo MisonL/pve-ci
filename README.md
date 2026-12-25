@@ -196,6 +196,8 @@ pve-ci run wait --run-id <id> --timeout 15m
 `run wait` 的退出码与 verdict 的 `failureClass` 使用同一张 failureClass 语义表，但 `cancelled` 有入口差异：本地 `run` 进程收到 SIGINT 返回 130，服务端记录的取消（`run wait` 的 `cancelled` 结论）返回 20；`run cancel` 本身只发出取消请求，成功返回 0，取消结果由之后的 `run wait` / `run get` 反映。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
 
 内嵌只读 Web UI 入口是 `https://<host>:8165/`，登录页是 `https://<host>:8165/login`。
+表里每行给出 run、项目、状态、结论、`config`（这次跑的是哪份已发布配置，前 12 位，完整 sha 在
+单元格 title 里）与开始时间；接的是 `GET /v1/runs` 的 `configSha`，对 0.1.1 之前的服务端显示 `-`。
 
 `run submit` 与本地 `run` 使用同一套旗标语义：`--keep-on-failure` / `--no-destroy` 保留失败现场（需用户明确同意后再用），`--force` 只绕过结果缓存，`--coalesce=false` 关闭同内容 run 合并；`--idempotency-key` 用于可安全重试的提交。
 

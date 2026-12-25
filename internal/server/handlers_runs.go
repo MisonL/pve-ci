@@ -219,6 +219,10 @@ func runSummary(run *store.Run) map[string]any {
 		"runId": run.ID, "project": run.Project, "actor": run.Actor, "state": run.State,
 		"cluster": run.Cluster, "attachedTo": run.AttachedTo, "createdAt": run.CreatedAt,
 		"startedAt": timeOrNil(run.StartedAt), "finishedAt": timeOrNil(run.FinishedAt), "verdict": verdict,
+		// 这两条回答「这条结论是哪份输入跑出来的」：同一项目两条 run 结果不同时，
+		// 没有它们就分不清是源码变了还是配置被换过。sha 对 read_run 角色不是秘密
+		// （`config list` 已列出 sha），而原文仍然只在 publish_config 下可见。
+		"tarSha": run.TarSHA, "configSha": run.ConfigSHA,
 	}
 }
 
