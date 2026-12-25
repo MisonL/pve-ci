@@ -20,17 +20,16 @@ ci.json ──> build steps ──> clone template VM ──> QGA 驱动 guest �
 
 ## 安装
 
-发布产物挂在 GitHub Releases 上：每个版本给出 `pve-ci-<version>-darwin-amd64`、`-darwin-arm64`、
-`-linux-amd64`、`-linux-arm64` 四份自包含二进制（`CGO_ENABLED=0` 静态构建，无运行时依赖）与 `SHA256SUMS`。
-取本机这一份和校验文件下来，先验再装：
+发布产物挂在 GitHub Releases：`pve-ci-<version>-{darwin,linux}-{amd64,arm64}` 四份自包含二进制
+（`CGO_ENABLED=0` 静态构建，无运行时依赖）与 `SHA256SUMS`。取本机那一份，先验再装：
 
 ```sh
 sha256sum -c SHA256SUMS      # macOS 没有 sha256sum 时用：shasum -a 256 -c SHA256SUMS
 install -m 0755 pve-ci-<version>-<os>-<arch> /usr/local/bin/pve-ci
-pve-ci --version             # 形如：0.1.0 (contract 3, commit 1a2b3c4)
+pve-ci --version             # 形如：0.1.1 (contract 3, commit 1a2b3c4)
 ```
 
-从 `v0.1.1` 起每份二进制还带 SLSA build provenance（由发布流水线用 OIDC 签发，不发签名文件），
+从 `v0.1.1` 起每份二进制还带 SLSA build provenance（发布流水线用 OIDC 签发，不额外发签名文件），
 所以除了"字节没坏"还能问"是谁建的"：
 
 ```sh
@@ -38,33 +37,21 @@ gh attestation verify ./pve-ci-<version>-<os>-<arch> --repo MisonL/pve-ci \
   --signer-workflow MisonL/pve-ci/.github/workflows/release.yml --deny-self-hosted-runners
 ```
 
-它证明到哪一步、证不到哪一步，写在 `SECURITY.md`「构建溯源」——别把 attestation 读成可信构建或密闭构建。
+它证明到哪一步、证不到哪一步写在 `SECURITY.md`「构建溯源」——别把它读成可信构建或密闭构建。
+
+从源码或经 module proxy 装（Go 1.27+）：
+
+```sh
+make build                                                  # 仓库内构建，产出 dist/pve-ci；make dist 出上面四个平台
+go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1        # 钉版本；别用 @latest——契约位一变 skill check 就拒配
+```
+
+`go install` 那条不经过 Makefile：版本号从 Go 构建信息里取、没有 `vcs.revision`，所以 `--version`
+不带 commit；它也不在 Release 校验与 attestation 的覆盖范围内（那四份附件才是），要溯源就按源码
+构建自己比对字节。
 
 一期不提供 Windows 二进制：状态锁用 POSIX `flock`（`internal/lock`、`internal/source`、
-`internal/pipeline`），Windows 上没有该符号。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
-
-源码构建（Go 1.27+）：
-
-```bash
-git clone https://github.com/MisonL/pve-ci.git
-cd pve-ci
-make build                   # 产出 dist/pve-ci（本机平台一份）
-make dist                    # 产出上面四个平台的二进制 + dist/SHA256SUMS
-dist/pve-ci --version
-```
-
-一条命令装（Go 1.27+，经 module proxy，不需要 clone）：
-
-```bash
-go install github.com/MisonL/pve-ci/cmd/pve-ci@v0.1.1     # 固定版本；@latest 取最近 tag，不是 main
-"$(go env GOPATH)/bin"/pve-ci --version                   # 形如：0.1.1 (contract 3)
-```
-
-这条路径的两个差别要知道：它不经过 Makefile，所以版本号从 Go 构建信息里取，且没有 `vcs.revision`，
-`--version` 就不带 commit；它也不在发布流水线的范围内——Release 的 `SHA256SUMS` 与 build provenance
-只覆盖 Releases 上那四份附件，`go install` 装出来的字节是你自己机器上编译的，要溯源请按源码构建那节
-自己比对。给 agent 配环境时建议钉版本号而不是 `@latest`：契约位一变，`pve-ci skill check` 就会拒配，
-`@latest` 会把这件事变成一次随机的早上。
+`internal/pipeline`）。被回归的 Windows 是 guest 与构建机，它们不需要这个 CLI。
 
 ## 快速开始
 
@@ -112,94 +99,45 @@ git clone https://github.com/MisonL/pve-ci.git && cd pve-ci
 
 ## 命令
 
+server 模式（v3，一期部署形态）常用的动词：
+
 | 命令 | 作用 |
 | --- | --- |
-| `run` | 本地（v1）模式跑一轮完整回归，输出 verdict JSON |
-| `run list --project <p>` | server（v3）模式列出该项目的 run；默认最近 50 条，翻页用 `--limit <1..200>` 配 `--offset <n>` |
-| `run get --run-id <id>` | server（v3）模式查看单个 run |
-| `status` | 本地（v1）模式查看当前 run/租约；`--reconcile` 收敛账本。server 模式下别用它取现状：拒绝只在控制器的状态目录成立，工作站上它会 exit 0 返回陈旧的本机账本 |
-| `logs --run-id <id>` | 本地（v1）模式读归档日志（默认脱敏视图） |
-| `reap` | 回收泄漏的 VM/锁：本地（v1）模式直接跑，server（v3）模式加 `--server <url>`；`--execute` 有代码级门禁：交互会话直接拒绝（exit 20），非交互还需 `PVE_CI_SCHEDULER_ROLE=scheduler` |
-| `preflight` | 开跑前自检（16 项：仓库状态、PVE 版本、模板、存储水位、备份窗口、VMID 余量、锁与时钟等），不 ready 直接给处置建议；**只用于 v1 本地流程**（server 模式用 `clusters` / `capacity` / `run list`） |
-| `precheck-wrapper` | 调度链前置：只有退出码 0 才触发真正的 run |
-| `template verify` | 核对模板 VM 的驱动/防火墙/无人值守状态 |
-| `spare status\|provision` | 预热 spare VM |
-| `supervisor tick\|install\|uninstall` | 定时清理与告警的看护进程 |
-| `audit` | 账本与归档的一致性核对；`--server <url> [--project <p>]` 读 server 侧审计流水（需 read_audit） |
+| `info` | 服务端握手：版本、契约号、`degraded`（无需凭据，新机器上第一条该跑的命令） |
+| `login` / `logout` | 登录取会话（也可用 PAT：`PVE_CI_TOKEN`）/ 吊销当前会话并清本地凭据 |
+| `whoami` | 当前凭据的身份与 PAT 作用域（审计只记 actor，共用凭据时用它确认"我是谁"） |
+| `project create\|list\|delete`、`project member list\|add\|remove` | 项目与成员角色（`list` 只回调用方可见的项目） |
+| `user add\|list\|disable\|enable\|password`、`passwd` | 账号管理（需 org 管理员）/ 自助改口令（成功后该账号全部会话与 PAT 立即吊销） |
+| `token create\|list\|revoke --project <p>` | 项目 PAT：`create --out <文件>` 把明文写进 0600 文件、stdout 只留 id |
+| `config publish\|list --project <p>` | 发布 ci.json / 列已发布配置的 sha（倒序，第一条即生效配置；runner 也能读，配置原文需 publish_config） |
+| `snapshot upload --project <p>` | 上传源码快照（stdin 或 `--file`） |
+| `run submit\|wait\|get\|list\|logs\|events\|artifacts\|cancel` | 提交与读结论；`run list` 默认最近 50 条，翻页配 `--limit`/`--offset` |
+| `cluster add` / `clusters` / `capacity` | 注册集群、集群清单（两者仅 org 管理员）/ 各集群 VM 水位 |
+| `watch` | 健康巡检：查 `/readyz` 与备份集新鲜度，异常退 20 并按 `PVE_CI_ALERT_CMD` 投递去重后的告警 |
+| `audit` | 读服务端审计流水（需 read_audit） |
 | `skill install\|where\|check` | 安装随仓库分发的 agent skill |
-| `snapshot upload --project <p>` | 上传源码快照（server 模式，stdin 或 `--file`） |
-| `config publish --project <p>` | 发布 ci.json（server 模式，服务端校验并返回 sha） |
-| `config list --project <p>` | 列已发布配置的 sha（倒序，第一条即生效配置；runner 也能读，配置原文需 publish_config） |
-| `token create\|revoke\|list --project <p>` | 项目 PAT 管理（server 模式）：`create --out <文件>` 把明文写进 0600 文件、stdout 只留 id；`list --all` 清点全组织 PAT（需 org 管理员） |
-| `project create\|list\|delete` | 项目创建/列出/删除（server 模式，需相应角色；`list` 只回调用方可见的项目） |
-| `project member list\|add\|remove --project <p>` | 项目成员与角色（server 模式，需该项目的 admin，org 管理员亦可；`add` 用 `--user <id> --role viewer\|runner\|maintainer\|admin`） |
-| `whoami` | 当前凭据的身份与 PAT 作用域（server 模式；审计只记 actor，共用凭据时用它确认「我是谁」） |
-| `info` | server 握手：版本、契约号、`degraded`（server 模式；无需凭据，新机器上第一条该跑的命令） |
-| `watch` | 健康巡检（server 模式）：查 `/readyz` 的 `degraded`/`status` 与备份集新鲜度，异常退 20 并按 `PVE_CI_ALERT_CMD` 投递去重后的告警；由 `deploy/lxc/pve-ci-watch.timer` 每 5 分钟跑 |
-| `passwd` | 自助改口令（server 模式；成功后当前会话与该账号全部 PAT 立即吊销） |
-| `user add\|list\|disable\|enable\|password` | 本地账号管理（server 模式，需 org 管理员） |
-| `cluster add` / `clusters` | 注册集群 / 列出集群（server 模式，需 org 管理员） |
-| `capacity` | 查看各集群的 VM 容量水位（server 模式） |
-| `login` | 登录 server（会话 cookie；也可用 `--token`/`PVE_CI_TOKEN` 走 PAT） |
-| `logout` | 吊销当前会话并清掉本地凭据（指向别的 server 或用 PAT 注销时保留本地会话，见 stderr） |
 | `server` | 启动 server（`migrate` 子命令做版本化结构迁移） |
-| `vm destroy --vmid <9xx>` | 逃生舱：单台 9xx VM 的销毁预览（`--execute --yes` 才执行，exit 4 预览） |
+| `reap` / `vm destroy --vmid <9xx>` | 回收泄漏 VM/锁（`--execute` 有角色门禁）/ 单台 9xx VM 的销毁预览 |
 
-### server 模式（v3）
+v1 本地流程的动词（`run`、`status`、`logs`、`preflight`、`spare`、`supervisor`、
+`precheck-wrapper`、`template verify`）见 [`docs/v1-legacy.md`](docs/v1-legacy.md)——那条路已退休，
+新的部署不要走它。
 
-server 模式使用 state 目录中的 SQLite `ci.db`。先登录，再通过远程 run 命令操作服务端：
+## server 模式要点
 
-```bash
-pve-ci login --server https://<host>:8165 --name <account> --cacert <server-ca.pem>
-pve-ci info                         # 开场检查第一条：版本、契约号、degraded（无需凭据）
-pve-ci project list                 # 有哪些项目、核对项目名拼写
-pve-ci capacity                     # 容量水位（allocations 为 null 表示当前没有分配）；也证明凭据有效
-pve-ci clusters                     # 集群清单（含节点地址）：仅 org 管理员，runner PAT 会 403
-pve-ci run list --project <project> # 有没有 run 在跑或排队
-pve-ci run list --project <project> --limit 20 --offset 20   # 翻更早的 run
-pve-ci config publish --project <project> --file <ci.json>
-pve-ci snapshot upload --project <project> --file /tmp/src.tar
-pve-ci run submit --project <project> --tar-sha <sha> --config-sha <sha>
-pve-ci run wait --run-id <id> --timeout 15m
-pve-ci run logs --run-id <id> --step <step-id>
-pve-ci run events --run-id <id>
-pve-ci run artifacts --run-id <id> --out <archive.tar>
-pve-ci run cancel --run-id <id>
-pve-ci run get --run-id <id>
-```
+三条最常踩的口径，完整手册在 [`docs/usage.md`](docs/usage.md)：
 
-服务端是自签证书，远程命令都要带 `--cacert <server-ca.pem>`（或环境变量 `PVE_CI_CACERT`，显式旗标优先），
-否则只报 `x509: certificate signed by unknown authority`；非交互登录时口令从 stdin 读。
-会话 12 小时到期、空闲 2 小时失效；agent 与无人值守应签发项目 PAT：
-`pve-ci token create --project <project> --role runner --out <文件>`——明文只落进那个 0600 文件，
-不带 `--out` 才会打到 stdout（它会进终端记录和 agent transcript，别那样用）。三件凭据进了环境，
-命令就零旗标：
+- `--config-sha` 取 `pve-ci config list --project <p>` 的**第一条**。`config publish` 输出的第二个
+  sha 是本地文件哈希，服务端不认，填进去必然 `config_invalid`。
+- `run list --project <名字>` 对**不存在的项目同样回空数组、退出码 0**。项目名一律先 `project list` 核对，
+  别把"名字打错"读成"没有跑过"。
+- 一期 worker 串行（`maxParallel = 1`）：同一时刻只跑一个 run，其余排队，排队超时判
+  `queue_refused`（退出码 22）。实测耗时与吞吐口径见 [`docs/operations.md`](docs/operations.md) §3。
 
-```bash
-set -a; . ~/.config/pve-ci/agent.env; set +a   # PVE_CI_SERVER / PVE_CI_TOKEN / PVE_CI_CACERT，文件 0600
-pve-ci config list --project <project>            # 第一条 sha 就是 --config-sha 要填的
-pve-ci snapshot upload --project <project> --file /tmp/src.tar
-pve-ci run submit --project <project> --tar-sha <tarSha> --config-sha <config list 第一条>
-pve-ci run wait --run-id <id> --timeout 15m
-```
-
-两条最容易踩的口径：`--config-sha` 取 `pve-ci config list --project <project>` 的**第一条**（服务端按
-发布时间倒序，第一条即当前生效配置；自己算文件哈希会得到括号里那个 local 值，填进去必然
-`config_invalid`）；`run list --project <名字>` 对不存在的项目同样回空数组、退出码 0，项目名一律用
-`pve-ci project list` 查。runner 角色的 PAT 可以提交、等待、读日志、取消自己的 run、读配置 sha 列表，
-但**发布 ci.json 与账号管理会被拒（403）**——这条边界是故意的，agent 拿不到改断言的能力，就不会把红跑成绿。
-
-角色矩阵、新项目接入七步、成员管理与 `passwd` 的连带吊销见 [`docs/usage.md`](docs/usage.md)。
-`clusters` / `capacity` / `user list` / `token list` 的输出本身已是 JSON，不接受 `--json`；
-`run logs` / `run artifacts` 是流式字节，也不适用 `--json`。每份 run 只有一份归档，没有第二个附件序号可取。
-
-`run wait` 的退出码与 verdict 的 `failureClass` 使用同一张 failureClass 语义表，但 `cancelled` 有入口差异：本地 `run` 进程收到 SIGINT 返回 130，服务端记录的取消（`run wait` 的 `cancelled` 结论）返回 20；`run cancel` 本身只发出取消请求，成功返回 0，取消结果由之后的 `run wait` / `run get` 反映。`passed` 返回 0，`no_change` 返回 5，`test_failed`、`test_timeout`、`build_failed` 返回 10，`infra_failed`、`infra_timeout`、`aborted`、`build_infra_failed` 返回 20，`queue_refused` 返回 22，`config_invalid` 返回 30，`internal` 返回 50。服务端返回的结果不是 `done` 或缺少 verdict 时返回 20。
-
-内嵌只读 Web UI 入口是 `https://<host>:8165/`，登录页是 `https://<host>:8165/login`。
-表里每行给出 run、项目、状态、结论、`config`（这次跑的是哪份已发布配置，前 12 位，完整 sha 在
-单元格 title 里）与开始时间；接的是 `GET /v1/runs` 的 `configSha`，对 0.1.1 之前的服务端显示 `-`。
-
-`run submit` 与本地 `run` 使用同一套旗标语义：`--keep-on-failure` / `--no-destroy` 保留失败现场（需用户明确同意后再用），`--force` 只绕过结果缓存，`--coalesce=false` 关闭同内容 run 合并；`--idempotency-key` 用于可安全重试的提交。
+服务端默认自签证书：`--cacert <server-ca.pem>` 或 `PVE_CI_CACERT`，否则只有
+`x509: certificate signed by unknown authority`。只读 Web UI 在 `https://<host>:8165/`
+（登录页 `/login`，没有任何写入口）。退出码与 `failureClass` 的码表在
+`skill/references/errors.md`，面向使用者的读法见 `docs/usage.md` §5。
 
 ## 项目配置
 
@@ -227,19 +165,15 @@ docs/superpowers/    设计与实施计划
 
 ## 状态
 
-- v1（CLI + 单机账本 + 调度链）已实现并合并 `main`，在真实 PVE + Windows 模板上跑通端到端。
-- v3 一期（`pve-ci server` 单进程、SQLite、本地账号、多项目/多 agent、`windows-ci` 构建后端）
-  已实现并在真实 PVE + LXC 控制器 + Windows 构建机上完成全链路验收（正向、负向矩阵、崩溃接管、
-  备份恢复与升级回滚演练）：
-  - 设计：`docs/superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md`
-  - 计划：`docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`
-  - 部署：`deploy/lxc/README.md`、`deploy/lxc/install.md`
-  - 验收记录：`deploy/lxc/acceptance-phase1.md`
-  - 评审：2026-12-24 完成多轮全维度复评（代码/资产/测试、基础设施与生产、文档与仓库卫生），
-    P0–P3 清零；问题与处置见 `CHANGELOG.md`，真机复验见 `deploy/lxc/acceptance-phase1.md` §6。
-  - 已知边界与残余风险：见 `deploy/lxc/acceptance-phase1.md` §7 与 `docs/operations.md`。
-- 发布：`v0.1.0` 起在 GitHub Releases 提供各平台二进制与 `SHA256SUMS`（推 `v*` tag 由
-  `.github/workflows/release.yml` 构建、校验后发布）。
+- v3 一期（`pve-ci server` 单进程、SQLite、本地账号、多项目/多 agent、`windows-ci` 构建后端）已实现，
+  并在真实 PVE + LXC 控制器 + Windows 构建机上完成全链路验收（正向、负向矩阵、崩溃接管、备份恢复、
+  升级回滚）；2026-12-24 多轮全维度复评 P0–P3 清零。设计见
+  `docs/superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md`，计划见
+  `docs/superpowers/plans/2026-12-16-pve-ci-v3-phase1.md`，验收记录与残余风险见
+  `deploy/lxc/acceptance-phase1.md` §6–§7 与 `docs/operations.md` §6。
+- v1（CLI + 单机账本 + 调度链）同样在真机跑通过端到端，现已退休，见上面的附录。
+- 发布：`v0.1.0` 起在 GitHub Releases 提供各平台二进制与 `SHA256SUMS`；`v0.1.1` 起每份额外带
+  SLSA build provenance（推 `v*` tag 触发 `.github/workflows/release.yml`，先 draft、回读校验通过才 publish）。
 
 ## 约定
 
@@ -248,33 +182,11 @@ docs/superpowers/    设计与实施计划
 - 归档默认脱敏：主机地址、MAC、SID、token、口令不会原样落盘或回显。
 - 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-## 附录：v1 本地流程（已退休，仅存量机器）
+## 附录：v1 本地流程（已退休）
 
-v1 是一期之前的形态：控制机上直接放一份 `ci.json` 与 JSONL 账本，CLI 经 SSH 直连 PVE 宿主执行受限
-wrapper 动词，没有 server、没有多项目。新的部署一律走 server 模式；这一节只保留给还在跑 v1 的机器。
-
-前置：Go 1.27+（源码构建时）；一台 Proxmox VE 节点已建好 Windows 模板 VM，并按
-`deploy/pve-host/README.md` 装好受限的宿主 wrapper；控制机（macOS 或 Linux）能经 SSH 连到该节点。
-
-配置与凭据只落在本机，不进仓库：
-
-```bash
-mkdir -p ~/.config/pve-ci && chmod 700 ~/.config/pve-ci
-$EDITOR ~/.config/pve-ci/default.json   # 集群地址、token、模板 VMID 等；权限 0600
-```
-
-拿示例项目试跑：
-
-```bash
-dist/pve-ci preflight --json --ci-file examples/hello-win/ci.json
-dist/pve-ci run --json --ci-file examples/hello-win/ci.json
-```
-
-`preflight` 直连宿主执行动词，所以只在 v1 本地流程里可用：server 部署把动词开在控制器到宿主的
-`pve-ci@host` 强制命令通道上，在工作站跑 preflight 只会 exit 40 并报 `pvesh-get: command not found`。
-v1 的 `pve-ci status` / `logs` / `spare` / `supervisor` 读的都是本机账本，server 模式下别拿它们
-判断服务端现状（见「server 模式（v3）」）。`run` 的 stdout 只有一帧最终 verdict JSON（进度在 stderr），
-退出码与 `failureClass` 一一对应。
+v1 是控制机上直接放 `ci.json` + JSONL 账本、CLI 经 SSH 直连 PVE 宿主的旧形态。新部署一律走
+server 模式；还在跑 v1 的机器（含 macOS 上的 launchd/scheduler 资产、`preflight` 为什么在工作站
+必然 exit 40、以及 v1 动词一览）见 [`docs/v1-legacy.md`](docs/v1-legacy.md)。
 
 ## 许可证
 

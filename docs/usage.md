@@ -6,6 +6,15 @@
 命令都假设你已经能用零旗标打到服务端：要么 `pve-ci login` 过（会话 12 小时到期、空闲 2 小时失效），
 要么环境里有 PAT（`PVE_CI_SERVER` / `PVE_CI_TOKEN` / `PVE_CI_CACERT`）。
 
+服务端默认是**自签证书**：既没有 `--cacert <server-ca.pem>` 也没有 `PVE_CI_CACERT` 时，只会得到
+`x509: certificate signed by unknown authority`（退出码 20）。显式旗标优先于环境变量。
+非交互登录时口令从 stdin 读，别写进命令行（`ps` 能看到）。
+
+有几条命令的输出**已经是 JSON**，不接受 `--json`：`info`、`capacity`、`clusters`、`user list`、
+`token list`、`project list`；`run logs` 与 `run artifacts` 是流式字节，同样不适用。加上去会被拒，
+退出码是 2 或 30（取决于该动词是走通用旗标解析还是自带 usage 打印），两者都表示"改命令行"，
+不是 run 的结论——码表见 `skill/references/errors.md`。
+
 ## 1 先弄清角色
 
 服务端有两层角色：**组织角色**（账号本身）和**项目角色**（你在某个项目里能干什么）。
@@ -136,6 +145,14 @@ org 管理员在没有分配时看到 `null`，其余角色看到 `[]`——按�
 归档与日志都有保留期（失败归档按天保留、
 日志轮转 50MiB/5 份/14 天，源码快照无引用且超 7 天回收），要长期留存就把 tar 拉走。
 
+### 只读 Web UI
+
+入口 `https://<host>:8165/`，登录页 `/login`（同一套账号口令，走会话 cookie）。每行给出 run、项目、
+状态、结论、`config`（这次跑的是哪份已发布配置：前 12 位，完整 sha 在单元格 title 里）与开始时间；
+时间取 `startedAt`，排队中的 run 显示 `-` 而不是提交时间。它读的就是上面这些 `GET /v1/runs` 字段，
+没有额外权限面，也没有任何写入口——发布配置、取消 run、管成员仍然只能走 CLI。
+服务端早于 0.1.1 时 `config` 列显示 `-`（那时 run 摘要还不带 sha）。
+
 ## 4 给 agent / CI 接入
 
 ```sh
@@ -179,6 +196,8 @@ pve-ci run list --project <p>
 
 401 `unauthenticated` 是凭据过期，403 `forbidden` 是角色不够：两者都要**换凭据或找人**，
 不是重试。完整码表与 failureClass 语义见 `skill/references/errors.md`。
+`run wait` 还有一条失败关闭：服务端返回的结果不是 `done`、或结论缺失/JSON 解析不了，一律按 20 退出
+（`cmd/pve-ci/client_cmd.go` 的 `waitExitCode`）——拿不到明确结论时不会给你 0。
 
 ## 6 现场保留与危险动作
 

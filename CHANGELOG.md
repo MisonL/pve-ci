@@ -69,6 +69,15 @@
 
 ### Changed
 
+- README 瘦身到 193 行（原先 281 行，超出仓库约定的 200 行上限），把"每次会话都要用的"与
+  "只在某类任务里用的"分开：命令表只留 server 模式的动词，v1 那一套连同退休说明搬到新的
+  `docs/v1-legacy.md`；`--config-sha` 取第一条、`run list` 对未知项目回空数组、串行 lane 三条
+  口径压成 README 的一节，细节指回 `docs/usage.md` 与 `docs/operations.md`。
+  搬迁做了旧内容回查：被删的每条口径都能在新位置指到落点，其中「结果不是 `done` 或缺 verdict
+  时 `run wait` 按 20 退出」原本只活在 README，补进了 `docs/usage.md` §5。
+  `docs/README.md` 的文档地图加了 `v1-legacy.md`，并把"一期没有内置调度器"改成准确的说法
+  （服务端内没有；定时回归是随部署装的 systemd timer）。
+
 - 把「runner 读不到 ci.json」这条边界的**代价**写进文档，而不只写它的好处（`docs/usage.md`、
   `skill/SKILL.md` §0.3）。原文只说"既拿得到提交所需的信息，也改不了断言"，读起来像纯收益；
   实际上 runner 在提交前看不到会跑哪些断言、期望值与超时，所以"我以为会过 X"这种判断
