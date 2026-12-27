@@ -338,9 +338,11 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 2. 升级顺序：停服务 → 打 LXC 快照 → 新版本二进制 + `server migrate` → 启动。
    - 打快照在 PVE 宿主上做：`pct snapshot <ctid> pre-upgrade-<版本>`（时间点前的整机状态，含状态目录与 `/etc/pve-ci`）；
      若 LXC 没有可快照的存储，退化为
-     `tar -C / -cf /var/backups/pve-ci/ci-premigrate-<UTC>.tar var/lib/pve-ci etc/pve-ci`
+     `(umask 077; tar -C / -cf /var/backups/pve-ci/ci-premigrate-<UTC>.tar var/lib/pve-ci etc/pve-ci)`
      （状态目录与 `/etc/pve-ci` 必须在同一个包里）——**`/var/backups/pve-ci/ci-premigrate-*.db` 这类裸 DB 副本不够，
-     它不含 TLS 私钥与 `reap-hmac.key`，回滚后会起不来或账本对不上**。
+     它不含 TLS 私钥与 `reap-hmac.key`，回滚后会起不来或账本对不上**。包里有这两把钥匙，所以套一层
+     `umask 077`：默认 umask 022 会把 tar 落成 0644（`/var/backups/pve-ci` 本身是 0700 pve-ci，能进去的只有
+     root 与 pve-ci，但这按仓里对这类产物的 0600 口径来）。
    - 旧二进制先留一份：`cp -p /usr/local/bin/pve-ci /usr/local/bin/pve-ci.prev`（回滚直接换回）。
    - `server migrate` 必须带状态目录，且以 `pve-ci` 身份跑（服务已停，离线路径持写锁）：
      `sudo -u pve-ci PVE_CI_STATE_DIR=/var/lib/pve-ci pve-ci server migrate`
@@ -378,7 +380,13 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 ## 8. 卸载与凭据处置
 
 ```sh
-systemctl disable --now pve-ci.service pve-ci-backup.timer pve-ci-watch.timer pve-ci-nightly.timer pve-ci-route.service
+systemctl disable --now pve-ci.service pve-ci-backup.timer pve-ci-watch.timer pve-ci-nightly.timer
+# route unit 只在按 §9 配测试网时才装。没装过时直接 disable 会以 exit 5 报
+# "Unit pve-ci-route.service not loaded"（不影响上面四条），所以按存在性判断——
+# 真装了却没停掉就照常报错：
+if [ -e /etc/systemd/system/pve-ci-route.service ]; then
+  systemctl disable --now pve-ci-route.service
+fi
 rm -f /etc/systemd/system/pve-ci.service /etc/systemd/system/pve-ci-backup.service \
       /etc/systemd/system/pve-ci-backup.timer /etc/systemd/system/pve-ci-alert@.service \
       /etc/systemd/system/pve-ci-watch.service /etc/systemd/system/pve-ci-watch.timer \

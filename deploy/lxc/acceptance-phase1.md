@@ -339,3 +339,51 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 审计与归档的脱敏只在写入口径 | `audit_log` 是 append-only，修复前写入的旧行不回填（旧 `target` 可能是原始 IP） | 新写入统一脱敏；清旧行走"备份→重建表"的受控变更 | 需要对外提供审计导出时 |
 | v1 账本与 `ci.db` 是两套时点 | `server migrate` 不导入 v1 JSONL 历史；备份仍带 `ledger.jsonl` | 存量 v1 机器自留旧账本；README 附录说明 v1 已退休 | 有人要求"一条时间线看历史结论"时 |
 | 无 Windows 客户端 | 状态锁用 POSIX `flock`，Windows 构建直接失败 | 发布产物明确只出 macOS/Linux；文档写明不支持 | 出现真实的 Windows 控制机需求 |
+
+---
+
+## 8. 2026-12-27 无宿主验证（Kiri 容器，Debian 13 + systemd）
+
+生产 PVE 宿主从 12-26 起 sshd/pveproxy 不应答，生产控制器降级停摆，真机项暂时跑不了。这一天把
+**不需要 PVE 宿主**的部分在隔离容器里按 `deploy/lxc/install.md` 逐节跑了一遍：Kiri（Docker 兼容
+容器引擎）里的 `debian:trixie` + systemd（`is-system-running: running`、无 failed unit）。`install.md` §2.1
+的密钥/known_hosts 步骤故意跳过——正是为了让宿主连不上、好验降级态的可见性。装载
+`main@bcbfb9b`（含 PR #4 的退休动词收口与 PR #5 的 `degradedReason`）交叉编译的 linux 二进制；
+版本串是用 `-ldflags` 标成 `0.1.3` 的（为了与生产控制器同代契约对照，不代表已发布的 0.1.3 提交），
+契约号仍是 3。`/etc/pve-ci/default.json` 直接用仓库示例：`sshHost`/`sshPort` 是占位地址
+`192.0.2.251` 与 `8164`、`identityFile` 指向容器里并不存在的 `/var/lib/pve-ci/id_ed25519`——宿主必然连不上，
+正好用来验降级态的可见性（`degradedReason` 里那句 `Identity file … not accessible` 就是这么来的）。
+**这不是生产控制器**，也不替代 §6 的真机矩阵（没有 VM、没有 vmbr-ci、没有宿主 wrapper）——
+它只给「纯 HTTP/服务端/runbook」这些本来就不碰宿主的条目补实跑证据。
+
+### 8.1 `install.md` §0–§8 逐节
+
+| 节 | 结果 |
+|---|---|
+| §0 依赖 / §1-§2 单元与权限（§2.1 密钥/known_hosts 跳过） | `watch.env` 0640 root:pve-ci、`nightly.env` 0600 pve-ci、脚本入 `/usr/local/lib/pve-ci`；`tls.sh` 出 CN=`pveci-sys` + SAN `DNS:pveci-sys,IP:127.0.0.1` |
+| §3 | `server migrate` → `schema=6 hmacFingerprint=665ce5d469…`；离线建号 `u_admin` |
+| §4 | `systemctl enable --now pve-ci.service` → active；`/readyz`（HTTPS + `--cacert`）回 `degraded:true` + 真实 `degradedReason`（宿主不可达的错误原文，IP 已 `[REDACTED-IP]`）；login / project create / cluster add / config publish / snapshot upload / run submit 全通；降级态 run 停在 `queued`；`run wait --timeout` 超时退 20；队列到点（30m `queueDeadline`）两条 run 结算为 `failed/queue_refused`，`run wait` 退 **22** |
+| §4.1 | `systemctl start pve-ci-watch.service` → 单元 exit **20**；`degraded` finding 的 detail 带原因；另一条 `backup_missing`；`watch --require-channel` 退 20 并报 `alert_channel_missing`（验收门有效） |
+| §4.2 | runner PAT（`token create --out` 0600 文件、stdout 只回 id）配进 `nightly.env`：`pve-ci-nightly.service` 提交成功、20s 超时退 20；同日重触发收敛到同一 runId（`nightly-20261227` 幂等键）；run 的 `actor` 仍是 `u_admin`（PAT 记铸它的账号，与 docs/usage.md §2.3 一致） |
+| §5 | 装 age 收件人后 `pve-ci-backup.service` 成功 → 集合内 `backup.tar.gz.age` + `hmacFingerprint`（目录 0700、文件 0600），`hmacFingerprint` 与 `server migrate` 打印值一致；`restore-drill.sh`（`AGE_KEY=` 加密集）退 0，打印 `hmacFingerprint matches backup set record`，服务自动复位、`/readyz` 正常，旧现场留在 `/var/lib/pve-ci.pre-restore-*` |
+| §6 | 升级序列（停服务 → `tar` 快照 → 留 `pve-ci.prev` → 换二进制 → `server migrate`（幂等，schema 仍 6）→ 启动）`readyz=200`；换回旧二进制重启 `readyz=200`（未抬 schema 的回滚路径） |
+| §7 对账 | `token revoke --project --id` 后该 PAT 打 `run list` → `unauthenticated (HTTP 401)` → exit 30；`audit --server` 有 `login`（target `[REDACTED-IP]`）、`reconcile_failed`、`submit_run`、`token_created`，整份 JSON 无裸 IP；`UPDATE`/`DELETE audit_log` 被 `audit_log is append-only` 拒 |
+| §8 | 卸载命令生效：单元删净、`daemon-reload` 干净；`/var/lib/pve-ci`、`/etc/pve-ci`、`/var/backups/pve-ci` 按文档保留。**一处 runbook 缺陷**：没按 §9 装 `pve-ci-route.service` 时，`systemctl disable --now … pve-ci-route.service` 整条命令 exit 5（`Unit pve-ci-route.service not loaded`），其余单元其实已停已禁用——本 PR 已修（route 拆成独立行并按存在性判断，见 `install.md` §8） |
+
+### 8.2 §6.2 末尾「复评新增/改判的契约码」逐行补证
+
+| 场景 | 期望 | 本轮实测（真实 HTTP，非单测） |
+|---|---|---|
+| 快照上传 Content-Type 不是 `application/x-tar` | 415 `unsupported_media_type` | **成立**：`POST /v1/source-snapshots`（cookie+CSRF+`X-Project`）带 `application/octet-stream` → 415；换 `application/x-tar` → 201 |
+| 快照 tar 结构超限 | 400 `archive_too_large` | **成立**：20001 条目（20 000 上限）的 tar → HTTP 400，CLI exit 30 |
+| 提交引用别的项目的 tarSHA | 403 `forbidden` | **成立**：项目 p2 的独立快照 tarSha 拿到 hello-win 提交 → `forbidden: snapshot belongs to another actor (HTTP 403)`，CLI exit 30 |
+| 同 IP 连续撞口令超登录速率窗口 | 429 + `Retry-After` | **成立**：并发 16 次 → 13 次 429 `rate_limited`（`Retry-After` 1–3s）；账号锁定 423 + `Retry-After` 300 也实测：同一 (用户名,IP) 连错 5 次后，对的口令同样 423 |
+| 认证/存储查询期间 DB 故障 | 500 | **未覆盖**：本轮没能在不改代码的前提下稳定制造查询期 DB 故障——用管道把 `BEGIN EXCLUSIVE` 持住 12s 期间发起登录，等了约 9s 仍回 200，没能确认锁真的覆盖了那次写事务（原因未查）。按代码应能复现：DSN 是 `busy_timeout(5000)` + `_txlock=immediate`（`internal/store/store.go:185`），登录写失败经 `internalErr` 回 500（`internal/server/server.go:651-655`）——下次在交互式 sqlite3 会话里把事务持有跨过整个登录请求 |
+
+附带：cookie 无 `X-CSRF-Token` 的写请求 → 403 `csrf_required`（§6.2 已有行，复测通过）。
+
+### 8.3 仍未验（要生产宿主恢复）
+
+真 Windows VM 全程（clone / QGA / guest 断言 / 销毁）、`vmbr-ci` 与网关 CT 的网络行为、
+宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面、生产控制器升级到带 `degradedReason` 的服务端、
+生产上降级→自动恢复的一次真实观测。**这些没验完不发版。**
