@@ -40,6 +40,10 @@ type sessionFile struct {
 
 func sessionPath() string { return filepath.Join(paths.ConfigDir(), "client.json") }
 
+// errSessionCorrupt 标记「文件读到了但不是合法 JSON」，与读取失败（权限、EISDIR、I/O）分开：
+// `logout --offline` 报原因类别时不能把 I/O 错误说成「内容不可解析」，会把排查带偏。
+var errSessionCorrupt = errors.New("corrupt session file")
+
 // loadSessionChecked 读会话文件。文件不存在是正常状态（未登录）；文件损坏要报错，
 // 不能当成「没登录过」——那样 401 会把排障方向带到账号权限上。
 func loadSessionChecked() (sessionFile, error) {
@@ -52,7 +56,7 @@ func loadSessionChecked() (sessionFile, error) {
 		return s, err
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
-		return s, fmt.Errorf("corrupt session file %s: %w (clear it with `pve-ci logout --offline`, then `pve-ci login`)", sessionPath(), err)
+		return s, fmt.Errorf("%w %s: %v (clear it with `pve-ci logout --offline`, then `pve-ci login`)", errSessionCorrupt, sessionPath(), err)
 	}
 	return s, nil
 }
@@ -889,7 +893,7 @@ func logoutOffline(serverFlag string, patPresent bool) int {
 			eprintln("logout --offline: 注意：环境里仍设了 PVE_CI_SERVER，退休动词会继续按 server 部署判定；确实要走 v1 请 unset PVE_CI_SERVER")
 		}
 		if patPresent {
-			eprintln("logout --offline: --offline 不触碰 PAT：PVE_CI_TOKEN/--token 的 PAT 不受影响，吊销 PAT 用 `pve-ci token revoke`")
+			eprintln("logout --offline: 不触碰 PAT：PVE_CI_TOKEN/--token 的 PAT 不受影响，吊销 PAT 用 `pve-ci token revoke`")
 		}
 	}
 	// `pve-ci passwd` 在鉴权门之后：会话文件已删（或不可用）而手里也没有 PAT 时，得先 login。
@@ -904,9 +908,12 @@ func logoutOffline(serverFlag string, patPresent bool) int {
 			eprintln("logout --offline: remove session file:", rerr)
 			return 30
 		}
-		reason := "内容不可解析"
-		if errors.Is(err, os.ErrPermission) {
+		reason := "读取失败"
+		switch {
+		case errors.Is(err, os.ErrPermission):
 			reason = "不可读取（权限）"
+		case errors.Is(err, errSessionCorrupt):
+			reason = "内容不可解析"
 		}
 		eprintf("logout --offline: 本地会话文件 client.json %s\n", reason)
 		eprintln("logout --offline: 无法确认它属于哪台 server；已删除本地文件，服务端会话未吊销（若它还存在）")

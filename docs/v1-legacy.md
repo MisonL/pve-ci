@@ -50,8 +50,8 @@ dist/pve-ci run --local --json --ci-file examples/hello-win/ci.json
 0.1.3 及之前只判前者，所以工作站上 `status` 会 exit 0 把陈旧账本当现状。确实要在本机跑 v1：
 `pve-ci logout` 清掉保存的会话（server 连不上或会话文件损坏的时候在线 `logout` 必然失败，
 加 `--offline`（0.1.3 及之前的 CLI 没有该旗标，会 exit 2）：只清本地凭据、不发请求，服务端那份会话仍会活到自己的 TTL——
-要立刻作废，得等 server 恢复可达后由本人 `pve-ci passwd`（需当前口令）或管理员
-`user password`/`user disable` 该账号），或 unset `PVE_CI_SERVER`。
+要立刻作废，得等 server 恢复可达后由本人先 `pve-ci login`（或持 PAT）再 `pve-ci passwd`（需当前口令），
+或管理员 `user password`/`user disable` 该账号（不能停用自己）），或 unset `PVE_CI_SERVER`。
 
 ## v1 动词一览
 

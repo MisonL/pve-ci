@@ -422,6 +422,29 @@ func TestLogoutOfflineRemoveFailureReturns30(t *testing.T) {
 	if _, err := os.Stat(sessionPath()); err != nil {
 		t.Fatalf("session path vanished although removal failed: %v", err)
 	}
+	if !strings.Contains(stderr, "remove session file") {
+		t.Fatalf("stderr = %q, want the removal error surfaced", stderr)
+	}
+}
+
+// 读不到与读得懂但坏了要分开：会话路径被一个空目录占位时 ReadFile 报 EISDIR——
+// 那是读取失败，不是「内容不可解析」（把 I/O 错说成解析错会把人带去查 JSON）。
+func TestLogoutOfflineCategorizesReadFailure(t *testing.T) {
+	isolateClientEnv(t)
+	if err := os.MkdirAll(sessionPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	stderr := captureStderr(t, func() { code = runLogout([]string{"--offline"}) })
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("placeholder directory still present (err = %v)", err)
+	}
+	if !strings.Contains(stderr, "读取失败") || strings.Contains(stderr, "内容不可解析") {
+		t.Fatalf("stderr = %q, want the read-failure category, not a parse error", stderr)
+	}
 }
 
 func TestLogoutOfflineRejectsPositional(t *testing.T) {
