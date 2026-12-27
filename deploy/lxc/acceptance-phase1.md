@@ -347,7 +347,11 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 宿主 pvenode1 从 12-26 起 sshd/pveproxy 不应答，生产控制器降级停摆，真机项暂时跑不了。这一天把
 **不需要 PVE 宿主**的部分在隔离容器里按 `deploy/lxc/install.md` 逐节跑了一遍：Kiri（Docker 兼容
 容器引擎）里的 `debian:trixie` + systemd（`is-system-running: running`、无 failed unit），装载
-`main@bcbfb9b` 交叉编译的 linux 二进制（`0.1.3 (contract 3)`），宿主地址按示例配置留空/不可达。
+`main@bcbfb9b`（含 PR #4 的退休动词收口与 PR #5 的 `degradedReason`）交叉编译的 linux 二进制；
+版本串是用 `-ldflags` 标成 `0.1.3` 的（为了与生产控制器同代契约对照，不代表已发布的 0.1.3 提交），
+契约号仍是 3。`/etc/pve-ci/default.json` 直接用仓库示例：`sshHost` 是占位地址
+`192.0.2.251:8164`、`identityFile` 指向容器里并不存在的 `/var/lib/pve-ci/id_ed25519`——宿主必然连不上，
+正好用来验降级态的可见性（`degradedReason` 里那句 `Identity file … not accessible` 就是这么来的）。
 **这不是生产控制器**，也不替代 §6 的真机矩阵（没有 VM、没有 vmbr-ci、没有宿主 wrapper）——
 它只给「纯 HTTP/服务端/runbook」这些本来就不碰宿主的条目补实跑证据。
 
