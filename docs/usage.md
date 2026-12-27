@@ -6,7 +6,7 @@
 命令都假设你已经能用零旗标打到服务端：要么 `pve-ci login` 过（会话 12 小时到期、空闲 2 小时失效），
 要么环境里有 PAT（`PVE_CI_SERVER` / `PVE_CI_TOKEN` / `PVE_CI_CACERT`）。
 登出用 `pve-ci logout`：它先吊销服务端会话再删本地凭据，所以 server 不可达时会失败并保留会话文件——
-那种情况下用 `pve-ci logout --offline` 只清本地（自 v0.1.4 起；不发请求，服务端会话不会被吊销，仍活到自己的
+那种情况下用 `pve-ci logout --offline` 只清本地（0.1.3 及之前的 CLI 没有 `--offline`，会报 unknown flag、exit 2；不发请求，服务端会话不会被吊销，仍活到自己的
 TTL。要立刻作废得等 server 恢复可达：本人 `pve-ci passwd`（需当前口令）或管理员 `user password`/`user disable`
 该账号，都会清掉该账号全部会话并吊销其 PAT；`--offline` 不动 PAT，吊销 PAT 用 `token revoke`）。
 

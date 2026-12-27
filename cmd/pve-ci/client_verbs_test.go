@@ -249,9 +249,18 @@ func TestLogoutOfflineClearsSessionWithoutContactingServer(t *testing.T) {
 	if !strings.Contains(stderr, "未吊销") {
 		t.Fatalf("stderr = %q, want it to state the server session is still valid", stderr)
 	}
-	// 并点名真正能作废它的两条路：本人 `pve-ci passwd`（需当前口令）与管理员的两条动词。
+	// 并点名真正能作废它的两条路：本人 passwd（需先能认证）与管理员的两条动词。
+	// passwd 在鉴权门之后，会话文件刚删、手里没 PAT 时直接跑会撞 401，消息要带上这个前提；
+	// user disable 不能停用自己，也该点出来。
 	if !strings.Contains(stderr, "pve-ci passwd") || !strings.Contains(stderr, "user password") || !strings.Contains(stderr, "user disable") {
 		t.Fatalf("stderr = %q, want the containment verbs named", stderr)
+	}
+	if !strings.Contains(stderr, "pve-ci login") || !strings.Contains(stderr, "不能停用自己") {
+		t.Fatalf("stderr = %q, want the passwd prerequisite and the self-disable caveat", stderr)
+	}
+	// 「存在会话」不是既定事实（文件可能只有 server 字段），断言要留余地。
+	if !strings.Contains(stderr, "若它还存在") {
+		t.Fatalf("stderr = %q, want the not-revoked claim conditioned on existence", stderr)
 	}
 	// 删除消息要点名被留在服务端的是哪台 server 的会话（地址经过脱敏，端口仍可见）。
 	if !strings.Contains(stderr, "属于") || !strings.Contains(stderr, rs.url()[strings.LastIndex(rs.url(), ":"):]) {
@@ -388,8 +397,13 @@ func TestLogoutOfflineNotesPATIsUntouched(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
 	}
-	if !strings.Contains(stderr, "PAT") || !strings.Contains(stderr, "token revoke") {
-		t.Fatalf("stderr = %q, want a note that the PAT is untouched and revoked via token revoke", stderr)
+	// 措辞必须中性：保留/无会话分支里并没有「清掉 cookie 会话」这回事，
+	// 写成「本次清的是本地 cookie 会话」会和上一句自相矛盾。
+	if !strings.Contains(stderr, "不触碰 PAT") || !strings.Contains(stderr, "token revoke") {
+		t.Fatalf("stderr = %q, want a neutral note that --offline leaves the PAT alone", stderr)
+	}
+	if strings.Contains(stderr, "pat-1") {
+		t.Fatalf("stderr = %q, must not echo the PAT value", stderr)
 	}
 }
 
@@ -417,6 +431,57 @@ func TestLogoutOfflineRejectsPositional(t *testing.T) {
 			t.Errorf("exit = %d, want 30", code)
 		}
 	})
+}
+
+// env 与会话指向同一台（agent 机最常见的配法）：删除完成后仍被 PVE_CI_SERVER 钉在
+// server 部署判定上，删除分支同样要提醒 unset——只在「没有会话文件」分支提醒会漏掉这里。
+func TestLogoutOfflineDeleteStillWarnsServerEnv(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{}`))
+	if err := saveSession(sessionFile{Server: rs.url(), Token: "sess-1", CSRF: "csrf-1"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVE_CI_SERVER", rs.url())
+	var code int
+	stderr := captureStderr(t, func() { code = runLogout([]string{"--offline"}) })
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("session file still present (err = %v)", err)
+	}
+	if !strings.Contains(stderr, "unset PVE_CI_SERVER") {
+		t.Fatalf("stderr = %q, want the env reminder on the delete path too", stderr)
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none", rs.requests())
+	}
+}
+
+// 会话文件只有 token、没有 server：不能宣称「不是同一台」（归属本就未知），
+// 也不能删——本次目标无从对上这份凭据。
+func TestLogoutOfflineKeepsWhenSessionHasNoServerField(t *testing.T) {
+	isolateClientEnv(t)
+	if err := os.MkdirAll(filepath.Dir(sessionPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessionPath(), []byte(`{"server":"","token":"sess-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	stderr := captureStderr(t, func() { code = runLogout([]string{"--offline", "--server", "http://127.0.0.1:1"}) })
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); err != nil {
+		t.Fatalf("session file with unknown owner was removed: %v", err)
+	}
+	if !strings.Contains(stderr, "无法确认归属") {
+		t.Fatalf("stderr = %q, want ownership-unknown wording", stderr)
+	}
+	if strings.Contains(stderr, "不是同一台") {
+		t.Fatalf("stderr = %q, must not claim a different server when ownership is unknown", stderr)
+	}
 }
 
 func TestClustersAndCapacityVerbs(t *testing.T) {

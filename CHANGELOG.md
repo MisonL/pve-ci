@@ -36,8 +36,8 @@
   （需当前口令）或管理员 `user password` / `user disable`（都会清掉该账号全部会话并吊销其 PAT）；
   带着 `PVE_CI_TOKEN`/`--token` 时 `--offline` 只清本地 cookie 会话，PAT 不受影响（吊销用
   `token revoke`）。消息不回显两个地址做比较——stderr 过全局脱敏，IP 形式的控制器地址会被统一成
-  `[REDACTED-IP]:端口`，并排打出来只会读成两台一样的机器。**`--offline` 自 v0.1.4 起提供**：
-  旧 CLI 上会以 `flag provided but not defined: -offline` exit 2。
+  `[REDACTED-IP]:端口`，并排打出来只会读成两台一样的机器。**0.1.3 及之前的 CLI 没有 `--offline`**：
+  会是 `flag provided but not defined: -offline` exit 2（发布时若本版定为 0.1.4 可改写成「自 v0.1.4 起」）。
 
 - **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的

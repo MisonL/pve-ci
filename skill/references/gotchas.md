@@ -10,7 +10,7 @@
   `PVE_CI_SERVER`）——0.1.3 及之前只判前者，所以工作站上 `status` 会 exit 0 把本机陈旧账本（旧项目的 run）
   当成现状。确需走 v1 本地路径：`run --local` / `reap --local`，或 `pve-ci logout` 清掉会话、unset `PVE_CI_SERVER`。
   控制器失联时在线 `logout` 会 exit 20 并保留会话文件（它先要打到服务端），那条退路当场失效——
-  加 `--offline`（自 v0.1.4 起；旧 CLI 上是 unknown flag、exit 2）只清本地凭据、不发请求；
+  加 `--offline`（0.1.3 及之前的 CLI 没有该旗标，会 unknown flag、exit 2）只清本地凭据、不发请求；
   服务端那份会话不会被吊销，要立刻作废得等 server 可达后由本人 `pve-ci passwd` 或管理员
   `user password`/`user disable` 该账号。
 - 凭据时效：会话 12h 到期、空闲 2h 失效（`internal/auth/auth.go`），PAT 默认 90 天。agent/无人值守走
