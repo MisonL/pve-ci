@@ -86,6 +86,9 @@ type Worker struct {
 	// 期间跳过队列认领与收敛，等下一轮 Reconcile 成功再恢复；server 保持在线。
 	// 用 atomic：HTTP 出口（/healthz、/readyz）会在另一个 goroutine 读它。
 	degraded atomic.Bool
+	// degradedReason 是最近一次让收敛失败的错误文本（未脱敏；脱敏在 HTTP 出口做）。
+	// 只报 bool 等于说「坏了」不说「坏在哪」——运维还得自己去翻审计。
+	degradedReason atomic.Value // string
 	// reconcileFailedAudited：本次降级是否已成功写下 reconcile_failed 审计。
 	// 写失败时不置位，下一轮继续补写——降级事实不能因为一次 DB 抖动永久消失。
 	reconcileFailedAudited atomic.Bool
@@ -102,6 +105,13 @@ type Worker struct {
 // Degraded 报告最近一轮收敛是否处于降级态（宿主实况未知，期间不认领新 run）。
 // 供 HTTP 出口暴露——降级此前只活在进程内，运维看不到。
 func (w *Worker) Degraded() bool { return w.degraded.Load() }
+
+// DegradedReason 报告导致当前降级的那次收敛失败（未脱敏，健康时为空）。
+// 供 /healthz、/readyz 出口使用——降级必须能远程看出「坏在哪」。
+func (w *Worker) DegradedReason() string {
+	s, _ := w.degradedReason.Load().(string)
+	return s
+}
 
 func New(d Deps, cfg Config) *Worker {
 	if d.Now == nil {
@@ -789,6 +799,8 @@ func (w *Worker) reconcileIncidentOpen(ctx context.Context) bool {
 func (w *Worker) noteReconcileFailure(ctx context.Context, err error) {
 	w.logf("reconcile failed (degraded, queue paused): %v", err)
 	w.degraded.Store(true)
+	// 原因每轮刷新：上一轮的错不是这一轮的现状，健康出口要能看出变化（超时→拒绝连接→别的）。
+	w.degradedReason.Store(err.Error())
 	if w.reconcileFailedAudited.Load() {
 		return
 	}
@@ -830,6 +842,7 @@ func (w *Worker) flushPendingFailureAudit(ctx context.Context) bool {
 func (w *Worker) noteReconcileRecovered(ctx context.Context) {
 	recovered := w.degraded.Swap(false)
 	if recovered {
+		w.degradedReason.Store("")
 		w.logf("reconcile recovered")
 	}
 	if !w.flushPendingFailureAudit(ctx) {

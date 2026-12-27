@@ -51,7 +51,11 @@
   `--limit` 配 `--offset` 翻页，排序是 `created_at DESC` + 入库序。列表里没有 ≠ 没跑过，先翻够或按 run id 直查。
 - `pve-ci info` 的 `degraded:true` 表示服务端自己认定后端不可用（store 或宿主对账失败）。这时提交 run
   大概率 `infra_failed`——先报人，别用重试把队列填满。它无需凭据，是新机器上验证连通性的第一条命令。
-  旧版 server 的 `/readyz` 只有 `status`/`degraded`，没有 `version`/`contract`：`info` 与 `watch` 都
+  降级时响应还带 `degradedReason`（服务端算好的那次收敛失败，按统一口径脱敏，宿主地址显示为
+  `[REDACTED-IP]`）——先读它再决定去找谁：`Timeout, server … not responding` 是宿主 sshd 不应答，
+  与「存储读失败」是两件事。要完整事故线（`reconcile_failed` → `reconcile_recovered` 的时间与原文）用
+  `pve-ci audit --server <url>`，需要 org 管理员。
+  旧版 server 的 `/readyz` 只有 `status`/`degraded`，没有 `version`/`contract`/`degradedReason`：`info` 与 `watch` 都
   不会因此判故障，但也确实拿不到版本——别把「没有 contract 字段」读成「契约不一致」。
 - 哪些命令 runner PAT 一定撞 403（这些是设计边界，不是故障）：`clusters`（集群清单含节点地址，org 管理员
   专用）、`user list`、`token *`、`project create|delete`、`config publish`（需 publish_config）。

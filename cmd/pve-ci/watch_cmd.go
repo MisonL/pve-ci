@@ -36,8 +36,11 @@ type watchFinding struct {
 type watchServer struct {
 	Status   string `json:"status"`
 	Degraded bool   `json:"degraded"`
-	Version  string `json:"version,omitempty"`
-	Contract string `json:"contract,omitempty"`
+	// DegradedReason 是服务端算好的降级原因（已脱敏）。巡检 finding 带上它，
+	// 没配告警通道时 journal 里那一行就还能看出坏在哪。
+	DegradedReason string `json:"degradedReason,omitempty"`
+	Version        string `json:"version,omitempty"`
+	Contract       string `json:"contract,omitempty"`
 }
 
 // watchState 记录上一次的结果，用于告警去重：同一故障每 5 分钟跑一次，
@@ -89,8 +92,11 @@ func runWatch(args []string) int {
 	} else {
 		srv = meta
 		if meta.Degraded {
-			findings = append(findings, watchFinding{"degraded", "fail",
-				"server reports degraded=true（宿主对账或后端未收敛）"})
+			detail := "server reports degraded=true（宿主对账或后端未收敛）"
+			if meta.DegradedReason != "" {
+				detail += "：" + truncateForLog(meta.DegradedReason, 200)
+			}
+			findings = append(findings, watchFinding{"degraded", "fail", detail})
 		}
 		if meta.Contract != "" && meta.Contract != version.ContractVersion {
 			// 只 warn：升级期工作站用新 CLI 打旧 server（或反之）是正常状态，
@@ -224,10 +230,11 @@ func probeServer(server, cacert, pat *string) (watchServer, *watchProblem) {
 		return watchServer{}, &watchProblem{"server_unreachable", detailOf(nil, err)}
 	}
 	var body struct {
-		Status   string `json:"status"`
-		Degraded bool   `json:"degraded"`
-		Version  string `json:"version"`
-		Contract string `json:"contract"`
+		Status         string `json:"status"`
+		Degraded       bool   `json:"degraded"`
+		DegradedReason string `json:"degradedReason"`
+		Version        string `json:"version"`
+		Contract       string `json:"contract"`
 	}
 	if jerr := json.Unmarshal(b, &body); jerr != nil {
 		return watchServer{}, &watchProblem{"bad_readyz_body", truncateForLog(string(b), 200)}
@@ -235,7 +242,8 @@ func probeServer(server, cacert, pat *string) (watchServer, *watchProblem) {
 	if body.Status == "" {
 		body.Status = "unknown"
 	}
-	return watchServer{Status: body.Status, Degraded: body.Degraded, Version: body.Version, Contract: body.Contract}, nil
+	return watchServer{Status: body.Status, Degraded: body.Degraded, DegradedReason: body.DegradedReason,
+		Version: body.Version, Contract: body.Contract}, nil
 }
 
 type watchProblem struct {
