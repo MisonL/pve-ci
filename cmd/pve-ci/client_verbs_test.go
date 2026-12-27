@@ -382,7 +382,7 @@ func TestLogoutOfflineNotesPATIsUntouched(t *testing.T) {
 	if err := saveSession(sessionFile{Server: "http://127.0.0.1:1", Token: "sess-1", CSRF: "csrf-1"}); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PVE_CI_TOKEN", "pve-ci_0123456789abcdef0123456789abcdef")
+	t.Setenv("PVE_CI_TOKEN", "pat-1")
 	var code int
 	stderr := captureStderr(t, func() { code = runLogout([]string{"--offline"}) })
 	if code != 0 {
