@@ -21,6 +21,15 @@
   确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，或 unset
   `PVE_CI_SERVER`——这条退路写进了拒绝消息与 `docs/v1-legacy.md`。
 
+### Added
+
+- **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
+  `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
+  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 挂掉、队列
+  停摆一整天）唯一的线索是管理员去翻 `audit --server` 的 `reconcile_failed`，而 `/readyz` 恰恰是没配
+  告警通道时唯一能从机器外面看到的状态面。worker 侧的原因每轮失败刷新、恢复即清空，健康机器上不会
+  挂着过期原因。
+
 ### Changed
 
 - `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
@@ -28,7 +37,9 @@
   （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，
   或更糟——静默读到陈旧 ledger 却判成通过。用例仍可自己 `t.Setenv("HOME", …)` 覆盖。
 
-**契约号仍是 3**：改的全在客户端侧，服务端与 skill 契约未动；控制器不必为本版升级。
+**契约号仍是 3**：`degradedReason` 是探针响应里**新增**的字段，旧客户端读不到也只是没有这条信息，
+不影响任何既有调用；退休动词的收口全在客户端侧。控制器要提供 `degradedReason` 需把服务端升到本版
+（纯二进制替换，schema 不变），但工作站侧的收口不必等控制器。
 
 ## [0.1.3] - 2026-12-25
 

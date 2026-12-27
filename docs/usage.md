@@ -181,7 +181,7 @@ set -a; . ~/.config/pve-ci/agent.env; set +a
 之后所有命令零旗标可用。agent 侧的开场检查（四条，runner PAT 全部跑得通）：
 
 ```sh
-pve-ci info          # 版本/契约号/degraded
+pve-ci info          # 版本/契约号/degraded；降级时还有 degradedReason（脱敏后的收敛失败原文）
 pve-ci project list  # 项目名以这里为准
 pve-ci capacity      # 凭据有效 + 水位
 pve-ci run list --project <p>

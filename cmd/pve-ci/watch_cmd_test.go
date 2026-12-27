@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -84,6 +85,46 @@ func TestWatchHealthyExitsZeroAndDoesNotAlert(t *testing.T) {
 	}
 	if _, serr := os.Stat(marker); serr == nil {
 		t.Fatal("healthy run must not deliver an alert")
+	}
+}
+
+// degradedReason 由服务端算好（含脱敏），巡检必须把它带进 finding：
+// 告警通道没配时 journal 里那一行就是唯一线索，只写 "degraded=true" 等于让人再去翻审计。
+func TestWatchDegradedFindingCarriesReason(t *testing.T) {
+	isolateClientEnv(t)
+	reason := "QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, server [REDACTED-IP] not responding.)"
+	rs := startRec(t, jsonHandler(`{"status":"ready","degraded":true,"degradedReason":"`+reason+
+		`","version":"0.1.3","contract":"`+version.ContractVersion+`"}`))
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--backups", freshBackups(t, time.Minute)})
+	})
+	if code != 20 {
+		t.Fatalf("exit = %d, want 20\n%s", code, out)
+	}
+	// 必须落在 degraded 这条 finding 的 detail 里：整段 JSON 本来就带 server.degradedReason，
+	// 只断言「输出里含有」会被那份字段蒙过去（变异验证过）。
+	var doc struct {
+		Findings []struct {
+			Code   string `json:"code"`
+			Level  string `json:"level"`
+			Detail string `json:"detail"`
+		} `json:"findings"`
+	}
+	if jerr := json.Unmarshal([]byte(out), &doc); jerr != nil {
+		t.Fatalf("stdout is not the watch JSON: %v\n%s", jerr, out)
+	}
+	var detail string
+	for _, f := range doc.Findings {
+		if f.Code == "degraded" {
+			detail = f.Detail
+		}
+	}
+	if detail == "" {
+		t.Fatalf("stdout = %q, want a degraded finding", out)
+	}
+	if !strings.Contains(detail, "not responding") {
+		t.Fatalf("degraded finding detail = %q, want it to carry the server's reason", detail)
 	}
 }
 

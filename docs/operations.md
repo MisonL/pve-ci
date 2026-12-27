@@ -9,7 +9,7 @@
 
 | 信号 | 怎么取 | 说明 |
 | --- | --- | --- |
-| 服务端是否健康 | `pve-ci info`（或 `systemctl start pve-ci-watch.service` 看它的 JSON） | `degraded:true` 表示 worker 的宿主对账/后端未收敛；此时提交 run 多半以 infra 类失败收场 |
+| 服务端是否健康 | `pve-ci info`（或 `systemctl start pve-ci-watch.service` 看它的 JSON） | `degraded:true` 表示 worker 的宿主对账/后端未收敛，worker 暂停认领新 run（提交的 run 会排队到 deadline 后 `queue_refused`）；同响应的 `degradedReason` 是那次收敛失败（脱敏后），旧版 server 没这个字段；完整事故线（`reconcile_failed`/`reconcile_recovered`）看 `pve-ci audit --server <url>`。恢复无需重启：下一轮收敛成功即自动清降级 |
 | 备份有没有在长 | `watch` 的 `backupAgeSeconds`，或 `ls /var/backups/pve-ci/sets/` | 备份进程失败会立刻走 `OnFailure`；**watch 抓的是另一种坏法**：进程"成功"但 sets 不再新增（盘满、timer 没装、保留期把历史清光了） |
 | 队列有没有堆积 | `pve-ci capacity`、`pve-ci run list --project <p>` | 一期是串行 lane，排队是常态（见 §3） |
 | 版本与契约 | `pve-ci info` 的 `version`/`contract` vs `pve-ci --version` | 见 §4 |

@@ -570,6 +570,23 @@ func (s *Server) audit(ctx context.Context, actor, action, target, result string
 
 // ---------- health ----------
 
+// degradedReason 取 worker 的降级原因并按出口口径脱敏、限长（400 rune 足够一句 ssh 报错，
+// 又不至于把一次超时栈整个塞进探针响应）。
+func (s *Server) degradedReason() string {
+	if s.cfg.Worker == nil {
+		return ""
+	}
+	raw := s.cfg.Worker.DegradedReason()
+	if raw == "" {
+		return ""
+	}
+	out := string(archive.Redact([]byte(raw)))
+	if r := []rune(out); len(r) > 400 {
+		out = string(r[:400]) + "…"
+	}
+	return out
+}
+
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	// degraded：最近一轮收敛因基础设施错误失败（宿主不可达），worker 暂停认领新 run。
 	// server 仍在线、仍能收 run（只是排队等收敛恢复），所以就绪判定不变，
@@ -578,6 +595,14 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	// version/contract 必须公开可查：CLI 与服务端是分别升级的（本机 CLI 与 CT 里的 server
 	// 常来自不同提交），此前版本错配只会以 4xx 或 JSON 解析失败出现，运维无从判断该升哪一侧。
 	meta := map[string]any{"version": version.Version, "contract": version.ContractVersion}
+	// 降级原因一起给：只有 bool 时运维知道「坏了」却不知道坏在哪，而这个出口正是
+	// 没配告警通道时唯一能从机器外面看到的状态。/readyz 不需要凭据，所以按仓库统一
+	// 口径脱敏后再输出（宿主地址在 clusters 里对 org 管理员可见，这里不新增暴露面）。
+	if degraded {
+		if reason := s.degradedReason(); reason != "" {
+			meta["degradedReason"] = reason
+		}
+	}
 	if r.URL.Path == "/healthz" {
 		meta["status"] = "ok"
 		meta["degraded"] = degraded
