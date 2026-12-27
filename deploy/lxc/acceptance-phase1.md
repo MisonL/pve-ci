@@ -344,7 +344,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 
 ## 8. 2026-12-27 无宿主验证（Kiri 容器，Debian 13 + systemd）
 
-宿主 pvenode1 从 12-26 起 sshd/pveproxy 不应答，生产控制器降级停摆，真机项暂时跑不了。这一天把
+生产 PVE 宿主从 12-26 起 sshd/pveproxy 不应答，生产控制器降级停摆，真机项暂时跑不了。这一天把
 **不需要 PVE 宿主**的部分在隔离容器里按 `deploy/lxc/install.md` 逐节跑了一遍：Kiri（Docker 兼容
 容器引擎）里的 `debian:trixie` + systemd（`is-system-running: running`、无 failed unit），装载
 `main@bcbfb9b`（含 PR #4 的退休动词收口与 PR #5 的 `degradedReason`）交叉编译的 linux 二进制；
@@ -381,7 +381,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 
 附带：cookie 无 `X-CSRF-Token` 的写请求 → 403 `csrf_required`（§6.2 已有行，复测通过）。
 
-### 8.3 仍未验（要 pvenode1 恢复）
+### 8.3 仍未验（要生产宿主恢复）
 
 真 Windows VM 全程（clone / QGA / guest 断言 / 销毁）、`vmbr-ci` 与网关 CT 的网络行为、
 宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面、生产控制器升级到带 `degradedReason` 的服务端、
