@@ -28,6 +28,10 @@ paths = [
   '''^internal/archive/stream_equiv_test\.go$''',
   '''^internal/archive/upid_redact_test\.go$''',
   '''^cmd/pve-ci/client_token_test\.go$''',
+  # 历史夹具：ba234a5 的 client_verbs_test.go 曾字面量写假 PAT（`pve-ci_0123…`，撞
+  # generic-api-key），5066d7e 起换成低熵占位 `pat-1`；当前树已不含该字面量，这条只为让
+  # 该提交的扫描放行（与下面已有的 0123456789abcdef… 正则配对）。
+  '''^cmd/pve-ci/client_verbs_test\.go$''',
   # 历史夹具：e149ab8 的 r2srv_test.go、3317e0e 的 account_rules_test.go 曾字面量写假口令
   # （之后改成运行时拼接），这两条只为让历史提交的扫描放行，跟下面两条 regexes 配对。
   '''^internal/server/r2srv_test\.go$''',
