@@ -18,10 +18,26 @@
   不让最坏的输入反倒回到旧路径）。**v1 的 `pve-ci run` 也纳进来**：它按本机 config 直连宿主 clone VM，
   在 server 部署上会绕过 server 的归属视图与车道记账（同一台 VM 被两边认领），所以默认 exit 30，
   要真走本地路径得显式加 `--local`——与 `reap --local` 同一个口径，且拒绝发生在读配置之前。
-  确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，或 unset
+  确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，server 连不上或会话文件损坏时用
+  `pve-ci logout --offline`（只清本地凭据），或 unset
   `PVE_CI_SERVER`——这条退路写进了拒绝消息与 `docs/v1-legacy.md`。
 
 ### Added
+
+- **`pve-ci logout --offline`：不联网的登出**。在线 `logout` 先要打到服务端才删本地会话，
+  所以控制器失联那天，退休动词拒绝消息给的退路（「先 `pve-ci logout` 清掉保存的会话」）自己就
+  走不通——实测在 server 不可达时它 exit 20、`client.json` 原样留着，机器被永久钉在「server
+  部署」判定上；会话文件损坏时同样卡死（损坏按 server 部署处理是故意的，但在线 logout 在解析
+  那一步就报错）。`--offline` 不做任何网络请求：能解析的会话文件按「本次目标 = 会话所属 server」
+  这一条判据处置，目标不同源时保留（跟在线路径同一个理由：删掉别人那次登录的凭据，只会留下一份
+  活着却拿不到的会话）；文件损坏或读不出时归属无从确认，仍一并清掉并在消息里写明「无法确认属于
+  哪台 server」——那份凭据本来已经不可用（每个读会话的命令都会在同一步失败）。所有分支都明确写
+  「未吊销服务端会话」：它仍会活到自己的 TTL。要立刻作废得等 server 恢复可达——本人先 `pve-ci login`（或持 PAT）
+  再 `pve-ci passwd`（需当前口令；passwd 在鉴权门之后，会话文件刚删、手里没 PAT 时直接跑会 401），
+  或管理员 `user password` / `user disable`（不能停用自己）；改口令与停用都会清掉该账号全部
+  会话并吊销其 PAT。`--offline` 不触碰 PAT（吊销 PAT 用 `token revoke`）。消息不回显两个地址做比较——stderr 过全局脱敏，IP 形式的控制器地址会被统一成
+  `[REDACTED-IP]:端口`，并排打出来只会读成两台一样的机器。**0.1.3 及之前的 CLI 没有 `--offline`**：
+  会是 `flag provided but not defined: -offline` exit 2（发布时若本版定为 0.1.4 可改写成「自 v0.1.4 起」）。
 
 - **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
@@ -38,7 +54,8 @@
   或更糟——静默读到陈旧 ledger 却判成通过。用例仍可自己 `t.Setenv("HOME", …)` 覆盖。
 
 **契约号仍是 3**：`degradedReason` 是探针响应里**新增**的字段，旧客户端读不到也只是没有这条信息，
-不影响任何既有调用；退休动词的收口全在客户端侧。控制器要提供 `degradedReason` 需把服务端升到本版
+不影响任何既有调用；退休动词的收口与 `logout --offline` 全在客户端侧（skill 新文案提到
+`--offline`，配旧 CLI 时该旗标不存在，会在旗标层 exit 2）。控制器要提供 `degradedReason` 需把服务端升到本版
 （纯二进制替换，schema 不变），但工作站侧的收口不必等控制器。
 
 ## [0.1.3] - 2026-12-25

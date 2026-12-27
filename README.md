@@ -120,7 +120,7 @@ server 模式（v3，一期部署形态）常用的动词：
 | 命令 | 作用 |
 | --- | --- |
 | `info` | 服务端握手：版本、契约号、`degraded`（无需凭据，新机器上第一条该跑的命令） |
-| `login` / `logout` | 登录取会话（也可用 PAT：`PVE_CI_TOKEN`）/ 吊销当前会话并清本地凭据 |
+| `login` / `logout` | 登录取会话（也可用 PAT：`PVE_CI_TOKEN`）/ 吊销当前会话并清本地凭据；`logout --offline` 只清本地（server 不可达时的退路，不吊销服务端会话） |
 | `whoami` | 当前凭据的身份与 PAT 作用域（审计只记 actor，共用凭据时用它确认"我是谁"） |
 | `project create\|list\|delete`、`project member list\|add\|remove` | 项目与成员角色（`list` 只回调用方可见的项目） |
 | `user add\|list\|disable\|enable\|password`、`passwd` | 账号管理（需 org 管理员）/ 自助改口令（成功后该账号全部会话与 PAT 立即吊销） |

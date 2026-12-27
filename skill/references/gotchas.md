@@ -9,6 +9,10 @@
   与车道记账）。判定条件是「本机是 server 宿主」**或**「这台机器接入过 server」（`client.json` 存过会话，或环境里有
   `PVE_CI_SERVER`）——0.1.3 及之前只判前者，所以工作站上 `status` 会 exit 0 把本机陈旧账本（旧项目的 run）
   当成现状。确需走 v1 本地路径：`run --local` / `reap --local`，或 `pve-ci logout` 清掉会话、unset `PVE_CI_SERVER`。
+  控制器失联时在线 `logout` 会 exit 20 并保留会话文件（它先要打到服务端），那条退路当场失效——
+  加 `--offline`（0.1.3 及之前的 CLI 没有该旗标，会 unknown flag、exit 2）只清本地凭据、不发请求；
+  服务端那份会话不会被吊销，要立刻作废得等 server 可达后由本人先 `pve-ci login`（或持 PAT）再
+  `pve-ci passwd`（需当前口令），或管理员 `user password`/`user disable` 该账号（不能停用自己）。
 - 凭据时效：会话 12h 到期、空闲 2h 失效（`internal/auth/auth.go`），PAT 默认 90 天。agent/无人值守走
   PAT（`--token` 或 `PVE_CI_TOKEN`）；撞 401 是重新登录或换 PAT，不是服务端坏了。
 - `pve-ci login` 必须带 `--cacert <server-ca.pem>`（自签证书），否则 exit 20 报

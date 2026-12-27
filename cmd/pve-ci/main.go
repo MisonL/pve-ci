@@ -37,7 +37,7 @@ func main() {
 	}
 	showVersion := flag.Bool("version", false, "print CLI version and skill contract version")
 	flag.Usage = func() {
-		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap [--server <url>|--local] | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit [--server <url>] | skill install|where|check | server [migrate] | login | logout | whoami | info | watch | alert-send | passwd | user add|list|disable|enable|password | project create|list|delete|member | cluster add | clusters | capacity | config publish|list | snapshot upload | token create|revoke|list\n")
+		eprintf("usage: pve-ci [--version] <command> [flags]\ncommands: run [submit|wait|logs|events|artifacts|cancel|list|get] | status | logs | reap [--server <url>|--local] | vm destroy | preflight | precheck-wrapper | template verify | spare status|provision | supervisor tick|install|uninstall | audit [--server <url>] | skill install|where|check | server [migrate] | login | logout [--offline] | whoami | info | watch | alert-send | passwd | user add|list|disable|enable|password | project create|list|delete|member | cluster add | clusters | capacity | config publish|list | snapshot upload | token create|revoke|list\n")
 	}
 	flag.Parse()
 
@@ -311,7 +311,7 @@ func refuseV1VerbInServerMode(command, replacement string) bool {
 		return false
 	}
 	eprintf("%s: v3 server 模式下不可用（本地 ledger 已退休）；请改用 %s\n"+
-		"（确在 v1 单机模式：先 `pve-ci logout` 清掉保存的会话，或 unset PVE_CI_SERVER）\n", command, replacement)
+		"（确在 v1 单机模式：先 `pve-ci logout` 清掉保存的会话——server 连不上或会话文件损坏时用 `pve-ci logout --offline`，它只清本地凭据、不吊销服务端会话——或 unset PVE_CI_SERVER）\n", command, replacement)
 	return true
 }
 

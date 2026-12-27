@@ -40,6 +40,10 @@ type sessionFile struct {
 
 func sessionPath() string { return filepath.Join(paths.ConfigDir(), "client.json") }
 
+// errSessionCorrupt 标记「文件读到了但不是合法 JSON」，与读取失败（权限、EISDIR、I/O）分开：
+// `logout --offline` 报原因类别时不能把 I/O 错误说成「内容不可解析」，会把排查带偏。
+var errSessionCorrupt = errors.New("corrupt session file")
+
 // loadSessionChecked 读会话文件。文件不存在是正常状态（未登录）；文件损坏要报错，
 // 不能当成「没登录过」——那样 401 会把排障方向带到账号权限上。
 func loadSessionChecked() (sessionFile, error) {
@@ -52,7 +56,7 @@ func loadSessionChecked() (sessionFile, error) {
 		return s, err
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
-		return s, fmt.Errorf("corrupt session file %s: %w (delete it and run `pve-ci login`)", sessionPath(), err)
+		return s, fmt.Errorf("%w %s: %v (clear it with `pve-ci logout --offline`, then `pve-ci login`)", errSessionCorrupt, sessionPath(), err)
 	}
 	return s, nil
 }
@@ -813,12 +817,19 @@ func runSnapshotUpload(args []string) int {
 
 // runLogout 吊销服务端会话并清掉本地凭据文件。此前只有客户端方法、没有入口：
 // 退出登录只能等 12 小时过期，或手工删 ~/.config/pve-ci/client.json。
+// --offline 不走网络：server 不可达（或会话文件损坏）时仍然能清掉本地凭据——
+// 退休动词的拒绝提示把 logout 当 v1 逃生门，而在线 logout 在 server 挂掉时必然失败。
 func runLogout(args []string) int {
 	fs := flag.NewFlagSet("logout", flag.ExitOnError)
 	server, pat, cacert := remoteFlags(fs)
+	offline := fs.Bool("offline", false, "不联系 server，只清本地会话文件（服务端会话不被吊销）")
 	fs.Parse(args)
 	if rejectPositional(fs) {
 		return 30
+	}
+	if *offline {
+		patPresent := strings.TrimSpace(*pat) != "" || strings.TrimSpace(os.Getenv("PVE_CI_TOKEN")) != ""
+		return logoutOffline(*server, patPresent)
 	}
 	c, sess, cfg, err := newClientWithConfig(server, cacert, pat)
 	if err != nil {
@@ -859,6 +870,86 @@ func runLogout(args []string) int {
 		}
 	}
 	fmt.Println("logged out")
+	return 0
+}
+
+// logoutOffline 是 logout 的不联网分支：只处置本地会话文件，绝不发请求。
+// 存在的理由是在线路径的两个死角：server 不可达时 `logout` 必然失败（且按设计保留本地
+// 会话，不丢未吊销的凭据），而会话文件损坏时 `loadSessionChecked` 直接报错——可这两种
+// 情况下人都需要把这台机器从「已接入 server」翻回 v1 单机模式。
+//
+// 消息里不回显两个地址做比较：stderr 过全局脱敏，IP 形式的控制器地址会被统一成
+// `[REDACTED-IP]:端口`，把「本次目标」和「会话所属」并排打出来只会读成两台一样的机器。
+func logoutOffline(serverFlag string, patPresent bool) int {
+	target := strings.TrimSpace(serverFlag)
+	if target == "" {
+		target = strings.TrimSpace(os.Getenv("PVE_CI_SERVER"))
+	}
+	envPinned := strings.TrimSpace(os.Getenv("PVE_CI_SERVER")) != ""
+	// 所有 exit-0 分支共用的收尾：环境变量本身也是「这台机器接入过 server」的信号
+	// （clientSessionPresent 看它），清了文件不会解除它；PAT 不归 --offline 管。
+	tail := func() {
+		if envPinned {
+			eprintln("logout --offline: 注意：环境里仍设了 PVE_CI_SERVER，退休动词会继续按 server 部署判定；确实要走 v1 请 unset PVE_CI_SERVER")
+		}
+		if patPresent {
+			eprintln("logout --offline: 不触碰 PAT：PVE_CI_TOKEN/--token 的 PAT 不受影响，吊销 PAT 用 `pve-ci token revoke`")
+		}
+	}
+	// `pve-ci passwd` 在鉴权门之后：会话文件已删（或不可用）而手里也没有 PAT 时，得先 login。
+	const containment = "要立刻作废（server 恢复可达后）：本人先 `pve-ci login`（或持 PAT）再 `pve-ci passwd`（需当前口令），或管理员 `pve-ci user password` / `pve-ci user disable`（不能停用自己）——改口令与停用都会清掉该账号全部会话并吊销其 PAT"
+	sess, err := loadSessionChecked()
+	if err != nil {
+		// 读不出也解析不了：这份凭据已经不可用了（每个读会话的命令都会在同一步失败），
+		// 清掉它就是 --offline 的职责。但归属无从确认，消息必须说「不知道属于哪台」，
+		// 不能假装知道。只报原因类别不报原始错误：原始错误里带着「用 logout --offline
+		// 清掉它」的提示，由本命令自己打出来是自指。
+		if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			eprintln("logout --offline: remove session file:", rerr)
+			return 30
+		}
+		reason := "读取失败"
+		switch {
+		case errors.Is(err, os.ErrPermission):
+			reason = "不可读取（权限）"
+		case errors.Is(err, errSessionCorrupt):
+			reason = "内容不可解析"
+		}
+		eprintf("logout --offline: 本地会话文件 client.json %s\n", reason)
+		eprintln("logout --offline: 无法确认它属于哪台 server；已删除本地文件，服务端会话未吊销（若它还存在）")
+		eprintln("logout --offline: " + containment)
+		tail()
+		return 0
+	}
+	switch {
+	case sess.Server == "" && sess.Token == "":
+		eprintln("logout --offline: 本地没有保存的会话（client.json 不存在或为空），无需清理")
+		tail()
+		return 0
+	case target != "" && sess.Server == "":
+		// 文件里有 token 却没写 server：归属未知，不能断定它属于本次目标，也不宣称是「另一台」。
+		eprintln("logout --offline: 本地会话文件里没有 server 字段，无法确认归属；未做任何删除，本地凭据原样保留")
+		tail()
+		return 0
+	case target != "" && !sameServer(sess.Server, target):
+		// 与在线路径同判据：别的 server 的凭据不属于本次操作，删了只会让那份会话变成
+		// 「还活着但没人拿得到」。
+		eprintln("logout --offline: 本次目标与本地会话所属的 server 不是同一台；未吊销任何会话，本地凭据原样保留")
+		tail()
+		return 0
+	}
+	if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		eprintln("logout --offline: remove session file:", rerr)
+		return 30
+	}
+	if sess.Server != "" {
+		eprintf("logout --offline: 已删除本地会话凭据 client.json（属于 %s）\n", sess.Server)
+	} else {
+		eprintln("logout --offline: 已删除本地会话凭据 client.json（文件里没有 server 字段，归属未知）")
+	}
+	eprintln("logout --offline: 未吊销服务端会话（若它还存在；会话会在自身 TTL 后过期）")
+	eprintln("logout --offline: " + containment)
+	tail()
 	return 0
 }
 
