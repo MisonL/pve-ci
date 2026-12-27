@@ -52,7 +52,7 @@ func loadSessionChecked() (sessionFile, error) {
 		return s, err
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
-		return s, fmt.Errorf("corrupt session file %s: %w (delete it and run `pve-ci login`)", sessionPath(), err)
+		return s, fmt.Errorf("corrupt session file %s: %w (clear it with `pve-ci logout --offline`, then `pve-ci login`)", sessionPath(), err)
 	}
 	return s, nil
 }
@@ -824,7 +824,8 @@ func runLogout(args []string) int {
 		return 30
 	}
 	if *offline {
-		return logoutOffline(*server)
+		patPresent := strings.TrimSpace(*pat) != "" || strings.TrimSpace(os.Getenv("PVE_CI_TOKEN")) != ""
+		return logoutOffline(*server, patPresent)
 	}
 	c, sess, cfg, err := newClientWithConfig(server, cacert, pat)
 	if err != nil {
@@ -872,41 +873,68 @@ func runLogout(args []string) int {
 // 存在的理由是在线路径的两个死角：server 不可达时 `logout` 必然失败（且按设计保留本地
 // 会话，不丢未吊销的凭据），而会话文件损坏时 `loadSessionChecked` 直接报错——可这两种
 // 情况下人都需要把这台机器从「已接入 server」翻回 v1 单机模式。
-// 代价必须说清楚：服务端那份会话没被吊销，仍会活到自己的 TTL；要立刻作废只能由管理员
-// 改该用户口令或停用该用户（两者都会清掉这个用户的全部会话并吊销其 PAT）。
-func logoutOffline(serverFlag string) int {
+//
+// 消息里不回显两个地址做比较：stderr 过全局脱敏，IP 形式的控制器地址会被统一成
+// `[REDACTED-IP]:端口`，把「本次目标」和「会话所属」并排打出来只会读成两台一样的机器。
+func logoutOffline(serverFlag string, patPresent bool) int {
 	target := strings.TrimSpace(serverFlag)
 	if target == "" {
 		target = strings.TrimSpace(os.Getenv("PVE_CI_SERVER"))
 	}
+	const containment = "要立刻作废（server 恢复可达后）：本人 `pve-ci passwd`（需当前口令），或管理员 `pve-ci user password` / `pve-ci user disable`——两者都会清掉该账号全部会话并吊销其 PAT"
 	sess, err := loadSessionChecked()
 	if err != nil {
-		// 解析不了就按「本机存过一份坏凭据」处理：清掉它才是这个旗标的用途。
+		// 读不出也解析不了：这份凭据已经不可用了（每个读会话的命令都会在同一步失败），
+		// 清掉它就是 --offline 的职责。但归属无从确认，消息必须说「不知道属于哪台」，
+		// 不能假装知道。
 		if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			eprintln("logout --offline: remove session file:", rerr)
 			return 30
 		}
-		eprintf("logout --offline: 会话文件不可解析（%v），已删除 %s\n", err, sessionPath())
-		eprintln("logout --offline: 未吊销服务端会话；要立刻作废请改该用户口令或停用该用户（`pve-ci user password` / `pve-ci user disable`）")
+		eprintf("logout --offline: 本地会话文件 client.json 无法读取或解析（%v）\n", err)
+		eprintln("logout --offline: 无法确认它属于哪台 server；已删除本地文件，服务端会话未吊销（若它还存在）")
+		eprintln("logout --offline: " + containment)
+		logoutOfflinePATNote(patPresent)
 		return 0
 	}
 	switch {
 	case sess.Server == "" && sess.Token == "":
-		fmt.Println("logout --offline: 没有保存的会话，无需清理")
+		eprintln("logout --offline: 本地没有保存的会话（client.json 不存在或为空），无需清理")
+		if strings.TrimSpace(os.Getenv("PVE_CI_SERVER")) != "" {
+			// 环境变量本身就是「这台机器接入过 server」的信号，清了文件也还钉着。
+			eprintln("logout --offline: 注意：环境里仍设了 PVE_CI_SERVER，退休动词会继续按 server 部署判定；确实要走 v1 请 unset PVE_CI_SERVER")
+		}
+		logoutOfflinePATNote(patPresent)
 		return 0
-	case target != "" && !sameServer(sess.Server, target):
+	case target != "" && (sess.Server == "" || !sameServer(sess.Server, target)):
 		// 与在线路径同判据：别的 server 的凭据不属于本次操作，删了只会让那份会话变成
-		// 「还活着但没人拿得到」。
-		eprintf("logout --offline: 本次目标是 %s，本地会话属于 %s（未吊销）；保留 %s\n", target, sess.Server, sessionPath())
+		// 「还活着但没人拿得到」；会话文件里没有 server 字段时同样不能断定它属于本次目标。
+		eprintln("logout --offline: 本次目标与本地会话所属的 server 不是同一台；未吊销任何会话，本地凭据原样保留")
+		logoutOfflinePATNote(patPresent)
 		return 0
 	}
 	if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		eprintln("logout --offline: remove session file:", rerr)
 		return 30
 	}
-	eprintf("logout --offline: 已删除本地凭据 %s\n", sessionPath())
-	eprintln("logout --offline: 未吊销服务端会话（它会在自己的 TTL 后过期）；要立刻作废请用 `pve-ci user password` 或 `pve-ci user disable`")
+	if sess.Server != "" {
+		eprintf("logout --offline: 已删除本地会话凭据 client.json（属于 %s）\n", sess.Server)
+	} else {
+		eprintln("logout --offline: 已删除本地会话凭据 client.json（文件里没有 server 字段，归属未知）")
+	}
+	eprintln("logout --offline: 未吊销服务端会话（它会在自己的 TTL 后过期）")
+	eprintln("logout --offline: " + containment)
+	logoutOfflinePATNote(patPresent)
 	return 0
+}
+
+// logoutOfflinePATNote 点破 --offline 删的是本地 cookie 会话：agent 机的常见配置是
+// PAT 在环境里、会话文件是早先 login 留下的，把一次 logout 读成「PAT 也没了」会让人
+// 以为凭据已收口，而 PAT 要 `token revoke` 才吊销。
+func logoutOfflinePATNote(patPresent bool) {
+	if patPresent {
+		eprintln("logout --offline: 本次清的是本地 cookie 会话；PVE_CI_TOKEN/--token 的 PAT 不受影响，吊销 PAT 用 `pve-ci token revoke`")
+	}
 }
 
 func runClusters(args []string) int {
