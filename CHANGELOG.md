@@ -18,10 +18,20 @@
   不让最坏的输入反倒回到旧路径）。**v1 的 `pve-ci run` 也纳进来**：它按本机 config 直连宿主 clone VM，
   在 server 部署上会绕过 server 的归属视图与车道记账（同一台 VM 被两边认领），所以默认 exit 30，
   要真走本地路径得显式加 `--local`——与 `reap --local` 同一个口径，且拒绝发生在读配置之前。
-  确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，或 unset
+  确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，server 连不上或会话文件损坏时用
+  `pve-ci logout --offline`（只清本地凭据），或 unset
   `PVE_CI_SERVER`——这条退路写进了拒绝消息与 `docs/v1-legacy.md`。
 
 ### Added
+
+- **`pve-ci logout --offline`：不联网的登出**。在线 `logout` 先要打到服务端才删本地会话，
+  所以控制器失联那天，退休动词拒绝消息给的退路（「先 `pve-ci logout` 清掉保存的会话」）自己就
+  走不通——实测在 server 不可达时它 exit 20、`client.json` 原样留着，机器被永久钉在「server
+  部署」判定上；会话文件损坏时同样卡死（损坏按 server 部署处理是故意的，但在线 logout 在解析
+  那一步就报错）。`--offline` 不做任何网络请求，只按「本次目标 = 会话所属 server」这一条判据
+  删本地文件，并明确写「未吊销服务端会话」——那份会话仍会活到自己的 TTL，要立刻作废只能由
+  管理员改该用户口令或停用该账号（两者都会清掉该用户全部会话并吊销 PAT）。目标 server 与会话
+  不同源时保留文件，跟在线路径同一个理由：删掉别人那次登录的凭据，只会留下一份活着却拿不到的会话。
 
 - **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的

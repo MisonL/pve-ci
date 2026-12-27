@@ -221,6 +221,97 @@ func TestLogoutKeepsSessionFileWhenServerFails(t *testing.T) {
 	}
 }
 
+// 退休动词的提示让人「先 pve-ci logout 清掉保存的会话」，但 server 不可达时 logout 会
+// 失败并保留会话文件（实测 2026-12-27：控制器宿主 sshd 挂掉，logout 退 20、client.json 仍在）——
+// 于是那条逃生门在最需要它的场景里是关的。--offline 跳过服务端调用，只清本地凭据。
+func TestLogoutOfflineClearsSessionWithoutContactingServer(t *testing.T) {
+	isolateClientEnv(t)
+	// 会话指向一个必然拒连的地址：退出码 0 只能来自「压根没走网络」。
+	if err := saveSession(sessionFile{Server: "http://127.0.0.1:1", Token: "sess-1", CSRF: "csrf-1"}); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	var stdout string
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() { code = runLogout([]string{"--offline"}) })
+	})
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("session file still present after logout --offline (err = %v)", err)
+	}
+	// 必须说清服务端那份会话还活着，否则会被当成已经注销。
+	if !strings.Contains(stderr, "未吊销") {
+		t.Fatalf("stderr = %q, want it to state the server session is still valid", stderr)
+	}
+	// 并给出真正的收敛手段：改口令或停用账号都会清掉服务端会话。
+	if !strings.Contains(stderr, "user password") || !strings.Contains(stderr, "user disable") {
+		t.Fatalf("stderr = %q, want the containment verbs named", stderr)
+	}
+	if strings.Contains(stdout, "logged out") {
+		t.Fatalf("stdout = %q, want the offline case NOT to claim a normal logout", stdout)
+	}
+}
+
+// --offline 只清「本次目标那台 server」的会话：目标与会话不同源时保留，
+// 与在线路径同一个判据——删掉别人那次登录的凭据，等于凭据还在 server 上活着却找不到了。
+func TestLogoutOfflineKeepsSessionOfOtherServer(t *testing.T) {
+	isolateClientEnv(t)
+	rs := startRec(t, jsonHandler(`{}`))
+	if err := saveSession(sessionFile{Server: rs.url(), Token: "sess-1", CSRF: "csrf-1"}); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	stderr := captureStderr(t, func() {
+		code = runLogout([]string{"--offline", "--server", "http://127.0.0.1:1"})
+	})
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); err != nil {
+		t.Fatalf("session file removed although it belongs to another server: %v", err)
+	}
+	if !strings.Contains(stderr, "保留") {
+		t.Fatalf("stderr = %q, want it to say the session was kept", stderr)
+	}
+	if len(rs.requests()) != 0 {
+		t.Fatalf("requests = %v, want none (--offline must not touch the network)", rs.requests())
+	}
+}
+
+func TestLogoutOfflineWithoutSessionIsNotAnError(t *testing.T) {
+	isolateClientEnv(t)
+	var code int
+	stderr := captureStderr(t, func() { code = runLogout([]string{"--offline"}) })
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("logout --offline created a session file: %v", err)
+	}
+}
+
+// 会话文件损坏时在线 logout 会在解析那一步就失败，把机器永久卡在「server 部署」判定里
+// （clientSessionPresent 按损坏=已接入处理，这是故意的）。--offline 必须还能清掉它。
+func TestLogoutOfflineClearsCorruptSession(t *testing.T) {
+	isolateClientEnv(t)
+	if err := os.MkdirAll(filepath.Dir(sessionPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessionPath(), []byte("{ truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	stderr := captureStderr(t, func() { code = runLogout([]string{"--offline"}) })
+	if code != 0 {
+		t.Fatalf("logout --offline exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("corrupt session file still present (err = %v)", err)
+	}
+}
+
 func TestClustersAndCapacityVerbs(t *testing.T) {
 	isolateClientEnv(t)
 	cases := []struct {

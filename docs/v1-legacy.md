@@ -48,7 +48,9 @@ dist/pve-ci run --local --json --ci-file examples/hello-win/ci.json
 `spare status` / `audit` 这类只读诊断则打一条提示，仍然可用，但结论只代表本机/宿主直连状态）。
 判定的两种情形：本机是 server 宿主，或这台机器接入过 server（存着会话 / 环境里有 `PVE_CI_SERVER`）。
 0.1.3 及之前只判前者，所以工作站上 `status` 会 exit 0 把陈旧账本当现状。确实要在本机跑 v1：
-`pve-ci logout` 清掉保存的会话，或 unset `PVE_CI_SERVER`。
+`pve-ci logout` 清掉保存的会话（server 连不上或会话文件损坏的时候在线 `logout` 必然失败，
+加 `--offline`：只清本地凭据、不发请求，服务端那份会话仍会活到自己的 TTL，要立刻作废只能
+由管理员改口令或停用账号），或 unset `PVE_CI_SERVER`。
 
 ## v1 动词一览
 

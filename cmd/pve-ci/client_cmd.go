@@ -813,12 +813,18 @@ func runSnapshotUpload(args []string) int {
 
 // runLogout 吊销服务端会话并清掉本地凭据文件。此前只有客户端方法、没有入口：
 // 退出登录只能等 12 小时过期，或手工删 ~/.config/pve-ci/client.json。
+// --offline 不走网络：server 不可达（或会话文件损坏）时仍然能清掉本地凭据——
+// 退休动词的拒绝提示把 logout 当 v1 逃生门，而在线 logout 在 server 挂掉时必然失败。
 func runLogout(args []string) int {
 	fs := flag.NewFlagSet("logout", flag.ExitOnError)
 	server, pat, cacert := remoteFlags(fs)
+	offline := fs.Bool("offline", false, "不联系 server，只清本地会话文件（服务端会话不被吊销）")
 	fs.Parse(args)
 	if rejectPositional(fs) {
 		return 30
+	}
+	if *offline {
+		return logoutOffline(*server)
 	}
 	c, sess, cfg, err := newClientWithConfig(server, cacert, pat)
 	if err != nil {
@@ -859,6 +865,47 @@ func runLogout(args []string) int {
 		}
 	}
 	fmt.Println("logged out")
+	return 0
+}
+
+// logoutOffline 是 logout 的不联网分支：只处置本地会话文件，绝不发请求。
+// 存在的理由是在线路径的两个死角：server 不可达时 `logout` 必然失败（且按设计保留本地
+// 会话，不丢未吊销的凭据），而会话文件损坏时 `loadSessionChecked` 直接报错——可这两种
+// 情况下人都需要把这台机器从「已接入 server」翻回 v1 单机模式。
+// 代价必须说清楚：服务端那份会话没被吊销，仍会活到自己的 TTL；要立刻作废只能由管理员
+// 改该用户口令或停用该用户（两者都会清掉这个用户的全部会话并吊销其 PAT）。
+func logoutOffline(serverFlag string) int {
+	target := strings.TrimSpace(serverFlag)
+	if target == "" {
+		target = strings.TrimSpace(os.Getenv("PVE_CI_SERVER"))
+	}
+	sess, err := loadSessionChecked()
+	if err != nil {
+		// 解析不了就按「本机存过一份坏凭据」处理：清掉它才是这个旗标的用途。
+		if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			eprintln("logout --offline: remove session file:", rerr)
+			return 30
+		}
+		eprintf("logout --offline: 会话文件不可解析（%v），已删除 %s\n", err, sessionPath())
+		eprintln("logout --offline: 未吊销服务端会话；要立刻作废请改该用户口令或停用该用户（`pve-ci user password` / `pve-ci user disable`）")
+		return 0
+	}
+	switch {
+	case sess.Server == "" && sess.Token == "":
+		fmt.Println("logout --offline: 没有保存的会话，无需清理")
+		return 0
+	case target != "" && !sameServer(sess.Server, target):
+		// 与在线路径同判据：别的 server 的凭据不属于本次操作，删了只会让那份会话变成
+		// 「还活着但没人拿得到」。
+		eprintf("logout --offline: 本次目标是 %s，本地会话属于 %s（未吊销）；保留 %s\n", target, sess.Server, sessionPath())
+		return 0
+	}
+	if rerr := os.Remove(sessionPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		eprintln("logout --offline: remove session file:", rerr)
+		return 30
+	}
+	eprintf("logout --offline: 已删除本地凭据 %s\n", sessionPath())
+	eprintln("logout --offline: 未吊销服务端会话（它会在自己的 TTL 后过期）；要立刻作废请用 `pve-ci user password` 或 `pve-ci user disable`")
 	return 0
 }
 

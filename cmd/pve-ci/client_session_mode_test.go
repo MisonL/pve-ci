@@ -205,3 +205,19 @@ func TestServerModeLedgerHintFiresOnWorkstationWithSession(t *testing.T) {
 		t.Fatalf("hint on workstation with session = %q, want server-mode guidance", got)
 	}
 }
+
+// 拒绝提示给的 v1 逃生门必须包含 server 不可达时也能走的那条路：在线 `pve-ci logout`
+// 在 server 挂掉时退 20 且按设计保留会话文件（实测 2026-12-27 控制器宿主失联），
+// 只提它等于在最需要逃生的时候指了一条死路。
+func TestRetiredVerbRefusalMentionsOfflineLogout(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PVE_CI_STATE_DIR", t.TempDir())
+	t.Setenv("PVE_CI_SERVER", "")
+	writeClientSessionFile(t, home, sessionFile{Server: "https://198.51.100.10:8165", Token: "cookie"})
+
+	stderr := captureStderr(t, func() { _ = runVMDestroy([]string{"--vmid", "950"}) })
+	if !strings.Contains(stderr, "logout --offline") {
+		t.Fatalf("refusal = %q, want it to point at logout --offline", stderr)
+	}
+}
