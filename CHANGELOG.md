@@ -24,7 +24,7 @@
 - **runbook 两处按实跑修正**（宿主失联期间在 Kiri 容器里按 `install.md` 逐节执行时发现）：
   §8 卸载的 `systemctl disable --now … pve-ci-route.service` 在没按 §9 装 route unit 的机器上
   会让整条命令 exit 5（`Unit pve-ci-route.service not loaded`；其余四个单元其实已停已禁用，
-  但报错会让人怀疑没卸干净）——route 拆成独立一行、注明这套报错并 `|| true`；§6 的前置快照 tar
+  但报错会让人怀疑没卸干净）——route 拆成独立一行并按单元文件是否存在来判断（没装过就跳过，真装了就照常报错）；§6 的前置快照 tar
   套 `umask 077`（默认 umask 022 落成 0644，而包里有 TLS 私钥与 `reap-hmac.key`）。
   `deploy/lxc/acceptance-phase1.md` 新增 §8：无宿主验证的逐节结果，以及 §6.2「真机验收待补」
   五行里四行的真实 HTTP 证据（415 `unsupported_media_type`、400 `archive_too_large`、

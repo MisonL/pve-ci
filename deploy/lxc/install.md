@@ -381,9 +381,12 @@ sudo bash restore-drill.sh /var/backups/pve-ci/sets/<UTC时间戳>
 
 ```sh
 systemctl disable --now pve-ci.service pve-ci-backup.timer pve-ci-watch.timer pve-ci-nightly.timer
-# 按 §9 装过 pve-ci-route.service 的机器再停它；没装过时该单元不存在，这条会报
-# "Unit pve-ci-route.service not loaded"（exit 5），属正常，不影响上面四条的停用/禁用：
-systemctl disable --now pve-ci-route.service || true
+# route unit 只在按 §9 配测试网时才装。没装过时直接 disable 会以 exit 5 报
+# "Unit pve-ci-route.service not loaded"（不影响上面四条），所以按存在性判断——
+# 真装了却没停掉就照常报错：
+if [ -e /etc/systemd/system/pve-ci-route.service ]; then
+  systemctl disable --now pve-ci-route.service
+fi
 rm -f /etc/systemd/system/pve-ci.service /etc/systemd/system/pve-ci-backup.service \
       /etc/systemd/system/pve-ci-backup.timer /etc/systemd/system/pve-ci-alert@.service \
       /etc/systemd/system/pve-ci-watch.service /etc/systemd/system/pve-ci-watch.timer \
