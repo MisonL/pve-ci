@@ -21,6 +21,14 @@
   确实要在这台机器上跑 v1：`pve-ci logout` 清掉会话，server 连不上或会话文件损坏时用
   `pve-ci logout --offline`（只清本地凭据），或 unset
   `PVE_CI_SERVER`——这条退路写进了拒绝消息与 `docs/v1-legacy.md`。
+- **runbook 两处按实跑修正**（宿主失联期间在 Kiri 容器里按 `install.md` 逐节执行时发现）：
+  §8 卸载的 `systemctl disable --now … pve-ci-route.service` 在没按 §9 装 route unit 的机器上
+  会让整条命令 exit 5（`Unit pve-ci-route.service not loaded`；其余四个单元其实已停已禁用，
+  但报错会让人怀疑没卸干净）——route 拆成独立一行、注明这套报错并 `|| true`；§6 的前置快照 tar
+  套 `umask 077`（默认 umask 022 落成 0644，而包里有 TLS 私钥与 `reap-hmac.key`）。
+  `deploy/lxc/acceptance-phase1.md` 新增 §8：无宿主验证的逐节结果，以及 §6.2「真机验收待补」
+  五行里四行的真实 HTTP 证据（415 `unsupported_media_type`、400 `archive_too_large`、
+  403 跨项目 tarSHA、429 + `Retry-After` 与 423 + `Retry-After`）；DB 故障 500 仍未覆盖。
 
 ### Added
 
