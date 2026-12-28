@@ -474,6 +474,10 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   OUTER
   ```
 
+  两条 `NOT seen` 分支不是「没自愈」的判据：观察循环是 90 次 × 1 秒（约 100 秒），而恢复可能要过若干个
+  tick（见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server` 有没有
+  `reconcile_recovered`。本次实跑没走到这两条分支（degraded 在 53 秒、recovered 在 63 秒被看到）。
+
   第 2 轮的输出：`add 2026-12-28T09:38:11Z`、`degraded-seen 2026-12-28T09:39:04Z after 53s`、
   `del 2026-12-28T09:39:04Z`、`recovered-seen 2026-12-28T09:40:07Z after 63s`。**53/63 秒是一个收敛
   tick**（`pve-ci server --reconcile-interval` 默认 1 分钟，`internal/worker/worker.go:174-188` 按它
@@ -508,13 +512,17 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
      已于 03:06:11Z `done`，演练窗口 09:30:54Z–09:40:07Z 内没有任何 started/running 的 run。
   2. **没有走宿主那个 IP 的远端挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
      本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），本地路径、不经网络，所以这次没踩到这条。换环境
-     照抄前先查一遍，**按文件系统类型查、别拿整行 grep**（整行匹配会把设备名、挂载点里偶然出现的
-     `fuse`/`9p` 也算进来）：`awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $4}' /proc/self/mountinfo`
-     列出「类型 挂载点」，再 `grep -E '^(nfs|nfs4|cifs|smb3|virtiofs|9p|fuse\.)'`。CT110 上这条会打出
-     10 行 `fuse.lxcfs`（LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，属误报方向、看一眼就知道），
-     真要看的是 `nfs`/`cifs`/`fuse.sshfs` 这类走网的。两条边界：先确认 `wc -l < /proc/self/mountinfo`
-     非 0——文件读不到时 `grep` 会以 exit 2 结束、空输出既可能是「没有远端挂载」也可能是「没读到内容」，
-     分不清就别动手；命中非空就先确认它与服务器的连接不相干，否则别在生产上做。
+     照抄前先查，**要在控制器 CT 里查、不是在宿主上查**（远端挂载在 CT 自己的 mount namespace，宿主上跑
+     同样的命令查的是宿主那张表，会假绿）：主判据直接按地址找——
+     `pct exec 110 -- grep -F "<pve-host-ip>" /proc/self/mountinfo`，非空就说明有挂载走那个 IP（ceph、
+     glusterfs、lustre 这些不在常见类型名里的也能被这条抓到），那就别在生产上做这条演练。辅判据按文件
+     系统类型扫一遍（别拿整行 grep 凑，挂载点里出现 `fuse` 不算）：
+     `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $4}' /proc/self/mountinfo`
+     列出「类型 挂载点」，再看有没有 `nfs`/`nfs4`/`cifs`/`smb3`/`virtiofs`/`9p`/`fuse.sshfs` 这类走网的
+     类型。CT110 上这条会连打 10 行 `fuse.lxcfs`（LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，
+     按上面的清单不算命中，但别被它的条数吓到）。两条边界：先确认 CT 里这个文件读得到——`pct exec 110 -- sh -c 'wc -l < /proc/self/mountinfo'`
+     要有行数（注意 `<` 必须放在 CT 内执行的那层，写在 `pct exec …` 后面会被宿主 shell 先接走）；文件读不到时
+     `grep` 以 exit 2 结束，空输出既可能是「没有远端挂载」也可能是「没读到内容」，分不清就别动手。
   3. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
      `audit_log_no_delete`），演练必然在审计里留下与真事故同形的 `reconcile_failed` 行，只能靠
      `detailJson.error` 区分（演练 `Invalid argument` / 宿主真坏 `Timeout`）——本条就是为此而写的登记。

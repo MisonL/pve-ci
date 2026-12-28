@@ -1036,7 +1036,8 @@ func parseNFTChains(active string) map[string][]string {
 //   - 漏判：引号内的间接执行不解析，`bash -c '… "$HOST" …'`、`sh -c`、`eval` 都不判；脚本内容
 //     在运行时生成再执行（`printf … > t.sh; bash t.sh`）同样不判。selftest 现在没有这类写法；
 //     要加新用例就把命令直接写在脚本里，别写进 `-c` 串或先生成再跑。
-//   - 漏判：`wrapperPrefixWords` 没列名的前缀命令（自定义函数名、`perl -e` 之类）不剥。
+//   - 漏判：`wrapperPrefixWords` 没列名的前缀命令（自定义函数名、`perl -e` 之类）不剥；带修饰的参数
+//     展开（`${HOST#x}`、`${HOST%%/*}`）不认成 wrapper。
 //   - 误红（保守方向，宁可多报）：函数级/循环级重定向（`check() { … "$HOST" …; } </dev/null`、
 //     `for …; do … "$HOST"; done </dev/null`）里 `</dev/null` 落在别的段上，会被判成没供给；
 //     跨行管道（上一行以 `|` 结尾）看不见，同样误红；`xargs -I{} "$HOST" {}` 因 `{`/`}` 是分隔符也会
@@ -1162,9 +1163,10 @@ func shellSegments(line string) []shellSeg {
 	return segs
 }
 
-// isWrapperToken 报告一个词是否指向 wrapper 本身：变量写法（`"$HOST"`、`$HOST`、`${HOST}`、
-// 带引号的 `${HOST}`）或安装路径 `…/pve-ci-host`。引号在切词时保留原样，所以带引号的形态要各自认；
-// 不带引号的 `${HOST}` 靠 shellSegments 把它整词切出来（`{`/`}` 本身是分隔符）。
+// isWrapperToken 报告一个词是否指向 wrapper 本身，按实现认这几种：去引号后等于 `$HOST`、`${HOST}`、
+// `$WRAPPER`、`$WRAPPER_PATH`、裸 `pve-ci-host`，或以 `/pve-ci-host` 结尾的安装路径。引号在切词时
+// 保留原样，所以带引号的形态要各自去引号再比；不带引号的 `${HOST}` 靠 shellSegments 整词切出来。
+// 带修饰的参数展开（`${HOST#x}`、`${HOST%%/*}`）不在表里，那是已记录的漏判。
 func isWrapperToken(tk string) bool {
 	t := strings.Trim(tk, `"'`)
 	switch t {
@@ -1209,31 +1211,40 @@ func commandIsWrapper(toks []string) bool {
 	return false
 }
 
-// isNumericOperand 报告一个词是不是前缀命令的位置操作数：纯数、小数、或带时间单位后缀的时长
-// （`5`、`0.5`、`30s`、`1.5m`）。只认这几种形状，免得把 `7z`、`2to3` 这类以数字开头的命令名跳掉。
+// isNumericOperand 报告一个词是不是前缀命令的位置操作数：整数、小数、以及带时间单位的时长，含复合
+// 写法（`5`、`0.5`、`30s`、`1m30s`、`4.5`）。只认这些形状，`7z`、`2to3`、`0x1F` 这类以数字开头的
+// 命令名不算操作数。
 func isNumericOperand(tk string) bool {
-	i := 0
-	for i < len(tk) && tk[i] >= '0' && tk[i] <= '9' {
-		i++
-	}
-	if i == 0 {
-		return false // 不以数字开头
-	}
-	if i < len(tk) && (tk[i] == '.' || tk[i] == ',') { // 小数部分
-		j := i + 1
+	units := []string{"ns", "us", "ms", "s", "m", "h", "d"} // 长的在前，避免 `5ms` 被 `m` 截断
+	i, seen := 0, false
+	for i < len(tk) {
+		j := i
 		for j < len(tk) && tk[j] >= '0' && tk[j] <= '9' {
 			j++
 		}
-		if j == i+1 {
-			return false // `5.` 这种不是操作数
+		if j == i {
+			return false // 这一段不以数字开头（单位后的杂字符、或整词无数字）
 		}
+		if j < len(tk) && (tk[j] == '.' || tk[j] == ',') { // 小数部分
+			k := j + 1
+			for k < len(tk) && tk[k] >= '0' && tk[k] <= '9' {
+				k++
+			}
+			if k == j+1 {
+				return false // `5.` 这种不算
+			}
+			j = k
+		}
+		seen = true
 		i = j
+		for _, u := range units {
+			if strings.HasPrefix(tk[i:], u) {
+				i += len(u)
+				break
+			}
+		}
 	}
-	switch tk[i:] {
-	case "", "ns", "us", "ms", "s", "m", "h", "d":
-		return true
-	}
-	return false
+	return seen
 }
 
 // hasStdinRedirect 报告段内是否有 `<` 重定向（含 `2<`、`<<EOF`），即 stdin 已被供给。
@@ -1260,6 +1271,7 @@ func TestWrapperStdinDetection(t *testing.T) {
 		`SSH_ORIGINAL_COMMAND=qm-list timeout 5 "$HOST" >/dev/null 2>&1`,              // 前缀命令的位置操作数（秒数）要跳过
 		`SSH_ORIGINAL_COMMAND=qm-list timeout 30s "$HOST" >/dev/null 2>&1`,            // 带单位后缀的时长同样是操作数
 		`SSH_ORIGINAL_COMMAND=qm-list timeout 0.5 "$HOST" >/dev/null 2>&1`,            // 小数秒
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 1m30s "$HOST" >/dev/null 2>&1`,          // 复合时长同样是操作数
 		`SSH_ORIGINAL_COMMAND=qm-list timeout --foreground 5 "$HOST" >/dev/null 2>&1`, // 前缀命令的长选项也要剥
 		`SSH_ORIGINAL_COMMAND=qm-list nice -n 5 "$HOST" >/dev/null 2>&1`,
 		`SSH_ORIGINAL_COMMAND=qm-list stdbuf -oL "$HOST" >/dev/null 2>&1`,
@@ -1310,6 +1322,8 @@ func TestWrapperStdinDetection(t *testing.T) {
 		`bash -c 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
 		`sh -c 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
 		`eval 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+		`printf '%s\n' 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1' > /tmp/t.sh; bash /tmp/t.sh`,
+		`SSH_ORIGINAL_COMMAND=qm-list ${HOST#x} >/dev/null 2>&1`, // 带修饰的参数展开不认
 	} {
 		if wrapperRunsBlind(l) {
 			t.Errorf("documented limit: indirect exec inside quotes should not be flagged: %q", l)

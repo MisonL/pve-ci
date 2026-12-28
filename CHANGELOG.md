@@ -38,13 +38,13 @@
   还加了通则：selftest 里凡把 wrapper 放在**执行位**上的行都必须自带 stdin（管道喂进去或显式
   `</dev/null`）。判据是按引号外的 `;`、`|`、`||`、`&&`、单独的 `&`、`(`、`)`、`{`、`}` 切成简单命令，
   去掉前导控制字与 `sudo`/`runuser`/`env`/`timeout`/`nice`/`ionice`/`stdbuf`/`command` 等前缀命令及其
-  选项与数字/带时间单位的位置操作数（`timeout 5`、`timeout 30s`、`timeout 0.5` 都算）、`NAME=value` 赋值后，
+  选项与数字或带时间单位的位置操作数（`timeout 5`、`timeout 30s`、`timeout 0.5`、`timeout 1m30s` 都算）、`NAME=value` 赋值后，
   首个命令词是 wrapper（`"$HOST"`、`$HOST`、带引号或不带引号的 `${HOST}`、`!"$HOST"` 或安装路径
   `…/pve-ci-host`）才算执行——所以
   `sed -n '…' "$HOST"`、`grep -q … "$HOST"`（把 wrapper 当文件读）与 `echo "… (sudo -n $HOST …)"` 这类
   提示文本都不判。已知边界写进函数注释并用表测钉住：引号内的间接执行（`bash -c '… "$HOST" …'`、`sh -c`、
   `eval`）**不判**，运行时生成脚本再执行（`printf … > t.sh; bash t.sh`）同样**不判**，
-  前缀命令表没列名的命令也不剥，位置操作数只认数字形状（`5`、`0.5`、`30s`）；
+  前缀命令表没列名的命令也不剥，带修饰的参数展开（`${HOST#x}`）不认，位置操作数只认数字形状（`5`、`0.5`、`30s`、`1m30s`）；
   函数级/循环级重定向、跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可），
   表内前缀命令跟选项时不分语义，`command -v "$HOST"` 这类「查路径」也会被读成执行（改用
   `test -x <字面路径>`）。
@@ -91,7 +91,8 @@
   §9.1 记下注入/撤除的命令形状与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变；那一块是复评后加固的
   版本，不是 12-28 的逐字原文），并写明四条
   前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、CT 内不能有走宿主
-  那个 IP 的网络挂载（照抄前查 `/proc/self/mountinfo`）、`audit_log`
+  那个 IP 的远端挂载（照抄前**在控制器 CT 里**按地址查 `grep -F <pve-host-ip> /proc/self/mountinfo`，
+  在宿主上查会假绿）、`audit_log`
   是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同：
   黑洞让 `connect()` 在系统调用层立刻 EINVAL、压根走不到 ssh 的超时，而 12-26 真实卡死从停止写日志到落
   审计实测 **3 分 27 秒**——这个数不能用旗标推算：OpenSSH 的 `ssh_config(5)` 手册页写明 `ConnectTimeout`
@@ -141,7 +142,9 @@
   解析得出来准；CT110 的 252 实测 Next elapse 落在 18:30 UTC）。两种改法都只是**给出的改法**，挪窗口本身
   没在 CT110 上演练过。同两处 unit 指向一并修掉：宿主 vzdump 窗口的落点是
   `install.md` §4 的 `backupWindow` 段而不是 §4.2，并写明那一行只给 v1 preflight 用来「说清窗口」、
-  服务端不会替你避让，真要错开得改 `OnCalendar`（改窗口时两处一起改）；幂等实现改为引用 `internal/store` 的
+  服务端不会替你避让，真要错开得改 `OnCalendar`，并连印着这个时间的文字一起改（`install.md` §1 的
+  `systemctl enable` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释）——`backupWindow`
+  记的是宿主 vzdump 窗口，不要把 nightly 的时间写进它；幂等实现改为引用 `internal/store` 的
   `CreateRun`/`ErrIdempotencyConflict` 与 server 侧 runs handler，不再留裸行号、也不指向 CHANGELOG。
 - **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺
   路由时失败关闭」，但 selftest 里只有一条「网段外 IP 被拒」（`8.8.8.8` 在 `check_ci_ip` 就返回，走不到

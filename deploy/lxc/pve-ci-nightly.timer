@@ -10,7 +10,10 @@ Description=Daily pve-ci nightly regression trigger
 # 实测它的 Next elapse 落在 18:30 UTC，即北京 02:30）。**[Timer] 段没有 `Timezone=` 这个键**——写上去只会在
 # systemd-analyze verify 里报 `Unknown key 'Timezone' … ignoring`，排程照旧不动。与宿主 vzdump 窗口怎么
 # 错开见 install.md §4 的 `backupWindow` 那段：那一行只是给 v1 preflight 用来「说清窗口」，服务端不会
-# 替你避让，真要错开得改这里的 `OnCalendar`；改窗口时两处一起改，别让它们各说一套。
+# 替你避让，真要错开得改这里的 `OnCalendar`。改的时候要连印着这个时间的文字一起改——`install.md` §1
+# 的 `systemctl enable --now` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释都写着
+# 02:30，别只改 unit 让文档各说一套；`backupWindow` 记的是**宿主 vzdump** 的窗口，不要把 nightly 的
+# 时间写进那里（install.md §4 就是提醒别把两者混成一段）。
 OnCalendar=*-*-* 02:30:00
 RandomizedDelaySec=5min
 # 机器休眠/停机错过的那一轮回归，开机后补投一次。重复触发不会重复排队：nightly.sh 的幂等键按 git
