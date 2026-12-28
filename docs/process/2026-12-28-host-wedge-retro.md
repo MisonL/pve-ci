@@ -24,7 +24,7 @@
 | 12-26 08:21 | 宿主上出现 `/etc/systemd/system/docker.service.d/hostsrv.conf`（`Slice=hostsrv.slice`） |
 | 12-26 08:26–08:28 | 写入 `/etc/systemd/system/hostsrv.slice`（`CPUQuota=400%`、`MemoryMax=10G`、`IOWeight=50`、`TasksMax=4096`）；`<pve-data-mount>/hostsrv/` 下落工具链；构建负载服务账户的 `.bashrc`/`.profile` 只追加了 Go 工具链的环境变量 |
 | 12-26 08:27–08:28 | 该服务账户（有 sudo 权限）两次从管理网一台工作站（192.0.2.200 占位）登录，执行过 `sudo id -un` |
-| 12-26 08:28:18 | 宿主 journald 最后一条正常日志；此后 2 天多没有新的正常日志，直到重启前约 100 秒倒出下面那批 OOM 转储。顺序是：slice 与 drop-in 先落盘（08:21 / 08:26–08:28），transient 自检单元在这之后开跑并撞上 `memory.max=0`，从最后一条正常日志到卡死不到一分钟——自检单元自身的首条记录时间拿不到（正好落在 journal 断流里），只能这样夹出来 |
+| 12-26 08:28:18 | 宿主 journald 最后一条正常日志；此后 2 天多没有新的正常日志，直到重启前最后 102 秒（10:59:44 → 11:01:26）倒出下面那批 OOM 转储。顺序是：slice 与 drop-in 先落盘（08:21 / 08:26–08:28），transient 自检单元在这之后开跑并撞上 `memory.max=0`，从最后一条正常日志到卡死不到一分钟——自检单元自身的首条记录时间拿不到（正好落在 journal 断流里），只能这样夹出来 |
 | 12-26 08:31:45 | 控制器第一次 `reconcile_failed`（`QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, …)`），`degraded:true` |
 | 12-26 09:13:12 / 09:15:51 | 宿主控制台两次 `root pts/0` 会话，都没有正常登出（`last` 记 `crash`，直到 12-28 重启才闭合）；是谁登录、当时看到什么，未查明 |
 | 12-26 10:34:54 | nightly 提交 `20261226T023454-hellowin-164b29c1`；11:05:30 结算 `failed/queue_refused` |
@@ -43,20 +43,21 @@
 1. 宿主上新建了 `hostsrv.slice`，并把 `docker.service` 挂进去（`Slice=hostsrv.slice`）。磁盘上找不到
    任何 `hostsrv-slice-check.service` 的 unit 文件，也没有 timer/cron 提到它——判断是
    `systemd-run` 之类的 transient 单元，随重启消失。
-2. 重启前最后约 100 秒 journald 倒出 8,050,221 行内核消息（命令与口径见「证据索引」；当天首次实测
-   是这个数，同日 18:30 复跑同一命令得 8,906,979——重启后 journald 还在补写该 boot 的条目，所以这
-   个值只对量级），反复是同一组：
+2. 重启前最后一段 journald 倒出 **8,906,979 行**内核消息（口径见「证据索引」：一律 `-k -q`；18:30 与
+   19:50 两次同数，当天更早首次实测得 8,050,221、那次时刻未记，856,758 行的差额原因未核），倒出的
+   区间是 10:59:44 → 11:01:26（约 102 秒），反复是同一组：
    `systemd invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0` →
    `Memory cgroup stats for /hostsrv.slice/hostsrv-slice-check.service` →
    `memory: usage 0kB, limit 0kB, failcnt 16585634466` → `Out of memory and no killable processes...`。
    该 cgroup 的 `memory.max` 是 **0**、usage 也是 0：任何一次 page charge 必失败，而 cgroup 里没有可杀
    进程，分配方（systemd）原地重试。`failcnt` 到重启时约 166 亿（10:59:44 的 16585634466 涨到
    11:01:26 的 16595018586，即约 9.2 万次/秒）——说明循环从 08:28 起一直在跑，journal 是被憋到重启前
-   才倾倒出来的；这条不只是推断：同一个 boot 上 `--since "2026-12-28 00:00" --until "2026-12-28 10:00"`
-   只有 1 行，而 `--since "2026-12-28 10:59:00"` 与整天窗口行数相同（8,906,979），即卡死期间的内核消息
-   几乎全部堆到最后那一段才落盘。一轮 OOM 转储约 20 行，但按 9.2 万次/秒乘 100 秒应有上亿行、
-   实际只有八百多万行：差额是内核 printk 与 journald 的限速丢弃（转储里反复出现
-   `Missed N kernel messages`），所以这几组数只对量级、不做逐一对账。
+   才倾倒出来的；这条不只是推断：同一个 boot 上 `--since "2026-12-28 00:00:00" --until "2026-12-28 10:00:00"`
+   与 `--since "2026-12-28 10:00:00" --until "2026-12-28 10:59:00"` 都是 **0 行**（不带 `-q` 时
+   journalctl 会打一行 `-- No entries --`，`wc -l` 把它数成 1），而 `--since "2026-12-28 10:59:00"`
+   与整 boot 行数相同（8,906,979），即卡死期间的内核消息全部堆到最后那 102 秒才落盘。一轮 OOM 转储约
+   20 行，按 9.2 万次/秒乘 102 秒应有近 1.9 亿行，实际只有 890 万行（≈8.7 万行/秒）：差额是内核 printk
+   与 journald 的限速丢弃（转储里反复出现 `Missed N kernel messages`），所以这几组数只对量级、不做逐一对账。
 3. printk/console 被这个循环占满后，宿主侧用户态被饿死：journald 停写；宿主上全部 systemd timer 的
    「上次激活」停在 12-26 早上（`apt-daily` 08:23:13 是最后一个）；sshd 子进程发不出 banner
    （TCP 能建连、握手超时）；pveproxy 的 `:8006` 不应答。
@@ -102,7 +103,7 @@
   才看到 `(stderr: Timeout, …)`；而 audit 需要 org 管理员、只回最近 200 行，长时间降级后最早那条
   `reconcile_failed` 可能被挤出窗口。`degradedReason`（PR #5）已在 main，等发版。
 - **12-28 那次是运气**：提交 02:34:18Z、deadline 03:04:18Z，宿主 03:01:52Z 才重启、03:02:52Z 才补关
-  ——余量只有 86 秒。恢复比 deadline 晚，那一晚的回归就整晚丢掉。「降级期间要不要延长 `queueDeadline`、
+  ——余量只有 86 秒。恢复比 deadline 晚，那一趟回归就整趟丢掉。「降级期间要不要延长 `queueDeadline`、
   或让 nightly 在降级时重投」没有结论，留给决策。
 - `deploy/pve-host/selftest.sh` 的 sudoers 检查原先不重定向 stdin：wrapper 在执行**任何**行式动词前都会
   把 stdin 读进参数块（1 MiB 上限）直到 EOF，所以把脚本喂给 `bash -s` 时，余下的脚本会被当 stdin 读走
@@ -121,17 +122,21 @@
 | `selftest.sh` sudoers 检查继承 stdin | 本次修掉（`</dev/null` + 守卫） |
 | `docs/operations.md` 补 `degraded` 排查入口，并把「排障第一步是无凭据的 `pve-ci info` / `/readyz`」写成明文；修正 nightly 的投递说法与 `deploy/pve-host/README.md` 的 selftest 覆盖范围 | 本次补（不需要发版） |
 | 生产控制器升级到带 `degradedReason` 的构建 | 属发版后动作（升级即验证），不构成发版前置；是否发版由维护者定（12-27 口径「暂不发，还没验证完」） |
-| 宿主 `hostsrv.slice` 的残留风险 | **仍未处置**（本仓库不代管宿主 unit，故不在 GitHub 开 issue；宿主与那套负载由维护者本人管）。可复现的缓解动作见下文「根因」第 1、2 条与 `:58-62`：给该 slice 设非零内存下限、或摘掉 `docker.service` 的 `Slice=hostsrv.slice` drop-in、或停用那类 transient 自检单元。要跟踪就记在维护者的宿主运维清单里，本复盘只负责把机制和证据留住 |
+| 宿主 `hostsrv.slice` 的残留风险 | **仍未处置**（本仓库不代管宿主 unit，故不在 GitHub 开 issue；宿主与那套负载由维护者本人管）。可复现的缓解动作见本篇「根因」第 5 条（残留风险）：给该 slice 设非零内存下限、或摘掉 `docker.service` 的 `Slice=hostsrv.slice` drop-in、或停用那类 transient 自检单元。要跟踪就记在维护者的宿主运维清单里，本复盘只负责把机制和证据留住 |
 | 降级期间 `queueDeadline` 只有 86 秒余量这件事 | 待决策（延长窗口 / 重投 / 维持现状） |
+| `pve-ci-nightly.timer` 的 `02:30` 按容器时区解释（生产 CT 是 UTC → 北京 10:30），文档原先把它当「低峰/夜间」讲 | 本轮已把 `install.md` §4.2、`docs/operations.md` §1、该 unit 与 `nightly.sh` 的头注释改成按容器时区的真实说法；**要不要把窗口挪到北京凌晨**属部署变更（改 `OnCalendar` 或容器时区），待维护者决定 |
 
 ## 证据索引
 
 - 控制器审计（`pve-ci audit --server <url>`，需 org 管理员；库里是 `audit_log` 表，`at` 为 ns）：
   `reconcile_failed` 2026-12-26T00:31:45.045841Z（`detailJson.error` = `QmList: ssh qm-list failed:
   exit status 255 (stderr: Timeout, …)`）、`mirror_probe` 03:02:50.485917Z、`reconcile_recovered`
-  2026-12-28T03:02:52.142346Z（两者相差 1.656 秒——`ExecMainStartTimestamp` 只有秒级精度，所以启动
-  到首轮收敛的间隔按审计 `at` 的亚秒值算，别用「03:02:48 CT 起 / 03:02:49 服务起 / 03:02:50 探针」
-  这三个秒级读数去推先后）、三次 `submit_run`（12-26 / 12-27 / 12-28 的 nightly）。
+  2026-12-28T03:02:52.142346Z。**1.656 秒是「探针落库→补关」的间隔**，不是「启动→补关」：服务启动是
+  03:02:49Z，到补关约 3.1 秒（起点只有秒级精度，故这个数是约值）。`mirror_probe` 由 server 启动时的
+  后台探针写（`cmd/pve-ci/server_cmd.go:138` 的唯一调用点，串行三个 SSH 动词），本身晚于进程启动，
+  拿它当「启动」锚点会系统性偏晚；`ExecMainStartTimestamp` 只有秒级，所以别用「03:02:48 CT 起 /
+  03:02:49 服务起 / 03:02:50 探针」这三个秒级读数去推先后，要推就用审计 `at` 的亚秒值算。
+  同一张表里还有三次 `submit_run`（12-26 / 12-27 / 12-28 的 nightly）。
   **`queue_refused` 不是审计动作**：**降级事故**在审计里只写 `reconcile_failed` /
   `reconcile_recovered` 两条（`internal/worker/worker.go:828`、`:855`）；worker 另有别的审计
   （`reap_destroy_issued`/`reap_destroy_failed` 在 `internal/worker/reap.go:153`、`:216`，
@@ -139,18 +144,27 @@
   证据在 run 上——`pve-ci run get` 的 `verdict.failureClass=queue_refused`（`run wait` 退 22），
   run id 见 `acceptance-phase1.md` §9.1。
 - 同进程自愈演练（12-28，CT110 内；下面的 205/206/207/208 是 `audit_log.id`，`pve-ci audit --server`
-  不回 id 字段，要拿 id 得用 `pct exec 110 -- sqlite3 "file:/var/lib/pve-ci/ci.db?mode=ro"` 读）：
+  不回 id 字段。取 id 用库属主的只读连接，SQL 一起给全——root 以 `file:…?mode=ro` 打开生产 WAL 库
+  有把重建的 `-shm`/`-wal` 留成 root 属主的尾部风险，`-readonly` 也不需要 `-shm` 可写）：
+  `pct exec 110 -- sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db "SELECT id,at,action,result FROM audit_log WHERE action LIKE 'reconcile%' ORDER BY id DESC LIMIT 10;"`
   审计 205/206（`reconcile_failed` 09:30:54Z → `reconcile_recovered` 09:33:56Z）与 207/208
   （09:39:04Z → 09:40:06Z）；`/readyz` 打点加路由 09:38:11Z → 53 秒后 `degraded:true`、撤路由
   09:39:04Z → 63 秒后 `degraded:false`；全程
   `systemctl show pve-ci.service -p MainPID -p NRestarts -p ExecMainStartTimestamp` 为
   `MainPID=142`、`NRestarts=0`、`03:02:49 UTC`。完整命令序列写在 `acceptance-phase1.md` §9.1。
-- 宿主侧（上一个是出事时的 boot）：`journalctl --list-boots`（该 boot 覆盖 12-22 16:57:13 →
-  12-28 11:01:26，期间无重启）、`journalctl -b -1 -k --since "2026-12-28 00:00" | wc -l` = 8,050,221
-  （12-28 当天首次实测；18:30 复跑同一条得 8,906,979，重启后 journald 仍在补写）、
-  `journalctl -b -1 -k --since "2026-12-28 10:59:00" | wc -l` = 8,906,979（与整天窗口同数，即条目
-  几乎全在最后那一段）、`journalctl -b -1 -k --since "2026-12-28 00:00" --until "2026-12-28 10:00"`
-  = 1（卡死期间没落盘）、`systemctl list-timers` 的「上次激活」、`last -a -F`、
+- 宿主侧（出事时的 boot id = `4123964b318149f89c1ab391cb262fb5`；下面的读数都写成 `-b <boot-id>`，
+  `-b -1` 只在宿主没再重启时才指向出事那次 boot）：`journalctl --list-boots`
+  （该 boot 覆盖 12-22 16:57:13 → 12-28 11:01:26，期间无重启）。内核日志计数一律带 `-k -q`
+  ——不加 `-q` 时 journalctl 空结果也会打一行 `-- No entries --`，被 `wc -l` 数成 1 行：
+  `journalctl -b <boot-id> -k -q | wc -l` = 8,906,979（18:30 CST 与 19:50 CST 两次同数，此后不再增长）；
+  当天更早首次实测同一条得 8,050,221，**那次的确切时刻没记**，两次差 856,758 行；「重启后 journald 还在
+  补写上一 boot 的条目」是推断，没有 journal 文件的轮转/写入记录佐证——要把它变成事实，得比对
+  `/var/log/journal/<boot-id>/` 里用户态与内核 `.journal` 文件的 mtime（未做）——
+  `--since "2026-12-28 10:59:00"` = 8,906,979（与整 boot 同数）、
+  `--since "2026-12-28 10:00:00" --until "2026-12-28 10:59:00"` = 0、
+  `--since "2026-12-28 00:00:00" --until "2026-12-28 10:00:00"` = 0 —— 卡死期间（08:28–10:59）一条
+  内核日志都没落盘；该 boot 第一条 ≥10:59:00 的内核条目打在 **10:59:44**，最后一条在 11:01:26，
+  即 890 万行全挤在这 102 秒里。另有 `systemctl list-timers` 的「上次激活」、`last -a -F`、
   `ls -la /etc/systemd/system/`（slice 与 drop-in 的 mtime）、`free`/`vmstat` 当前无 OOM。
 - 控制器容器：`pct config 110`（`onboot: 1`）、`systemctl show pve-ci.service
   -p ExecMainStartTimestamp -p NRestarts`、`journalctl -u pve-ci-watch.service`（12-27 12:01:48Z 的

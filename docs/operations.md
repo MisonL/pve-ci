@@ -32,25 +32,38 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 `QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, …)`，坏在宿主侧而不是控制器：先用
 `install.md` §2.1 的连通性命令探宿主（
 `ssh -i /var/lib/pve-ci/id_ed25519 -o UserKnownHostsFile=/etc/pve-ci/known_hosts -p 8164 pve-ci@<pve-host> qm-list </dev/null`
-——行式动词必须关 stdin，否则 wrapper 会一直把 stdin 读下去），再看 `:8006` 是否应答（TCP 能建连但 banner 超时、
+——行式动词必须关 stdin，否则 wrapper 会一直把 stdin 读下去；这串按 CT 内 root 写，0600 私钥只有 root 或 `pve-ci` 读得到，换账号要加 `sudo -u pve-ci`），再看 `:8006` 是否应答（TCP 能建连但 banner 超时、
 `:8006` 无应答，通常是宿主用户态被拖住而不是断电）。能上控制台就查 `journalctl --list-boots`、
 **宿主上的** `systemctl list-timers`（「上次激活」是否停在同一个时间点）、
 `journalctl -b -1 -k | grep -i -e oom -e "Memory cgroup"`（看上一个 boot 需要 journald 持久化）。
 2026-12-26 的案例就是宿主上另一套负载的 cgroup 配置把宿主用户态饿死，见
-`docs/process/2026-12-28-host-wedge-retro.md`。宿主恢复后不需要人工重启控制器：同一进程下一轮收敛成功
+`docs/process/2026-12-28-host-wedge-retro.md`。**读生产审计时注意**：`audit_log.id` 205–208
+（2026-12-28 09:30Z–09:40Z 的两对 `reconcile_failed`/`reconcile_recovered`）是 §9.1 那两次黑洞路由
+演练留下的，`detailJson.error` 写的是 `Invalid argument`，不是宿主故障；真正的事故线只有 2026-12-26T00:31:45Z
+的 `reconcile_failed` 与 2026-12-28T03:02:52Z 的 `reconcile_recovered`。宿主恢复后不需要人工重启控制器：同一进程下一轮收敛成功
 就自动清降级；如果宿主重启把控制器 CT 一起带起来（`onboot: 1`），新进程也会按审计里未关的事故补关。
 降级期间提交的 run 在 `queueDeadline` 内等到恢复就会被认领执行，等不到才按 `queue_refused` 结算。
-两条延迟都实测过（12-28 在 CT110 内用 `ip route add blackhole <pve-host>/32` 造故障、`ip route del`
+两条延迟都实测过（12-28 在 CT110 内用 `ip route add blackhole <pve-host-ip>/32` 造故障、`ip route del`（IP 形式，`blackhole` 不接受主机名）
 撤掉，进程未重启）：故障注入后 53 秒 `/readyz` 才出现 `degraded:true`，撤掉后 63 秒才回到
 `degraded:false`——53/63 秒基本就是一个收敛 tick（`pve-ci server --reconcile-interval`，默认 1 分钟；
 自己环境有没有改过用 `systemctl cat pve-ci.service` 看），因为黑洞路由让 `ssh` 在 `connect()` 就返回
-EINVAL、不等 `ConnectTimeout=10`。**真实宿主卡死是另一种形状**：TCP 能建连但 banner 不发，要等满
-`ConnectTimeout`/`ServerAliveInterval=30`×`CountMax=3`，12-26 那次从卡死（08:28:18）到审计落
-`reconcile_failed`（08:31:45）就是 3 分 27 秒——别拿演练的 53 秒当事故可见延迟的下限。也别把「刚恢复但
-探针还没翻」当成没恢复。要照这套办法自查前先读 `deploy/lxc/acceptance-phase1.md` §9.1 的三条前提（是**故意的
-故障注入：期间不能有 run 在跑、审计里会留下与真事故同形的 `reconcile_failed` 行（演练写的是
-`Invalid argument`、宿主真坏是 `Timeout`）且删不掉、若配了告警还会按故障去重静音 6 小时；收尾别只靠
-`trap`（被 `kill -9` 或 OOM 杀掉时不跑），路由要显式 `ip route del` 并核对 `ip route show | grep blackhole` 为空）。
+EINVAL、不等 `ConnectTimeout=10`。
+**但别拿这 53 秒当事故可见延迟的下限，也别用 ssh 旗标去推算它**：12-26 真实卡死从宿主停止写日志
+（08:28:18 CST = 00:28:18Z）到审计落 `reconcile_failed`（08:31:45 CST = 00:31:45Z）实测是 **3 分 27 秒**，比「`ConnectTimeout=10` +
+`ServerAliveInterval=30`×`CountMax=3` + 一个 tick」算出来的上限还大——那两个旗标在这种情况下都用不上
+（`ConnectTimeout` 只约束建连，`ServerAlive*` 只在连上并通过认证之后才生效，而 banner 都不发的会话根本
+走不到保活），并且收敛这条调用链没有 per-call 截止（`internal/worker/reconcile.go:56-61` 直接用调用方
+ctx，`internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx；带超时的是启动镜像探针与
+run 执行，不是这条）。这段 3 分 27 秒由哪些等待组成未逐段核——所以按实测留余量：认为「降级最坏几分钟
+后才可见」，而不是 1 分钟内必见。也别把「刚恢复但探针还没翻」当成没恢复。要照这套办法自查，先读
+`deploy/lxc/acceptance-phase1.md` §9.1 的三条前提（这是故意的故障注入）：期间不能有 run 在跑，也不能有
+直连宿主的网络挂载；审计里会留下与真事故同形的 `reconcile_failed` 行（演练写 `Invalid argument`、宿主
+真坏是 `Timeout`）且删不掉（`audit_log` 有 append-only 触发器）；若环境配了告警投递，`pve-ci watch`
+每 5 分钟一跳，只有某一跳落在降级窗口内才投一条，同一次持续故障按 `--repeat`（默认 6 小时）去重，
+窗口结束后下一跳读到 `ok` 就把去重状态翻回去、之后的新故障立刻再投（`cmd/pve-ci/watch_cmd.go:26,62`、
+`:165-174`、`:201`）——代价不是「静音 6 小时」，而是审计里多两对同形行。收尾别只靠 `trap`：bash 5.2
+实测在 TERM/HUP 下会跑 `trap … EXIT`，但被 `kill -9`、OOM 杀掉或容器重启时不会，所以路由要显式
+`ip route del` 并核对 `ip route show | grep blackhole` 为空。
 **看状态不要先靠登录**：`/healthz`、`/readyz` 在鉴权门之前返回（`internal/server/server.go:159-162`），
 `pve-ci info` 走的就是 GET `/readyz`、不需要凭据，会话过期时照样能看到 `degraded:true`。12-26 那次
 26 小时没发现，不是被 401 挡住，而是没人打这个探针（当天 19:02–19:24 的三条 `authenticate denied`

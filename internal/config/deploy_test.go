@@ -1021,6 +1021,192 @@ func parseNFTChains(active string) map[string][]string {
 // VMID 参数读了没用；直接调 $HOST 也绕开了 sudoers 的 env_keep SSH_ORIGINAL_COMMAND——
 // 而那是强制命令链的一环（sudo 默认 env_reset 会把它丢掉，wrapper 只报 missing verb）。
 // 固定：常量从已安装 wrapper 现读、参数真的被使用、sudoers 路径有一条用例。
+// wrapperRunsBlind 报告这一行是否存在「把 wrapper（"$HOST"）放在执行位上、却没给它供给
+// stdin」的简单命令。wrapper 对非成帧动词会读满一段 stdin（pve-ci-host 里的
+// `head -c 1048577`），调用方不给 `</dev/null` 也不接管道时，它会在无人写入的 stdin 上挂着。
+// 判法：整行注释不算；先把行按引号**外**的简单命令分隔符（`;`、`|`、`&&`、`||`、`(`、`{`、
+// `)`、`}`）切段——引号内的括号不算分隔，所以 `echo "… (sudo -n $HOST …)"` 这类提示文本
+// 不会被切开；再逐段丢掉头部的控制字（if/then/…）、前缀命令（sudo/runuser/env/timeout/…）
+// 及其选项、`NAME=value` 赋值——剩下的第一个词正好是 "$HOST" 才算执行；该段若来自管道
+// （前一段以单个 `|` 结尾）或段内有 `<` 重定向，就算 stdin 已供给。
+// 这样 `sed -n '…' "$HOST"`（把 wrapper 当文件读来取常量）不会被误判成执行。
+func wrapperRunsBlind(line string) bool {
+	if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+		return false
+	}
+	for _, seg := range shellSegments(line) {
+		if !commandIsWrapper(seg.toks) || seg.stdinFromPipe || hasStdinRedirect(seg.toks) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+var wrapperPrefixWords = map[string]bool{
+	"if": true, "then": true, "else": true, "elif": true, "while": true, "until": true,
+	"do": true, "for": true, "time": true, "!": true, "sudo": true, "runuser": true,
+	"env": true, "timeout": true, "nohup": true,
+}
+
+// shellSeg 是一行里的一段简单命令。
+type shellSeg struct {
+	toks          []string
+	stdinFromPipe bool // 前一段以单个 `|` 结束，本段的 stdin 来自管道
+}
+
+// shellSegments 按引号外的命令分隔符切段，并把每段拆成词（词里保留原有引号）。
+func shellSegments(line string) []shellSeg {
+	var segs []shellSeg
+	var cur []string
+	var word strings.Builder
+	pendingPipe := false
+	flushWord := func() {
+		if word.Len() > 0 {
+			cur = append(cur, word.String())
+			word.Reset()
+		}
+	}
+	flushSeg := func() {
+		flushWord()
+		if len(cur) > 0 {
+			segs = append(segs, shellSeg{toks: cur, stdinFromPipe: pendingPipe})
+			cur = nil
+		}
+		pendingPipe = false
+	}
+	inDQ, inSQ := false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inSQ:
+			if c == '\'' {
+				inSQ = false
+			}
+			word.WriteByte(c)
+		case inDQ:
+			if c == '"' {
+				inDQ = false
+			}
+			word.WriteByte(c)
+		case c == '\'':
+			inSQ = true
+			word.WriteByte(c)
+		case c == '"':
+			inDQ = true
+			word.WriteByte(c)
+		case c == '\\' && i+1 < len(line):
+			word.WriteByte(c)
+			i++
+			word.WriteByte(line[i])
+		case c == ' ' || c == '\t':
+			flushWord()
+		case c == ';' || c == '(' || c == '{' || c == ')' || c == '}':
+			flushSeg()
+		case c == '|':
+			if i+1 < len(line) && line[i+1] == '|' { // `||` 是逻辑或，不是管道
+				i++
+				flushSeg()
+			} else {
+				flushSeg()
+				pendingPipe = true
+			}
+		case c == '&':
+			switch {
+			case i+1 < len(line) && line[i+1] == '&': // `&&` 是逻辑与，算分隔符
+				i++
+				flushSeg()
+			case word.Len() > 0 && (line[i-1] == '<' || line[i-1] == '>'):
+				word.WriteByte(c) // `2>&1` / `<&3` 里的 dup 记号，不是分隔符
+			default:
+				flushSeg() // 单独的 `&`：后台执行，算分隔
+			}
+		default:
+			word.WriteByte(c)
+		}
+	}
+	flushSeg()
+	return segs
+}
+
+// commandIsWrapper 在一条简单命令的词序列里找首个真正的命令词，判断它是不是 "$HOST"。
+func commandIsWrapper(toks []string) bool {
+	skipOptArg := false
+	for _, tk := range toks {
+		switch {
+		case skipOptArg: // 上一个词是需要取值的选项（-u pve-ci）
+			skipOptArg = false
+			continue
+		case tk == `"$HOST"` || tk == "$HOST" || tk == "${HOST}":
+			return true
+		case strings.HasPrefix(tk, "-"):
+			if tk == "--" {
+				continue
+			}
+			skipOptArg = tk == "-u" || tk == "--user" || tk == "-g" || tk == "--group"
+			continue
+		case strings.Contains(tk, "=") && !strings.HasPrefix(tk, "$"):
+			continue // NAME=value 赋值前缀
+		case wrapperPrefixWords[tk]:
+			continue
+		}
+		return false // 撞上别的命令词（sed/grep/echo/…）→ 不是执行 wrapper
+	}
+	return false
+}
+
+// hasStdinRedirect 报告段内是否有 `<` 重定向（含 `2<`、`<<EOF`），即 stdin 已被供给。
+func hasStdinRedirect(toks []string) bool {
+	for _, tk := range toks {
+		s := strings.TrimLeft(tk, "0123456789")
+		if strings.HasPrefix(s, "<") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWrapperStdinDetection(t *testing.T) {
+	// 执行 wrapper 且没供给 stdin → 必须被点名。
+	blind := []string{
+		`probe() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; }`,
+		`if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1; then`,
+		`out=$(SSH_ORIGINAL_COMMAND=$verb "$HOST" 2>/dev/null)`,
+		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`, // 不带引号也算执行
+	}
+	// stdin 已供给：管道、`</dev/null`。
+	supplied := []string{
+		`if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1 </dev/null; then`,
+		`run() { local verb=$1 input=$2; printf '%s' "$input" | SSH_ORIGINAL_COMMAND=$verb "$HOST" >/dev/null 2>&1; echo $?; }`,
+		`python3 - <<'PY' | SSH_ORIGINAL_COMMAND=mirror-put "$HOST" >/dev/null 2>&1`,
+	}
+	// 这些都不算执行：注释、把 wrapper 当文件读、以及只提到变量名的提示文本。
+	notExec := []string{
+		`# 说明：SSH_ORIGINAL_COMMAND 与 "$HOST" 的组合`,
+		`grep -c SSH_ORIGINAL_COMMAND "$HOST" >/dev/null`,
+		`grep -q SSH_ORIGINAL_COMMAND "$HOST" && echo "verb 表已注入"`,
+		`TEMPLATE_VMID=$(sed -n 's/^TEMPLATE_VMID=\([0-9][0-9]*\).*/\1/p' "$HOST" 2>/dev/null)`,
+		`WRAPPER_MIRROR_ROOT=$(sed -n 's/^MIRROR_ROOT=\([^ #][^ ]*\).*/\1/p' "$HOST" 2>/dev/null)`,
+		`echo "FAIL: sudoers env_keep SSH_ORIGINAL_COMMAND (sudo -n $HOST as pve-ci)"; fail=$((fail + 1))`,
+		`  echo "selftest: cannot read TEMPLATE_VMID/ISO_STORAGE from $HOST (wrapper not installed?)" >&2`,
+	}
+	for _, l := range blind {
+		if !wrapperRunsBlind(l) {
+			t.Errorf("should be flagged as wrapper execution without stdin: %q", l)
+		}
+	}
+	for _, l := range supplied {
+		if wrapperRunsBlind(l) {
+			t.Errorf("stdin is supplied, should not be flagged: %q", l)
+		}
+	}
+	for _, l := range notExec {
+		if wrapperRunsBlind(l) {
+			t.Errorf("should NOT be flagged: %q", l)
+		}
+	}
+}
+
 func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 	path := filepath.Join("..", "..", "deploy", "pve-host", "selftest.sh")
 	b, err := os.ReadFile(path)
@@ -1064,17 +1250,13 @@ func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 	if sudoersChecks == 0 {
 		t.Error("selftest.sh sudoers env_keep check disappeared")
 	}
-	// 同一类坑的通则：selftest 里凡是「执行 wrapper」的行都必须自带 stdin（管道喂进去，或显式
-	// </dev/null），否则 wrapper 会把还没执行的脚本读走（`bash -s` 喂 selftest）或在交互终端上
-	// 一直等到 Ctrl-D。只把 wrapper 当文件读常量的行（`sed -n '…' "$HOST"`）不算执行，不判这条。
+	// 同一类坑的通则：selftest 里凡是「把 wrapper 当命令执行」的行都必须自带 stdin（管道喂进去，
+	// 或显式 `</dev/null`），否则 wrapper 会把还没执行的脚本读走（`bash -s` 喂 selftest），
+	// 或在无人写入的终端上一直等下去。判据见 wrapperRunsBlind。
 	for i, line := range strings.Split(selftest, "\n") {
-		if !strings.Contains(line, `"$HOST"`) || !strings.Contains(line, "SSH_ORIGINAL_COMMAND") {
-			continue
+		if wrapperRunsBlind(line) {
+			t.Errorf("selftest.sh:%d executes the wrapper without supplying stdin: %q", i+1, line)
 		}
-		if strings.Contains(line, "</dev/null") || strings.Contains(line, "| SSH_ORIGINAL_COMMAND") {
-			continue
-		}
-		t.Errorf("selftest.sh:%d executes the wrapper without supplying stdin: %q", i+1, line)
 	}
 	for _, bad := range []string{"$'899", "$'950", `"hdd:iso/`} {
 		if strings.Contains(selftest, bad) {

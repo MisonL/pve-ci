@@ -143,7 +143,7 @@ systemctl daemon-reload
 systemctl enable --now pve-ci.service
 systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
 systemctl enable --now pve-ci-watch.timer    # 每 5 分钟巡检 readyz 与备份集新鲜度（见 §4.1）
-systemctl enable --now pve-ci-nightly.timer  # 每天 02:30 跑一次真实回归（见 §4.2）；不想让它占车道就别 enable
+systemctl enable --now pve-ci-nightly.timer  # 每天 02:30（容器时区，见 §4.2）跑一次真实回归；不想占车道就别 enable
 # 03:30 按容器本地时区（Debian 容器默认 UTC，即北京时间 11:30）；需要别的时区先设容器时区。
 
 # 装完手跑一次巡检，确认目标地址/证书路径对得上（异常时退出码 20，输出是一份 JSON）：
@@ -244,9 +244,11 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   所以夜间 run 的 `actor` 会是管理员。想让夜间回归单独归因，就得给夜间任务单独建账号并改走会话凭据。
 - 幂等键是 `nightly-<git sha>`（源码目录不是 git 仓库时退回 `nightly-<日期>`）：同一提交被重复触发会
   收敛到同一个 run，不会再建一台 VM。服务端的结果缓存（按 tar + config 内容）也在这层兜一道。
-- 车道是串行的（`maxParallel=1`），这一趟会独占整条队列到它跑完，白天的 agent run 排在后面等
-  `queueDeadline`（默认 30 分钟）。时间选在 02:30 就是这个原因；白天有人依赖这台控制器时，
-  `systemctl stop pve-ci-nightly.timer` 比给它加 `--force` 更合适。
+- 车道是串行的（`maxParallel=1`），这一趟会独占整条队列到它跑完，别的 agent run 排在后面等
+  `queueDeadline`（默认 30 分钟）。**`OnCalendar=02:30` 按容器本地时区解释**：Debian 容器默认 UTC，
+  所以这一趟实际落在北京 10:30——对以北京作息为主的团队，这是上午高峰而不是低峰。要挪到本地凌晨，
+  改 `OnCalendar`（例如 `18:30:00` = 北京 02:30）或给容器设时区，别照抄这里的默认值；当天有人依赖
+  这条 lane 时，`systemctl stop pve-ci-nightly.timer` 比给提交加 `--force` 更合适。
 - 脚本里没有 `--force`，也没有 `--ci-file`：夜间回归要的就是"和 agent 提交完全同一条路"，
   任何绕过结果缓存或自定义断言的旗标都会让它测不到真实链路。
 

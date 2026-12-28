@@ -2,7 +2,7 @@
 Description=pve-ci nightly regression (v3 server mode)
 Documentation=https://github.com/MisonL/pve-ci/blob/main/deploy/lxc/README.md
 # 失败要能被看见：oneshot 非零退出即进 failed，并由 OnFailure 记 journal。
-# 不写 After=pve-ci.service——夜间任务撞上控制器重启时，应该以 run submit 失败的形式暴露，
+# 不写 After=pve-ci.service——这一轮回归撞上控制器重启时，应该以 run submit 失败的形式暴露，
 # 而不是靠 ordering 把两个单元绑成一个故障域。
 OnFailure=pve-ci-alert@pve-ci-nightly.service
 

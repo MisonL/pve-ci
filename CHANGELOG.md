@@ -35,9 +35,12 @@
   Ctrl-D（期间敲的每一行都会让它变成 `extra input line` 失败）；把脚本喂给 `bash -s` 更糟——wrapper
   会把还没执行的脚本当 stdin 读走，检查误报 FAIL、后面的用例整段不跑（12-28 在宿主上实跑时撞上）。
   修法是给该调用加 `</dev/null`，并在 `TestPveHostSelftestUsesWrapperConstants` 里按行钉住。同一处守卫
-  还加了通则：selftest 里凡「执行 wrapper」的行（同时出现 `"$HOST"` 与 `SSH_ORIGINAL_COMMAND`）都必须
-  自带 stdin——管道喂进去或显式 `</dev/null`，只把 wrapper 当文件读常量的 `sed -n '…' "$HOST"` 不判。
-  只钉那一行挡不住下一个同类调用（注入一条无 stdin 的调用即红，已在还原后复验为绿）。
+  还加了通则：selftest 里凡把 wrapper 放在**执行位**上的行都必须自带 stdin（管道喂进去或显式
+  `</dev/null`）。判据是按引号外的 `;`、`|`、`&&`、`||`、`(`、`{` 切成简单命令，去掉前导控制字与
+  `sudo`/`runuser`/`env`/`timeout` 等前缀命令及其选项、`NAME=value` 赋值后，首个命令词正好是
+  `"$HOST"` 或 `$HOST` 才算执行——所以 `sed -n '…' "$HOST"`、`grep -q … "$HOST"`（把 wrapper 当文件读）
+  与 `echo "… (sudo -n $HOST …)"` 这类提示文本都不判。只钉那一行挡不住下一个同类调用（注入带引号与
+  不带引号两种无 stdin 调用都会红，还原后复验为绿，判据本身有 `TestWrapperStdinDetection` 表测）。
 
 ### Added
 
@@ -68,20 +71,42 @@
   printk 风暴饿死宿主用户态；控制器降级 50 小时 31 分），并按实测口径写清 12-28 那次恢复是**宿主重启
   把 CT 带起来后的冷启动补关**（`pve-ci.service` 的 `ExecMainStartTimestamp` 03:02:49Z、`NRestarts=0`，
   而 `mirror_probe` 只在 server 启动时写一次：03:02:50.486Z 的探针与 03:02:52.142Z 的恢复审计相差
-  1.7 秒）。同一份复盘也纠正了一处易犯的归因：那 26 小时**不是**因为状态面看不见——`/healthz`、
-  `/readyz` 在鉴权门之前返回，`pve-ci info` 不需要凭据就能看到 `degraded:true`，是没人在跑；
+  1.656 秒——这段是「探针落库→补关」，「服务启动→补关」约 3.1 秒且起点只有秒级）。同一份复盘也纠正了
+  一处易犯的归因：那 26 小时**不是**因为状态面看不见——`/healthz`、`/readyz` 在鉴权门之前返回，
+  `pve-ci info` 不需要凭据就能看到 `degraded:true`，是没人在跑；
   `docs/operations.md` §1 据此把「第一步就是无凭据探针」写成明文。`deploy/lxc/acceptance-phase1.md`
   新增 §9：宿主恢复后的生产补验——真 Windows VM 全程 `passed`（`evidence:this-run`、VM 已销毁）、
   `vmbr-ci` 网关与 egress 拦截、`pve-ci-host` wrapper 受限面（selftest 39/39，真实 ssh 一条放行 +
   四条拒答，附可照抄的探针）、DB 写锁 → 登录 500，以及同进程不重启的「降级→自动清降级」两轮实测：
   §9.1 记下完整的注入/撤除命令序列与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变），并写明三条
   前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、`audit_log`
-  是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同
-  （黑洞让 `connect()` 立刻 EINVAL，真实卡死要等 `ConnectTimeout`/`ServerAlive*`），别拿 53 秒当事故
-  可见延迟。§8.3 的五项据此改为逐项判定。
+  是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同：
+  黑洞让 `connect()` 立刻 EINVAL、压根不等旗标，而 12-26 真实卡死从停止写日志到落审计实测 **3 分 27 秒**
+  （这段由哪些等待构成未逐段核，`ConnectTimeout`/`ServerAlive*` 在那种形状下都不生效，别拿 53 秒或任何
+  旗标和当上限）。§8.3 的五项据此改为逐项判定。
 
 ### Changed
 
+- **wrapper 里关于 `trap` 的注释按实测改写**：`deploy/pve-host/pve-ci-host` 的 `mirror-put` 段原先写
+  「bash 在未处理的 TERM/HUP/INT 下不会跑 EXIT trap，所以显式捕获」，但同一版本的 bash 实测会跑——
+  CT110 的 5.2.15（阻塞在 `sleep` 与空转循环两种形态）与宿主的 5.2.37 都在收到 TERM/HUP 时执行了
+  EXIT trap（判据是 trap 往标记文件追加的行，不是 129/143 退出码）。显式 `trap 'exit 143' TERM` 仍然
+  保留，但理由换成它真正买到的东西：不依赖「致命信号是否触发 EXIT trap」这一版本相关行为、退出码固定、
+  且 POSIX 只保证 `exit` 时跑。`internal/pvetransport/scripts_contract_test.go` 的同款说法一并改。
+  行为没变，装在宿主上的那份 wrapper 仍是旧注释，下次随升级替换。
+- **生产库与宿主诊断的只读口径收紧**（复评指出前一轮写得过头或自相矛盾）：需要打开**生产** `ci.db`
+  的诊断一律降权（`sudo -u pve-ci sqlite3 -readonly …`，给出可照抄的 SQL）；原先那句「仓库其他只读诊断
+  一律走 `sudo -u pve-ci`」改为按对象限定——`restore-drill.sh` 里以 root 打开的是备份集副本，不是反例。
+  取 `audit_log.id` 的读法同步换成降权版（`mode=ro` 打开 WAL 库在需要恢复 `-shm` 时会直接失败）。
+  复盘里宿主 journal 的三组计数改为带 `-k -q` 重测，并说明不加 `-q` 时空结果会打印
+  `-- No entries --`、被 `wc -l` 数成 1 行：卡死期间（00:00–10:59）实际是 **0 行**，890 万行全落在
+  10:59:44 → 11:01:26 这 102 秒里；首次实测（8,050,221）的时刻未记、与后一次相差 856,758 行，原因
+  仍未核；所有读数改用 boot id 而非 `-b -1` 定位。告警去重那段按 `cmd/pve-ci/watch_cmd.go` 重写：
+  演练不会造成「静音 6 小时」，`--repeat` 只压制同一次持续故障，窗口结束读到 `ok` 后新故障立刻再投。
+- **`nightly` 的时间口径按容器时区写实**：`OnCalendar=*-*-* 02:30:00` 由容器本地时区解释，生产 CT 是
+  UTC → 北京 10:30，不是凌晨。原先讲成「低峰期/夜间」的地方（`pve-ci-nightly.timer` 注释、`install.md`
+  §4.2、`docs/operations.md`）全部改成真实说法，并写明要挪到本地凌晨就改 `OnCalendar` 或容器时区；
+  **排程本身没动**（属部署变更，待维护者定）。
 - **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺
   路由时失败关闭」，但 selftest 里只有一条「网段外 IP 被拒」（`8.8.8.8` 在 `check_ci_ip` 就返回，走不到
   路由判定）；缺路由的失败关闭实际由 `internal/pvetransport/scripts_contract_test.go` 的

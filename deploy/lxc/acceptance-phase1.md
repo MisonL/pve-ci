@@ -421,67 +421,89 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   首轮收敛成功，按审计里未关的事故补 `reconcile_recovered`（`internal/worker/worker.go:851-855` 的
   「重启后补关」分支）。
 - **同进程不重启的自动清降级也在生产上观测到了**（12-28 在 CT110 内两轮演练，进程未重启）。命令序列
-  原样如下（`<pve-host-ip>` 取 `default.json` 里 `sshHost` 的 **IP 形式**——`ip route add blackhole`
-  不接受主机名；探针用 `/readyz`，它不需要凭据）：
+  原样如下。占位符取值：`<pve-host-ip>` 是 `default.json` 里 `sshHost` 的 **IP 形式**（`ip route add
+  blackhole` 不接受主机名）；`<controller-host>` 必须与证书 CN/SAN 一致，否则 curl 会在 TLS 层就失败——
+  `deploy/lxc/tls.sh:6,18` 默认只签 `DNS:$(hostname -f),IP:127.0.0.1`，本环境当初另把控制器 IP 写进了
+  SAN（`openssl x509 -in /etc/pve-ci/server.crt -noout -ext subjectAltName` 可查），所以这里能用
+  `addr` 的主机部分；探针打 `/readyz`、不需要凭据。两轮都在 **PVE 宿主上以 root 执行**（进宿主的方式见
+  `install.md` §2.1），`pct exec 110` 把命令投进控制器 CT；先确认 CT 里有 `curl`（`install.md` §5 提醒
+  最小化 Debian 模板常缺 curl）。**整块贴进 shell 时去掉行首缩进**——heredoc 的结束标记只有顶在第 0 列
+  才生效，带着缩进贴进去脚本会一直等输入：
 
-  ```sh
-  # 第 1 轮（只验审计顺序）：加路由
-  ssh <ops-host> 'pct exec 110 -- ip route add blackhole <pve-host-ip>/32'
-  # 撤路由（第 1 轮是显式删的，没靠 trap）
-  ssh <ops-host> 'pct exec 110 -- ip route del blackhole <pve-host-ip>/32'
+```sh
+# 第 1 轮（只验审计顺序）：加路由，再显式撤掉（这一轮没靠 trap）
+pct exec 110 -- ip route add blackhole <pve-host-ip>/32
+pct exec 110 -- ip route del blackhole <pve-host-ip>/32
 
-  # 第 2 轮（带秒级打点，在 CT 内一条 bash 里跑完）
-  ssh <ops-host> 'bash -s' <<'OUTER'
-  pct exec 110 -- bash -c '
-  trap "ip route del blackhole <pve-host-ip>/32 2>/dev/null" EXIT
-  t0=$(date -u +%s)
-  ip route add blackhole <pve-host-ip>/32
-  echo "add            $(date -u +%FT%TZ)"
-  for i in $(seq 1 90); do
-    s=$(curl -s --max-time 3 --cacert /etc/pve-ci/server.crt https://<controller>:8165/readyz 2>/dev/null)
-    case "$s" in *"\"degraded\":true"*) echo "degraded-seen  $(date -u +%FT%TZ) after $(( $(date -u +%s) - t0 ))s"; break;; esac
-    sleep 1
-  done
-  ip route del blackhole <pve-host-ip>/32
-  echo "del            $(date -u +%FT%TZ)"
-  t1=$(date -u +%s)
-  for i in $(seq 1 90); do
-    s=$(curl -s --max-time 3 --cacert /etc/pve-ci/server.crt https://<controller>:8165/readyz 2>/dev/null)
-    case "$s" in *"\"degraded\":false"*) echo "recovered-seen $(date -u +%FT%TZ) after $(( $(date -u +%s) - t1 ))s"; break;; esac
-    sleep 1
-  done
-  '
-  OUTER
-  ```
+# 第 2 轮（带秒级打点：注入 → 观察 → 撤除 → 观察，一条 bash 在 CT 内跑完）
+bash -s <<'OUTER'
+pct exec 110 -- bash -c 'probe(){ curl -s --max-time 3 --cacert /etc/pve-ci/server.crt https://<controller-host>:8165/readyz; }
+trap "ip route del blackhole <pve-host-ip>/32 2>/dev/null" EXIT
+t0=$(date -u +%s)
+ip route add blackhole <pve-host-ip>/32
+echo "add            $(date -u +%FT%TZ)"
+seen=0
+for i in $(seq 1 90); do
+  s=$(probe) || { echo "probe failed (TLS? curl missing?) $(date -u +%FT%TZ)"; break; }
+  case "$s" in *\"degraded\":true*) echo "degraded-seen  $(date -u +%FT%TZ) after $(( $(date -u +%s) - t0 ))s"; seen=1; break;; esac
+  sleep 1
+done
+[ "$seen" = 1 ] || echo "degraded NOT seen within 90s"
+ip route del blackhole <pve-host-ip>/32
+echo "del            $(date -u +%FT%TZ)"
+t1=$(date -u +%s); seen=0
+for i in $(seq 1 90); do
+  s=$(probe) || { echo "probe failed $(date -u +%FT%TZ)"; break; }
+  case "$s" in *\"degraded\":false*) echo "recovered-seen $(date -u +%FT%TZ) after $(( $(date -u +%s) - t1 ))s"; seen=1; break;; esac
+  sleep 1
+done
+[ "$seen" = 1 ] || echo "recovery NOT seen within 90s"
+'
+OUTER
+```
 
   第 2 轮的输出：`add 2026-12-28T09:38:11Z`、`degraded-seen 2026-12-28T09:39:04Z after 53s`、
   `del 2026-12-28T09:39:04Z`、`recovered-seen 2026-12-28T09:40:07Z after 63s`。**53/63 秒是一个收敛
-  tick**（`pve-ci server --reconcile-interval` 默认 1 分钟，`internal/worker/worker.go:176-188` 按它
+  tick**（`pve-ci server --reconcile-interval` 默认 1 分钟，`internal/worker/worker.go:174-188` 按它
   节流），不是「收敛周期 + ssh 超时」：黑洞路由让 `connect()` 立刻返回 EINVAL（审计原文
   `ssh: connect to host … port 8164: Invalid argument`），压根不等 `ConnectTimeout=10`
   （`internal/pvetransport/ssh.go:63-70`）。真实宿主卡死是另一种形状（TCP 建连成功、banner 不发），
-  可见延迟要算上 `ConnectTimeout`/`ServerAliveInterval=30`×`CountMax=3`——12-26 那次从卡死到
-  `reconcile_failed` 是 3 分 27 秒。别拿 53 秒当事故可见延迟的下限。
+  12-26 那次从宿主停止写日志（08:28:18 CST = 00:28:18Z）到 `reconcile_failed`（08:31:45 CST =
+  00:31:45Z）实测 **3 分 27 秒**，比
+  「`ConnectTimeout=10` + `ServerAliveInterval=30`×`CountMax=3` + 一个 tick」推出来的数还大——那两个
+  旗标在这种形状下都用不上（`ConnectTimeout` 只管建连、`ServerAlive*` 要连上并通过认证后才生效），
+  而且收敛这条链没有 per-call 截止（`internal/worker/reconcile.go:56-61` 直接用调用方 ctx、
+  `internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx）。这段由哪些等待构成未逐段核，
+  所以别拿 53 秒当事故可见延迟的下限，按实测值留余量。
   审计随之新增 `reconcile_failed` 09:30:54Z / 09:39:04Z 与 `reconcile_recovered` 09:33:56Z /
-  09:40:06Z（`audit_log.id` 205/206、207/208；`pve-ci audit --server` 不回 id 字段，要拿 id 得用
-  `sqlite3 "file:/var/lib/pve-ci/ci.db?mode=ro"` 读）；全程 `MainPID=142`、`NRestarts=0`、
+  09:40:06Z（`audit_log.id` 205/206、207/208；`pve-ci audit --server` 不回 id 字段，取 id 要在 CT 里
+  以 owner 身份读库：`sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db "SELECT id,at,action,result
+  FROM audit_log WHERE action LIKE 'reconcile%' ORDER BY id DESC LIMIT 10;"`——`-readonly` 而不是
+  `file:…?mode=ro`，后者碰到需要恢复的 WAL/`-shm` 会直接失败）；全程 `MainPID=142`、`NRestarts=0`、
   `ExecMainStartTimestamp` 仍是 03:02:49Z。同进程自愈另有单测
   `internal/worker/resilience_test.go:40` `TestRunOnceSkipsRoundOnReconcileErrorAndRecovers`
   （断言降级轮不认领、`reconcile_failed` 一条、恢复一条、恢复后认领排队的 run）。
 - 照搬这条演练前先满足三件前提，缺一件就别在生产上做：
   1. **车道空闲**：黑洞是按宿主 IP 下的，正在跑的 run 对宿主的每次调用都会失败，一次好回归会被打成
-     `infra_failed`；排队中的 run 也会在演练窗口里被暂停认领。本次执行前查过
+     `infra_failed`；排队中的 run 也会在演练窗口里被暂停认领。若 CT 内还有**直连宿主的网络挂载**
+     （NFS/CIFS），黑洞会让它挂住——本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），所以没踩到这条。
+     本次执行前查过
      `select id,state,started_at from runs` —— 最后一个 run `20261228T023418-hellowin-7462b91d`
      已于 03:06:11Z `done`，演练窗口 09:30:54Z–09:40:07Z 内没有任何 started/running 的 run。
   2. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
      `audit_log_no_delete`），演练必然在审计里留下与真事故同形的 `reconcile_failed` 行，只能靠
      `detailJson.error` 区分（演练 `Invalid argument` / 宿主真坏 `Timeout`）——本条就是为此而写的登记。
-     若环境配了告警投递，这次 `degraded` 还会按故障去重占掉一个静默窗口（默认 6 小时，
-     `docs/operations.md` §1），演练后紧接着的真故障可能被压掉。
-  3. **收尾不能只靠 trap**：实测 CT110 的 bash 5.2.15 收到 SIGHUP / SIGTERM 仍会执行 `trap … EXIT`
-     （以 129 / 143 退出），但被 `kill -9`、OOM 杀掉或容器重启时不会——所以要显式再跑一遍
-     `ip route del blackhole <pve-host-ip>/32`，并用 `ip route show | grep blackhole` 确认无残留
-     （本次两轮都这样收尾，均无残留）。
+     若环境配了告警投递，演练不会造成长时间静音：`pve-ci watch` 每 5 分钟一跳
+     （`deploy/lxc/pve-ci-watch.timer`），只有某一跳正好落在降级窗口内才投一条，同一次持续故障按
+     `--repeat`（默认 6 小时，`cmd/pve-ci/watch_cmd.go:26,62`）去重（`:165-174`）；窗口结束后下一跳读到
+     `ok`，`LastStatus` 随之翻回去（`:201`），之后的新故障照常立刻再投。真实代价是审计里多两对同形行，
+     以及窗口内那段故障与演练共用同一条 finding。
+  3. **收尾不能只靠 trap**：实测两处 bash 在收到 SIGHUP / SIGTERM 时**会**执行 `trap … EXIT`——CT110 的
+     bash 5.2.15 与宿主的 bash 5.2.37，各跑「阻塞在 `sleep 30`」和「空转 `while :; do :; done`」两种形态，
+     判据是 trap 往标记文件里追加的那行 `EXIT-RAN`（退出码 129 / 143 本身只证明死于信号，不证明 trap
+     跑过），四种组合都写了标记。但被 `kill -9`、OOM 杀掉或容器重启时任何 trap 都不跑，POSIX 也只保证
+     `exit` 时跑——所以收尾要显式再跑一遍 `ip route del blackhole <pve-host-ip>/32`，并用
+     `ip route show | grep blackhole` 确认无残留（本次两轮都这样收尾，均无残留）。
 - 降级期间提交的 run 在 `queueDeadline`（30 分钟）内等到恢复就被认领（见 9.2）；没等到的两次按
   `queue_refused` 结算：`20261226T023454-hellowin-164b29c1`（02:34:54Z 提交 → 03:05:30Z 结算）、
   `20261227T023118-hellowin-a7edba2a`（02:31:18Z → 03:01:27Z）。
@@ -500,13 +522,18 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 
 ### 9.3 宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面（§8.3 第 3 项）
 
-- 宿主上以 root 跑 `deploy/pve-host/selftest.sh 950`：`39 passed, 0 failed`（含 sudoers
-  `env_keep SSH_ORIGINAL_COMMAND` 链、各动词正负向、镜像/ISO 往返）。selftest 里的 `exposure-probe`
+- 宿主上以 root 跑 `deploy/pve-host/selftest.sh 950`：`39 passed, 0 failed`、rc=0（12-28 11:43:25Z
+  复跑，全程只输出这一行）。其中 sudoers `env_keep SSH_ORIGINAL_COMMAND` 这一条**确实跑了并通过**：
+  用例只在 `runuser` 与 `pve-ci` 账户都在时才执行，否则打印 `SKIP …`（`selftest.sh:50,57`），而这次
+  输出里没有 SKIP 行、`0 failed`，说明走的是 pass 分支（`selftest.sh:51-55`）。各动词正负向、
+  镜像/ISO 往返同样在这 39 条里。selftest 里的 `exposure-probe`
   只有一条「8.8.8.8 网段外拒绝」；缺路由的失败关闭在 Go 契约测试里
   （`internal/pvetransport/scripts_contract_test.go:325` 的 `no-route-fails-closed`，父用例
   `TestWrapperExposureProbeFailsClosed`），不在 selftest 里
   ——`deploy/pve-host/README.md` 原先的说法已同步改。
-- 从控制器容器以 `pve-ci` 账户走真实 ssh（authorized_keys 是 `command="sudo /usr/local/sbin/pve-ci-host",restrict`），
+- 从控制器容器以 `pve-ci` 账户走真实 ssh（authorized_keys 是
+  `command="sudo /usr/local/sbin/pve-ci-host",restrict,from="<控制器地址>"`，见
+  `deploy/pve-host/authorized_keys.example:4`），
   一条放行 + 四条拒答：`qm-list` → rc 0 返回 `qm list` 表格（放行）；`id` → rc 65 `unknown verb: id`；
   `qm-list; id` → rc 65 `bad verb`；`cat /etc/shadow` → rc 65 `bad verb`；空命令 → rc 65 `missing verb`。
   可照抄的探针（在 CT 内以 root 执行，`<pve-host-ip>` 取宿主 IP；`rc` 是 ssh 透传 wrapper 的退出码）：
@@ -530,9 +557,12 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 `busy_timeout(5000)` + `_txlock=immediate`），持锁窗口里正在推进的 run 会拿到 `SQLITE_BUSY`。本次
 执行时最后一个 run 已在 03:06:11Z 结束，窗口内无 run。
 
-持锁用 **`sudo -u pve-ci`**（`/var/lib/pve-ci` 是 `pve-ci:pve-ci 0700`；以 root 打开 WAL 库有把
-`-wal`/`-shm` 属主改成 root、之后服务起不来的尾部风险，仓库其他只读诊断也一律走
-`sudo -u pve-ci`，见 `install.md` §2.1、§5）：
+持锁用 **`sudo -u pve-ci`**——规则是「要打开**生产** `ci.db` 的诊断就降权到库属主」：
+`/var/lib/pve-ci` 是 `pve-ci:pve-ci 0700`（root 才读得到，但打开库本身用 pve-ci），而以 root 打开
+WAL 库有把重建的 `-wal`/`-shm` 留成 root 属主、之后服务起不来的尾部风险（`deploy/lxc/pve-ci-backup.service:24-25`
+写明 sqlite3 打开 WAL 库要把 `-shm` 映射成可写；仓库里以 pve-ci 身份跑库操作的例子是
+`deploy/lxc/restore-drill.sh:88` 的 `sudo -u pve-ci … server migrate`）。`restore-drill.sh:72,108`
+的 root `sqlite3` 读的是**备份集副本**、不是生产库，所以不算这条规则的反例。
 
 ```sh
 sudo -u pve-ci sqlite3 /var/lib/pve-ci/ci.db   # 交互里执行 BEGIN IMMEDIATE，再 .shell sleep 30
@@ -542,8 +572,11 @@ sudo -u pve-ci sqlite3 /var/lib/pve-ci/ci.db   # 交互里执行 BEGIN IMMEDIATE
 （如登录）会等满 `busy_timeout(5000)` 后失败、由 `internalErr` 回 500；sqlite3 退出时未提交事务自动
 回滚，不留脏数据。持锁 1 秒后发（`--cacert` 指向 `/etc/pve-ci/server.crt`，与 `install.md` §2 客户端
 首次连接的写法一致，别用 `-k`——`-k` 会把「证书没验证」和「服务回 500」混成一件事；主机名要用与证书
-CN/SAN 一致的那个，`tls.sh` 默认 CN 是 `hostname -f`、SAN 另含 `IP:127.0.0.1`，填成管理 IP 会先撞
-x509 校验而拿不到 500；请求体走 0600 临时文件，口令不进 `ps` 可见的 argv）：
+CN/SAN 一致的那个：`deploy/lxc/tls.sh:6,18` 默认签 `CN=$(hostname -f)`、`subjectAltName=DNS:$CN,IP:127.0.0.1`，
+所以照抄时优先用 `hostname -f` 或 `127.0.0.1`，填一个不在 SAN 里的地址会先撞 x509、拿不到要验的 500。
+本环境当初把控制器 IP 也写进了 SAN（`openssl x509 -in /etc/pve-ci/server.crt -noout -ext subjectAltName`
+回 `DNS:…, IP:<controller-ip>, IP:127.0.0.1`），所以下面这条用 IP 也通——动手前先查自己那份的 SAN。
+请求体走 0600 临时文件，口令不进 `ps` 可见的 argv）：
 
 ```sh
 umask 077
@@ -555,8 +588,12 @@ curl --cacert /etc/pve-ci/server.crt -X POST https://<hostname -f>:8165/v1/login
 
 → **HTTP 500** `{"code":"internal","message":"internal error"}`，用时 5.26s；`server.log`（在
 `/var/lib/pve-ci/logs/`）记 `login /v1/login: database is locked (5) (SQLITE_BUSY)`；锁释放后再登录
-200（0.26s）。这段要**在容器内直接执行**：整串塞进 `bash -c '…'`（从宿主 `pct exec` 的习惯写法）会把
-口令一起带进 `bash` 的 argv，交互输入也仍留在 history——照抄时注意这两点。
+200（0.26s）。这段要**在有 tty 的容器 shell 里直接执行**（`pct exec -i 110 -- bash` 交互粘贴），两条真实
+坏法要避开：一是从宿主 `pct exec 110 -- bash -c '…'` 或非交互 ssh 投进来，**没有 tty** → `read -rs`
+立刻读到 EOF → 空口令 → 拿到 401 `bad_credentials` 而不是要验的 500，演练结论被悄悄替换；二是为了让它
+能远程执行而把口令**内插进脚本串**，那才会进 `bash` 的 argv（`ps` 可见）和 shell history。上面这段的
+请求体走 0600 临时文件 + `trap` 删除，`curl -d @file`，所以脚本里出现的只有 `"$pw"` 变量名；实在需要
+非交互执行，就先把口令写进一个 0600 文件、由脚本 `read` 它，别放进命令行参数。
 §6.2 那条（§8.2 所引）期望里还列了 authenticate / token revoke / 快照落盘 / run 查询——同走
 `internalErr` 出口（按代码应一致），本次只实测了登录写路径。
 
