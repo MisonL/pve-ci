@@ -152,14 +152,20 @@
   10:59:44 → 11:01:26 这 102 秒里；首次实测（8,050,221）的时刻未记、与后一次相差 856,758 行，原因
   仍未核；所有读数改用 boot id 而非 `-b -1` 定位。告警去重那段按 `cmd/pve-ci/watch_cmd.go` 重写：
   演练不会造成「静音 6 小时」，`--repeat` 只压制同一次持续故障，窗口结束读到 `ok` 后新故障立刻再投。
-- **撤掉两处「命令形态」写错的地方**：① §9.1 合成行自检段引的报错原文 `awk: fatal: cannot open file …`
+- **撤掉三处「命令形态」写错的地方**：① §9.1 合成行自检段引的报错原文 `awk: fatal: cannot open file …`
   其实是**宿主 gawk** 的措辞——我那条探针漏了 `pct exec` 前缀，跑在宿主上（12-29 才看出来）；CT110 的 mawk
-  实报 `awk: cannot open <路径> (No such file or directory)`，两边措辞不同但都 exit 2，现在两个原文一起给出。
+  实报 `awk: cannot open <路径> (No such file or directory)`。现在两侧原文都给，并用
+  `awk 1 <不存在路径> 2>&1 | cat -A` 核过字节：gawk 裹路径的是**反引号 + 单引号**（`file \`<路径>'`），
+  mawk 一个都不裹；措辞不同但都 exit 2。
   ② §9.4 登录演练写的「在有 tty 的容器 shell 里执行（`pct exec -i 110 -- bash`）」里 **`pct exec` 没有
   `-i` 选项**：宿主实测 `pct exec -i 110 -- true` 报 `400 unable to parse option`、exit 255。真正决定有没有
-  tty 的是外层 ssh——`pct exec` 与 `pct enter` 都只继承 stdin：非交互 ssh 进去 `tty` 回 `not a tty`，
-  `ssh -t` 进去才拿到 `/dev/pts/N`（12-29 两条路径都实测）。已改成 `pct exec 110 -- bash` / `pct enter 110`
-  并把 tty 的来源写清。
+  tty 的是外层 ssh——`pct exec` 与 `pct enter` 都只继承 stdin：非交互 ssh 进去 `tty` 回 `not a tty`；
+  单 `-t` 在本地 stdin 不是终端时**根本不分配 pty**（先回 `Pseudo-terminal will not be allocated because
+  stdin is not a terminal.`，进去照样 `not a tty`），要脚本化强制分配得写 `-tt`（12-29 三种投法都实测）。
+  已改成 `pct exec 110 -- bash` / `pct enter 110` 并写清 tty 来自哪一层。
+  ③ §9.4 dot 段的实验记录不可复现：CT110 那三组写成 `sqlite3 db …`（`db` 没定义），macOS 那组只说
+  「结果是 2」却没交代库和表。现补成 `$db` = `mktemp -d` 下新建、只有一张 `a(x)` 的临时库，并写明 macOS
+  那次 `count(*)` 打出 `2` 来自两行表、跑完 `rm -f` + `rmdir`。
 - **`nightly` 的时间口径按容器时区写实，并撤掉一个不存在的 systemd 键**：`OnCalendar=*-*-* 02:30:00`
   由容器本地时区解释，生产 CT 是 UTC → 北京 10:30，不是凌晨。原先讲成「低峰期/夜间」的地方
   （`pve-ci-nightly.timer` 注释、`install.md` §4.2、`docs/operations.md`、`nightly.sh` 与 service 的
