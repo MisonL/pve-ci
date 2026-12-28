@@ -1039,8 +1039,12 @@ func parseNFTChains(active string) map[string][]string {
 //   - 漏判：`wrapperPrefixWords` 没列名的前缀命令（自定义函数名、`perl -e` 之类）不剥。
 //   - 误红（保守方向，宁可多报）：函数级/循环级重定向（`check() { … "$HOST" …; } </dev/null`、
 //     `for …; do … "$HOST"; done </dev/null`）里 `</dev/null` 落在别的段上，会被判成没供给；
-//     跨行管道（上一行以 `|` 结尾）看不见，同样误红；`xargs -I{} "$HOST" {}` 这种因为 `{`/`}`
-//     是分隔符也会被判红。前两种靠把重定向写在同一行的同一命令上避开。
+//     跨行管道（上一行以 `|` 结尾）看不见，同样误红；`xargs -I{} "$HOST" {}` 因 `{`/`}` 是分隔符也会
+//     被判红；表里列过的前缀命令后面跟**选项**时不区分语义，`command -v "$HOST"`（查路径，没执行）
+//     会被读成执行——所以别用 `command -v` 探 wrapper，改用 `test -x <字面路径>`。
+//     前三种靠把重定向写在同一行的同一命令上避开。
+//   - 位置操作数只认数字形状（`5`、`0.5`、`30s`）：`timeout` 之后跟非数字参数（自定义变量名等）
+//     仍会当命令词处理而漏判。
 func wrapperRunsBlind(line string) bool {
 	if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
 		return false
@@ -1189,8 +1193,8 @@ func commandIsWrapper(toks []string) bool {
 			continue // NAME=value 赋值前缀——必须先于 wrapper 判定，否则 `HOST=…/pve-ci-host` 会被当成执行
 		case isWrapperToken(tk):
 			return true
-		case isAllDigits(tk):
-			continue // `timeout 5`、`nice -n 5` 这类前缀命令的位置操作数，不是命令词
+		case isNumericOperand(tk):
+			continue // `timeout 5`/`timeout 30s`/`timeout 0.5`、`nice -n 5` 这类前缀命令的位置操作数
 		case strings.HasPrefix(tk, "-"):
 			if tk == "--" {
 				continue
@@ -1205,16 +1209,31 @@ func commandIsWrapper(toks []string) bool {
 	return false
 }
 
-func isAllDigits(tk string) bool {
-	if tk == "" {
-		return false
+// isNumericOperand 报告一个词是不是前缀命令的位置操作数：纯数、小数、或带时间单位后缀的时长
+// （`5`、`0.5`、`30s`、`1.5m`）。只认这几种形状，免得把 `7z`、`2to3` 这类以数字开头的命令名跳掉。
+func isNumericOperand(tk string) bool {
+	i := 0
+	for i < len(tk) && tk[i] >= '0' && tk[i] <= '9' {
+		i++
 	}
-	for _, r := range tk {
-		if r < '0' || r > '9' {
-			return false
+	if i == 0 {
+		return false // 不以数字开头
+	}
+	if i < len(tk) && (tk[i] == '.' || tk[i] == ',') { // 小数部分
+		j := i + 1
+		for j < len(tk) && tk[j] >= '0' && tk[j] <= '9' {
+			j++
 		}
+		if j == i+1 {
+			return false // `5.` 这种不是操作数
+		}
+		i = j
 	}
-	return true
+	switch tk[i:] {
+	case "", "ns", "us", "ms", "s", "m", "h", "d":
+		return true
+	}
+	return false
 }
 
 // hasStdinRedirect 报告段内是否有 `<` 重定向（含 `2<`、`<<EOF`），即 stdin 已被供给。
@@ -1234,17 +1253,21 @@ func TestWrapperStdinDetection(t *testing.T) {
 		`probe() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; }`,
 		`if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1; then`,
 		`out=$(SSH_ORIGINAL_COMMAND=$verb "$HOST" 2>/dev/null)`,
-		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`,        // 不带引号也算执行
-		`SSH_ORIGINAL_COMMAND=qm-list /usr/local/sbin/pve-ci-host >/dev/null 2>&1`, // 字面安装路径
-		`command SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`,             // 前缀命令也要剥掉
-		`SSH_ORIGINAL_COMMAND=qm-list ${HOST} >/dev/null 2>&1`,                     // 不带引号的 ${HOST} 也是一个词
-		`SSH_ORIGINAL_COMMAND=qm-list timeout 5 "$HOST" >/dev/null 2>&1`,           // 前缀命令的位置操作数（秒数）要跳过
+		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`,           // 不带引号也算执行
+		`SSH_ORIGINAL_COMMAND=qm-list /usr/local/sbin/pve-ci-host >/dev/null 2>&1`,    // 字面安装路径
+		`command SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`,                // 前缀命令也要剥掉
+		`SSH_ORIGINAL_COMMAND=qm-list ${HOST} >/dev/null 2>&1`,                        // 不带引号的 ${HOST} 也是一个词
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 5 "$HOST" >/dev/null 2>&1`,              // 前缀命令的位置操作数（秒数）要跳过
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 30s "$HOST" >/dev/null 2>&1`,            // 带单位后缀的时长同样是操作数
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 0.5 "$HOST" >/dev/null 2>&1`,            // 小数秒
+		`SSH_ORIGINAL_COMMAND=qm-list timeout --foreground 5 "$HOST" >/dev/null 2>&1`, // 前缀命令的长选项也要剥
 		`SSH_ORIGINAL_COMMAND=qm-list nice -n 5 "$HOST" >/dev/null 2>&1`,
 		`SSH_ORIGINAL_COMMAND=qm-list stdbuf -oL "$HOST" >/dev/null 2>&1`,
-		`!"$HOST" >/dev/null 2>&1`,                                                                             // `!` 取反前缀也是执行
+		`!"$HOST" >/dev/null 2>&1`, // `!` 取反前缀也是执行
 		`echo "probe failed: ssh exited $?, empty body"; SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`, // 前一段是 echo，不影响后一段判定
-		`"$HOST" >/dev/null 2>&1 | wc -l`,                                                                      // wrapper 是生产者时确实没供给 stdin，判红是对的
+		`"$HOST" >/dev/null 2>&1 | wc -l`, // wrapper 是生产者时确实没供给 stdin，判红是对的
 		// 保守方向的误红，写在这里当边界钉住：重定向落在函数/循环上而不是同一行的同一命令。
+		`command -v "$HOST" >/dev/null`, // command 在表里、`-v` 被当选项剥掉 → 把「查路径」读成「执行」
 		`check() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; } </dev/null`,
 		`for v in qm-list; do SSH_ORIGINAL_COMMAND=$v "$HOST" >/dev/null 2>&1; done </dev/null`,
 	}

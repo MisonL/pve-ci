@@ -421,7 +421,8 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   首轮收敛成功，按审计里未关的事故补 `reconcile_recovered`（`internal/worker/worker.go:851-855` 的
   「重启后补关」分支）。
 - **同进程不重启的自动清降级也在生产上观测到了**（12-28 在 CT110 内两轮演练，进程未重启）。命令序列
-  如下——这是复评后加固的版本（去掉 `2>/dev/null`、加失败提示与 `NOT seen` 分支）；12-28 实跑的早期
+  如下——这是复评后加固的版本（探针命令里的 `2>/dev/null` 去掉、加失败提示与 `NOT seen` 分支；`trap` 行仍带
+  `2>/dev/null`）；12-28 实跑的早期
   写法除这几点外相同，第 1 轮当时是分两次执行、中间等了约 3 分钟（≈3 个收敛 tick；审计 205/206 相隔
   3 分 02 秒，撤除时刻当时没打秒级点），
   四条打点在新旧两版里都对得上。占位符取值：`<pve-host-ip>` 是 `default.json` 里 `sshHost` 的
@@ -440,8 +441,8 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   ```sh
   # 第 1 轮（只验审计顺序）：加路由，等约 3 分钟（≈3 个收敛 tick）再显式撤掉（这一轮没靠 trap）。
   # 当时是手工分两次执行、间隔未逐秒记录；这里写成 sleep 180 只是为了整块可照抄、量级与当时一致，
-  # 不是当时的原始命令——撤掉路由后还要再过 1~2 个 tick 才落 reconcile_recovered，
-  # 所以审计里 205→206 是 3 分 02 秒。
+  # 不是当时的原始命令——撤掉路由后还要再过若干个收敛 tick 才落 reconcile_recovered（这是推断：当时的
+  # 撤除时刻没打点，只能看出 205→206 相隔 3 分 02 秒，具体几个 tick 无从拆分）。
   pct exec 110 -- ip route add blackhole <pve-host-ip>/32
   sleep 180
   pct exec 110 -- ip route del blackhole <pve-host-ip>/32
@@ -505,10 +506,15 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
      `infra_failed`；排队中的 run 也会在演练窗口里被暂停认领。本次执行前查过
      `select id,state,started_at from runs` —— 最后一个 run `20261228T023418-hellowin-7462b91d`
      已于 03:06:11Z `done`，演练窗口 09:30:54Z–09:40:07Z 内没有任何 started/running 的 run。
-  2. **没有直连宿主那个 IP 的网络挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
+  2. **没有走宿主那个 IP 的远端挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
      本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），本地路径、不经网络，所以这次没踩到这条。换环境
-     照抄前先查一遍：`grep -E "nfs|cifs|fuse|smb|9p|virtiofs" /proc/self/mountinfo`，非空就先确认这些
-     挂载与服务器的连接不相干，否则别在生产上做。
+     照抄前先查一遍，**按文件系统类型查、别拿整行 grep**（整行匹配会把设备名、挂载点里偶然出现的
+     `fuse`/`9p` 也算进来）：`awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $4}' /proc/self/mountinfo`
+     列出「类型 挂载点」，再 `grep -E '^(nfs|nfs4|cifs|smb3|virtiofs|9p|fuse\.)'`。CT110 上这条会打出
+     10 行 `fuse.lxcfs`（LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，属误报方向、看一眼就知道），
+     真要看的是 `nfs`/`cifs`/`fuse.sshfs` 这类走网的。两条边界：先确认 `wc -l < /proc/self/mountinfo`
+     非 0——文件读不到时 `grep` 会以 exit 2 结束、空输出既可能是「没有远端挂载」也可能是「没读到内容」，
+     分不清就别动手；命中非空就先确认它与服务器的连接不相干，否则别在生产上做。
   3. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
      `audit_log_no_delete`），演练必然在审计里留下与真事故同形的 `reconcile_failed` 行，只能靠
      `detailJson.error` 区分（演练 `Invalid argument` / 宿主真坏 `Timeout`）——本条就是为此而写的登记。
@@ -583,20 +589,31 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 理由是**最小权限**而不是某个具体的坏法：诊断只需要读，就不该动用能写整个状态目录的身份；而 sqlite
 打开 WAL 库时要能把 `-shm` 映射成可写（`deploy/lxc/pve-ci-backup.service:24-25` 为这件事专门写过——
 只给读权限会让备份静默失败）。顺带把两个我原先写错的说法改掉：一是「root 打开会把 `-shm`/`-wal`
-留成 root 属主」——在 CT110（sqlite 3.40.1）上没复现，但**也没被排除**，所以这条既不作为理由、
-更不能读成「root 打开生产库无害」（实测过程与边界见下一段）；二是仓库并非「所有只读诊断都降权」——
+留成 root 属主」——不成立，而且是 sqlite 有意防的事（机制见下一段），所以这条不作为降权的理由；
+二是仓库并非「所有只读诊断都降权」——
 `deploy/lxc/restore-drill.sh:72,108` 的 root `sqlite3` 读的是**备份集副本**、不是生产库，
 仓库里以库属主身份跑库操作的例子是 `deploy/lxc/restore-drill.sh:88` 的 `sudo -u pve-ci … server migrate`。
 
-`-shm` 属主这条的实测过程与边界（写给下一位，别把它读成保证）：在 CT110 用 `pct exec 110` 进 root
-shell，先以 `runuser -u pve-ci` 建一个带 WAL 的临时库并关掉连接（`-shm`/`-wal` 随之消失），删掉这两个
-文件后用慢 stdin 把 root 的 sqlite 会话挂住——`{ echo "SELECT count(*) FROM a;"; sleep 8; echo ".quit"; } | sqlite3 …`，
-并用 `kill -0` 确认采样时进程还活着（先前我用 `.shell sleep` 写这条，那在单参数调用里不一定执行，读数也就
-不算数）。会话存活期间 `stat -c '%U %G %s %n'`：读写、只读两种打开，重建出来的 `-shm`/`-wal` 属主都是
-`pve-ci:pve-ci`。同一目录里 root `touch` 的文件与 root 新建的库都是 `root:root`，说明那时确实是 root 在写。
-这个结果与「新建文件归创建者 euid」相反，机制我没查，所以它只是这台机器、这个 sqlite 版本上的一次观察：
-按 POSIX，root 在 `-shm` 缺失时新建的文件本应归 root，那样 pve-ci 就写不动它，服务重启起不来。结论不变——
-要读生产库就 `sudo -u pve-ci`，别用 root 开它（§9.1 取审计 id 的只读查询也是这个口径）。
+`-shm`/`-wal` 属主这件事的实测与出处（版本相关，别当通用结论）：CT110 上 `sqlite3 :memory:
+"SELECT sqlite_version();"` 回 **3.40.1**（`dpkg -l sqlite3` 是 `3.40.1-2+deb12u2`，CT110 为 Debian 12
+bookworm）。上游 `src/os_unix.c` 在这个
+版本里就有 `robustFchown()`（:558，函数体 `return osGeteuid() ? 0 : osFchown(fd,uid,gid);`——只在 euid
+为 0 时才动手），两个调用点：`:4678` 打开 `-shm` 后按主库的 `st_uid`/`st_gid` 回 chown，旁边的注释写着
+「If this process is running as root, make sure that the SHM file is owned by the same user that owns the
+original database. Otherwise, the original owner will not be able to connect」；`:6260` 对 WAL 与
+主库 journal 做同样的事。所以 root 打开既有的库不会把 `-shm`/`-wal` 留成 root 属主，这是实现意图而不是
+巧合。我在这台机器上按这个语义复现过：先用 `runuser -u pve-ci` 建带 WAL 的临时库并关连接（`-shm`/`-wal`
+随之消失），删文件后用**慢 stdin** 把 root 会话挂住——`{ echo "SELECT count(*) FROM a;"; sleep 8;
+echo ".quit"; } | sqlite3 "$d/t.db" &`，再用 `kill -0 $bg` 确认采样时进程还活着，然后 `stat`：读写会话
+里重建出的 `-shm`、`-wal` 都是 `pve-ci:pve-ci`。同一目录里 root `touch` 的文件与 root 新建的库仍是
+`root:root`（说明 chown 只发生在 sqlite 走这两个调用点的地方）。两点边界：早先我改用 `.shell sleep` 想
+把会话挂住，那是错的——CT110 的 3.40.1 对单参数串里的 dot 命令直接报 `Error: in prepare, near ".":
+syntax error`，会话立刻就退了，那几组读数没有存活判据；另外「root 只读打开会重建 `-wal`」这句我删掉了，
+当时只删了 `-shm`、读到的 `-wal` 是上一步读写会话留下的，不能作为只读路径的结论（要给只读路径下结论，
+得先同时删掉 `-shm` 与 `-wal` 再开一次只读会话——本轮没做，就不写）。
+可执行的结论不变：**读生产库用 `sudo -u pve-ci sqlite3 -readonly`**。`-shm` 属主不再是降权的理由
+（上面那段有实现依据），但 `-readonly` 仍然要带——它挡的是写路径，不是属主；而 root 打开生产库这件事本身
+没有必要做（§9.1 取审计 id 的只读查询也是这个口径）。
 
 ```sh
 sudo -u pve-ci sqlite3 /var/lib/pve-ci/ci.db   # 交互里执行 BEGIN IMMEDIATE，再 .shell sleep 30

@@ -153,7 +153,8 @@
   09:39:04Z → 63 秒后 `degraded:false`；全程
   `systemctl show pve-ci.service -p MainPID -p NRestarts -p ExecMainStartTimestamp` 为
   `MainPID=142`、`NRestarts=0`、`03:02:49 UTC`。命令形状写在 `acceptance-phase1.md` §9.1——那一块是复评后
-加固过的版本（去掉了 `2>/dev/null`、加了失败提示与 `NOT seen` 分支），不是 12-28 当时的逐字原文。
+  加固过的版本（探针命令里的 `2>/dev/null` 去掉了、加了失败提示与 `NOT seen` 分支；`trap` 行仍带
+  `2>/dev/null`），不是 12-28 当时的逐字原文。
 - 宿主侧（出事时的 boot id = `4123964b318149f89c1ab391cb262fb5`；下面的读数都写成 `-b <boot-id>`，
   `-b -1` 只在宿主没再重启时才指向出事那次 boot）：`journalctl --list-boots`
   （该 boot 覆盖 12-22 16:57:13 → 12-28 11:01:26，期间无重启）。内核日志计数一律带 `-k -q`

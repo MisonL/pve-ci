@@ -250,7 +250,10 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   改 `OnCalendar`（例如 `18:30:00` = 北京 02:30，或直接在表达式尾部写时区 `*-*-* 02:30:00 Asia/Shanghai`——
   systemd 的 NEWS 记 235 起支持带时区的日历表达式，能不能用要以 `systemd-analyze calendar '<表达式>'`
   解析得出来准；两种改法都再跑一次 `systemd-analyze verify pve-ci-nightly.timer` 确认 unit 没写错）或给容器设
-  时区，别照抄这里的默认值；当天有人依赖
+  时区，别照抄这里的默认值。**这几种改法是「任选一种」，不能叠**：把容器时区设成 `Asia/Shanghai` 之后，
+  `OnCalendar=18:30:00` 表示的是北京 18:30（=10:30Z）而不是 02:30；改完一律用
+  `systemctl daemon-reload && systemctl list-timers pve-ci-nightly.timer` 看 NEXT 落在你要的那一刻再收工。
+  当天有人依赖
   这条 lane 时，`systemctl stop pve-ci-nightly.timer` 比给提交加 `--force` 更合适。
 - 脚本里没有 `--force`，也没有 `--ci-file`：夜间回归要的就是"和 agent 提交完全同一条路"，
   任何绕过结果缓存或自定义断言的旗标都会让它测不到真实链路。

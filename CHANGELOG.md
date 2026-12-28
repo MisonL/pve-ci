@@ -38,13 +38,16 @@
   还加了通则：selftest 里凡把 wrapper 放在**执行位**上的行都必须自带 stdin（管道喂进去或显式
   `</dev/null`）。判据是按引号外的 `;`、`|`、`||`、`&&`、单独的 `&`、`(`、`)`、`{`、`}` 切成简单命令，
   去掉前导控制字与 `sudo`/`runuser`/`env`/`timeout`/`nice`/`ionice`/`stdbuf`/`command` 等前缀命令及其
-  选项与位置操作数（`timeout 5` 的秒数也算）、`NAME=value` 赋值后，
+  选项与数字/带时间单位的位置操作数（`timeout 5`、`timeout 30s`、`timeout 0.5` 都算）、`NAME=value` 赋值后，
   首个命令词是 wrapper（`"$HOST"`、`$HOST`、带引号或不带引号的 `${HOST}`、`!"$HOST"` 或安装路径
   `…/pve-ci-host`）才算执行——所以
   `sed -n '…' "$HOST"`、`grep -q … "$HOST"`（把 wrapper 当文件读）与 `echo "… (sudo -n $HOST …)"` 这类
   提示文本都不判。已知边界写进函数注释并用表测钉住：引号内的间接执行（`bash -c '… "$HOST" …'`、`sh -c`、
   `eval`）**不判**，运行时生成脚本再执行（`printf … > t.sh; bash t.sh`）同样**不判**，
-  前缀命令表没列名的命令也不剥；函数级/循环级重定向与跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可）。
+  前缀命令表没列名的命令也不剥，位置操作数只认数字形状（`5`、`0.5`、`30s`）；
+  函数级/循环级重定向、跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可），
+  表内前缀命令跟选项时不分语义，`command -v "$HOST"` 这类「查路径」也会被读成执行（改用
+  `test -x <字面路径>`）。
   只钉那一行挡不住下一个同类调用（注入带引号、不带引号、字面路径三种无 stdin 调用都会红，还原后复验为绿）。
 
 ### Added
@@ -69,7 +72,8 @@
   `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主用户态被另一套
   负载的 memcg-OOM 循环加 printk 风暴饿死、sshd 与 pveproxy 不应答、队列停摆两天多），唯一的线索是管理员
   去翻 `audit --server` 的
-  `reconcile_failed`——而 `/readyz` 恰恰是唯一能从机器外面看到的状态面。worker 侧的
+  `reconcile_failed`——而 `/healthz` 与 `/readyz` 这对无凭据探针（`pve-ci info` 走的就是后者）恰恰是能从
+  机器外面直接看到状态的地方。worker 侧的
   原因每轮失败刷新、恢复即清空，健康机器上不会挂着过期原因。
 
 - **事件复盘与验收补录**：`docs/process/2026-12-28-host-wedge-retro.md` 复盘 12-26 的宿主卡死（宿主
@@ -110,12 +114,15 @@
   先降权到库属主」（`sudo -u pve-ci sqlite3 -readonly …`，SQL 给全），依据换成「诊断只要读，就不该动用能写
   整个状态目录的身份」。三处被实测推翻：① 「`mode=ro` 在需要恢复 `-shm` 时会直接失败、`-readonly` 不需要」
   ——CT110 的 sqlite 3.40.1 下两种写法都 rc=0 且都会重建 `-shm`，换写法不省风险（只在这台这套 sqlite 上
-  测过，未跨版本验证）；② 「root 打开会把 `-shm`/`-wal` 留成 root 属主」——同机把 root 会话挂住（慢 stdin
-  喂命令、`kill -0` 确认采样时进程还活着）后 `stat`，读写与只读两种打开重建出的 `-shm`/`-wal` 属主仍是
-  `pve-ci`，没复现；但同一目录里 root `touch` 的文件与 root 新建的库都是 `root:root`，这个结果与 POSIX
-  「新建文件归创建者 euid」相反、机制我没查，所以只当观察、不当保证：真按一般语义，root 在 `-shm` 缺失时
-  新建的文件本应归 root，pve-ci 就写不动它、服务重启起不来。规则不变、理由仍是最小权限（过程与边界写在
-  `acceptance-phase1.md` §9.4）；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
+  测过，未跨版本验证）；② 「root 打开会把 `-shm`/`-wal` 留成 root 属主」——不成立，而且是 sqlite 有意防的
+  事：3.40.1 的 `src/os_unix.c` 里有 `robustFchown()`（:558，`return osGeteuid() ? 0 : osFchown(...)`，
+  只在 euid 为 0 时动手），`:4678` 把 `-shm`、`:6260` 把 WAL/主库 journal 按主库属主 chown 回去，两处注释
+  写的就是这个目的。在 CT110（`sqlite_version()` 回 3.40.1、`dpkg -l sqlite3` 是 `3.40.1-2+deb12u2`）用慢
+  stdin 挂住 root 会话（`kill -0` 确认存活）后 `stat`，重建出的 `-shm`/`-wal` 确为 `pve-ci:pve-ci`，与
+  实现一致；同目录 root `touch` 与 root 新建的库仍是 `root:root`。两条更正：先前那句「慢 stdin 一定能把
+  会话挂住」我当时并没有验证存活（改成 `kill -0` 才算），而「root 只读打开会重建 `-wal`」也超出实验范围
+  （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉。降权规则不变，但依据只剩最小权限：
+  `-readonly` 要带是因为它挡写路径，与 `-shm` 属主无关；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
   打开的是备份集副本，改为按对象限定。状态目录权限也写正：0700 的属主就是 pve-ci，降权后本来就读得到，
   不是「只有 root 读得到」。
   复盘里宿主 journal 的三组计数改为带 `-k -q` 重测，并说明不加 `-q` 时空结果会打印

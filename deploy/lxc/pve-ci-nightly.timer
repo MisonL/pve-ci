@@ -3,10 +3,11 @@ Description=Daily pve-ci nightly regression trigger
 
 [Timer]
 # 02:30 按**容器本地时区**解释（Debian 容器默认 UTC，即北京 10:30，不是凌晨）。排程本身这轮没动——
-# 挪窗口属部署变更，待维护者定。真要挪到本地凌晨：改成本地时间对应的 UTC 值（`18:30:00` = 北京 02:30），
-# 或在表达式尾部直接写时区（`*-*-* 02:30:00 Asia/Shanghai`：systemd 的 NEWS 记 235 起支持带时区的日历
-# 表达式，能不能用要以 `systemd-analyze calendar '<表达式>'` 解析得出来准——CT110 的 systemd 252 实测
-# Next elapse 落在 18:30 UTC，即北京 02:30）。**[Timer] 段没有 `Timezone=` 这个键**——写上去只会在
+# 挪窗口属部署变更，待维护者定。真要挪到本地凌晨，下面两种改法**任选一种、别叠**（叠了会把时间推到
+# 北京 18:30）：按表达式换算成对应的 UTC 值（在容器仍是 UTC 的前提下，`18:30:00` = 北京 02:30），或在
+# 表达式尾部直接写时区（`*-*-* 02:30:00 Asia/Shanghai`：systemd 的 NEWS 记 235 起支持带时区的日历
+# 表达式，能不能用要以 `systemd-analyze calendar '<那个表达式>'` 解析得出来准——CT110 的 systemd 252 上
+# 实测它的 Next elapse 落在 18:30 UTC，即北京 02:30）。**[Timer] 段没有 `Timezone=` 这个键**——写上去只会在
 # systemd-analyze verify 里报 `Unknown key 'Timezone' … ignoring`，排程照旧不动。与宿主 vzdump 窗口怎么
 # 错开见 install.md §4 的 `backupWindow` 那段：那一行只是给 v1 preflight 用来「说清窗口」，服务端不会
 # 替你避让，真要错开得改这里的 `OnCalendar`；改窗口时两处一起改，别让它们各说一套。
