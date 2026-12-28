@@ -35,10 +35,13 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 ——行式动词必须关 stdin，否则 wrapper 会一直把 stdin 读下去；这串按 CT 内 root 写，0600 私钥只有 root 或 `pve-ci` 读得到，换账号要加 `sudo -u pve-ci`），再看 `:8006` 是否应答（TCP 能建连但 banner 超时、
 `:8006` 无应答，通常是宿主用户态被拖住而不是断电）。能上控制台就查 `journalctl --list-boots`、
 **宿主上的** `systemctl list-timers`（「上次激活」是否停在同一个时间点）、
-`journalctl -b -1 -k | grep -i -e oom -e "Memory cgroup"`（看上一个 boot 需要 journald 持久化）。
+`journalctl -b -1 -k | grep -i -e oom -e "Memory cgroup"`（看上一个 boot 需要 journald 持久化；
+`-b -1` 只在中间没再重启时才指向你要看的那次，先用 `journalctl --list-boots` 认出 boot id 再用
+`-b <boot-id>` 更稳。计数要带 `-q`：journalctl 没条目时会打一行 `-- No entries --`，`wc -l` 会把它数成 1）。
 2026-12-26 的案例就是宿主上另一套负载的 cgroup 配置把宿主用户态饿死，见
 `docs/process/2026-12-28-host-wedge-retro.md`。**读生产审计时注意**：`audit_log.id` 205–208
-（2026-12-28 09:30Z–09:40Z 的两对 `reconcile_failed`/`reconcile_recovered`）是 §9.1 那两次黑洞路由
+（2026-12-28 09:30Z–09:40Z 的两对 `reconcile_failed`/`reconcile_recovered`）是 `deploy/lxc/acceptance-phase1.md`
+§9.1 那两次黑洞路由
 演练留下的，`detailJson.error` 写的是 `Invalid argument`，不是宿主故障；真正的事故线只有 2026-12-26T00:31:45Z
 的 `reconcile_failed` 与 2026-12-28T03:02:52Z 的 `reconcile_recovered`。宿主恢复后不需要人工重启控制器：同一进程下一轮收敛成功
 就自动清降级；如果宿主重启把控制器 CT 一起带起来（`onboot: 1`），新进程也会按审计里未关的事故补关。
@@ -49,14 +52,15 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 自己环境有没有改过用 `systemctl cat pve-ci.service` 看），因为黑洞路由让 `ssh` 在 `connect()` 就返回
 EINVAL、不等 `ConnectTimeout=10`。
 **但别拿这 53 秒当事故可见延迟的下限，也别用 ssh 旗标去推算它**：12-26 真实卡死从宿主停止写日志
-（08:28:18 CST = 00:28:18Z）到审计落 `reconcile_failed`（08:31:45 CST = 00:31:45Z）实测是 **3 分 27 秒**，比「`ConnectTimeout=10` +
-`ServerAliveInterval=30`×`CountMax=3` + 一个 tick」算出来的上限还大——那两个旗标在这种情况下都用不上
-（`ConnectTimeout` 只约束建连，`ServerAlive*` 只在连上并通过认证之后才生效，而 banner 都不发的会话根本
-走不到保活），并且收敛这条调用链没有 per-call 截止（`internal/worker/reconcile.go:56-61` 直接用调用方
+（08:28:18 CST = 00:28:18Z）到审计落 `reconcile_failed`（08:31:45 CST = 00:31:45Z）实测是 **3 分 27 秒**。
+**这个数不能用 ssh 旗标推算**：按 `ssh_config`，`ConnectTimeout=10` 同时覆盖建连与初始握手/密钥交换，
+按旗标算出来的量级是 10 秒级，与实测差一个数量级；`ServerAlive*` 要连上并通过认证后才生效，这种形状
+到不了那一步。差额从哪来未逐段核——08:28:18 是宿主最后一条正常日志、不等于 ssh 开始失败的时刻，中间
+还夹着 1 分钟一轮的节流；而且收敛这条调用链没有 per-call 截止（`internal/worker/reconcile.go:56-61` 直接用调用方
 ctx，`internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx；带超时的是启动镜像探针与
-run 执行，不是这条）。这段 3 分 27 秒由哪些等待组成未逐段核——所以按实测留余量：认为「降级最坏几分钟
+run 执行，不是这条）。所以既别拿演练的 53 秒当下限、也别把任何旗标和当上限，按实测留余量：认为「降级最坏几分钟
 后才可见」，而不是 1 分钟内必见。也别把「刚恢复但探针还没翻」当成没恢复。要照这套办法自查，先读
-`deploy/lxc/acceptance-phase1.md` §9.1 的三条前提（这是故意的故障注入）：期间不能有 run 在跑，也不能有
+`deploy/lxc/acceptance-phase1.md` §9.1 的四条前提（这是故意的故障注入）：期间不能有 run 在跑，也不能有
 直连宿主的网络挂载；审计里会留下与真事故同形的 `reconcile_failed` 行（演练写 `Invalid argument`、宿主
 真坏是 `Timeout`）且删不掉（`audit_log` 有 append-only 触发器）；若环境配了告警投递，`pve-ci watch`
 每 5 分钟一跳，只有某一跳落在降级窗口内才投一条，同一次持续故障按 `--repeat`（默认 6 小时）去重，

@@ -36,7 +36,7 @@
 | 12-28 11:02:48–49 | 控制器 CT（`onboot: 1`，随宿主起来）启动；`pve-ci.service` 冷启动（`ExecMainStartTimestamp` 03:02:49Z、`NRestarts=0`） |
 | 12-28 11:02:50–52 | 启动期的 mirror 探针写 `mirror_probe ok`（03:02:50Z）；新进程首轮收敛成功，按审计里未关的事故补 `reconcile_recovered`（03:02:52Z，`internal/worker/worker.go:851-855` 的「重启后补关」分支） |
 | 12-28 11:02:52 | 排队中的 run 被认领（`startedAt` 03:02:52Z）；11:06:11 结束 `passed` |
-| 12-28 17:30–17:40 | 在 CT110 内用 blackhole 路由做两轮「降级→同进程自动恢复」演练（进程未重启），补上 §8.3 第 5 项的另一半，见 `acceptance-phase1.md` §9.1 |
+| 12-28 17:30–17:40 | 在 CT110 内用 blackhole 路由做两轮「降级→同进程自动恢复」演练（进程未重启），补上 `acceptance-phase1.md` §8.3 第 5 项的另一半，见 `acceptance-phase1.md` §9.1 |
 
 ## 根因（宿主侧）
 
@@ -96,8 +96,8 @@
   任意时刻打一次都会看到 `degraded:true`。12-26 19:02–19:24 那串拒绝记录（3 条 `authenticate denied`
   与 1 条 `list_clusters denied`）与状态面无关：前者是匿名拒绝，后者是**已过鉴权**后的 403
   `org admin required`（`internal/server/handlers_runs.go:597`），只说明当时有人跑需要管理员的动词、
-  没人跑 `info`。告警通道按维护者决定不接，日常可见面只有 `pve-ci info` 与 watch 的 journal——
-  这是接受了的监测方式；但「排障第一步就是无凭据探针」这条得写进手册（已加进
+  没人跑 `info`。本部署的可见面只有 `pve-ci info` 与 watch 写进本机 journal 的 findings（没有出机器
+  的投递）——这是定下来的监测方式；但「排障第一步就是无凭据探针」这条得写进手册（已加进
   `docs/operations.md` §1）。
 - 已部署的 0.1.3 只给 `degraded:true` 不给原因，要翻 `pve-ci audit --server` 的 `reconcile_failed`
   才看到 `(stderr: Timeout, …)`；而 audit 需要 org 管理员、只回最近 200 行，长时间降级后最早那条
@@ -118,7 +118,7 @@
 | `pve-ci logout --offline`（PR #6，合并 `47a2c22`） | 已合 main，未发版 |
 | `install.md` §6/§8 两处修正 + acceptance §8（PR #7，合并 `7c0c713`） | 已合 main，未发版 |
 | 宿主恢复后补验：真 VM 全程、`vmbr-ci`/网关、wrapper 受限面、DB→500（登录写路径） | 已补，见 `acceptance-phase1.md` §9 |
-| §8.3 第 5 项「降级→自动恢复」 | 已闭合：「重启后补关」由 12-28 宿主重启实测，「同进程不重启自动清降级」由 12-28 两轮 blackhole 路由实测（进程未重启），另有单测——见 `acceptance-phase1.md` §9.1 |
+| `acceptance-phase1.md` §8.3 第 5 项「降级→自动恢复」 | 已闭合：「重启后补关」由 12-28 宿主重启实测，「同进程不重启自动清降级」由 12-28 两轮 blackhole 路由实测（进程未重启），另有单测——见 `acceptance-phase1.md` §9.1 |
 | `selftest.sh` sudoers 检查继承 stdin | 本次修掉（`</dev/null` + 守卫） |
 | `docs/operations.md` 补 `degraded` 排查入口，并把「排障第一步是无凭据的 `pve-ci info` / `/readyz`」写成明文；修正 nightly 的投递说法与 `deploy/pve-host/README.md` 的 selftest 覆盖范围 | 本次补（不需要发版） |
 | 生产控制器升级到带 `degradedReason` 的构建 | 属发版后动作（升级即验证），不构成发版前置；是否发版由维护者定（12-27 口径「暂不发，还没验证完」） |
@@ -144,8 +144,9 @@
   证据在 run 上——`pve-ci run get` 的 `verdict.failureClass=queue_refused`（`run wait` 退 22），
   run id 见 `acceptance-phase1.md` §9.1。
 - 同进程自愈演练（12-28，CT110 内；下面的 205/206/207/208 是 `audit_log.id`，`pve-ci audit --server`
-  不回 id 字段。取 id 用库属主的只读连接，SQL 一起给全——root 以 `file:…?mode=ro` 打开生产 WAL 库
-  有把重建的 `-shm`/`-wal` 留成 root 属主的尾部风险，`-readonly` 也不需要 `-shm` 可写）：
+  不回 id 字段。取 id 用库属主的只读连接，SQL 一起给全——用 `sudo -u pve-ci` 是**最小权限**：诊断只要
+  读，就不该动用能写整个状态目录的身份。换写法本身不省风险：CT110 的 sqlite 3.40.1 实测 `-readonly`
+  与 `file:…?mode=ro` 行为一致，两者都 rc=0 并都会重建 `-shm`）：
   `pct exec 110 -- sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db "SELECT id,at,action,result FROM audit_log WHERE action LIKE 'reconcile%' ORDER BY id DESC LIMIT 10;"`
   审计 205/206（`reconcile_failed` 09:30:54Z → `reconcile_recovered` 09:33:56Z）与 207/208
   （09:39:04Z → 09:40:06Z）；`/readyz` 打点加路由 09:38:11Z → 53 秒后 `degraded:true`、撤路由
@@ -162,9 +163,9 @@
   `/var/log/journal/<boot-id>/` 里用户态与内核 `.journal` 文件的 mtime（未做）——
   `--since "2026-12-28 10:59:00"` = 8,906,979（与整 boot 同数）、
   `--since "2026-12-28 10:00:00" --until "2026-12-28 10:59:00"` = 0、
-  `--since "2026-12-28 00:00:00" --until "2026-12-28 10:00:00"` = 0 —— 卡死期间（08:28–10:59）一条
-  内核日志都没落盘；该 boot 第一条 ≥10:59:00 的内核条目打在 **10:59:44**，最后一条在 11:01:26，
-  即 890 万行全挤在这 102 秒里。另有 `systemctl list-timers` 的「上次激活」、`last -a -F`、
+  `--since "2026-12-28 00:00:00" --until "2026-12-28 10:00:00"` = 0 —— 也就是**整个 boot 除了最后那
+  102 秒，一条内核日志都没落盘**（卡死从 08:28 起，含卡死前的几个小时同样是 0）；第一条
+  ≥10:59:00 的内核条目打在 **10:59:44**，最后一条在 11:01:26，890 万行全挤在这 102 秒里。另有 `systemctl list-timers` 的「上次激活」、`last -a -F`、
   `ls -la /etc/systemd/system/`（slice 与 drop-in 的 mtime）、`free`/`vmstat` 当前无 OOM。
 - 控制器容器：`pct config 110`（`onboot: 1`）、`systemctl show pve-ci.service
   -p ExecMainStartTimestamp -p NRestarts`、`journalctl -u pve-ci-watch.service`（12-27 12:01:48Z 的

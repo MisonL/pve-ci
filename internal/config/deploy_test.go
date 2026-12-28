@@ -1024,12 +1024,20 @@ func parseNFTChains(active string) map[string][]string {
 // wrapperRunsBlind 报告这一行是否存在「把 wrapper（"$HOST"）放在执行位上、却没给它供给
 // stdin」的简单命令。wrapper 对非成帧动词会读满一段 stdin（pve-ci-host 里的
 // `head -c 1048577`），调用方不给 `</dev/null` 也不接管道时，它会在无人写入的 stdin 上挂着。
-// 判法：整行注释不算；先把行按引号**外**的简单命令分隔符（`;`、`|`、`&&`、`||`、`(`、`{`、
-// `)`、`}`）切段——引号内的括号不算分隔，所以 `echo "… (sudo -n $HOST …)"` 这类提示文本
-// 不会被切开；再逐段丢掉头部的控制字（if/then/…）、前缀命令（sudo/runuser/env/timeout/…）
-// 及其选项、`NAME=value` 赋值——剩下的第一个词正好是 "$HOST" 才算执行；该段若来自管道
+// 判法：整行注释不算；先把行按引号**外**的简单命令分隔符（`;`、`|`、`||`、`&&`、单独的 `&`、
+// `(`、`)`、`{`、`}`）切段——引号内的括号不算分隔，所以 `echo "… (sudo -n $HOST …)"` 这类提示文本
+// 不会被切开（整段带引号的串是一个词，首词是 `echo`）；再逐段丢掉头部的控制字（if/then/…）、
+// 前缀命令（sudo/runuser/env/timeout/command/…）及其选项、`NAME=value` 赋值——剩下的第一个词是
+// wrapper（`"$HOST"`、`$HOST`、`${HOST}`，或安装路径 `…/pve-ci-host`）才算执行；该段若来自管道
 // （前一段以单个 `|` 结尾）或段内有 `<` 重定向，就算 stdin 已供给。
 // 这样 `sed -n '…' "$HOST"`（把 wrapper 当文件读来取常量）不会被误判成执行。
+//
+// 已知边界（都是有意接受的方向，动这里要同步改 TestWrapperStdinDetection 的表测）：
+//   - 漏判：引号内的间接执行不解析，`bash -c '… "$HOST" …'`、`sh -c`、`eval` 都不判。
+//     selftest 现在没有这种写法；要加新用例就把命令写在脚本里，别写进 `-c` 串。
+//   - 误红（保守方向，宁可多报）：函数级/循环级重定向（`check() { … "$HOST" …; } </dev/null`、
+//     `for …; do … "$HOST"; done </dev/null`）里 `</dev/null` 落在别的段上，会被判成没供给；
+//     跨行管道（上一行以 `|` 结尾）看不见，同样误红。两种都靠把重定向写在同一行的同一命令上避开。
 func wrapperRunsBlind(line string) bool {
 	if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
 		return false
@@ -1046,7 +1054,8 @@ func wrapperRunsBlind(line string) bool {
 var wrapperPrefixWords = map[string]bool{
 	"if": true, "then": true, "else": true, "elif": true, "while": true, "until": true,
 	"do": true, "for": true, "time": true, "!": true, "sudo": true, "runuser": true,
-	"env": true, "timeout": true, "nohup": true,
+	"env": true, "timeout": true, "nohup": true, "command": true, "builtin": true,
+	"exec": true, "setsid": true,
 }
 
 // shellSeg 是一行里的一段简单命令。
@@ -1129,7 +1138,19 @@ func shellSegments(line string) []shellSeg {
 	return segs
 }
 
-// commandIsWrapper 在一条简单命令的词序列里找首个真正的命令词，判断它是不是 "$HOST"。
+// isWrapperToken 报告一个词是否指向 wrapper 本身：变量写法（带不带引号、`${HOST}`）或安装路径。
+// 引号在切词时保留原样，所以三种变量形态要分别认；字面路径按后缀认，避免把 `/usr/local/sbin/pve-ci-host`
+// 写成第二个常量后守卫看不见。
+func isWrapperToken(tk string) bool {
+	t := strings.Trim(tk, `"'`)
+	switch t {
+	case "$HOST", "${HOST}", "$WRAPPER", "pve-ci-host", "$WRAPPER_PATH":
+		return true
+	}
+	return strings.HasSuffix(t, "/pve-ci-host")
+}
+
+// commandIsWrapper 在一条简单命令的词序列里找首个真正的命令词，判断它是不是 wrapper。
 func commandIsWrapper(toks []string) bool {
 	skipOptArg := false
 	for _, tk := range toks {
@@ -1137,7 +1158,9 @@ func commandIsWrapper(toks []string) bool {
 		case skipOptArg: // 上一个词是需要取值的选项（-u pve-ci）
 			skipOptArg = false
 			continue
-		case tk == `"$HOST"` || tk == "$HOST" || tk == "${HOST}":
+		case strings.Contains(tk, "=") && !strings.HasPrefix(strings.Trim(tk, `"'`), "$"):
+			continue // NAME=value 赋值前缀——必须先于 wrapper 判定，否则 `HOST=…/pve-ci-host` 会被当成执行
+		case isWrapperToken(tk):
 			return true
 		case strings.HasPrefix(tk, "-"):
 			if tk == "--" {
@@ -1145,8 +1168,6 @@ func commandIsWrapper(toks []string) bool {
 			}
 			skipOptArg = tk == "-u" || tk == "--user" || tk == "-g" || tk == "--group"
 			continue
-		case strings.Contains(tk, "=") && !strings.HasPrefix(tk, "$"):
-			continue // NAME=value 赋值前缀
 		case wrapperPrefixWords[tk]:
 			continue
 		}
@@ -1172,7 +1193,13 @@ func TestWrapperStdinDetection(t *testing.T) {
 		`probe() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; }`,
 		`if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1; then`,
 		`out=$(SSH_ORIGINAL_COMMAND=$verb "$HOST" 2>/dev/null)`,
-		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`, // 不带引号也算执行
+		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`,        // 不带引号也算执行
+		`SSH_ORIGINAL_COMMAND=qm-list /usr/local/sbin/pve-ci-host >/dev/null 2>&1`, // 字面安装路径
+		`command SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`,             // 前缀命令也要剥掉
+		`"$HOST" >/dev/null 2>&1 | wc -l`,                                          // wrapper 是生产者时确实没供给 stdin，判红是对的
+		// 保守方向的误红，写在这里当边界钉住：重定向落在函数/循环上而不是同一行的同一命令。
+		`check() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; } </dev/null`,
+		`for v in qm-list; do SSH_ORIGINAL_COMMAND=$v "$HOST" >/dev/null 2>&1; done </dev/null`,
 	}
 	// stdin 已供给：管道、`</dev/null`。
 	supplied := []string{
@@ -1183,6 +1210,7 @@ func TestWrapperStdinDetection(t *testing.T) {
 	// 这些都不算执行：注释、把 wrapper 当文件读、以及只提到变量名的提示文本。
 	notExec := []string{
 		`# 说明：SSH_ORIGINAL_COMMAND 与 "$HOST" 的组合`,
+		`HOST=/usr/local/sbin/pve-ci-host`, // 赋值不是执行（字面路径规则必须先让位给赋值判定）
 		`grep -c SSH_ORIGINAL_COMMAND "$HOST" >/dev/null`,
 		`grep -q SSH_ORIGINAL_COMMAND "$HOST" && echo "verb 表已注入"`,
 		`TEMPLATE_VMID=$(sed -n 's/^TEMPLATE_VMID=\([0-9][0-9]*\).*/\1/p' "$HOST" 2>/dev/null)`,
@@ -1203,6 +1231,18 @@ func TestWrapperStdinDetection(t *testing.T) {
 	for _, l := range notExec {
 		if wrapperRunsBlind(l) {
 			t.Errorf("should NOT be flagged: %q", l)
+		}
+	}
+	// 明确记录的漏判边界：引号内的间接执行不解析，所以这三条「把命令塞进 `-c`/eval 串」的写法
+	// 现在不判——判据只覆盖脚本里直接写的调用。别把它读成安全：selftest 里要新增调用就直接写在
+	// 脚本里（blind 组里那些形态都会红），这也是函数注释里列的第一条边界。
+	for _, l := range []string{
+		`bash -c 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+		`sh -c 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+		`eval 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+	} {
+		if wrapperRunsBlind(l) {
+			t.Errorf("documented limit: indirect exec inside quotes should not be flagged: %q", l)
 		}
 	}
 }
