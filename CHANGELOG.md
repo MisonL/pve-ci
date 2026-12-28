@@ -39,13 +39,16 @@
   `</dev/null`）。判据是按引号外的 `;`、`|`、`||`、`&&`、单独的 `&`、`(`、`)`、`{`、`}` 切成简单命令，
   去掉前导控制字与 `sudo`/`runuser`/`env`/`timeout`/`nice`/`ionice`/`stdbuf`/`command` 等前缀命令及其
   选项与数字或带时间单位的位置操作数（`timeout 5`、`timeout 30s`、`timeout 0.5`、`timeout 1m30s` 都算）、`NAME=value` 赋值后，
-  首个命令词是 wrapper（`"$HOST"`、`$HOST`、带引号或不带引号的 `${HOST}`、`!"$HOST"` 或安装路径
+  首个命令词是 wrapper（`"$HOST"`、`$HOST`、带引号或不带引号的 `${HOST}`、`!"$HOST"`、`$WRAPPER`/
+  `$WRAPPER_PATH`，或安装路径
   `…/pve-ci-host`）才算执行——所以
   `sed -n '…' "$HOST"`、`grep -q … "$HOST"`（把 wrapper 当文件读）与 `echo "… (sudo -n $HOST …)"` 这类
   提示文本都不判。已知边界写进函数注释并用表测钉住：引号内的间接执行（`bash -c '… "$HOST" …'`、`sh -c`、
   `eval`）**不判**，运行时生成脚本再执行（`printf … > t.sh; bash t.sh`）同样**不判**，
   前缀命令表没列名的命令也不剥，带修饰的参数展开（`${HOST#x}`）不认，位置操作数只认数字形状（`5`、`0.5`、`30s`、`1m30s`）；
   函数级/循环级重定向、跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可），
+  `xargs -I{} "$HOST" {}` 也误红且**避不开**（`{`/`}` 本来就是分隔符，同行加 `</dev/null` 仍判红，
+  12-28 实测并已作为用例钉住）；
   表内前缀命令跟选项时不分语义，`command -v "$HOST"` 这类「查路径」也会被读成执行（改用
   `test -x <字面路径>`）。
   只钉那一行挡不住下一个同类调用（注入带引号、不带引号、字面路径三种无 stdin 调用都会红，还原后复验为绿）。
@@ -91,7 +94,9 @@
   §9.1 记下注入/撤除的命令形状与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变；那一块是复评后加固的
   版本，不是 12-28 的逐字原文），并写明四条
   前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、CT 内不能有走宿主
-  那个 IP 的远端挂载（照抄前**在控制器 CT 里**按地址查 `grep -F <pve-host-ip> /proc/self/mountinfo`，
+  那个 IP 的远端挂载（照抄前**在控制器 CT 里**查三条：按地址 `grep -F <pve-host-ip>`——子串匹配、且只认
+  源写成 IP 的情形；按文件系统类型扫 `mountinfo` 的类型列；按源的形状扫（含 `:` 或 `//`），类型清单在本
+  部署无实例可核、`/proc/filesystems` 里那些网络文件系统全没注册，已在文中标注，
   在宿主上查会假绿）、`audit_log`
   是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同：
   黑洞让 `connect()` 在系统调用层立刻 EINVAL、压根走不到 ssh 的超时，而 12-26 真实卡死从停止写日志到落
@@ -125,7 +130,11 @@
   是 `700 root:root`，紧接着 `runuser -u pve-ci -- sqlite3` 报 `unable to open database file`，改为
   `d=$(runuser -u pve-ci -- mktemp -d)`。两条更正：先前那句「慢 stdin 一定能把
   会话挂住」我当时并没有验证存活（改成 `kill -0` 才算），而「root 只读打开会重建 `-wal`」也超出实验范围
-  （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉。降权规则不变，但依据只剩最小权限：
+  （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉；把 dot 命令写错的原因也收窄了——原文
+  「3.40.1 对单参数串里的 dot 命令直接报 `near "."`」把面铺大了，CT110 按三种形态重测：`sqlite3 db
+  ".shell echo A" ".shell echo B"` 与 `sqlite3 db ".shell echo S"` 都正常执行（rc=0），只有跟在 SQL 后面
+  写成 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报那条错（rc=1），我当初踩的是混写那种；机制层面的解释
+  标为推断、没去核 sqlite 源码。降权规则不变，但依据只剩最小权限：
   `-readonly` 要带是因为它挡写路径，与 `-shm` 属主无关；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
   打开的是备份集副本，改为按对象限定。状态目录权限也写正：0700 的属主就是 pve-ci，降权后本来就读得到，
   不是「只有 root 读得到」。
@@ -148,7 +157,9 @@
   服务端不会替你避让，真要错开得改 `OnCalendar`，并连印着这个时间的文字一起改（`install.md` §4 的
   `systemctl enable` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释）——`backupWindow`
   记的是宿主 vzdump 窗口，不要把 nightly 的时间写进它；`systemctl enable --now pve-ci-nightly.timer`
-  那行在 `install.md` §4「启动与客户端」而不是 §1（原注释写 §1，照 §1 找不到那行）；幂等实现改为引用
+  那行在 `install.md` §4「启动与客户端」而不是 §1（原注释写 §1，照 §1 找不到那行）；清单补上
+  `internal/config/deploy_test.go` 钉着的 `OnCalendar=*-*-* 02:30:00` 字面断言（漏改会让 `go test` 红）；
+  幂等实现改为引用
   `internal/store` 的 `CreateRun`/`ErrIdempotencyConflict` 与 server 侧 runs handler，不再留裸行号、
   也不指向 CHANGELOG。
 - **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺

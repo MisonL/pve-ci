@@ -1043,7 +1043,9 @@ func parseNFTChains(active string) map[string][]string {
 //     跨行管道（上一行以 `|` 结尾）看不见，同样误红；`xargs -I{} "$HOST" {}` 因 `{`/`}` 是分隔符也会
 //     被判红；表里列过的前缀命令后面跟**选项**时不区分语义，`command -v "$HOST"`（查路径，没执行）
 //     会被读成执行——所以别用 `command -v` 探 wrapper，改用 `test -x <字面路径>`。
-//     前三种靠把重定向写在同一行的同一命令上避开。
+//     前两种（函数级/循环级重定向、跨行管道）靠把重定向写在同一行的同一命令上避开；`xargs -I{}`
+//     这条避不开——`xargs -I{} "$HOST" {} </dev/null` 仍判红（12-28 实测），因为 `</dev/null` 会落到
+//     切出来的另一段上，大括号本身也已被当成分隔符。
 //   - 位置操作数只认数字形状（`5`、`0.5`、`30s`）：`timeout` 之后跟非数字参数（自定义变量名等）
 //     仍会当命令词处理而漏判。
 func wrapperRunsBlind(line string) bool {
@@ -1282,6 +1284,8 @@ func TestWrapperStdinDetection(t *testing.T) {
 		`command -v "$HOST" >/dev/null`, // command 在表里、`-v` 被当选项剥掉 → 把「查路径」读成「执行」
 		`check() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; } </dev/null`,
 		`for v in qm-list; do SSH_ORIGINAL_COMMAND=$v "$HOST" >/dev/null 2>&1; done </dev/null`,
+		// xargs 这条即使把重定向写在同一行也避不开：`{`/`}` 是分隔符，`</dev/null` 落在切出来的另一段。
+		`xargs -I{} SSH_ORIGINAL_COMMAND=qm-list "$HOST" {} </dev/null`,
 	}
 	// stdin 已供给：管道、`</dev/null`。
 	supplied := []string{

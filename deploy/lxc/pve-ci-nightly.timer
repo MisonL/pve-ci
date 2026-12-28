@@ -12,7 +12,9 @@ Description=Daily pve-ci nightly regression trigger
 # 错开见 install.md §4 的 `backupWindow` 那段：那一行只是给 v1 preflight 用来「说清窗口」，服务端不会
 # 替你避让，真要错开得改这里的 `OnCalendar`。改的时候要连印着这个时间的文字一起改——`install.md` §4
 # 的 `systemctl enable --now` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释都写着
-# 02:30，别只改 unit 让文档各说一套；`backupWindow` 记的是**宿主 vzdump** 的窗口，不要把 nightly 的
+# 02:30，别只改 unit 让文档各说一套；`internal/config/deploy_test.go` 里的 `pve-ci-nightly.timer` 断言
+# 也钉着 `OnCalendar=*-*-* 02:30:00` 这个字面值，漏改它 `go test` 会红（不是静默不一致，但会挡住提交）；
+# `backupWindow` 记的是**宿主 vzdump** 的窗口，不要把 nightly 的
 # 时间写进那里（install.md §4 就是提醒别把两者混成一段）。
 OnCalendar=*-*-* 02:30:00
 RandomizedDelaySec=5min

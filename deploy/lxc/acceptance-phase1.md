@@ -476,14 +476,21 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 
   两个 `NOT seen` 分支都不是「没自愈」的判据，但要先分清是哪一条，查的东西不一样。**degraded 那条**先
   确认注入有没有生效：`pct exec 110 -- ip route show type blackhole` 应列出 `blackhole <pve-host-ip>`
-  （`ip route add` 时写的 `/32` 不会回显——内核按主机路由省掉前缀长度；CT110 上用 `unshare -n` 在临时网络
-  命名空间里 `ip route add blackhole 192.0.2.3/32` 后，这条命令回的是 `blackhole 192.0.2.3`）。没有这一行就是
-  没加上（注意这条命令即使没有任何 blackhole 路由，退出码也仍是 0，别拿退出码当「有条目」——同
-  `docs/operations.md` §1 里 journalctl 那条坑）。路由确实生效而 `/readyz` 的 `degraded` 仍是 `false`，
-  再查 `pve-ci audit --server` 有没有 `reconcile_failed`（`internal/worker/worker.go:828`）。
+  （`ip route add` 时写的 `/32` **不回显**，但那是 iproute2 的打印行为、不是内核把前缀缩了——12-28 在
+  CT110 用 `ip netns add` 建的一次性命名空间里实测：`blackhole 192.0.2.5/32` 打出来是 `blackhole
+  192.0.2.5`，IPv6 的 `blackhole 2001:db8::5/128` 同样不印 `/128`；而 `ip route get 192.0.2.5` 报
+  `Invalid argument`（命中黑洞）、`ip route get 192.0.2.6` 报 `Network is unreachable`（不命中），
+  说明前缀功能上仍是 32）。没有这一行就是没加上（注意这条命令即使没有任何 blackhole 路由，退出码也仍是
+  0，别拿退出码当「有条目」——同 `docs/operations.md` §1 里 journalctl 那条坑）。路由确实生效而
+  `/readyz` 的 `degraded` 仍是 `false`，再查 `pve-ci audit --server` 有没有 `reconcile_failed`
+  （`internal/worker/worker.go:828`）。
   **recovery 那条**才是「再等等」：观察循环是 90 次 × 1 秒（约 100 秒），而恢复可能要过若干个 tick
   （见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server` 有没有
   `reconcile_recovered`。本次实跑没走到这两条分支（degraded 在 53 秒、recovered 在 63 秒被看到）。
+  读这两行还有个坑：两个循环在 `probe` 失败时会提前 `break`，随后照样打印 `… NOT seen in 90 probes`
+  ——那句只是「没看到目标状态」的兜底文案，真打出来时**别按 90 次去算时长**，先看它前面有没有
+  `probe failed (TLS? curl missing?)`；有就说明探针本身已经不通（证书、curl 缺失或 `/readyz` 换了形状），
+  跟降级有没有发生是两件事。
 
   第 2 轮的输出：`add 2026-12-28T09:38:11Z`、`degraded-seen 2026-12-28T09:39:04Z after 53s`、
   `del 2026-12-28T09:39:04Z`、`recovered-seen 2026-12-28T09:40:07Z after 63s`。**53/63 秒是一个收敛
@@ -520,18 +527,31 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   2. **没有走宿主那个 IP 的远端挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
      本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），本地路径、不经网络，所以这次没踩到这条。换环境
      照抄前先查，**要在控制器 CT 里查、不是在宿主上查**（远端挂载在 CT 自己的 mount namespace，宿主上跑
-     同样的命令查的是宿主那张表，会假绿）：主判据按地址找——
-     `pct exec 110 -- grep -F "<pve-host-ip>" /proc/self/mountinfo`，非空就说明有挂载走那个 IP，那就别在
-     生产上做这条演练。**它只认挂载源写成 IP 的情形**：`gluster1:/vol`、`ceph-node:/rbd` 这类写主机名的
-     源、以及 lustre 的 NID 串，两条判据都抓不到，所以还得靠下面那条把类型看全（源是主机名时先反解成地址
-     再比）。辅判据按文件系统类型扫（别拿整行 grep 凑，挂载点里出现 `fuse` 不算）：
+     同样的命令查的是宿主那张表，会假绿）。三条判据叠着用，单独哪一条都会漏——
+     **① 按地址找**：`pct exec 110 -- grep -F "<pve-host-ip>" /proc/self/mountinfo`，非空就说明有挂载走
+     那个 IP，别在生产上做这条演练。两条口径要写清：它是**子串**匹配，宿主 IP 是 `192.0.2.5` 时
+     `192.0.2.55:/vol` 那行也算命中（CT110 上用合成行实测 `-F` 命中 2 行、`-Fw` 命中 1 行；方向保守，
+     宁可多停，要严格就换 `-Fw`）；而且它**只认挂载源写成 IP 的情形**，源写成主机名（`gluster1:/vol`、
+     `ceph-node:/rbd`）或 lustre 的 NID 串时这一条抓不到，得先把主机名反解成地址再比。
+     **② 按文件系统类型扫**（别拿整行 grep 凑，挂载点里出现 `fuse` 不算）：
      `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $5}' /proc/self/mountinfo`
      ——`-` 后第一个字段是类型，第 5 列才是挂载点（第 4 列是挂载在源文件系统内的 root，lxcfs 那些行两者
-     恰好一样、看着没错，tmpfs 的 `/.lxc-boot-id` 对 `/proc/sys/kernel/random/boot_id` 就露馅了），列出
-     「类型 挂载点」后看有没有 `nfs`/`nfs4`/`cifs`（SMB 在 mountinfo 里就是这个类型名）/`virtiofs`/`9p`/
-     `fuse.sshfs`，以及 `ceph`/`glusterfs`/`lustre` 这三个名字。CT110 上这条会连打 10 行 `fuse.lxcfs`
-     （LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，按上面的清单不算命中，但别被它的条数吓到）。
-     两条边界：先确认 CT 里这个文件读得到——`pct exec 110 -- sh -c 'wc -l < /proc/self/mountinfo'`
+     恰好一样、看着没错，tmpfs 的 `/.lxc-boot-id` 对 `/proc/sys/kernel/random/boot_id` 就露馅了）。列出来
+     后看有没有走网的类型：`nfs`/`nfs4`/`cifs`/`smb3`/`virtiofs`/`9p`/`fuse.sshfs`，以及
+     `ceph`/`glusterfs`/`lustre`。`smb3` 是真存在的类型名（man8 `mount.cifs` 写明 `mount.smb3` 传的文件系统
+     类型就是 `smb3`，kernel 4.18 起），`cifs` 仍是常见那个，两个都要看。**这张表是按内核与手册页写的，
+     本部署一个都核不了**：CT110 的 `/proc/filesystems` 里这些类型全没有（12-28 实测，只有 ext4/xfs/zfs/
+     squashfs/vfat/fuse 那一族），说明对应模块在这台机器上根本没注册——换到你自己的 CT 上先拿 ③ 交叉一遍，
+     别只信表里的名字。CT110 上这条会连打 10 行 `fuse.lxcfs`（LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主
+     网络无关，按上面的清单不算命中，但别被它的条数吓到）。
+     **③ 按挂载源的形状扫**，这条不依赖你认不认识类型名：网络挂载的源普遍带 `:`（`host:/vol`、ceph 的
+     `fsid:/path`、lustre 的 NID）或 `//`（cifs 的 `//srv/share`）——
+     `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") if (index($(i+2), ":") > 0 || index($(i+2), "//") > 0) print $(i+1), $(i+2)}' /proc/self/mountinfo`，
+     CT110 实测 0 命中（本地行的源是 `/dev/mapper/pve-vm--110--disk--0`、`lxcfs`、`none`、`udev` 这一类）。
+     两个坑：别把它简化成 `grep ":" /proc/self/mountinfo`——每行的 major:minor 字段本来就含冒号（如
+     `0:46`），那样每行都算命中；而 `9p`/`virtiofs` 的源写的是标签或路径（本机没有实例可核，按内核文档的
+     写法讲），不含上面两个形状时还得靠 ② 兜。
+     最后两条边界：先确认 CT 里这个文件读得到——`pct exec 110 -- sh -c 'wc -l < /proc/self/mountinfo'`
      要有行数（注意 `<` 必须放在 CT 内执行的那层，写在 `pct exec …` 后面会被宿主 shell 先接走）；文件读不到时
      `grep` 以 exit 2 结束，空输出既可能是「没有远端挂载」也可能是「没读到内容」，分不清就别动手。
   3. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
@@ -644,8 +664,13 @@ rmdir "$d"                               # 只删空目录；删不掉就说明�
 ```
 
 `stat` 那两行的对比说明 chown 只发生在 sqlite 走上面那两个调用点的地方，不是目录继承来的。两点边界：
-早先我改用 `.shell sleep` 想把会话挂住，那是错的——CT110 的 3.40.1 对单参数串里的 dot 命令直接报
-`Error: in prepare, near ".": syntax error`，会话立刻就退了，那几组读数没有存活判据；另外
+早先我改用 `.shell sleep` 想把会话挂住，那是错的，但**错因我上一稿写宽了**——不是「3.40.1 不执行单参数串
+里的 dot 命令」。12-28 在 CT110（同款 3.40.1）按三种形态重测：`sqlite3 db ".shell echo A" ".shell echo B"`
+（每个 dot 各占一个参数）回显 `A`、`B`，rc=0；`sqlite3 db ".shell echo S"`（整串就一条 dot）同样执行，
+rc=0；只有把 dot 跟在 SQL 后面写成 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报
+`Error: in prepare, near ".": syntax error`、rc=1。我当初踩的就是最后这种混写形态（机制上像是 dot 只在
+整行以 `.` 开头、前面没有 SQL 时才被 shell 分发——**这句是从上面三组结果推的，没去核 sqlite 源码**）。
+所以那几组读数没有存活判据，得换成上面这种慢 stdin；另外
 「root 只读打开会重建 `-wal`」这句我删掉了，
 当时只删了 `-shm`、读到的 `-wal` 是上一步读写会话留下的，不能作为只读路径的结论（要给只读路径下结论，
 得先同时删掉 `-shm` 与 `-wal` 再开一次只读会话——本轮没做，就不写）。
