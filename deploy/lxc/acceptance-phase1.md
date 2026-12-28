@@ -570,9 +570,11 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
      `f=$(mktemp); printf '%s\n' '433 423 0:46 /proc/cpuinfo /proc/cpuinfo rw,relatime - fuse.lxcfs lxcfs rw' '120 61 0:45 / /mnt/nfs rw,relatime - nfs4 192.0.2.9:/vol rw' '121 61 0:46 /vol /mnt/gl rw,relatime - fuse.glusterfs gluster1:/vol rw' '122 61 0:47 / /mnt/cifs rw,relatime - cifs //srv/share rw' > "$f"`
      然后把上面两条 awk 的 `/proc/self/mountinfo` 换成 `"$f"`。**这三步要在同一层 shell 里连着执行**：先
      `pct exec 110 -- bash` 进 CT，跑上面那条 setup，再跑**去掉 `pct exec 110 --` 前缀**的两条 awk，完事
-     `rm -f "$f"`。别在宿主建文件、再带 `pct exec` 跑 awk——`"$f"` 在宿主那层就展开了，CT 里没有这个文件，
-     awk 会报 `awk: fatal: cannot open file …`（12-28 在 CT110 的 mawk 上实测，exit 2，不是静默空输出）；
-     反方向（CT 里建、回宿主跑）同样对不上。12-28 在 CT110 的 **mawk 1.3.4**
+     `rm -f "$f"`。别在宿主建文件、再带 `pct exec` 跑 awk——`"$f"` 在宿主那层就展开了，CT 里没有这个文件：
+     CT110 的 mawk 报 `awk: cannot open <路径> (No such file or directory)`、宿主 gawk 报
+     `awk: fatal: cannot open file '<路径>' for reading: No such file or directory`，**两边措辞不同但都
+     exit 2**（12-29 两侧各实测一次），不是静默空输出；反方向（CT 里建、回宿主跑）同样对不上。
+     12-28 在 CT110 的 **mawk 1.3.4**
      上实测（三步连着在 CT 内跑）：
      ② 打四行 `fuse.lxcfs /proc/cpuinfo`、`nfs4 /mnt/nfs`、`fuse.glusterfs /mnt/gl`、`cifs /mnt/cifs`；
      ③ 打三行 `nfs4 192.0.2.9:/vol`、`fuse.glusterfs gluster1:/vol`、`cifs //srv/share`（本地那行不命中）。
@@ -695,8 +697,10 @@ rmdir "$d"                               # 只删空目录；删不掉就说明�
 `sqlite3 db ".shell echo A" ".shell echo B"`（每个 dot 各占一个参数）回显 `A`、`B`，rc=0；
 `sqlite3 db ".shell echo S"`（整串就一条 dot）同样执行，rc=0；只有把 dot 跟在 SQL 后面写成
 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报 `Error: in prepare, near ".": syntax error`、rc=1。
-本机 macOS 的 sqlite **3.51.0** 上混写形态同样报错 rc=1、单 dot 形态同样执行 rc=0（12-28 复测），
-两个版本 × 三种形态表现一致，别把它记成版本行为。我当初踩的就是最后这种混写形态（机制上像是 dot 只在
+本机 macOS 的 sqlite **3.51.0** 上把同样三种形态各测一遍（12-29 复测）：两个 dot 各占一个参数 → 回显
+`A`、`B`，rc=0；整串一条 dot → 执行，rc=0；跟在 SQL 后面混写 → 报同一条 `Error: in prepare, near ".":
+syntax error`、rc=1（那一次混写用的是 `SELECT count(*) FROM a`，结果行 `2` 先打出来，dot 那步才失败）。
+两个版本 × 三种形态六格表现一致，**别把它记成版本行为**。我当初踩的就是最后这种混写形态（机制上像是 dot 只在
 整行以 `.` 开头、前面没有 SQL 时才被 shell 分发——**这句是从上面三组结果推的，没去核 sqlite 源码**）。
 所以那几组读数没有存活判据，得换成上面这种慢 stdin；另外
 「root 只读打开会重建 `-wal`」这句我删掉了，
@@ -730,7 +734,10 @@ curl --cacert /etc/pve-ci/server.crt -X POST https://<hostname -f>:8165/v1/login
 
 → **HTTP 500** `{"code":"internal","message":"internal error"}`，用时 5.26s；`server.log`（在
 `/var/lib/pve-ci/logs/`）记 `login /v1/login: database is locked (5) (SQLITE_BUSY)`；锁释放后再登录
-200（0.26s）。这段要**在有 tty 的容器 shell 里直接执行**（`pct exec -i 110 -- bash` 交互粘贴），两条真实
+200（0.26s）。这段要**在有 tty 的容器 shell 里直接执行**（`pct exec 110 -- bash` 交互粘贴，或
+`pct enter 110`；**`pct exec` 没有 `-i` 选项**，写成 `pct exec -i 110 -- …` 会被 pct 自己拒掉——宿主实测
+`400 unable to parse option`、exit 255。要点是外层那条 ssh 本身要带 tty：`pct exec` 只是继承 stdin，
+非交互 ssh 里进去 `tty` 回 `not a tty`、`ssh -t` 进去才拿到 `/dev/pts/N`，12-29 两侧都实测过），两条真实
 坏法要避开：一是从宿主 `pct exec 110 -- bash -c '…'` 或非交互 ssh 投进来，**没有 tty** → `read -rs`
 立刻读到 EOF、返回非零 → 后面的 `printf` 不执行 → 请求体是 0 字节 → 服务端在解码那步就失败，回
 **400 `bad_request`**（`internal/server/server.go:534-541` 的 `rejectJSON`）而不是要验的 500——
