@@ -36,7 +36,10 @@ pve-ci v3 一期除控制器 LXC（见 `deploy/lxc/install.md`）外，还要准
 
 4. 自检：以 root 在宿主上跑 `bash deploy/pve-host/selftest.sh [vmid]`（默认 950，需 `python3`）。
    它覆盖 wrapper 各动词正/负向、sudoers `env_keep` 链路、镜像/ISO 临时文件往返（文件名带时间戳，
-   正常/异常退出都会清理），并断言 `exposure-probe` 在缺路由时失败关闭。
+   正常/异常退出都会清理）。selftest 里的 `exposure-probe` 只有「网段外 IP 被拒」一条；缺路由的
+   失败关闭由 Go 契约测试覆盖（`internal/pvetransport/scripts_contract_test.go` 的
+   `no-route-fails-closed`）。脚本也可以经 stdin 喂给 `bash -s`——sudoers 检查的 wrapper 调用已
+   重定向 stdin（行式动词不关 stdin 会被 wrapper 读走余下的脚本）。
 
 ## Windows 构建机（`build.windowsCI`）
 

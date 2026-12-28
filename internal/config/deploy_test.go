@@ -1048,6 +1048,22 @@ func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 			t.Errorf("selftest.sh missing %q", want)
 		}
 	}
+	// sudoers 那条检查必须关掉 stdin：wrapper 在执行任何行式动词前都会把 stdin 读进参数块直到
+	// EOF，不关就会读走还没执行的脚本（`bash -s` 喂 selftest）或在交互终端上等 Ctrl-D。
+	// 这里只钉「该行含 </dev/null」，不钉整串重定向顺序，等价写法（`</dev/null >…`）不会误红。
+	sudoersChecks := 0
+	for _, line := range strings.Split(selftest, "\n") {
+		if !strings.Contains(line, "runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list") {
+			continue
+		}
+		sudoersChecks++
+		if !strings.Contains(line, "</dev/null") {
+			t.Errorf("selftest.sh sudoers check must close stdin: %q", line)
+		}
+	}
+	if sudoersChecks == 0 {
+		t.Error("selftest.sh sudoers env_keep check disappeared")
+	}
 	for _, bad := range []string{"$'899", "$'950", `"hdd:iso/`} {
 		if strings.Contains(selftest, bad) {
 			t.Errorf("selftest.sh still hardcodes %q instead of wrapper constants / $VMID", bad)

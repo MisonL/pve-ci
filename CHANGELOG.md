@@ -28,7 +28,13 @@
   套 `umask 077`（默认 umask 022 落成 0644，而包里有 TLS 私钥与 `reap-hmac.key`）。
   `deploy/lxc/acceptance-phase1.md` 新增 §8：无宿主验证的逐节结果，以及 §6.2「真机验收待补」
   五行里四行的真实 HTTP 证据（415 `unsupported_media_type`、400 `archive_too_large`、
-  403 跨项目 tarSHA、429 + `Retry-After` 与 423 + `Retry-After`）；DB 故障 500 仍未覆盖。
+  403 跨项目 tarSHA、429 + `Retry-After` 与 423 + `Retry-After`）；DB 故障 500 当时未覆盖，12-28 补了
+  登录写路径（§9.4）。
+- **`deploy/pve-host/selftest.sh` 的 sudoers `env_keep` 检查不再继承 stdin**：wrapper 在执行**任何**
+  行式动词前都会先把 stdin 读进参数块（1 MiB 上限）直到 EOF，所以不重定向时交互终端上那句会一直读到
+  Ctrl-D（期间敲的每一行都会让它变成 `extra input line` 失败）；把脚本喂给 `bash -s` 更糟——wrapper
+  会把还没执行的脚本当 stdin 读走，检查误报 FAIL、后面的用例整段不跑（12-28 在宿主上实跑时撞上）。
+  修法是给该调用加 `</dev/null`，并在 `TestPveHostSelftestUsesWrapperConstants` 里按行钉住。
 
 ### Added
 
@@ -49,13 +55,31 @@
 
 - **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
-  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 挂掉、队列
-  停摆一整天）唯一的线索是管理员去翻 `audit --server` 的 `reconcile_failed`，而 `/readyz` 恰恰是没配
-  告警通道时唯一能从机器外面看到的状态面。worker 侧的原因每轮失败刷新、恢复即清空，健康机器上不会
-  挂着过期原因。
+  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 被另一套
+  负载的内核 OOM 循环拖死、队列停摆两天多），唯一的线索是管理员去翻 `audit --server` 的
+  `reconcile_failed`——而 `/readyz` 恰恰是没配告警通道时唯一能从机器外面看到的状态面。worker 侧的
+  原因每轮失败刷新、恢复即清空，健康机器上不会挂着过期原因。
+
+- **事件复盘与验收补录**：`docs/process/2026-12-28-host-wedge-retro.md` 复盘 12-26 的宿主卡死（宿主
+  上另一套负载的 `hostsrv.slice` 里一个 `memory.max=0` 的 transient 单元让内核陷入 memcg-OOM 循环、
+  printk 风暴饿死宿主用户态；控制器降级 50 小时 31 分），并按实测口径写清 12-28 那次恢复是**宿主重启
+  把 CT 带起来后的冷启动补关**（`pve-ci.service` 的 `ExecMainStartTimestamp` 03:02:49Z、`NRestarts=0`，
+  而 `mirror_probe` 只在 server 启动时写一次）。`deploy/lxc/acceptance-phase1.md` 新增 §9：宿主恢复后
+  的生产补验——真 Windows VM 全程 `passed`（`evidence:this-run`、VM 已销毁）、`vmbr-ci` 网关与
+  egress 拦截、`pve-ci-host` wrapper 受限面（selftest 39/39，真实 ssh 一条放行 + 四条拒答）、DB 写锁
+  → 登录 500，以及同进程不重启的「降级→自动清降级」两轮实测（CT110 内 `ip route add/del blackhole`
+  造故障，53 秒 / 63 秒两个方向各翻一次，`MainPID` 全程不变）；§8.3 的五项据此改为逐项判定。
 
 ### Changed
 
+- **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺
+  路由时失败关闭」，但 selftest 里只有一条「网段外 IP 被拒」（`8.8.8.8` 在 `check_ci_ip` 就返回，走不到
+  路由判定）；缺路由的失败关闭实际由 `internal/pvetransport/scripts_contract_test.go` 的
+  `no-route-fails-closed` 用例（父用例 `TestWrapperExposureProbeFailsClosed`）覆盖。
+- **`docs/operations.md` 里夜间回归的投递说法修正**：原文说 nightly 失败「能不能出这台机器取决于
+  `PVE_CI_ALERT_CMD`」，但 `OnFailure` → `pve-ci-alert@.service` 只跑 `logger` 写本机 journal，
+  `PVE_CI_ALERT_CMD` 是 `pve-ci watch` 自己的投递路径，而 watch 的 findings 里没有 nightly 这一项。
+  也就是说夜间回归失败本来就没有出机器的通道——现在按实现写明，可见面是 journal 与 `run list`。
 - `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
   `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
   （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，

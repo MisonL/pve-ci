@@ -378,12 +378,115 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 快照 tar 结构超限 | 400 `archive_too_large` | **成立**：20001 条目（20 000 上限）的 tar → HTTP 400，CLI exit 30 |
 | 提交引用别的项目的 tarSHA | 403 `forbidden` | **成立**：项目 p2 的独立快照 tarSha 拿到 hello-win 提交 → `forbidden: snapshot belongs to another actor (HTTP 403)`，CLI exit 30 |
 | 同 IP 连续撞口令超登录速率窗口 | 429 + `Retry-After` | **成立**：并发 16 次 → 13 次 429 `rate_limited`（`Retry-After` 1–3s）；账号锁定 423 + `Retry-After` 300 也实测：同一 (用户名,IP) 连错 5 次后，对的口令同样 423 |
-| 认证/存储查询期间 DB 故障 | 500 | **未覆盖**：本轮没能在不改代码的前提下稳定制造查询期 DB 故障——用管道把 `BEGIN EXCLUSIVE` 持住 12s 期间发起登录，等了约 9s 仍回 200，没能确认锁真的覆盖了那次写事务（原因未查）。按代码应能复现：DSN 是 `busy_timeout(5000)` + `_txlock=immediate`（`internal/store/store.go:185`），登录写失败经 `internalErr` 回 500（`internal/server/server.go:651-655`）——下次在交互式 sqlite3 会话里把事务持有跨过整个登录请求 |
+| 认证/存储查询期间 DB 故障 | 500 | **本轮未覆盖；12-28 在生产上补了登录写路径（见 §9.4）**：本轮没能在不改代码的前提下稳定制造查询期 DB 故障——用管道把 `BEGIN EXCLUSIVE` 持住 12s 期间发起登录，等了约 9s 仍回 200，没能确认锁真的覆盖了那次写事务（原因未查）。按代码应能复现：DSN 是 `busy_timeout(5000)` + `_txlock=immediate`（`internal/store/store.go:185`），登录写失败经 `internalErr` 回 500（`internal/server/server.go:651-655`） |
 
 附带：cookie 无 `X-CSRF-Token` 的写请求 → 403 `csrf_required`（§6.2 已有行，复测通过）。
 
-### 8.3 仍未验（要生产宿主恢复）
+### 8.3 待验清单（生产宿主恢复前列下；12-28 补验见 §9）
 
-真 Windows VM 全程（clone / QGA / guest 断言 / 销毁）、`vmbr-ci` 与网关 CT 的网络行为、
-宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面、生产控制器升级到带 `degradedReason` 的服务端、
-生产上降级→自动恢复的一次真实观测。**这些没验完不发版。**
+1. 真 Windows VM 全程（clone / QGA / guest 断言 / 销毁）
+2. `vmbr-ci` 与网关 CT 的网络行为
+3. 宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面
+4. 生产控制器升级到带 `degradedReason` 的服务端
+5. 生产上降级→自动恢复的一次真实观测
+
+**这些没验完不发版。** **2026-12-28 逐项判定**（证据见 §9）：
+
+1. 已关闭：§9.2（12-28 nightly 真 VM 全程 `passed`，含 clone / QGA / guest 断言 / 销毁）。
+2. 已关闭：§9.2（同一次 run 覆盖 `vmbr-ci` 网关与 egress 拦截两族断言）。
+3. 已关闭：§9.3（selftest 39/39 + 一条放行、四条拒答的真实 ssh 实测）。
+4. 发版后动作：升级即验证，不构成发版前置（§9.5）。
+5. 已关闭：两条路径都有生产实测——「重启后补关」（12-28 宿主重启，§9.1）与「同进程不重启
+   自动清降级」（12-28 在 CT110 上用 blackhole 路由做的两轮演练，§9.1）。
+
+除第 4 项外各项均已关闭；是否发版由维护者判定。
+
+## 9. 2026-12-28 宿主恢复：生产补验与事件收口
+
+12-26 08:28（CST）起生产 PVE 宿主卡死、12-28 11:01（CST）人工重启恢复，整个过程与宿主侧根因
+见 `docs/process/2026-12-28-host-wedge-retro.md`。本节记恢复后的生产证据：§8.3 的第 1、2、3 项
+已补上（第 5 项的两条路径也在生产上实测过），第 4 项是发版后动作；§8.2 最后一行的 DB 500
+补了登录写路径。
+
+### 9.1 降级→恢复（§8.3 第 5 项：两条路径都在生产实测过）
+
+- 12-26 00:31:45Z `reconcile_failed`（`QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, …)`）
+  → 12-28 03:02:52Z `reconcile_recovered`，降级 50 小时 31 分。
+- 降级的可见性：12-27 12:01:48Z 的一次 watch 运行以 exit 20 报 `degraded` finding（detail 是 0.1.3
+  的「server reports degraded=true（宿主对账或后端未收敛）」——没有原因，`degradedReason` 见 main 的
+  PR #5，未发版；其余时段没有逐次取样）。
+- **这次补关是随宿主重启冷启动的，不是同进程自愈**：宿主 11:01:52 CST 重启，控制器 CT（`onboot: 1`）
+  在 03:02:48Z 起，`pve-ci.service` 在 03:02:49Z 冷启动（`ExecMainStartTimestamp` 03:02:49Z、
+  `NRestarts=0`）；`mirror_probe` 只在 server 启动时写一次，它出现在 03:02:50Z；03:02:52Z 新进程
+  首轮收敛成功，按审计里未关的事故补 `reconcile_recovered`（`internal/worker/worker.go:851-855` 的
+  「重启后补关」分支）。
+- **同进程不重启的自动清降级也在生产上观测到了**（12-28 在 CT110 内的两轮演练，进程未重启）：
+  `ip route add blackhole <pve-host>/32` 让到宿主的 `ssh` 立刻失败（`ssh: connect to host …
+  port 8164: Invalid argument`），下一轮收敛失败即 `degraded:true`；`ip route del` 撤掉后下一轮
+  收敛成功即 `degraded:false`。带秒级打点的那轮：加路由 09:38:11Z → 09:39:04Z 在 `/readyz` 见到
+  `degraded:true`（53 秒），撤路由 09:39:04Z → 09:40:07Z 见到 `degraded:false`（63 秒），与
+  `ReconcileInterval` 默认 1 分钟一致。审计随之新增 `reconcile_failed` 09:30:54Z / 09:39:04Z 与
+  `reconcile_recovered` 09:33:56Z / 09:40:06Z；全程 `MainPID=142`、`NRestarts=0`、
+  `ExecMainStartTimestamp` 仍是 03:02:49Z。同进程自愈另有单测
+  `internal/worker/resilience_test.go:40` `TestRunOnceSkipsRoundOnReconcileErrorAndRecovers`
+  （断言降级轮不认领、`reconcile_failed` 一条、恢复一条、恢复后认领排队的 run）。演练只动 CT110
+  的路由表（加一条 `/32`，`trap` 保证退出时删掉），不改宿主、不改配置、不重启服务；结束后
+  `ip route show` 无 blackhole 残留。
+- 降级期间提交的 run 在 `queueDeadline`（30 分钟）内等到恢复就被认领（见 9.2）；没等到的两次按
+  `queue_refused` 结算：`20261226T023454-hellowin-164b29c1`（02:34:54Z 提交 → 03:05:30Z 结算）、
+  `20261227T023118-hellowin-a7edba2a`（02:31:18Z → 03:01:27Z）。
+
+### 9.2 真 Windows VM 全程 + `vmbr-ci`/网关（§8.3 第 1、2 项）
+
+- 12-28 的 nightly 提交 `20261228T023418-hellowin-7462b91d`（02:34:18Z，actor `u_admin`，幂等键
+  `nightly-20261228`——`PVE_CI_NIGHTLY_SRC` 不是 git 检出，走 `deploy/lxc/nightly.sh` 的按日回退键）
+  在降级期排队；恢复同一秒被认领（startedAt 03:02:52Z），03:06:11Z **passed**。被认领时
+  （03:02:52Z）距 deadline（03:04:18Z）只余 86 秒，这次赶上恢复是运气。
+- verdict：`evidence:this-run`、`cachedFromRunId:null`、`bootId 20261228030359`、
+  `hashReconcile/preChecks/teardown` 全 true、`cleanup.destroyed:true isoDeleted:true`；
+  步骤 `net-gateway` 5.8s（exit 0）、`egress-blocked` 8.6s（exit 1 是该步的通过条件：出站被拦住）、
+  `run-exe` 28.4s（asserts 2）；timings build 15 / boot 71 / steps 52 / teardown 13 s。
+  一次 run 同时覆盖了真 VM 的 clone/QGA/guest 断言/销毁与 `vmbr-ci` 网关、egress 拦截两族断言。
+
+### 9.3 宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面（§8.3 第 3 项）
+
+- 宿主上以 root 跑 `deploy/pve-host/selftest.sh 950`：`39 passed, 0 failed`（含 sudoers
+  `env_keep SSH_ORIGINAL_COMMAND` 链、各动词正负向、镜像/ISO 往返）。selftest 里的 `exposure-probe`
+  只有一条「8.8.8.8 网段外拒绝」；缺路由的失败关闭在 Go 契约测试里
+  （`internal/pvetransport/scripts_contract_test.go` 的 `no-route-fails-closed`），不在 selftest 里
+  ——`deploy/pve-host/README.md` 原先的说法已同步改。
+- 从控制器容器以 `pve-ci` 账户走真实 ssh（authorized_keys 是 `command="sudo /usr/local/sbin/pve-ci-host",restrict`），
+  一条放行 + 四条拒答：`qm-list` → rc 0 返回 `qm list` 表格（放行）；`id` → rc 65 `unknown verb: id`；
+  `qm-list; id` → rc 65 `bad verb`；`cat /etc/shadow` → rc 65 `bad verb`；空命令 → rc 65 `missing verb`。
+
+### 9.4 DB 故障 → 500（补 §8.2 最后一行：登录写路径）
+
+控制器上以 root（`/var/lib/pve-ci` 是 `pve-ci:pve-ci 0700`，等价写法 `sudo -u pve-ci sqlite3 …`）
+`sqlite3 /var/lib/pve-ci/ci.db` 执行 `BEGIN IMMEDIATE` 后用 `.shell sleep 30` 持有写事务：
+持锁的约 30 秒里，把 store 写错误上抛的写请求（如登录）会等满 `busy_timeout(5000)` 后失败、
+由 `internalErr` 回 500；sqlite3 退出时未提交事务自动回滚，不留脏数据。持锁 1 秒后发（证书校验
+用 `/etc/pve-ci/server.crt` 而不是 `-k`，免得把「证书没验证」和「服务回 500」混在一起；请求体放
+0600 临时文件，口令不进 `ps` 可见的 argv）：
+
+```bash
+umask 077
+printf '%s' '{"name":"admin","password":"…"}' > /tmp/login-body.json
+curl --cacert /etc/pve-ci/server.crt -X POST https://<controller>:8165/v1/login \
+     -H 'Content-Type: application/json' -d @/tmp/login-body.json
+rm -f /tmp/login-body.json
+```
+
+→ **HTTP 500** `{"code":"internal","message":"internal error"}`，用时 5.26s；`server.log` 记
+`login /v1/login: database is locked (5) (SQLITE_BUSY)`；锁释放后再登录 200（0.26s）。
+§6.2 那条（§8.2 所引）期望里还列了 authenticate / token revoke / 快照落盘 / run 查询——同走
+`internalErr` 出口（按代码应一致），本次只实测了登录写路径。
+
+### 9.5 未收口
+
+- 生产控制器升级到带 `degradedReason` 的服务端（§8.3 第 4 项）——属发版后动作（升级即验证），
+  不构成发版前置；待下一版（`[Unreleased]`，若定为 v0.1.4）发版后随升级完成。
+- 0.1.3 上「为什么降级」只能翻审计：上面两轮演练在 `/readyz` 也只有 `degraded:true`，原因要靠
+  `pve-ci audit --server` 的 `reconcile_failed`（需 org 管理员、只回最近 200 行）。带
+  `degradedReason` 的服务端上线后此条自动收口（见 `docs/operations.md` §1）。
+- 12-27 那次本地 `ssh` 替身演练没有留档（未入库、无输出记录），因此**不作为验收证据**；同进程
+  自愈的证据改用上面的 blackhole 演练与 `internal/worker/resilience_test.go` 单测。

@@ -9,7 +9,7 @@
 
 | 信号 | 怎么取 | 说明 |
 | --- | --- | --- |
-| 服务端是否健康 | `pve-ci info`（或 `systemctl start pve-ci-watch.service` 看它的 JSON） | `degraded:true` 表示 worker 的宿主对账/后端未收敛，worker 暂停认领新 run（提交的 run 会排队到 deadline 后 `queue_refused`）；同响应的 `degradedReason` 是那次收敛失败（脱敏后），旧版 server 没这个字段；完整事故线（`reconcile_failed`/`reconcile_recovered`）看 `pve-ci audit --server <url>`。恢复无需重启：下一轮收敛成功即自动清降级 |
+| 服务端是否健康 | `pve-ci info`（或 `systemctl start pve-ci-watch.service` 看它的 JSON） | `degraded:true` 表示 worker 的宿主对账/后端未收敛，worker 暂停认领新 run（提交的 run 会排队到 deadline 后 `queue_refused`）；同响应的 `degradedReason` 是那次收敛失败（脱敏后），旧版 server 没这个字段；完整事故线（`reconcile_failed`/`reconcile_recovered`）看 `pve-ci audit --server <url>`。清降级不需要人工重启：下一轮收敛成功即自动清（若控制器随宿主重启被带起来，新进程也会按审计里未关的事故补关，见下文） |
 | 备份有没有在长 | `watch` 的 `backupAgeSeconds`，或 `ls /var/backups/pve-ci/sets/` | 备份进程失败会立刻走 `OnFailure`；**watch 抓的是另一种坏法**：进程"成功"但 sets 不再新增（盘满、timer 没装、保留期把历史清光了） |
 | 队列有没有堆积 | `pve-ci capacity`、`pve-ci run list --project <p>` | 一期是串行 lane，排队是常态（见 §3） |
 | 版本与契约 | `pve-ci info` 的 `version`/`contract` vs `pve-ci --version` | 见 §4 |
@@ -26,13 +26,36 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 （`--repeat`），恢复后状态翻回 `ok`，下一次故障立刻再报——所以「好久没收到告警」不等于「一切正常」，
 配一条 timer 本身的存活检查（`systemctl list-timers` 或看 `pve-ci-watch.service` 的最近退出码）。
 
+`degraded:true` 时：有 `degradedReason` 就先看它（0.1.3 及更早的 server 没有这个字段），否则直接读
+`pve-ci audit --server <url>` 里 `reconcile_failed` 的 `detailJson.error` 原文——该动词需要 org 管理员，
+且只回最近 200 行，长时间降级后最早那条可能已被挤出窗口。若错误形如
+`QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, …)`，坏在宿主侧而不是控制器：先用
+`install.md` §2.1 的连通性命令探宿主（
+`ssh -i /var/lib/pve-ci/id_ed25519 -o UserKnownHostsFile=/etc/pve-ci/known_hosts -p 8164 pve-ci@<pve-host> qm-list </dev/null`
+——行式动词必须关 stdin，否则 wrapper 会一直把 stdin 读下去），再看 `:8006` 是否应答（TCP 能建连但 banner 超时、
+`:8006` 无应答，通常是宿主用户态被拖住而不是断电）。能上控制台就查 `journalctl --list-boots`、
+**宿主上的** `systemctl list-timers`（「上次激活」是否停在同一个时间点）、
+`journalctl -b -1 -k | grep -i -e oom -e "Memory cgroup"`（看上一个 boot 需要 journald 持久化）。
+2026-12-26 的案例就是宿主上另一套负载的 cgroup 配置把宿主用户态饿死，见
+`docs/process/2026-12-28-host-wedge-retro.md`。宿主恢复后不需要人工重启控制器：同一进程下一轮收敛成功
+就自动清降级；如果宿主重启把控制器 CT 一起带起来（`onboot: 1`），新进程也会按审计里未关的事故补关。
+降级期间提交的 run 在 `queueDeadline` 内等到恢复就会被认领执行，等不到才按 `queue_refused` 结算。
+两条延迟都实测过（12-28 在 CT110 内用 `ip route add blackhole <pve-host>/32` 造故障、`ip route del`
+撤掉，进程未重启）：故障注入后 53 秒 `/readyz` 才出现 `degraded:true`，撤掉后 63 秒才回到
+`degraded:false`——即收敛周期（`ReconcileInterval`，默认 1 分钟）加一轮 ssh 超时，别把「刚恢复但探针
+还没翻」当成没恢复。另一条要记住：会话过期时任何状态查询都以 401 结束，`degraded` 根本到不了眼前
+（12-26 那晚就是这样错过第一轮可见窗口的），判断状态前先确认 `pve-ci login` 还有效。
+
 夜间回归单元：`deploy/lxc/pve-ci-nightly.service` + `.timer`（每天 02:30，`RandomizedDelaySec=5min`，
 `Persistent=true` 会补跑容器停机期间错过的那一趟）。它跑的是 `deploy/lxc/nightly.sh`——真实的一轮回归，
 退出码即 verdict，失败走 `OnFailure=pve-ci-alert@pve-ci-nightly.service`。看结果：
 `journalctl -u pve-ci-nightly.service -n 30`，或 `pve-ci run list --project <p>` 里那条
-`nightly-<git sha>` 幂等键对应的 run。**它进 journal 就够，别指望还有别的地方**：脚本本身不投递告警，
-投递靠 `OnFailure` → `pve-ci-alert@`，而那条链路能不能出这台机器取决于 watch.env 里的 `PVE_CI_ALERT_CMD`
-（见 install.md §4.1）。接外部通道优先用内置动词 `pve-ci alert-send`（**自 v0.1.3 起提供**；老版本的控制器上这个动词不存在，
+`nightly-<git sha>` 幂等键对应的 run（`--src` 不是 git 检出时退回 `nightly-<YYYYMMDD>`，见
+`deploy/lxc/nightly.sh`）。**它进 journal 就够，别指望还有别的地方**：脚本本身不投递告警，
+`OnFailure` → `pve-ci-alert@` 那个 oneshot 也只把失败的单元名与排查入口写进**本机** journal
+（见 install.md §4.1），不出这台机器；能出去的是 `pve-ci watch` 自己的投递（`PVE_CI_ALERT_CMD` →
+`alert-send`），而 watch 的 findings 里没有「nightly 没跑/失败」这一项——nightly 的可见面就是
+journal 与 `pve-ci run list`。接外部通道优先用内置动词 `pve-ci alert-send`（**自 v0.1.3 起提供**；老版本的控制器上这个动词不存在，
 配了也不会投递）：stdin 收 watch 的告警 JSON，
 `--format wecom` 包成企微群机器人正文（`json` 则原文透传），目标只从 `--url-file` 指定的 0600 文件读——
 **没有 `--url` 旗标是故意的**，带 key 的 URL 进 argv 就会被 `ps` 与 journal 记到。它还认通道 body 里的
