@@ -474,8 +474,15 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   OUTER
   ```
 
-  两条 `NOT seen` 分支不是「没自愈」的判据：观察循环是 90 次 × 1 秒（约 100 秒），而恢复可能要过若干个
-  tick（见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server` 有没有
+  两个 `NOT seen` 分支都不是「没自愈」的判据，但要先分清是哪一条，查的东西不一样。**degraded 那条**先
+  确认注入有没有生效：`pct exec 110 -- ip route show type blackhole` 应列出 `blackhole <pve-host-ip>`
+  （`ip route add` 时写的 `/32` 不会回显——内核按主机路由省掉前缀长度；CT110 上用 `unshare -n` 在临时网络
+  命名空间里 `ip route add blackhole 192.0.2.3/32` 后，这条命令回的是 `blackhole 192.0.2.3`）。没有这一行就是
+  没加上（注意这条命令即使没有任何 blackhole 路由，退出码也仍是 0，别拿退出码当「有条目」——同
+  `docs/operations.md` §1 里 journalctl 那条坑）。路由确实生效而 `/readyz` 的 `degraded` 仍是 `false`，
+  再查 `pve-ci audit --server` 有没有 `reconcile_failed`（`internal/worker/worker.go:828`）。
+  **recovery 那条**才是「再等等」：观察循环是 90 次 × 1 秒（约 100 秒），而恢复可能要过若干个 tick
+  （见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server` 有没有
   `reconcile_recovered`。本次实跑没走到这两条分支（degraded 在 53 秒、recovered 在 63 秒被看到）。
 
   第 2 轮的输出：`add 2026-12-28T09:38:11Z`、`degraded-seen 2026-12-28T09:39:04Z after 53s`、
@@ -513,14 +520,18 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   2. **没有走宿主那个 IP 的远端挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
      本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），本地路径、不经网络，所以这次没踩到这条。换环境
      照抄前先查，**要在控制器 CT 里查、不是在宿主上查**（远端挂载在 CT 自己的 mount namespace，宿主上跑
-     同样的命令查的是宿主那张表，会假绿）：主判据直接按地址找——
-     `pct exec 110 -- grep -F "<pve-host-ip>" /proc/self/mountinfo`，非空就说明有挂载走那个 IP（ceph、
-     glusterfs、lustre 这些不在常见类型名里的也能被这条抓到），那就别在生产上做这条演练。辅判据按文件
-     系统类型扫一遍（别拿整行 grep 凑，挂载点里出现 `fuse` 不算）：
-     `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $4}' /proc/self/mountinfo`
-     列出「类型 挂载点」，再看有没有 `nfs`/`nfs4`/`cifs`/`smb3`/`virtiofs`/`9p`/`fuse.sshfs` 这类走网的
-     类型。CT110 上这条会连打 10 行 `fuse.lxcfs`（LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，
-     按上面的清单不算命中，但别被它的条数吓到）。两条边界：先确认 CT 里这个文件读得到——`pct exec 110 -- sh -c 'wc -l < /proc/self/mountinfo'`
+     同样的命令查的是宿主那张表，会假绿）：主判据按地址找——
+     `pct exec 110 -- grep -F "<pve-host-ip>" /proc/self/mountinfo`，非空就说明有挂载走那个 IP，那就别在
+     生产上做这条演练。**它只认挂载源写成 IP 的情形**：`gluster1:/vol`、`ceph-node:/rbd` 这类写主机名的
+     源、以及 lustre 的 NID 串，两条判据都抓不到，所以还得靠下面那条把类型看全（源是主机名时先反解成地址
+     再比）。辅判据按文件系统类型扫（别拿整行 grep 凑，挂载点里出现 `fuse` 不算）：
+     `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $5}' /proc/self/mountinfo`
+     ——`-` 后第一个字段是类型，第 5 列才是挂载点（第 4 列是挂载在源文件系统内的 root，lxcfs 那些行两者
+     恰好一样、看着没错，tmpfs 的 `/.lxc-boot-id` 对 `/proc/sys/kernel/random/boot_id` 就露馅了），列出
+     「类型 挂载点」后看有没有 `nfs`/`nfs4`/`cifs`（SMB 在 mountinfo 里就是这个类型名）/`virtiofs`/`9p`/
+     `fuse.sshfs`，以及 `ceph`/`glusterfs`/`lustre` 这三个名字。CT110 上这条会连打 10 行 `fuse.lxcfs`
+     （LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，按上面的清单不算命中，但别被它的条数吓到）。
+     两条边界：先确认 CT 里这个文件读得到——`pct exec 110 -- sh -c 'wc -l < /proc/self/mountinfo'`
      要有行数（注意 `<` 必须放在 CT 内执行的那层，写在 `pct exec …` 后面会被宿主 shell 先接走）；文件读不到时
      `grep` 以 exit 2 结束，空输出既可能是「没有远端挂载」也可能是「没读到内容」，分不清就别动手。
   3. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
@@ -610,13 +621,32 @@ bookworm）。上游 `src/os_unix.c` 在这个
 「If this process is running as root, make sure that the SHM file is owned by the same user that owns the
 original database. Otherwise, the original owner will not be able to connect」；`:6260` 对 WAL 与
 主库 journal 做同样的事。所以 root 打开既有的库不会把 `-shm`/`-wal` 留成 root 属主，这是实现意图而不是
-巧合。我在这台机器上按这个语义复现过：先用 `runuser -u pve-ci` 建带 WAL 的临时库并关连接（`-shm`/`-wal`
-随之消失），删文件后用**慢 stdin** 把 root 会话挂住——`{ echo "SELECT count(*) FROM a;"; sleep 8;
-echo ".quit"; } | sqlite3 "$d/t.db" &`，再用 `kill -0 $bg` 确认采样时进程还活着，然后 `stat`：读写会话
-里重建出的 `-shm`、`-wal` 都是 `pve-ci:pve-ci`。同一目录里 root `touch` 的文件与 root 新建的库仍是
-`root:root`（说明 chown 只发生在 sqlite 走这两个调用点的地方）。两点边界：早先我改用 `.shell sleep` 想
-把会话挂住，那是错的——CT110 的 3.40.1 对单参数串里的 dot 命令直接报 `Error: in prepare, near ".":
-syntax error`，会话立刻就退了，那几组读数没有存活判据；另外「root 只读打开会重建 `-wal`」这句我删掉了，
+巧合。我在这台机器上按这个语义复现过（CT110 内以 root 跑，12-28 15:04Z 实跑，跑完目录自己删干净）：
+
+```bash
+# 关键一步：临时目录要由 pve-ci 建。root 的 `mktemp -d` 出来是 700 root:root，下一行降权建库会直接
+# 报 `unable to open database file`（同一台机器上实测），复现就会停在第一步。
+d=$(runuser -u pve-ci -- mktemp -d)
+runuser -u pve-ci -- sqlite3 "$d/t.db" \
+  "CREATE TABLE a(x); INSERT INTO a VALUES(1); PRAGMA journal_mode=WAL;" >/dev/null
+rm -f "$d/t.db-shm" "$d/t.db-wal"        # 上一步关连接后这两个本来就已消失，这里只是把起点钉死
+{ echo "SELECT count(*) FROM a;"; sleep 8; echo ".quit"; } | sqlite3 "$d/t.db" >/dev/null &
+bg=$!                                    # 慢 stdin 把 root 会话挂住；$! 是这条后台管道的 PID
+sleep 2
+kill -0 "$bg"                            # 存活判据：采样时必须还活着，否则那组读数不作数
+stat -c '%U:%G %n' "$d"/t.db*            # 实跑：t.db、t.db-shm、t.db-wal 全是 pve-ci:pve-ci
+touch "$d/rootfile"
+sqlite3 "$d/root.db" "CREATE TABLE z(x)"
+stat -c '%U:%G %n' "$d/rootfile" "$d/root.db"   # 实跑：两条都是 root:root
+wait
+rm -f "$d"/t.db* "$d"/root.db* "$d/rootfile"
+rmdir "$d"                               # 只删空目录；删不掉就说明还有别的东西，别顺手改成 rm -rf
+```
+
+`stat` 那两行的对比说明 chown 只发生在 sqlite 走上面那两个调用点的地方，不是目录继承来的。两点边界：
+早先我改用 `.shell sleep` 想把会话挂住，那是错的——CT110 的 3.40.1 对单参数串里的 dot 命令直接报
+`Error: in prepare, near ".": syntax error`，会话立刻就退了，那几组读数没有存活判据；另外
+「root 只读打开会重建 `-wal`」这句我删掉了，
 当时只删了 `-shm`、读到的 `-wal` 是上一步读写会话留下的，不能作为只读路径的结论（要给只读路径下结论，
 得先同时删掉 `-shm` 与 `-wal` 再开一次只读会话——本轮没做，就不写）。
 可执行的结论不变：**读生产库用 `sudo -u pve-ci sqlite3 -readonly`**。`-shm` 属主不再是降权的理由

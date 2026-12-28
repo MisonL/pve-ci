@@ -120,7 +120,10 @@
   只在 euid 为 0 时动手），`:4678` 把 `-shm`、`:6260` 把 WAL/主库 journal 按主库属主 chown 回去，两处注释
   写的就是这个目的。在 CT110（`sqlite_version()` 回 3.40.1、`dpkg -l sqlite3` 是 `3.40.1-2+deb12u2`）用慢
   stdin 挂住 root 会话（`kill -0` 确认存活）后 `stat`，重建出的 `-shm`/`-wal` 确为 `pve-ci:pve-ci`，与
-  实现一致；同目录 root `touch` 与 root 新建的库仍是 `root:root`。两条更正：先前那句「慢 stdin 一定能把
+  实现一致；同目录 root `touch` 与 root 新建的库仍是 `root:root`。那一节现在给的是可整块照抄的命令序列，
+  并按 12-28 15:04Z 的重跑逐步核过——原先写成散文时第一步就跑不起来：`d=$(mktemp -d)` 由 root 建出的目录
+  是 `700 root:root`，紧接着 `runuser -u pve-ci -- sqlite3` 报 `unable to open database file`，改为
+  `d=$(runuser -u pve-ci -- mktemp -d)`。两条更正：先前那句「慢 stdin 一定能把
   会话挂住」我当时并没有验证存活（改成 `kill -0` 才算），而「root 只读打开会重建 `-wal`」也超出实验范围
   （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉。降权规则不变，但依据只剩最小权限：
   `-readonly` 要带是因为它挡写路径，与 `-shm` 属主无关；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
@@ -140,12 +143,14 @@
   的两种：换算成 UTC 值（`18:30:00` = 北京 02:30），或在表达式尾部写时区（`*-*-* 02:30:00 Asia/Shanghai`——
   systemd 的 NEWS 记 235 起支持带时区的日历表达式，能不能用要以 `systemd-analyze calendar` 在这台机器上
   解析得出来准；CT110 的 252 实测 Next elapse 落在 18:30 UTC）。两种改法都只是**给出的改法**，挪窗口本身
-  没在 CT110 上演练过。同两处 unit 指向一并修掉：宿主 vzdump 窗口的落点是
+  没在 CT110 上演练过。同三处 unit 指向一并修掉：宿主 vzdump 窗口的落点是
   `install.md` §4 的 `backupWindow` 段而不是 §4.2，并写明那一行只给 v1 preflight 用来「说清窗口」、
-  服务端不会替你避让，真要错开得改 `OnCalendar`，并连印着这个时间的文字一起改（`install.md` §1 的
+  服务端不会替你避让，真要错开得改 `OnCalendar`，并连印着这个时间的文字一起改（`install.md` §4 的
   `systemctl enable` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释）——`backupWindow`
-  记的是宿主 vzdump 窗口，不要把 nightly 的时间写进它；幂等实现改为引用 `internal/store` 的
-  `CreateRun`/`ErrIdempotencyConflict` 与 server 侧 runs handler，不再留裸行号、也不指向 CHANGELOG。
+  记的是宿主 vzdump 窗口，不要把 nightly 的时间写进它；`systemctl enable --now pve-ci-nightly.timer`
+  那行在 `install.md` §4「启动与客户端」而不是 §1（原注释写 §1，照 §1 找不到那行）；幂等实现改为引用
+  `internal/store` 的 `CreateRun`/`ErrIdempotencyConflict` 与 server 侧 runs handler，不再留裸行号、
+  也不指向 CHANGELOG。
 - **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺
   路由时失败关闭」，但 selftest 里只有一条「网段外 IP 被拒」（`8.8.8.8` 在 `check_ci_ip` 就返回，走不到
   路由判定）；缺路由的失败关闭实际由 `internal/pvetransport/scripts_contract_test.go` 的
