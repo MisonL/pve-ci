@@ -422,9 +422,11 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   「重启后补关」分支）。
 - **同进程不重启的自动清降级也在生产上观测到了**（12-28 在 CT110 内两轮演练，进程未重启）。命令序列
   如下——这是复评后加固的版本（去掉 `2>/dev/null`、加失败提示与 `NOT seen` 分支）；12-28 实跑的早期
-  写法除这几点外相同，第 1 轮当时是分两次执行、中间等了一个收敛 tick（审计 205/206 相隔 3 分 02 秒），
+  写法除这几点外相同，第 1 轮当时是分两次执行、中间等了约 3 分钟（≈3 个收敛 tick；审计 205/206 相隔
+  3 分 02 秒，撤除时刻当时没打秒级点），
   四条打点在新旧两版里都对得上。占位符取值：`<pve-host-ip>` 是 `default.json` 里 `sshHost` 的
-  **IP 形式**（`ip route add blackhole` 不接受主机名）；`<controller>` 与 §8 是同一个值，且必须与证书
+  **IP 形式**（`ip route add blackhole` 不接受主机名）；`<controller>` 与本文件 §6 开头 `--server`
+  用的是同一个值，且必须与证书
   CN/SAN 一致，否则 curl 会在 TLS 层就失败——`deploy/lxc/tls.sh:6,18` 默认只签
   `DNS:$(hostname -f),IP:127.0.0.1`，本环境当初另把控制器 IP 写进了
   SAN（`openssl x509 -in /etc/pve-ci/server.crt -noout -ext subjectAltName` 可查），所以这里能用
@@ -436,10 +438,12 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   代码块即可执行；若你从 markdown 源里抄，记得去掉行首那两空格——heredoc 的结束标记必须顶在第 0 列：
 
   ```sh
-  # 第 1 轮（只验审计顺序）：加路由，等一个收敛 tick 再显式撤掉（这一轮没靠 trap）。
-  # 当时是手工分两次执行；这里写成 sleep 90 只是为了整块可照抄，不是当时的原始命令。
+  # 第 1 轮（只验审计顺序）：加路由，等约 3 分钟（≈3 个收敛 tick）再显式撤掉（这一轮没靠 trap）。
+  # 当时是手工分两次执行、间隔未逐秒记录；这里写成 sleep 180 只是为了整块可照抄、量级与当时一致，
+  # 不是当时的原始命令——撤掉路由后还要再过 1~2 个 tick 才落 reconcile_recovered，
+  # 所以审计里 205→206 是 3 分 02 秒。
   pct exec 110 -- ip route add blackhole <pve-host-ip>/32
-  sleep 90
+  sleep 180
   pct exec 110 -- ip route del blackhole <pve-host-ip>/32
 
   # 第 2 轮（带秒级打点：注入 → 观察 → 撤除 → 观察，一条 bash 在 CT 内跑完）
@@ -474,12 +478,15 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   tick**（`pve-ci server --reconcile-interval` 默认 1 分钟，`internal/worker/worker.go:174-188` 按它
   节流），不是「收敛周期 + ssh 超时」：黑洞路由让 `connect()` 在系统调用层立刻返回 EINVAL（审计原文
   `ssh: connect to host … port 8164: Invalid argument`），压根走不到 ssh 自己的超时
-  （`internal/pvetransport/ssh.go:63-70`）。真实宿主卡死是另一种形状（TCP 能建连、banner 不发），
+  （`internal/pvetransport/ssh.go:66-70`）。真实宿主卡死是另一种形状（TCP 能建连、banner 不发），
   12-26 那次从宿主停止写日志（08:28:18 CST = 00:28:18Z）到 `reconcile_failed`（08:31:45 CST =
-  00:31:45Z）实测 **3 分 27 秒**。**别用 ssh 旗标去推算它**：按 `ssh_config`，`ConnectTimeout=10`
-  同时覆盖建连**与**初始握手/密钥交换，所以旗标推出来的量级是 10 秒级，
-  与实测差一个数量级；`ServerAliveInterval=30`×`ServerAliveCountMax=3` 要连上并通过认证后才生效，
-  这种形状根本到不了那一步。差额从哪来未逐段核——08:28:18 是宿主最后一条正常日志、不等于 ssh 开始失败
+  00:31:45Z）实测 **3 分 27 秒**。**别用 ssh 旗标去推算这个数**：`internal/pvetransport/ssh.go:66-70`
+  用 `-o` 传 `ConnectTimeout=10`，OpenSSH 的 `ssh_config(5)` 手册页写明它同时覆盖建连**与**初始握手/
+  密钥交换——仓库里没有 `ssh_config` 文件，本部署也不靠它生效（手动按 `install.md` §2.1 或 §9.3 那条
+  `ssh -i …` 复现时没带 `-F`，读的是运行者自己的 ssh_config，命令行 `-o` 优先）。这 3 分 27 秒里 ssh
+  到底占多久**没有测过**，`ServerAliveInterval=30`×`ServerAliveCountMax=3` 要连上并通过认证后才生效、
+  这种形状到不了那一步。所以别把旗标求和与它比大小，也别拿它当上限——08:28:18 是宿主最后一条正常日志、
+  不等于 ssh 开始失败
   的时刻，中间还夹着 1 分钟一轮的节流；而且收敛这条链没有 per-call 截止（`internal/worker/reconcile.go:56-61`
   直接用调用方 ctx、`internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx）。
   所以既别拿 53 秒当事故可见延迟的下限，也别把任何旗标和当成上限，按实测值留余量。
@@ -498,9 +505,11 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
      `infra_failed`；排队中的 run 也会在演练窗口里被暂停认领。本次执行前查过
      `select id,state,started_at from runs` —— 最后一个 run `20261228T023418-hellowin-7462b91d`
      已于 03:06:11Z `done`，演练窗口 09:30:54Z–09:40:07Z 内没有任何 started/running 的 run。
-  2. **没有直连宿主的网络挂载**：黑洞同样会挂住 CT 内自己挂的 NFS/CIFS 之类远端目录。本部署是宿主侧
-     `mp0` bind 挂载（`install.md` §5），所以这次没踩到这条；换环境照抄前先 `mount | grep -E "nfs|cifs"` 看一眼。
-  2. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
+  2. **没有直连宿主那个 IP 的网络挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
+     本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），本地路径、不经网络，所以这次没踩到这条。换环境
+     照抄前先查一遍：`grep -E "nfs|cifs|fuse|smb|9p|virtiofs" /proc/self/mountinfo`，非空就先确认这些
+     挂载与服务器的连接不相干，否则别在生产上做。
+  3. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
      `audit_log_no_delete`），演练必然在审计里留下与真事故同形的 `reconcile_failed` 行，只能靠
      `detailJson.error` 区分（演练 `Invalid argument` / 宿主真坏 `Timeout`）——本条就是为此而写的登记。
      若环境配了告警投递，演练不会造成长时间静音：`pve-ci watch` 每 5 分钟一跳
@@ -508,7 +517,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
      `--repeat`（默认 6 小时，`cmd/pve-ci/watch_cmd.go:26,62`）去重（`:165-174`）；窗口结束后下一跳读到
      `ok`，`LastStatus` 随之翻回去（`:201`），之后的新故障照常立刻再投。真实代价是审计里多两对同形行，
      以及窗口内那段故障与演练共用同一条 finding。
-  3. **收尾不能只靠 trap**：实测两处 bash 在收到 SIGHUP / SIGTERM 时**会**执行 `trap … EXIT`——CT110 的
+  4. **收尾不能只靠 trap**：实测两处 bash 在收到 SIGHUP / SIGTERM 时**会**执行 `trap … EXIT`——CT110 的
      bash 5.2.15 与宿主的 bash 5.2.37，各跑「阻塞在 `sleep 30`」和「空转 `while :; do :; done`」两种形态，
      判据是 trap 往标记文件里追加的那行 `EXIT-RAN`（退出码 129 / 143 本身只证明死于信号，不证明 trap
      跑过），四种组合都写了标记。但被 `kill -9`、OOM 杀掉或容器重启时任何 trap 都不跑，POSIX 也只保证
@@ -574,10 +583,20 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 理由是**最小权限**而不是某个具体的坏法：诊断只需要读，就不该动用能写整个状态目录的身份；而 sqlite
 打开 WAL 库时要能把 `-shm` 映射成可写（`deploy/lxc/pve-ci-backup.service:24-25` 为这件事专门写过——
 只给读权限会让备份静默失败）。顺带把两个我原先写错的说法改掉：一是「root 打开会把 `-shm`/`-wal`
-留成 root 属主」——在 CT110 上实测没有复现（用 root 只读打开 pve-ci 拥有的 WAL 库，重建出来的
-`-shm` 属主仍是 `pve-ci`），所以这条不作为理由；二是仓库并非「所有只读诊断都降权」——
+留成 root 属主」——在 CT110（sqlite 3.40.1）上没复现，但**也没被排除**，所以这条既不作为理由、
+更不能读成「root 打开生产库无害」（实测过程与边界见下一段）；二是仓库并非「所有只读诊断都降权」——
 `deploy/lxc/restore-drill.sh:72,108` 的 root `sqlite3` 读的是**备份集副本**、不是生产库，
 仓库里以库属主身份跑库操作的例子是 `deploy/lxc/restore-drill.sh:88` 的 `sudo -u pve-ci … server migrate`。
+
+`-shm` 属主这条的实测过程与边界（写给下一位，别把它读成保证）：在 CT110 用 `pct exec 110` 进 root
+shell，先以 `runuser -u pve-ci` 建一个带 WAL 的临时库并关掉连接（`-shm`/`-wal` 随之消失），删掉这两个
+文件后用慢 stdin 把 root 的 sqlite 会话挂住——`{ echo "SELECT count(*) FROM a;"; sleep 8; echo ".quit"; } | sqlite3 …`，
+并用 `kill -0` 确认采样时进程还活着（先前我用 `.shell sleep` 写这条，那在单参数调用里不一定执行，读数也就
+不算数）。会话存活期间 `stat -c '%U %G %s %n'`：读写、只读两种打开，重建出来的 `-shm`/`-wal` 属主都是
+`pve-ci:pve-ci`。同一目录里 root `touch` 的文件与 root 新建的库都是 `root:root`，说明那时确实是 root 在写。
+这个结果与「新建文件归创建者 euid」相反，机制我没查，所以它只是这台机器、这个 sqlite 版本上的一次观察：
+按 POSIX，root 在 `-shm` 缺失时新建的文件本应归 root，那样 pve-ci 就写不动它，服务重启起不来。结论不变——
+要读生产库就 `sudo -u pve-ci`，别用 root 开它（§9.1 取审计 id 的只读查询也是这个口径）。
 
 ```sh
 sudo -u pve-ci sqlite3 /var/lib/pve-ci/ci.db   # 交互里执行 BEGIN IMMEDIATE，再 .shell sleep 30

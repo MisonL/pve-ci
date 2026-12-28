@@ -1033,11 +1033,14 @@ func parseNFTChains(active string) map[string][]string {
 // 这样 `sed -n '…' "$HOST"`（把 wrapper 当文件读来取常量）不会被误判成执行。
 //
 // 已知边界（都是有意接受的方向，动这里要同步改 TestWrapperStdinDetection 的表测）：
-//   - 漏判：引号内的间接执行不解析，`bash -c '… "$HOST" …'`、`sh -c`、`eval` 都不判。
-//     selftest 现在没有这种写法；要加新用例就把命令写在脚本里，别写进 `-c` 串。
+//   - 漏判：引号内的间接执行不解析，`bash -c '… "$HOST" …'`、`sh -c`、`eval` 都不判；脚本内容
+//     在运行时生成再执行（`printf … > t.sh; bash t.sh`）同样不判。selftest 现在没有这类写法；
+//     要加新用例就把命令直接写在脚本里，别写进 `-c` 串或先生成再跑。
+//   - 漏判：`wrapperPrefixWords` 没列名的前缀命令（自定义函数名、`perl -e` 之类）不剥。
 //   - 误红（保守方向，宁可多报）：函数级/循环级重定向（`check() { … "$HOST" …; } </dev/null`、
 //     `for …; do … "$HOST"; done </dev/null`）里 `</dev/null` 落在别的段上，会被判成没供给；
-//     跨行管道（上一行以 `|` 结尾）看不见，同样误红。两种都靠把重定向写在同一行的同一命令上避开。
+//     跨行管道（上一行以 `|` 结尾）看不见，同样误红；`xargs -I{} "$HOST" {}` 这种因为 `{`/`}`
+//     是分隔符也会被判红。前两种靠把重定向写在同一行的同一命令上避开。
 func wrapperRunsBlind(line string) bool {
 	if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
 		return false
@@ -1055,7 +1058,7 @@ var wrapperPrefixWords = map[string]bool{
 	"if": true, "then": true, "else": true, "elif": true, "while": true, "until": true,
 	"do": true, "for": true, "time": true, "!": true, "sudo": true, "runuser": true,
 	"env": true, "timeout": true, "nohup": true, "command": true, "builtin": true,
-	"exec": true, "setsid": true,
+	"exec": true, "setsid": true, "nice": true, "ionice": true, "stdbuf": true,
 }
 
 // shellSeg 是一行里的一段简单命令。
@@ -1085,8 +1088,19 @@ func shellSegments(line string) []shellSeg {
 		pendingPipe = false
 	}
 	inDQ, inSQ := false, false
+	braceDepth := 0 // >0 表示正在读 `${…}`，里面的 `{`/`}`/空格都属于同一个词
 	for i := 0; i < len(line); i++ {
 		c := line[i]
+		if braceDepth > 0 {
+			word.WriteByte(c)
+			switch c {
+			case '{':
+				braceDepth++
+			case '}':
+				braceDepth--
+			}
+			continue
+		}
 		switch {
 		case inSQ:
 			if c == '\'' {
@@ -1108,6 +1122,12 @@ func shellSegments(line string) []shellSeg {
 			word.WriteByte(c)
 			i++
 			word.WriteByte(line[i])
+		case c == '$' && i+1 < len(line) && line[i+1] == '{':
+			// `${HOST}` 不带引号时也是一个词：`{`/`}` 是分隔符，但紧跟 `$` 的这层是变量名的一部分。
+			word.WriteByte(c)
+			i++
+			word.WriteByte(line[i])
+			braceDepth = 1
 		case c == ' ' || c == '\t':
 			flushWord()
 		case c == ';' || c == '(' || c == '{' || c == ')' || c == '}':
@@ -1138,9 +1158,9 @@ func shellSegments(line string) []shellSeg {
 	return segs
 }
 
-// isWrapperToken 报告一个词是否指向 wrapper 本身：变量写法（带不带引号、`${HOST}`）或安装路径。
-// 引号在切词时保留原样，所以三种变量形态要分别认；字面路径按后缀认，避免把 `/usr/local/sbin/pve-ci-host`
-// 写成第二个常量后守卫看不见。
+// isWrapperToken 报告一个词是否指向 wrapper 本身：变量写法（`"$HOST"`、`$HOST`、`${HOST}`、
+// 带引号的 `${HOST}`）或安装路径 `…/pve-ci-host`。引号在切词时保留原样，所以带引号的形态要各自认；
+// 不带引号的 `${HOST}` 靠 shellSegments 把它整词切出来（`{`/`}` 本身是分隔符）。
 func isWrapperToken(tk string) bool {
 	t := strings.Trim(tk, `"'`)
 	switch t {
@@ -1153,7 +1173,14 @@ func isWrapperToken(tk string) bool {
 // commandIsWrapper 在一条简单命令的词序列里找首个真正的命令词，判断它是不是 wrapper。
 func commandIsWrapper(toks []string) bool {
 	skipOptArg := false
-	for _, tk := range toks {
+	for _, raw := range toks {
+		tk := raw
+		if strings.HasPrefix(tk, "!") { // `!` 是取反前缀，`!"$HOST" …` 同样在执行 wrapper
+			tk = strings.TrimLeft(tk, "!")
+			if tk == "" {
+				continue
+			}
+		}
 		switch {
 		case skipOptArg: // 上一个词是需要取值的选项（-u pve-ci）
 			skipOptArg = false
@@ -1162,6 +1189,8 @@ func commandIsWrapper(toks []string) bool {
 			continue // NAME=value 赋值前缀——必须先于 wrapper 判定，否则 `HOST=…/pve-ci-host` 会被当成执行
 		case isWrapperToken(tk):
 			return true
+		case isAllDigits(tk):
+			continue // `timeout 5`、`nice -n 5` 这类前缀命令的位置操作数，不是命令词
 		case strings.HasPrefix(tk, "-"):
 			if tk == "--" {
 				continue
@@ -1174,6 +1203,18 @@ func commandIsWrapper(toks []string) bool {
 		return false // 撞上别的命令词（sed/grep/echo/…）→ 不是执行 wrapper
 	}
 	return false
+}
+
+func isAllDigits(tk string) bool {
+	if tk == "" {
+		return false
+	}
+	for _, r := range tk {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // hasStdinRedirect 报告段内是否有 `<` 重定向（含 `2<`、`<<EOF`），即 stdin 已被供给。
@@ -1196,7 +1237,13 @@ func TestWrapperStdinDetection(t *testing.T) {
 		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`,        // 不带引号也算执行
 		`SSH_ORIGINAL_COMMAND=qm-list /usr/local/sbin/pve-ci-host >/dev/null 2>&1`, // 字面安装路径
 		`command SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`,             // 前缀命令也要剥掉
-		`"$HOST" >/dev/null 2>&1 | wc -l`,                                          // wrapper 是生产者时确实没供给 stdin，判红是对的
+		`SSH_ORIGINAL_COMMAND=qm-list ${HOST} >/dev/null 2>&1`,                     // 不带引号的 ${HOST} 也是一个词
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 5 "$HOST" >/dev/null 2>&1`,           // 前缀命令的位置操作数（秒数）要跳过
+		`SSH_ORIGINAL_COMMAND=qm-list nice -n 5 "$HOST" >/dev/null 2>&1`,
+		`SSH_ORIGINAL_COMMAND=qm-list stdbuf -oL "$HOST" >/dev/null 2>&1`,
+		`!"$HOST" >/dev/null 2>&1`,                                                                             // `!` 取反前缀也是执行
+		`echo "probe failed: ssh exited $?, empty body"; SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`, // 前一段是 echo，不影响后一段判定
+		`"$HOST" >/dev/null 2>&1 | wc -l`,                                                                      // wrapper 是生产者时确实没供给 stdin，判红是对的
 		// 保守方向的误红，写在这里当边界钉住：重定向落在函数/循环上而不是同一行的同一命令。
 		`check() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; } </dev/null`,
 		`for v in qm-list; do SSH_ORIGINAL_COMMAND=$v "$HOST" >/dev/null 2>&1; done </dev/null`,

@@ -37,7 +37,8 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 **宿主上的** `systemctl list-timers`（「上次激活」是否停在同一个时间点）、
 `journalctl -b -1 -k | grep -i -e oom -e "Memory cgroup"`（看上一个 boot 需要 journald 持久化；
 `-b -1` 只在中间没再重启时才指向你要看的那次，先用 `journalctl --list-boots` 认出 boot id 再用
-`-b <boot-id>` 更稳。计数要带 `-q`：journalctl 没条目时会打一行 `-- No entries --`，`wc -l` 会把它数成 1）。
+`-b <boot-id>` 更稳。计数要带 `-q`：journalctl 没条目时会打一行 `-- No entries --`，`wc -l` 会把它数成 1，
+且此时 journalctl 自身退出码仍是 0，别拿退出码当「有条目」）。
 2026-12-26 的案例就是宿主上另一套负载的 cgroup 配置把宿主用户态饿死，见
 `docs/process/2026-12-28-host-wedge-retro.md`。**读生产审计时注意**：`audit_log.id` 205–208
 （2026-12-28 09:30Z–09:40Z 的两对 `reconcile_failed`/`reconcile_recovered`）是 `deploy/lxc/acceptance-phase1.md`
@@ -53,9 +54,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 EINVAL、不等 `ConnectTimeout=10`。
 **但别拿这 53 秒当事故可见延迟的下限，也别用 ssh 旗标去推算它**：12-26 真实卡死从宿主停止写日志
 （08:28:18 CST = 00:28:18Z）到审计落 `reconcile_failed`（08:31:45 CST = 00:31:45Z）实测是 **3 分 27 秒**。
-**这个数不能用 ssh 旗标推算**：按 `ssh_config`，`ConnectTimeout=10` 同时覆盖建连与初始握手/密钥交换，
-按旗标算出来的量级是 10 秒级，与实测差一个数量级；`ServerAlive*` 要连上并通过认证后才生效，这种形状
-到不了那一步。差额从哪来未逐段核——08:28:18 是宿主最后一条正常日志、不等于 ssh 开始失败的时刻，中间
+**这个数不能用 ssh 旗标推算**：`ConnectTimeout=10` 按 OpenSSH 的 `ssh_config(5)` 手册页同时覆盖建连与
+初始握手/密钥交换（这串旗标是 `internal/pvetransport/ssh.go:66-70` 用 `-o` 传的，部署里没有 ssh_config
+文件参与生效），但 3 分 27 秒里 ssh 占多久**没测过**，别把旗标求和拿去和它比大小；`ServerAlive*` 要连上
+并通过认证后才生效，这种形状到不了那一步。差额构成未逐段核——08:28:18 是宿主最后一条正常日志、不等于 ssh 开始失败的时刻，中间
 还夹着 1 分钟一轮的节流；而且收敛这条调用链没有 per-call 截止（`internal/worker/reconcile.go:56-61` 直接用调用方
 ctx，`internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx；带超时的是启动镜像探针与
 run 执行，不是这条）。所以既别拿演练的 53 秒当下限、也别把任何旗标和当上限，按实测留余量：认为「降级最坏几分钟

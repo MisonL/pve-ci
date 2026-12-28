@@ -247,8 +247,9 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
 - 车道是串行的（`maxParallel=1`），这一趟会独占整条队列到它跑完，别的 agent run 排在后面等
   `queueDeadline`（默认 30 分钟）。**`OnCalendar=02:30` 按容器本地时区解释**：Debian 容器默认 UTC，
   所以这一趟实际落在北京 10:30——对以北京作息为主的团队，这是上午高峰而不是低峰。要挪到本地凌晨，
-  改 `OnCalendar`（例如 `18:30:00` = 北京 02:30，或直接在表达式尾部写时区 `*-*-* 02:30:00 Asia/Shanghai`，
-  systemd ≥235 支持；改完用 `systemd-analyze calendar` 与 `systemd-analyze verify` 各验一次）或给容器设
+  改 `OnCalendar`（例如 `18:30:00` = 北京 02:30，或直接在表达式尾部写时区 `*-*-* 02:30:00 Asia/Shanghai`——
+  systemd 的 NEWS 记 235 起支持带时区的日历表达式，能不能用要以 `systemd-analyze calendar '<表达式>'`
+  解析得出来准；两种改法都再跑一次 `systemd-analyze verify pve-ci-nightly.timer` 确认 unit 没写错）或给容器设
   时区，别照抄这里的默认值；当天有人依赖
   这条 lane 时，`systemctl stop pve-ci-nightly.timer` 比给提交加 `--force` 更合适。
 - 脚本里没有 `--force`，也没有 `--ci-file`：夜间回归要的就是"和 agent 提交完全同一条路"，

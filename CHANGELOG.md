@@ -37,11 +37,14 @@
   修法是给该调用加 `</dev/null`，并在 `TestPveHostSelftestUsesWrapperConstants` 里按行钉住。同一处守卫
   还加了通则：selftest 里凡把 wrapper 放在**执行位**上的行都必须自带 stdin（管道喂进去或显式
   `</dev/null`）。判据是按引号外的 `;`、`|`、`||`、`&&`、单独的 `&`、`(`、`)`、`{`、`}` 切成简单命令，
-  去掉前导控制字与 `sudo`/`runuser`/`env`/`timeout`/`command` 等前缀命令及其选项、`NAME=value` 赋值后，
-  首个命令词是 wrapper（`"$HOST"`、`$HOST`、`${HOST}` 或安装路径 `…/pve-ci-host`）才算执行——所以
+  去掉前导控制字与 `sudo`/`runuser`/`env`/`timeout`/`nice`/`ionice`/`stdbuf`/`command` 等前缀命令及其
+  选项与位置操作数（`timeout 5` 的秒数也算）、`NAME=value` 赋值后，
+  首个命令词是 wrapper（`"$HOST"`、`$HOST`、带引号或不带引号的 `${HOST}`、`!"$HOST"` 或安装路径
+  `…/pve-ci-host`）才算执行——所以
   `sed -n '…' "$HOST"`、`grep -q … "$HOST"`（把 wrapper 当文件读）与 `echo "… (sudo -n $HOST …)"` 这类
   提示文本都不判。已知边界写进函数注释并用表测钉住：引号内的间接执行（`bash -c '… "$HOST" …'`、`sh -c`、
-  `eval`）**不判**；函数级/循环级重定向与跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可）。
+  `eval`）**不判**，运行时生成脚本再执行（`printf … > t.sh; bash t.sh`）同样**不判**，
+  前缀命令表没列名的命令也不剥；函数级/循环级重定向与跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可）。
   只钉那一行挡不住下一个同类调用（注入带引号、不带引号、字面路径三种无 stdin 调用都会红，还原后复验为绿）。
 
 ### Added
@@ -63,9 +66,10 @@
 
 - **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
-  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 被另一套
-  负载的内核 OOM 循环拖死、队列停摆两天多），唯一的线索是管理员去翻 `audit --server` 的
-  `reconcile_failed`——而 `/readyz` 恰恰是没配告警通道时唯一能从机器外面看到的状态面。worker 侧的
+  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主用户态被另一套
+  负载的 memcg-OOM 循环加 printk 风暴饿死、sshd 与 pveproxy 不应答、队列停摆两天多），唯一的线索是管理员
+  去翻 `audit --server` 的
+  `reconcile_failed`——而 `/readyz` 恰恰是唯一能从机器外面看到的状态面。worker 侧的
   原因每轮失败刷新、恢复即清空，健康机器上不会挂着过期原因。
 
 - **事件复盘与验收补录**：`docs/process/2026-12-28-host-wedge-retro.md` 复盘 12-26 的宿主卡死（宿主
@@ -80,12 +84,16 @@
   新增 §9：宿主恢复后的生产补验——真 Windows VM 全程 `passed`（`evidence:this-run`、VM 已销毁）、
   `vmbr-ci` 网关与 egress 拦截、`pve-ci-host` wrapper 受限面（selftest 39/39，真实 ssh 一条放行 +
   四条拒答，附可照抄的探针）、DB 写锁 → 登录 500，以及同进程不重启的「降级→自动清降级」两轮实测：
-  §9.1 记下完整的注入/撤除命令序列与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变），并写明三条
-  前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、`audit_log`
+  §9.1 记下注入/撤除的命令形状与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变；那一块是复评后加固的
+  版本，不是 12-28 的逐字原文），并写明四条
+  前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、CT 内不能有走宿主
+  那个 IP 的网络挂载（照抄前查 `/proc/self/mountinfo`）、`audit_log`
   是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同：
   黑洞让 `connect()` 在系统调用层立刻 EINVAL、压根走不到 ssh 的超时，而 12-26 真实卡死从停止写日志到落
-  审计实测 **3 分 27 秒**——这个数不能用旗标推算：`ssh_config` 写明 `ConnectTimeout` 同时覆盖建连与初始
-  握手/密钥交换（量级 10 秒），`ServerAlive*` 要认证后才生效，差额由哪些等待构成未逐段核（08:28:18 是
+  审计实测 **3 分 27 秒**——这个数不能用旗标推算：OpenSSH 的 `ssh_config(5)` 手册页写明 `ConnectTimeout`
+  同时覆盖建连与初始
+  握手/密钥交换（旗标由 `internal/pvetransport/ssh.go` 用 `-o` 传入，部署里没有 ssh_config 文件参与），`ServerAlive*` 要认证后才生效，
+  但这 3 分 27 秒里 ssh 占多久没测过、别拿旗标求和跟它比大小；差额由哪些等待构成未逐段核（08:28:18 是
   最后一条正常日志、不等于 ssh 开始失败的时刻，中间还有 1 分钟一轮的节流）。别拿 53 秒当下限、也别把
   任何旗标和当上限。§8.3 的五项据此改为逐项判定。
 
@@ -101,9 +109,13 @@
 - **生产库诊断的降权理由改成最小权限，并撤掉三条写错的机制说法**：规则仍是「打开**生产** `ci.db` 的诊断
   先降权到库属主」（`sudo -u pve-ci sqlite3 -readonly …`，SQL 给全），依据换成「诊断只要读，就不该动用能写
   整个状态目录的身份」。三处被实测推翻：① 「`mode=ro` 在需要恢复 `-shm` 时会直接失败、`-readonly` 不需要」
-  ——CT110 的 sqlite 3.40.1 下两种写法都 rc=0 且都会重建 `-shm`，换写法不省风险；② 「root 打开会把
-  `-shm`/`-wal` 留成 root 属主」——同机以 root 只读打开 pve-ci 拥有的 WAL 库，重建出的 `-shm` 属主仍是
-  `pve-ci`，没复现；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
+  ——CT110 的 sqlite 3.40.1 下两种写法都 rc=0 且都会重建 `-shm`，换写法不省风险（只在这台这套 sqlite 上
+  测过，未跨版本验证）；② 「root 打开会把 `-shm`/`-wal` 留成 root 属主」——同机把 root 会话挂住（慢 stdin
+  喂命令、`kill -0` 确认采样时进程还活着）后 `stat`，读写与只读两种打开重建出的 `-shm`/`-wal` 属主仍是
+  `pve-ci`，没复现；但同一目录里 root `touch` 的文件与 root 新建的库都是 `root:root`，这个结果与 POSIX
+  「新建文件归创建者 euid」相反、机制我没查，所以只当观察、不当保证：真按一般语义，root 在 `-shm` 缺失时
+  新建的文件本应归 root，pve-ci 就写不动它、服务重启起不来。规则不变、理由仍是最小权限（过程与边界写在
+  `acceptance-phase1.md` §9.4）；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
   打开的是备份集副本，改为按对象限定。状态目录权限也写正：0700 的属主就是 pve-ci，降权后本来就读得到，
   不是「只有 root 读得到」。
   复盘里宿主 journal 的三组计数改为带 `-k -q` 重测，并说明不加 `-q` 时空结果会打印
@@ -117,9 +129,12 @@
   头注释）全部改成真实说法；**排程本身没动**（属部署变更，待维护者定）。原注释给的改法里
   「较新的 systemd 支持 `[Timer] Timezone=`」是错的：CT110 是 systemd 252，`systemd-analyze verify` 对带
   该键的 unit 报 `Unknown key 'Timezone' in section [Timer], ignoring.`，照抄后排程静默不变。换成实测可用
-  的两种：换算成 UTC 值（`18:30:00` = 北京 02:30），或在表达式尾部写时区（`*-*-* 02:30:00 Asia/Shanghai`，
-  systemd ≥235；用 `systemd-analyze calendar` 验过）。同两处 unit 指向一并修掉：宿主 vzdump 窗口的落点是
-  `install.md` §4 的 `backupWindow` 段而不是 §4.2；幂等实现改为引用 `internal/store` 的
+  的两种：换算成 UTC 值（`18:30:00` = 北京 02:30），或在表达式尾部写时区（`*-*-* 02:30:00 Asia/Shanghai`——
+  systemd 的 NEWS 记 235 起支持带时区的日历表达式，能不能用要以 `systemd-analyze calendar` 在这台机器上
+  解析得出来准；CT110 的 252 实测 Next elapse 落在 18:30 UTC）。两种改法都只是**给出的改法**，挪窗口本身
+  没在 CT110 上演练过。同两处 unit 指向一并修掉：宿主 vzdump 窗口的落点是
+  `install.md` §4 的 `backupWindow` 段而不是 §4.2，并写明那一行只给 v1 preflight 用来「说清窗口」、
+  服务端不会替你避让，真要错开得改 `OnCalendar`（改窗口时两处一起改）；幂等实现改为引用 `internal/store` 的
   `CreateRun`/`ErrIdempotencyConflict` 与 server 侧 runs handler，不再留裸行号、也不指向 CHANGELOG。
 - **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺
   路由时失败关闭」，但 selftest 里只有一条「网段外 IP 被拒」（`8.8.8.8` 在 `check_ci_ip` 就返回，走不到

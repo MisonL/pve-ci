@@ -152,11 +152,15 @@
   （09:39:04Z → 09:40:06Z）；`/readyz` 打点加路由 09:38:11Z → 53 秒后 `degraded:true`、撤路由
   09:39:04Z → 63 秒后 `degraded:false`；全程
   `systemctl show pve-ci.service -p MainPID -p NRestarts -p ExecMainStartTimestamp` 为
-  `MainPID=142`、`NRestarts=0`、`03:02:49 UTC`。完整命令序列写在 `acceptance-phase1.md` §9.1。
+  `MainPID=142`、`NRestarts=0`、`03:02:49 UTC`。命令形状写在 `acceptance-phase1.md` §9.1——那一块是复评后
+加固过的版本（去掉了 `2>/dev/null`、加了失败提示与 `NOT seen` 分支），不是 12-28 当时的逐字原文。
 - 宿主侧（出事时的 boot id = `4123964b318149f89c1ab391cb262fb5`；下面的读数都写成 `-b <boot-id>`，
   `-b -1` 只在宿主没再重启时才指向出事那次 boot）：`journalctl --list-boots`
   （该 boot 覆盖 12-22 16:57:13 → 12-28 11:01:26，期间无重启）。内核日志计数一律带 `-k -q`
-  ——不加 `-q` 时 journalctl 空结果也会打一行 `-- No entries --`，被 `wc -l` 数成 1 行：
+  ——不加 `-q` 时 journalctl 空结果也会打一行 `-- No entries --`，被 `wc -l` 数成 1 行（12-28 在宿主上
+  实测过这个形状：`journalctl -b <boot-id> -k --since "2026-12-27 05:00:00" --until "2026-12-27 05:01:00"`
+  输出正好一行 `-- No entries --`，同一窗口加 `-q` 后 `wc -l` = 0；两次的 journalctl 自身退出码都是 0，
+  所以别用退出码分辨「没条目」）：
   `journalctl -b <boot-id> -k -q | wc -l` = 8,906,979（18:30 CST 与 19:50 CST 两次同数，此后不再增长）；
   当天更早首次实测同一条得 8,050,221，**那次的确切时刻没记**，两次差 856,758 行；「重启后 journald 还在
   补写上一 boot 的条目」是推断，没有 journal 文件的轮转/写入记录佐证——要把它变成事实，得比对
