@@ -13,7 +13,9 @@
   `hostsrv-slice-check.service` 是宿主上的**实际单元名**（没有匿名化，便于到宿主上逐条对照；若需
   对外完全匿名，可整体替换成 `<build-slice>` 一类占位），肇事账号写作「构建负载的服务账户」，
   宿主存储挂载点用 `<pve-data-mount>` 占位、来源工作站用 `192.0.2.200` 占位（`192.0.2.0/24` 是
-  RFC 5737 的文档地址段，与 `deploy/lxc/install.md` 同口径）。
+  RFC 5737 的文档地址段，与 `deploy/lxc/install.md` 同口径）。控制器 CT 在本组文档里写的是实机编号
+  （`CT110` / `pct config 110`），与 `install.md` 用 `<ctid>` 的通用写法不同——那是部署手册的占位、
+  这里是本机事件记录，两者不要混抄。
 
 ## 时间线（CST = UTC+8；行内以 `Z` 结尾的是 UTC，取自行内引用的日志字段）
 
@@ -22,15 +24,15 @@
 | 12-26 08:21 | 宿主上出现 `/etc/systemd/system/docker.service.d/hostsrv.conf`（`Slice=hostsrv.slice`） |
 | 12-26 08:26–08:28 | 写入 `/etc/systemd/system/hostsrv.slice`（`CPUQuota=400%`、`MemoryMax=10G`、`IOWeight=50`、`TasksMax=4096`）；`<pve-data-mount>/hostsrv/` 下落工具链；构建负载服务账户的 `.bashrc`/`.profile` 只追加了 Go 工具链的环境变量 |
 | 12-26 08:27–08:28 | 该服务账户（有 sudo 权限）两次从管理网一台工作站（192.0.2.200 占位）登录，执行过 `sudo id -un` |
-| 12-26 08:28:18 | 宿主 journald 最后一条正常日志；此后 2 天多没有新的正常日志，直到重启前约 100 秒倒出下面那批 OOM 转储 |
+| 12-26 08:28:18 | 宿主 journald 最后一条正常日志；此后 2 天多没有新的正常日志，直到重启前约 100 秒倒出下面那批 OOM 转储。顺序是：slice 与 drop-in 先落盘（08:21 / 08:26–08:28），transient 自检单元在这之后开跑并撞上 `memory.max=0`，从最后一条正常日志到卡死不到一分钟——自检单元自身的首条记录时间拿不到（正好落在 journal 断流里），只能这样夹出来 |
 | 12-26 08:31:45 | 控制器第一次 `reconcile_failed`（`QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, …)`），`degraded:true` |
 | 12-26 09:13:12 / 09:15:51 | 宿主控制台两次 `root pts/0` 会话，都没有正常登出（`last` 记 `crash`，直到 12-28 重启才闭合）；是谁登录、当时看到什么，未查明 |
 | 12-26 10:34:54 | nightly 提交 `20261226T023454-hellowin-164b29c1`；11:05:30 结算 `failed/queue_refused` |
-| 12-26 19:02–19:24 | 工作站上有 CLI 会话连续被拒（`authenticate denied` ×3、`list_clusters denied`）：会话凭据已过期，401 在状态面之前就把请求挡掉，所以 `degraded:true` 这次仍没被看到 |
+| 12-26 19:02–19:24 | 工作站上有 CLI 会话被拒（`authenticate denied` ×3 与一条 `list_clusters denied`）。这两类不是一件事：前者是匿名/凭据不可用的拒绝，后者由 `internal/server/handlers_runs.go:597` 在**已过鉴权**后写（`org admin required`，403）。与降级是否可见无关——`/healthz`、`/readyz` 在鉴权门之前返回（`internal/server/server.go:159-162`），`pve-ci info` 就是 GET `/readyz`、不需要凭据，当时打一次就能看到 `degraded:true`；没看到的原因是没人打它 |
 | 12-27 10:31:18 | nightly 提交 `20261227T023118-hellowin-a7edba2a`；11:01:27 结算 `failed/queue_refused` |
 | 12-27 10:51–10:57 | 在一次「发布前还差什么」的检查里发现控制器已降级约一天（重新 `login` 后读到 `degraded:true`）；当天做无宿主验证（`acceptance-phase1.md` §8），修 `logout --offline`（PR #6）与 `install.md` 两处（PR #7） |
 | 12-28 10:34:18 | nightly 提交 `20261228T023418-hellowin-7462b91d`，排队 |
-| 12-28 11:01:49 / 11:01:52 | 人工重启宿主（`last -a -F` 的 reboot 记录 11:01:49；新 boot 的第一条 journal 11:01:52）；是优雅重启还是硬重启未核 |
+| 12-28 11:01:49 / 11:01:52 | 人工重启宿主。**这两个数都是开机侧读数**：`last -F` 的 `reboot` 条目由新 boot 自己写（11:01:49）、新 boot 的第一条 journal 是 11:01:52；按下 `reboot` 的实际时刻没有被记下来（宿主用户态已停摆，shell 也回不去），是优雅重启还是强制重启同样未核 |
 | 12-28 11:02:48–49 | 控制器 CT（`onboot: 1`，随宿主起来）启动；`pve-ci.service` 冷启动（`ExecMainStartTimestamp` 03:02:49Z、`NRestarts=0`） |
 | 12-28 11:02:50–52 | 启动期的 mirror 探针写 `mirror_probe ok`（03:02:50Z）；新进程首轮收敛成功，按审计里未关的事故补 `reconcile_recovered`（03:02:52Z，`internal/worker/worker.go:851-855` 的「重启后补关」分支） |
 | 12-28 11:02:52 | 排队中的 run 被认领（`startedAt` 03:02:52Z）；11:06:11 结束 `passed` |
@@ -41,16 +43,20 @@
 1. 宿主上新建了 `hostsrv.slice`，并把 `docker.service` 挂进去（`Slice=hostsrv.slice`）。磁盘上找不到
    任何 `hostsrv-slice-check.service` 的 unit 文件，也没有 timer/cron 提到它——判断是
    `systemd-run` 之类的 transient 单元，随重启消失。
-2. 重启前最后约 100 秒 journald 倒出 8,050,221 行内核消息，反复是同一组：
+2. 重启前最后约 100 秒 journald 倒出 8,050,221 行内核消息（命令与口径见「证据索引」；当天首次实测
+   是这个数，同日 18:30 复跑同一命令得 8,906,979——重启后 journald 还在补写该 boot 的条目，所以这
+   个值只对量级），反复是同一组：
    `systemd invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0` →
    `Memory cgroup stats for /hostsrv.slice/hostsrv-slice-check.service` →
    `memory: usage 0kB, limit 0kB, failcnt 16585634466` → `Out of memory and no killable processes...`。
    该 cgroup 的 `memory.max` 是 **0**、usage 也是 0：任何一次 page charge 必失败，而 cgroup 里没有可杀
    进程，分配方（systemd）原地重试。`failcnt` 到重启时约 166 亿（10:59:44 的 16585634466 涨到
    11:01:26 的 16595018586，即约 9.2 万次/秒）——说明循环从 08:28 起一直在跑，journal 是被憋到重启前
-   才倾倒出来的。一轮 OOM 转储约 20 行，但按 9.2 万次/秒乘 100 秒应有上亿行、实际只有 805 万行：
-   差额是内核 printk 与 journald 的限速丢弃（转储里反复出现 `Missed N kernel messages`），
-   所以这三组数只对量级、不做逐一对账。
+   才倾倒出来的；这条不只是推断：同一个 boot 上 `--since "2026-12-28 00:00" --until "2026-12-28 10:00"`
+   只有 1 行，而 `--since "2026-12-28 10:59:00"` 与整天窗口行数相同（8,906,979），即卡死期间的内核消息
+   几乎全部堆到最后那一段才落盘。一轮 OOM 转储约 20 行，但按 9.2 万次/秒乘 100 秒应有上亿行、
+   实际只有八百多万行：差额是内核 printk 与 journald 的限速丢弃（转储里反复出现
+   `Missed N kernel messages`），所以这几组数只对量级、不做逐一对账。
 3. printk/console 被这个循环占满后，宿主侧用户态被饿死：journald 停写；宿主上全部 systemd timer 的
    「上次激活」停在 12-26 早上（`apt-daily` 08:23:13 是最后一个）；sshd 子进程发不出 banner
    （TCP 能建连、握手超时）；pveproxy 的 `:8006` 不应答。
@@ -84,9 +90,14 @@
   路由补了两轮生产演练（进程未重启，`MainPID` 全程 142），这条才算闭合——见
   `acceptance-phase1.md` §9.1。
 - **发现滞后约 26 小时**：12-26 08:31:45 首次 `reconcile_failed`，到 12-27 10:51（02:51Z）才被读到。
-  中间 12-26 19:02–19:24 那串被拒的 CLI 请求说明：滞后不只是「没人看」，还因为凭据过期时 401 先于
-  状态面返回，`degraded` 根本到不了眼前。告警通道按维护者决定不接，日常可见面只有 `pve-ci info`
-  与 watch 的 journal——这是接受了的监测方式，不是缺陷。
+  成因不是「看不见」而是「没去查」：`/healthz`、`/readyz` 在鉴权门之前返回
+  （`internal/server/server.go:159-162`），`pve-ci info` 走 GET `/readyz`、不需要凭据，那 26 小时里
+  任意时刻打一次都会看到 `degraded:true`。12-26 19:02–19:24 那串拒绝记录（3 条 `authenticate denied`
+  与 1 条 `list_clusters denied`）与状态面无关：前者是匿名拒绝，后者是**已过鉴权**后的 403
+  `org admin required`（`internal/server/handlers_runs.go:597`），只说明当时有人跑需要管理员的动词、
+  没人跑 `info`。告警通道按维护者决定不接，日常可见面只有 `pve-ci info` 与 watch 的 journal——
+  这是接受了的监测方式；但「排障第一步就是无凭据探针」这条得写进手册（已加进
+  `docs/operations.md` §1）。
 - 已部署的 0.1.3 只给 `degraded:true` 不给原因，要翻 `pve-ci audit --server` 的 `reconcile_failed`
   才看到 `(stderr: Timeout, …)`；而 audit 需要 org 管理员、只回最近 200 行，长时间降级后最早那条
   `reconcile_failed` 可能被挤出窗口。`degradedReason`（PR #5）已在 main，等发版。
@@ -108,31 +119,39 @@
 | 宿主恢复后补验：真 VM 全程、`vmbr-ci`/网关、wrapper 受限面、DB→500（登录写路径） | 已补，见 `acceptance-phase1.md` §9 |
 | §8.3 第 5 项「降级→自动恢复」 | 已闭合：「重启后补关」由 12-28 宿主重启实测，「同进程不重启自动清降级」由 12-28 两轮 blackhole 路由实测（进程未重启），另有单测——见 `acceptance-phase1.md` §9.1 |
 | `selftest.sh` sudoers 检查继承 stdin | 本次修掉（`</dev/null` + 守卫） |
-| `docs/operations.md` 补 `degraded` 排查入口；修正 nightly 的投递说法与 `deploy/pve-host/README.md` 的 selftest 覆盖范围 | 本次补 |
+| `docs/operations.md` 补 `degraded` 排查入口，并把「排障第一步是无凭据的 `pve-ci info` / `/readyz`」写成明文；修正 nightly 的投递说法与 `deploy/pve-host/README.md` 的 selftest 覆盖范围 | 本次补（不需要发版） |
 | 生产控制器升级到带 `degradedReason` 的构建 | 属发版后动作（升级即验证），不构成发版前置；是否发版由维护者定（12-27 口径「暂不发，还没验证完」） |
-| 宿主 `hostsrv.slice` 的残留风险 | 记在本复盘。归属：该负载与宿主由维护者本人管，上限设置（那个
-  `memory.max=0` 的 transient 单元从哪来）要由维护者确认后处置；本仓库不代管宿主 unit，故未开 issue |
+| 宿主 `hostsrv.slice` 的残留风险 | **仍未处置**（本仓库不代管宿主 unit，故不在 GitHub 开 issue；宿主与那套负载由维护者本人管）。可复现的缓解动作见下文「根因」第 1、2 条与 `:58-62`：给该 slice 设非零内存下限、或摘掉 `docker.service` 的 `Slice=hostsrv.slice` drop-in、或停用那类 transient 自检单元。要跟踪就记在维护者的宿主运维清单里，本复盘只负责把机制和证据留住 |
 | 降级期间 `queueDeadline` 只有 86 秒余量这件事 | 待决策（延长窗口 / 重投 / 维持现状） |
 
 ## 证据索引
 
 - 控制器审计（`pve-ci audit --server <url>`，需 org 管理员；库里是 `audit_log` 表，`at` 为 ns）：
-  `reconcile_failed` 2026-12-26T00:31:45Z（`detailJson.error` = `QmList: ssh qm-list failed:
-  exit status 255 (stderr: Timeout, …)`）、`mirror_probe` 03:02:50Z、`reconcile_recovered`
-  2026-12-28T03:02:52Z、三次 `submit_run`（12-26 / 12-27 / 12-28 的 nightly）。
-  **`queue_refused` 不是审计动作**：worker 只写 `reconcile_failed` / `reconcile_recovered`
-  （`internal/worker/worker.go:828`、`:855`），两次队列超时的证据在 run 上——
-  `pve-ci run get` 的 `verdict.failureClass=queue_refused`（`run wait` 退 22），run id 见
-  `acceptance-phase1.md` §9.1。
-- 同进程自愈演练（12-28，CT110 内）：审计 205/206（`reconcile_failed` 09:30:54Z →
-  `reconcile_recovered` 09:33:56Z）与 207/208（09:39:04Z → 09:40:06Z）；`/readyz` 打点加路由
-  09:38:11Z → 53 秒后 `degraded:true`、撤路由 09:39:04Z → 63 秒后 `degraded:false`；全程
+  `reconcile_failed` 2026-12-26T00:31:45.045841Z（`detailJson.error` = `QmList: ssh qm-list failed:
+  exit status 255 (stderr: Timeout, …)`）、`mirror_probe` 03:02:50.485917Z、`reconcile_recovered`
+  2026-12-28T03:02:52.142346Z（两者相差 1.656 秒——`ExecMainStartTimestamp` 只有秒级精度，所以启动
+  到首轮收敛的间隔按审计 `at` 的亚秒值算，别用「03:02:48 CT 起 / 03:02:49 服务起 / 03:02:50 探针」
+  这三个秒级读数去推先后）、三次 `submit_run`（12-26 / 12-27 / 12-28 的 nightly）。
+  **`queue_refused` 不是审计动作**：**降级事故**在审计里只写 `reconcile_failed` /
+  `reconcile_recovered` 两条（`internal/worker/worker.go:828`、`:855`）；worker 另有别的审计
+  （`reap_destroy_issued`/`reap_destroy_failed` 在 `internal/worker/reap.go:153`、`:216`，
+  `reconcile_iso_sweep`/`orphaned_vm` 在 `internal/worker/reconcile.go:186`、`:383`）。两次队列超时的
+  证据在 run 上——`pve-ci run get` 的 `verdict.failureClass=queue_refused`（`run wait` 退 22），
+  run id 见 `acceptance-phase1.md` §9.1。
+- 同进程自愈演练（12-28，CT110 内；下面的 205/206/207/208 是 `audit_log.id`，`pve-ci audit --server`
+  不回 id 字段，要拿 id 得用 `pct exec 110 -- sqlite3 "file:/var/lib/pve-ci/ci.db?mode=ro"` 读）：
+  审计 205/206（`reconcile_failed` 09:30:54Z → `reconcile_recovered` 09:33:56Z）与 207/208
+  （09:39:04Z → 09:40:06Z）；`/readyz` 打点加路由 09:38:11Z → 53 秒后 `degraded:true`、撤路由
+  09:39:04Z → 63 秒后 `degraded:false`；全程
   `systemctl show pve-ci.service -p MainPID -p NRestarts -p ExecMainStartTimestamp` 为
-  `MainPID=142`、`NRestarts=0`、`03:02:49 UTC`。
-- 宿主侧（上一个是出事时的 boot）：`journalctl --list-boots`（该 boot 覆盖 12-22 16:57 → 12-28 11:01，
-  期间无重启）、`journalctl -b -1 --since "2026-12-28 00:00" | wc -l` = 8,050,221、
-  `systemctl list-timers` 的「上次激活」、`last -a -F`、`ls -la /etc/systemd/system/`（slice 与
-  drop-in 的 mtime）、`free`/`vmstat` 当前无 OOM。
+  `MainPID=142`、`NRestarts=0`、`03:02:49 UTC`。完整命令序列写在 `acceptance-phase1.md` §9.1。
+- 宿主侧（上一个是出事时的 boot）：`journalctl --list-boots`（该 boot 覆盖 12-22 16:57:13 →
+  12-28 11:01:26，期间无重启）、`journalctl -b -1 -k --since "2026-12-28 00:00" | wc -l` = 8,050,221
+  （12-28 当天首次实测；18:30 复跑同一条得 8,906,979，重启后 journald 仍在补写）、
+  `journalctl -b -1 -k --since "2026-12-28 10:59:00" | wc -l` = 8,906,979（与整天窗口同数，即条目
+  几乎全在最后那一段）、`journalctl -b -1 -k --since "2026-12-28 00:00" --until "2026-12-28 10:00"`
+  = 1（卡死期间没落盘）、`systemctl list-timers` 的「上次激活」、`last -a -F`、
+  `ls -la /etc/systemd/system/`（slice 与 drop-in 的 mtime）、`free`/`vmstat` 当前无 OOM。
 - 控制器容器：`pct config 110`（`onboot: 1`）、`systemctl show pve-ci.service
   -p ExecMainStartTimestamp -p NRestarts`、`journalctl -u pve-ci-watch.service`（12-27 12:01:48Z 的
   `degraded` finding 与 exit 20；容器时区是 UTC，`journalctl` 默认按本地时区打点）。

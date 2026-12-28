@@ -5,9 +5,10 @@ Description=Daily pve-ci nightly regression trigger
 # 02:30 本地时区（与宿主 vzdump 窗口错开；低峰期跑，失败现场按默认时段保留）。
 OnCalendar=*-*-* 02:30:00
 RandomizedDelaySec=5min
-# 机器休眠/停机错过的夜间回归，开机后补投一次。重复触发不会重复排队：
-# nightly.sh 的幂等键按 git 提交生成，同一提交的重放命中服务端重放
-# （--src 不是 git 检出时退回按日的 nightly-<YYYYMMDD> 键，同一天内的重放同样命中）。
+# 机器休眠/停机错过的夜间回归，开机后补投一次。重复触发不会重复排队：nightly.sh 的幂等键按 git
+# 提交生成，同键且请求体逐字节相同才命中服务端重放（键 24 小时过期）。--src 不是 git 检出时退回
+# 按日的 nightly-<YYYYMMDD> 键——当天源码没变才算重放；变过再触发是 409 idempotency_conflict，
+# nightly.sh 以「run submit 失败」退出（internal/store/store.go:379、internal/server/handlers_runs.go:117）。
 Persistent=true
 
 [Install]

@@ -42,11 +42,23 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 降级期间提交的 run 在 `queueDeadline` 内等到恢复就会被认领执行，等不到才按 `queue_refused` 结算。
 两条延迟都实测过（12-28 在 CT110 内用 `ip route add blackhole <pve-host>/32` 造故障、`ip route del`
 撤掉，进程未重启）：故障注入后 53 秒 `/readyz` 才出现 `degraded:true`，撤掉后 63 秒才回到
-`degraded:false`——即收敛周期（`ReconcileInterval`，默认 1 分钟）加一轮 ssh 超时，别把「刚恢复但探针
-还没翻」当成没恢复。另一条要记住：会话过期时任何状态查询都以 401 结束，`degraded` 根本到不了眼前
-（12-26 那晚就是这样错过第一轮可见窗口的），判断状态前先确认 `pve-ci login` 还有效。
+`degraded:false`——53/63 秒基本就是一个收敛 tick（`pve-ci server --reconcile-interval`，默认 1 分钟；
+自己环境有没有改过用 `systemctl cat pve-ci.service` 看），因为黑洞路由让 `ssh` 在 `connect()` 就返回
+EINVAL、不等 `ConnectTimeout=10`。**真实宿主卡死是另一种形状**：TCP 能建连但 banner 不发，要等满
+`ConnectTimeout`/`ServerAliveInterval=30`×`CountMax=3`，12-26 那次从卡死（08:28:18）到审计落
+`reconcile_failed`（08:31:45）就是 3 分 27 秒——别拿演练的 53 秒当事故可见延迟的下限。也别把「刚恢复但
+探针还没翻」当成没恢复。要照这套办法自查前先读 `deploy/lxc/acceptance-phase1.md` §9.1 的三条前提（是**故意的
+故障注入：期间不能有 run 在跑、审计里会留下与真事故同形的 `reconcile_failed` 行（演练写的是
+`Invalid argument`、宿主真坏是 `Timeout`）且删不掉、若配了告警还会按故障去重静音 6 小时；收尾别只靠
+`trap`（被 `kill -9` 或 OOM 杀掉时不跑），路由要显式 `ip route del` 并核对 `ip route show | grep blackhole` 为空）。
+**看状态不要先靠登录**：`/healthz`、`/readyz` 在鉴权门之前返回（`internal/server/server.go:159-162`），
+`pve-ci info` 走的就是 GET `/readyz`、不需要凭据，会话过期时照样能看到 `degraded:true`。12-26 那次
+26 小时没发现，不是被 401 挡住，而是没人打这个探针（当天 19:02–19:24 的三条 `authenticate denied`
+是匿名拒绝，同时那条 `list_clusters denied` 是已过鉴权后的 403 `org admin required`，见
+`internal/server/handlers_runs.go:597`）——所以日常第一步就是 `pve-ci info` 或 `curl --cacert … /readyz`。
 
-夜间回归单元：`deploy/lxc/pve-ci-nightly.service` + `.timer`（每天 02:30，`RandomizedDelaySec=5min`，
+夜间回归单元：`deploy/lxc/pve-ci-nightly.service` + `.timer`（每天 02:30 **容器时区**——生产 CT 是 UTC，
+即 10:30 CST；`RandomizedDelaySec=5min`，
 `Persistent=true` 会补跑容器停机期间错过的那一趟）。它跑的是 `deploy/lxc/nightly.sh`——真实的一轮回归，
 退出码即 verdict，失败走 `OnFailure=pve-ci-alert@pve-ci-nightly.service`。看结果：
 `journalctl -u pve-ci-nightly.service -n 30`，或 `pve-ci run list --project <p>` 里那条
@@ -95,7 +107,7 @@ journal 与 `pve-ci run list`。接外部通道优先用内置动词 `pve-ci ale
 - **排队是真排队，不是并行**：2026-12-25 连提两份内容不同的源码（间隔 1 秒），前一条 queue 4.2 s /
   exec 182.2 s，后一条 **queue 192.6 s** / exec 180.7 s——第二条的等待时间约等于第一条的整轮时长，
   两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"，没有优先级与公平调度（见 §6.2）。
-- **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30，见 install.md §4.2）本身就占一轮真构建，
+- **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30 容器时区，生产 CT 为 UTC，见 install.md §4.2）本身就占一轮真构建，
   约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
 - **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
   （示例配置默认 30m），`0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。

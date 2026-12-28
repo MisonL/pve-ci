@@ -34,7 +34,10 @@
   行式动词前都会先把 stdin 读进参数块（1 MiB 上限）直到 EOF，所以不重定向时交互终端上那句会一直读到
   Ctrl-D（期间敲的每一行都会让它变成 `extra input line` 失败）；把脚本喂给 `bash -s` 更糟——wrapper
   会把还没执行的脚本当 stdin 读走，检查误报 FAIL、后面的用例整段不跑（12-28 在宿主上实跑时撞上）。
-  修法是给该调用加 `</dev/null`，并在 `TestPveHostSelftestUsesWrapperConstants` 里按行钉住。
+  修法是给该调用加 `</dev/null`，并在 `TestPveHostSelftestUsesWrapperConstants` 里按行钉住。同一处守卫
+  还加了通则：selftest 里凡「执行 wrapper」的行（同时出现 `"$HOST"` 与 `SSH_ORIGINAL_COMMAND`）都必须
+  自带 stdin——管道喂进去或显式 `</dev/null`，只把 wrapper 当文件读常量的 `sed -n '…' "$HOST"` 不判。
+  只钉那一行挡不住下一个同类调用（注入一条无 stdin 的调用即红，已在还原后复验为绿）。
 
 ### Added
 
@@ -64,11 +67,18 @@
   上另一套负载的 `hostsrv.slice` 里一个 `memory.max=0` 的 transient 单元让内核陷入 memcg-OOM 循环、
   printk 风暴饿死宿主用户态；控制器降级 50 小时 31 分），并按实测口径写清 12-28 那次恢复是**宿主重启
   把 CT 带起来后的冷启动补关**（`pve-ci.service` 的 `ExecMainStartTimestamp` 03:02:49Z、`NRestarts=0`，
-  而 `mirror_probe` 只在 server 启动时写一次）。`deploy/lxc/acceptance-phase1.md` 新增 §9：宿主恢复后
-  的生产补验——真 Windows VM 全程 `passed`（`evidence:this-run`、VM 已销毁）、`vmbr-ci` 网关与
-  egress 拦截、`pve-ci-host` wrapper 受限面（selftest 39/39，真实 ssh 一条放行 + 四条拒答）、DB 写锁
-  → 登录 500，以及同进程不重启的「降级→自动清降级」两轮实测（CT110 内 `ip route add/del blackhole`
-  造故障，53 秒 / 63 秒两个方向各翻一次，`MainPID` 全程不变）；§8.3 的五项据此改为逐项判定。
+  而 `mirror_probe` 只在 server 启动时写一次：03:02:50.486Z 的探针与 03:02:52.142Z 的恢复审计相差
+  1.7 秒）。同一份复盘也纠正了一处易犯的归因：那 26 小时**不是**因为状态面看不见——`/healthz`、
+  `/readyz` 在鉴权门之前返回，`pve-ci info` 不需要凭据就能看到 `degraded:true`，是没人在跑；
+  `docs/operations.md` §1 据此把「第一步就是无凭据探针」写成明文。`deploy/lxc/acceptance-phase1.md`
+  新增 §9：宿主恢复后的生产补验——真 Windows VM 全程 `passed`（`evidence:this-run`、VM 已销毁）、
+  `vmbr-ci` 网关与 egress 拦截、`pve-ci-host` wrapper 受限面（selftest 39/39，真实 ssh 一条放行 +
+  四条拒答，附可照抄的探针）、DB 写锁 → 登录 500，以及同进程不重启的「降级→自动清降级」两轮实测：
+  §9.1 记下完整的注入/撤除命令序列与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变），并写明三条
+  前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、`audit_log`
+  是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同
+  （黑洞让 `connect()` 立刻 EINVAL，真实卡死要等 `ConnectTimeout`/`ServerAlive*`），别拿 53 秒当事故
+  可见延迟。§8.3 的五项据此改为逐项判定。
 
 ### Changed
 
@@ -80,6 +90,11 @@
   `PVE_CI_ALERT_CMD`」，但 `OnFailure` → `pve-ci-alert@.service` 只跑 `logger` 写本机 journal，
   `PVE_CI_ALERT_CMD` 是 `pve-ci watch` 自己的投递路径，而 watch 的 findings 里没有 nightly 这一项。
   也就是说夜间回归失败本来就没有出机器的通道——现在按实现写明，可见面是 journal 与 `run list`。
+- `deploy/lxc/pve-ci-nightly.timer` 的幂等键注释补上边界：只有「同键 + 请求体逐字节相同」才命中服务端
+  重放（键 24 小时过期），非 git 检出退回按日键时，当天源码变过再触发拿到的是 409
+  `idempotency_conflict`、`nightly.sh` 直接失败——原注释「重放不会重复排队」会被读成「补投总是无害」。
+- `deploy/lxc/install.md` §2.1 的连通性验证命令写明执行身份：那串按控制器上的 root 写（root 读得到
+  0600 的 `/var/lib/pve-ci/id_ed25519`），换别的账号要加 `sudo -u pve-ci` 前缀。
 - `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
   `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
   （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，

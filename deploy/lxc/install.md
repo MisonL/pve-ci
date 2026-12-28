@@ -113,7 +113,8 @@ sudo -u pve-ci chmod 0600 /etc/pve-ci/known_hosts
 ```
 
 用 `ssh -i /var/lib/pve-ci/id_ed25519 -o UserKnownHostsFile=/etc/pve-ci/known_hosts -p 8164 pve-ci@<pve-host> qm-list </dev/null`
-做一次连通性验证（应返回 `qm list` 输出）。
+做一次连通性验证（应返回 `qm list` 输出）。上面这串按**控制器上的 root** 写（root 能读 0600 的
+`/var/lib/pve-ci/id_ed25519`）；换成别的账号要加 `sudo -u pve-ci` 前缀。
 
 `build.windowsCI` 也可以各用一份专用文件、与宿主分开轮换：`identityFile` 指 `/var/lib/pve-ci/id_ed25519_build`
 （单独 `ssh-keygen -f` 生成，公钥装构建机 `svc-ci` 的 `authorized_keys`）、`knownHosts` 指

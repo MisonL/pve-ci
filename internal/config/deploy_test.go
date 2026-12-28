@@ -1064,6 +1064,18 @@ func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 	if sudoersChecks == 0 {
 		t.Error("selftest.sh sudoers env_keep check disappeared")
 	}
+	// 同一类坑的通则：selftest 里凡是「执行 wrapper」的行都必须自带 stdin（管道喂进去，或显式
+	// </dev/null），否则 wrapper 会把还没执行的脚本读走（`bash -s` 喂 selftest）或在交互终端上
+	// 一直等到 Ctrl-D。只把 wrapper 当文件读常量的行（`sed -n '…' "$HOST"`）不算执行，不判这条。
+	for i, line := range strings.Split(selftest, "\n") {
+		if !strings.Contains(line, `"$HOST"`) || !strings.Contains(line, "SSH_ORIGINAL_COMMAND") {
+			continue
+		}
+		if strings.Contains(line, "</dev/null") || strings.Contains(line, "| SSH_ORIGINAL_COMMAND") {
+			continue
+		}
+		t.Errorf("selftest.sh:%d executes the wrapper without supplying stdin: %q", i+1, line)
+	}
 	for _, bad := range []string{"$'899", "$'950", `"hdd:iso/`} {
 		if strings.Contains(selftest, bad) {
 			t.Errorf("selftest.sh still hardcodes %q instead of wrapper constants / $VMID", bad)
