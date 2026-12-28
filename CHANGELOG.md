@@ -74,7 +74,7 @@
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
   `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主用户态被另一套
   负载的 memcg-OOM 循环加 printk 风暴饿死、sshd 与 pveproxy 不应答、队列停摆两天多），唯一的线索是管理员
-  去翻 `audit --server` 的
+  去翻 `audit --server <url>` 的
   `reconcile_failed`——而 `/healthz` 与 `/readyz` 这对无凭据探针（`pve-ci info` 走的就是后者）恰恰是能从
   机器外面直接看到状态的地方。worker 侧的
   原因每轮失败刷新、恢复即清空，健康机器上不会挂着过期原因。
@@ -98,7 +98,9 @@
   那个 IP 的远端挂载（照抄前**在控制器 CT 里**查三条：按地址 `grep -F <pve-host-ip>`——子串匹配、且只认
   源里出现那个 IP 的情形（写成主机名的源要靠类型/形状两条兜，lustre 的 NID 形态未确证不单独依赖）；
   按文件系统类型扫 `mountinfo` 的类型列（含 `smb3`、`fuse.glusterfs`）；按源的形状扫（含 `:` 或 `//`），
-  三条都给了用合成行自检的命令（CT110 的 mawk 1.3.4 实测输出），类型清单在本部署无实例可核、
+  ②③ 给了用合成行自检的命令（CT110 的 mawk 1.3.4 实测输出，并写明三步要在同一层 shell 里连着跑——在宿主
+  `mktemp` 出来的文件喂不进 CT 里的 awk；① 只给了 `-F`/`-Fw` 的命中数口径，没配自检命令），
+  类型清单在本部署无实例可核、
   `/proc/filesystems` 里那些网络文件系统全没注册，已在文中标注，在宿主上查会假绿）、`audit_log`
   是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同：
   黑洞让 `connect()` 在系统调用层立刻 EINVAL、压根走不到 ssh 的超时，而 12-26 真实卡死从停止写日志到落
@@ -107,7 +109,10 @@
   握手/密钥交换（旗标由 `internal/pvetransport/ssh.go` 用 `-o` 传入，部署里没有 ssh_config 文件参与），`ServerAlive*` 要认证后才生效，
   但这 3 分 27 秒里 ssh 占多久没测过、别拿旗标求和跟它比大小；差额由哪些等待构成未逐段核（08:28:18 是
   最后一条正常日志、不等于 ssh 开始失败的时刻，中间还有 1 分钟一轮的节流）。别拿 53 秒当下限、也别把
-  任何旗标和当上限。§8.3 的五项据此改为逐项判定。
+  任何旗标和当上限。补齐 8 处缺 `<url>` 的 `audit --server`（`acceptance-phase1.md` 5 处含 §7 表格一行、
+  复盘 2 处、本条上方叙述 1 处）——不带值会被 flag 解析直接
+  拒掉（CT110 实测打印 usage、exit 2），`docs/operations.md` §1 与 `skill/SKILL.md` 一直是带值形态，那几处
+  是旧口径残留，照抄必报错。§8.3 的五项据此改为逐项判定。
 
 ### Changed
 
@@ -135,8 +140,9 @@
   （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉；把 dot 命令写错的原因也收窄了——原文
   「3.40.1 对单参数串里的 dot 命令直接报 `near "."`」把面铺大了，CT110 按三种形态重测：`sqlite3 db
   ".shell echo A" ".shell echo B"` 与 `sqlite3 db ".shell echo S"` 都正常执行（rc=0），只有跟在 SQL 后面
-  写成 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报那条错（rc=1），我当初踩的是混写那种；机制层面的解释
-  标为推断、没去核 sqlite 源码。降权规则不变，但依据只剩最小权限：
+  写成 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报那条错（rc=1），我当初踩的是混写那种；本机 macOS 的 sqlite **3.51.0** 上三种形态表现一致（混写同样
+  `Error: in prepare` rc=1、单 dot 同样执行 rc=0），所以这是**形态相关、不是版本相关**，别记成版本行为；
+  机制层面的解释标为推断、没去核 sqlite 源码。降权规则不变，但依据只剩最小权限：
   `-readonly` 要带是因为它挡写路径，与 `-shm` 属主无关；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
   打开的是备份集副本，改为按对象限定。状态目录权限也写正：0700 的属主就是 pve-ci，降权后本来就读得到，
   不是「只有 root 读得到」。

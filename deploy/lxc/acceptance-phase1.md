@@ -367,7 +367,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | §4.2 | runner PAT（`token create --out` 0600 文件、stdout 只回 id）配进 `nightly.env`：`pve-ci-nightly.service` 提交成功、20s 超时退 20；同日重触发收敛到同一 runId（`nightly-20261227` 幂等键）；run 的 `actor` 仍是 `u_admin`（PAT 记铸它的账号，与 docs/usage.md §2.3 一致） |
 | §5 | 装 age 收件人后 `pve-ci-backup.service` 成功 → 集合内 `backup.tar.gz.age` + `hmacFingerprint`（目录 0700、文件 0600），`hmacFingerprint` 与 `server migrate` 打印值一致；`restore-drill.sh`（`AGE_KEY=` 加密集）退 0，打印 `hmacFingerprint matches backup set record`，服务自动复位、`/readyz` 正常，旧现场留在 `/var/lib/pve-ci.pre-restore-*` |
 | §6 | 升级序列（停服务 → `tar` 快照 → 留 `pve-ci.prev` → 换二进制 → `server migrate`（幂等，schema 仍 6）→ 启动）`readyz=200`；换回旧二进制重启 `readyz=200`（未抬 schema 的回滚路径） |
-| §7 对账 | `token revoke --project --id` 后该 PAT 打 `run list` → `unauthenticated (HTTP 401)` → exit 30；`audit --server` 有 `login`（target `[REDACTED-IP]`）、`reconcile_failed`、`submit_run`、`token_created`，整份 JSON 无裸 IP；`UPDATE`/`DELETE audit_log` 被 `audit_log is append-only` 拒 |
+| §7 对账 | `token revoke --project --id` 后该 PAT 打 `run list` → `unauthenticated (HTTP 401)` → exit 30；`audit --server <url>` 有 `login`（target `[REDACTED-IP]`）、`reconcile_failed`、`submit_run`、`token_created`，整份 JSON 无裸 IP；`UPDATE`/`DELETE audit_log` 被 `audit_log is append-only` 拒 |
 | §8 | 卸载命令生效：单元删净、`daemon-reload` 干净；`/var/lib/pve-ci`、`/etc/pve-ci`、`/var/backups/pve-ci` 按文档保留。**一处 runbook 缺陷**：没按 §9 装 `pve-ci-route.service` 时，`systemctl disable --now … pve-ci-route.service` 整条命令 exit 5（`Unit pve-ci-route.service not loaded`），其余单元其实已停已禁用——本 PR 已修（route 拆成独立行并按存在性判断，见 `install.md` §8） |
 
 ### 8.2 §6.2 末尾「复评新增/改判的契约码」逐行补证
@@ -486,10 +486,10 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   `ip route del` 之前）。块体本身在 degraded 循环一结束就自动撤路由（`echo "del …"` 紧接其后），等它整块
   跑完再查必然是空表——那会被误读成「路由压根没加上」，而实际是正常撤除。想事后核对，只能看块自己打出的
   `add`/`del` 两行时间戳，或查审计里那次 `reconcile_failed`→`reconcile_recovered` 配对。
-  路由确实生效而 `/readyz` 的 `degraded` 仍是 `false`，再查 `pve-ci audit --server` 有没有
+  路由确实生效而 `/readyz` 的 `degraded` 仍是 `false`，再查 `pve-ci audit --server <url>` 有没有
   `reconcile_failed`（`internal/worker/worker.go:828`）。
   **recovery 那条**才是「再等等」：观察循环是 90 次 × 1 秒（约 100 秒），而恢复可能要过若干个 tick
-  （见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server` 有没有
+  （见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server <url>` 有没有
   `reconcile_recovered`。本次实跑没走到这两条分支（degraded 在 53 秒、recovered 在 63 秒被看到）。
   读这两行还有个坑：两个循环在 `probe` 失败时会提前 `break`，随后照样打印 `… NOT seen in 90 probes`
   ——那句只是「没看到目标状态」的兜底文案，真打出来时**别按 90 次去算时长**，先看它前面有没有以
@@ -515,7 +515,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
   直接用调用方 ctx、`internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx）。
   所以既别拿 53 秒当事故可见延迟的下限，也别把任何旗标和当成上限，按实测值留余量。
   审计随之新增 `reconcile_failed` 09:30:54Z / 09:39:04Z 与 `reconcile_recovered` 09:33:56Z /
-  09:40:06Z（`audit_log.id` 205/206、207/208；`pve-ci audit --server` 不回 id 字段，取 id 要在 CT 里
+  09:40:06Z（`audit_log.id` 205/206、207/208；`pve-ci audit --server <url>` 不回 id 字段，取 id 要在 CT 里
   以库属主身份只读打开：`sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db "SELECT id,at,action,result
   FROM audit_log WHERE action LIKE 'reconcile%' ORDER BY id DESC LIMIT 10;"`——降权是重点，
   `-readonly` 只是把「只读」写明在命令里：实测 CT110 的 sqlite 3.40.1 下 `-readonly` 与
@@ -568,7 +568,12 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
      ②③ 的解析可以**先拿合成行自检**再上生产查——本机没有网络挂载时，这两条 awk 的空输出分不清「没有」
      还是「我写错了」：
      `f=$(mktemp); printf '%s\n' '433 423 0:46 /proc/cpuinfo /proc/cpuinfo rw,relatime - fuse.lxcfs lxcfs rw' '120 61 0:45 / /mnt/nfs rw,relatime - nfs4 192.0.2.9:/vol rw' '121 61 0:46 /vol /mnt/gl rw,relatime - fuse.glusterfs gluster1:/vol rw' '122 61 0:47 / /mnt/cifs rw,relatime - cifs //srv/share rw' > "$f"`
-     然后把上面两条 awk 的 `/proc/self/mountinfo` 换成 `"$f"`。12-28 在 CT110 的 **mawk 1.3.4** 上实测：
+     然后把上面两条 awk 的 `/proc/self/mountinfo` 换成 `"$f"`。**这三步要在同一层 shell 里连着执行**：先
+     `pct exec 110 -- bash` 进 CT，跑上面那条 setup，再跑**去掉 `pct exec 110 --` 前缀**的两条 awk，完事
+     `rm -f "$f"`。别在宿主建文件、再带 `pct exec` 跑 awk——`"$f"` 在宿主那层就展开了，CT 里没有这个文件，
+     awk 会报 `awk: fatal: cannot open file …`（12-28 在 CT110 的 mawk 上实测，exit 2，不是静默空输出）；
+     反方向（CT 里建、回宿主跑）同样对不上。12-28 在 CT110 的 **mawk 1.3.4**
+     上实测（三步连着在 CT 内跑）：
      ② 打四行 `fuse.lxcfs /proc/cpuinfo`、`nfs4 /mnt/nfs`、`fuse.glusterfs /mnt/gl`、`cifs /mnt/cifs`；
      ③ 打三行 `nfs4 192.0.2.9:/vol`、`fuse.glusterfs gluster1:/vol`、`cifs //srv/share`（本地那行不命中）。
      拿不到这两组形状就是解析没对，别急着把生产上的空输出当「没有远端挂载」。
@@ -685,11 +690,13 @@ rmdir "$d"                               # 只删空目录；删不掉就说明�
 ```
 
 `stat` 那两行的对比说明 chown 只发生在 sqlite 走上面那两个调用点的地方，不是目录继承来的。两点边界：
-早先我改用 `.shell sleep` 想把会话挂住，那是错的，但**错因我上一稿写宽了**——不是「3.40.1 不执行单参数串
-里的 dot 命令」。12-28 在 CT110（同款 3.40.1）按三种形态重测：`sqlite3 db ".shell echo A" ".shell echo B"`
-（每个 dot 各占一个参数）回显 `A`、`B`，rc=0；`sqlite3 db ".shell echo S"`（整串就一条 dot）同样执行，
-rc=0；只有把 dot 跟在 SQL 后面写成 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报
-`Error: in prepare, near ".": syntax error`、rc=1。我当初踩的就是最后这种混写形态（机制上像是 dot 只在
+早先我改用 `.shell sleep` 想把会话挂住，那是错的，但**错因我上一稿写宽了**——既不是「3.40.1 不执行单参数串
+里的 dot 命令」，也**不是版本差异**，变的只有写法形态。12-28 在 CT110（sqlite 3.40.1）按三种形态重测：
+`sqlite3 db ".shell echo A" ".shell echo B"`（每个 dot 各占一个参数）回显 `A`、`B`，rc=0；
+`sqlite3 db ".shell echo S"`（整串就一条 dot）同样执行，rc=0；只有把 dot 跟在 SQL 后面写成
+`sqlite3 db "SELECT 1; .shell sleep 3"` 才报 `Error: in prepare, near ".": syntax error`、rc=1。
+本机 macOS 的 sqlite **3.51.0** 上混写形态同样报错 rc=1、单 dot 形态同样执行 rc=0（12-28 复测），
+两个版本 × 三种形态表现一致，别把它记成版本行为。我当初踩的就是最后这种混写形态（机制上像是 dot 只在
 整行以 `.` 开头、前面没有 SQL 时才被 shell 分发——**这句是从上面三组结果推的，没去核 sqlite 源码**）。
 所以那几组读数没有存活判据，得换成上面这种慢 stdin；另外
 「root 只读打开会重建 `-wal`」这句我删掉了，
@@ -740,7 +747,7 @@ curl --cacert /etc/pve-ci/server.crt -X POST https://<hostname -f>:8165/v1/login
 - 生产控制器升级到带 `degradedReason` 的服务端（§8.3 第 4 项）——属发版后动作（升级即验证），
   不构成发版前置；待下一版（`[Unreleased]`，若定为 v0.1.4）发版后随升级完成。
 - 0.1.3 上「为什么降级」只能翻审计：上面两轮演练在 `/readyz` 也只有 `degraded:true`，原因要靠
-  `pve-ci audit --server` 的 `reconcile_failed`（需 org 管理员、只回最近 200 行）。带
+  `pve-ci audit --server <url>` 的 `reconcile_failed`（需 org 管理员、只回最近 200 行）。带
   `degradedReason` 的服务端上线后此条自动收口（见 `docs/operations.md` §1）。
 - 12-27 那次本地 `ssh` 替身演练没有留档（未入库、无输出记录），因此**不作为验收证据**；同进程
   自愈的证据改用上面的 blackhole 演练与 `internal/worker/resilience_test.go` 单测。

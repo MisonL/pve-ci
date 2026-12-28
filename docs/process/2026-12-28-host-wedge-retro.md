@@ -99,7 +99,7 @@
   没人跑 `info`。本部署的可见面只有 `pve-ci info` 与 watch 写进本机 journal 的 findings（没有出机器
   的投递）——这是定下来的监测方式；但「排障第一步就是无凭据探针」这条得写进手册（已加进
   `docs/operations.md` §1）。
-- 已部署的 0.1.3 只给 `degraded:true` 不给原因，要翻 `pve-ci audit --server` 的 `reconcile_failed`
+- 已部署的 0.1.3 只给 `degraded:true` 不给原因，要翻 `pve-ci audit --server <url>` 的 `reconcile_failed`
   才看到 `(stderr: Timeout, …)`；而 audit 需要 org 管理员、只回最近 200 行，长时间降级后最早那条
   `reconcile_failed` 可能被挤出窗口。`degradedReason`（PR #5）已在 main，等发版。
 - **12-28 那次是运气**：提交 02:34:18Z、deadline 03:04:18Z，宿主 03:01:52Z 才重启、03:02:52Z 才补关
@@ -143,7 +143,7 @@
   `reconcile_iso_sweep`/`orphaned_vm` 在 `internal/worker/reconcile.go:186`、`:383`）。两次队列超时的
   证据在 run 上——`pve-ci run get` 的 `verdict.failureClass=queue_refused`（`run wait` 退 22），
   run id 见 `acceptance-phase1.md` §9.1。
-- 同进程自愈演练（12-28，CT110 内；下面的 205/206/207/208 是 `audit_log.id`，`pve-ci audit --server`
+- 同进程自愈演练（12-28，CT110 内；下面的 205/206/207/208 是 `audit_log.id`，`pve-ci audit --server <url>`
   不回 id 字段。取 id 用库属主的只读连接，SQL 一起给全——用 `sudo -u pve-ci` 是**最小权限**：诊断只要
   读，就不该动用能写整个状态目录的身份。换写法本身不省风险：CT110 的 sqlite 3.40.1 实测 `-readonly`
   与 `file:…?mode=ro` 行为一致，两者都 rc=0 并都会重建 `-shm`）：
