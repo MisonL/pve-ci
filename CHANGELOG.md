@@ -138,9 +138,11 @@
   `d=$(runuser -u pve-ci -- mktemp -d)`。两条更正：先前那句「慢 stdin 一定能把
   会话挂住」我当时并没有验证存活（改成 `kill -0` 才算），而「root 只读打开会重建 `-wal`」也超出实验范围
   （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉；把 dot 命令写错的原因也收窄了——原文
-  「3.40.1 对单参数串里的 dot 命令直接报 `near "."`」把面铺大了，CT110 按三种形态重测：`sqlite3 db
-  ".shell echo A" ".shell echo B"` 与 `sqlite3 db ".shell echo S"` 都正常执行（rc=0），只有跟在 SQL 后面
-  写成 `sqlite3 db "SELECT 1; .shell sleep 3"` 才报那条错（rc=1），我当初踩的是混写那种；本机 macOS 的 sqlite **3.51.0** 上把三种形态也各测一遍
+  「3.40.1 对单参数串里的 dot 命令直接报 `near "."`」把面铺大了，CT110 按三种形态重测（`$db` 就是
+  `mktemp -d` 下新建的临时库，与 §9.4 现文同口径）：
+  `sqlite3 "$db" ".shell echo A" ".shell echo B"` 与 `sqlite3 "$db" ".shell echo S"` 都正常执行（rc=0），
+  只有跟在 SQL 后面写成 `sqlite3 "$db" "SELECT 1; .shell sleep 3"` 才报那条错（rc=1），我当初踩的是混写
+  那种；本机 macOS 的 sqlite **3.51.0** 上把三种形态也各测一遍
   （12-29），六格表现一致——两个 dot 各占一个参数、整串一条 dot 都执行（rc=0），混写报同一条
   `Error: in prepare` rc=1，所以这是**形态相关、不是版本相关**，别记成版本行为；
   机制层面的解释标为推断、没去核 sqlite 源码。降权规则不变，但依据只剩最小权限：
@@ -154,18 +156,24 @@
   演练不会造成「静音 6 小时」，`--repeat` 只压制同一次持续故障，窗口结束读到 `ok` 后新故障立刻再投。
 - **撤掉三处「命令形态」写错的地方**：① §9.1 合成行自检段引的报错原文 `awk: fatal: cannot open file …`
   其实是**宿主 gawk** 的措辞——我那条探针漏了 `pct exec` 前缀，跑在宿主上（12-29 才看出来）；CT110 的 mawk
-  实报 `awk: cannot open <路径> (No such file or directory)`。现在两侧原文都给，并用
-  `awk 1 <不存在路径> 2>&1 | cat -A` 核过字节：gawk 裹路径的是**反引号 + 单引号**（`file \`<路径>'`），
-  mawk 一个都不裹；措辞不同但都 exit 2。
+  实报 `awk: cannot open <路径> (No such file or directory)`。现在两侧原文都给：字节用
+  `awk 1 <不存在路径> 2>&1 | cat -A` 看（gawk 裹路径的是**反引号 + 单引号**，即 ``file `<路径>'``，
+  mawk 一个都不裹），退出码另用不带管道的 `awk 1 <不存在路径> >/dev/null 2>&1; echo $?` 量——先前那条
+  `… 2>&1 | cat -A` 取到的是 `cat` 的码、不是 awk 的，属于「用管道看结果」的老坑；不带管道后宿主 gawk
+  5.2.1 与 CT110 mawk 1.3.4 都回 **2**。
   ② §9.4 登录演练写的「在有 tty 的容器 shell 里执行（`pct exec -i 110 -- bash`）」里 **`pct exec` 没有
   `-i` 选项**：宿主实测 `pct exec -i 110 -- true` 报 `400 unable to parse option`、exit 255。真正决定有没有
-  tty 的是外层 ssh——`pct exec` 与 `pct enter` 都只继承 stdin：非交互 ssh 进去 `tty` 回 `not a tty`；
+  tty 的是外层 ssh——**pct 这两个子命令都不自建 pty**、只把外层 stdin 接进去（写法上要把「都」限定在
+  `pct enter`/`pct exec`，别顺手把底层 `lxc-attach` 一起断言进去）：非交互 ssh 进去 `tty` 回 `not a tty`；
   单 `-t` 在本地 stdin 不是终端时**根本不分配 pty**（先回 `Pseudo-terminal will not be allocated because
   stdin is not a terminal.`，进去照样 `not a tty`），要脚本化强制分配得写 `-tt`（12-29 三种投法都实测）。
   已改成 `pct exec 110 -- bash` / `pct enter 110` 并写清 tty 来自哪一层。
   ③ §9.4 dot 段的实验记录不可复现：CT110 那三组写成 `sqlite3 db …`（`db` 没定义），macOS 那组只说
-  「结果是 2」却没交代库和表。现补成 `$db` = `mktemp -d` 下新建、只有一张 `a(x)` 的临时库，并写明 macOS
-  那次 `count(*)` 打出 `2` 来自两行表、跑完 `rm -f` + `rmdir`。
+  「结果是 2」却没交代库和表。现把建库与收尾写成可照抄的两行
+  （`d=$(mktemp -d); db="$d/t.db"; sqlite3 "$db" "CREATE TABLE a(x); INSERT INTO a VALUES(1),(2);"` →
+  `rm -f "$db"` + `rmdir "$d"`），macOS 侧改为引用同一口径，`count(*)` 打出的 `2` 因此有出处。本段上面
+  那条摘要 bullet 里同样的三组旧写法也一并同步成 `"$db"`（只留这里对旧形态的自指引用），否则发布说明
+  自己前后不一致。
 - **`nightly` 的时间口径按容器时区写实，并撤掉一个不存在的 systemd 键**：`OnCalendar=*-*-* 02:30:00`
   由容器本地时区解释，生产 CT 是 UTC → 北京 10:30，不是凌晨。原先讲成「低峰期/夜间」的地方
   （`pve-ci-nightly.timer` 注释、`install.md` §4.2、`docs/operations.md`、`nightly.sh` 与 service 的
