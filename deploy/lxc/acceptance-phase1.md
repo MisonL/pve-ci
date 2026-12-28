@@ -367,7 +367,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | §4.2 | runner PAT（`token create --out` 0600 文件、stdout 只回 id）配进 `nightly.env`：`pve-ci-nightly.service` 提交成功、20s 超时退 20；同日重触发收敛到同一 runId（`nightly-20261227` 幂等键）；run 的 `actor` 仍是 `u_admin`（PAT 记铸它的账号，与 docs/usage.md §2.3 一致） |
 | §5 | 装 age 收件人后 `pve-ci-backup.service` 成功 → 集合内 `backup.tar.gz.age` + `hmacFingerprint`（目录 0700、文件 0600），`hmacFingerprint` 与 `server migrate` 打印值一致；`restore-drill.sh`（`AGE_KEY=` 加密集）退 0，打印 `hmacFingerprint matches backup set record`，服务自动复位、`/readyz` 正常，旧现场留在 `/var/lib/pve-ci.pre-restore-*` |
 | §6 | 升级序列（停服务 → `tar` 快照 → 留 `pve-ci.prev` → 换二进制 → `server migrate`（幂等，schema 仍 6）→ 启动）`readyz=200`；换回旧二进制重启 `readyz=200`（未抬 schema 的回滚路径） |
-| §7 对账 | `token revoke --project --id` 后该 PAT 打 `run list` → `unauthenticated (HTTP 401)` → exit 30；`audit --server` 有 `login`（target `[REDACTED-IP]`）、`reconcile_failed`、`submit_run`、`token_created`，整份 JSON 无裸 IP；`UPDATE`/`DELETE audit_log` 被 `audit_log is append-only` 拒 |
+| §7 对账 | `token revoke --project --id` 后该 PAT 打 `run list` → `unauthenticated (HTTP 401)` → exit 30；`audit --server <url>` 有 `login`（target `[REDACTED-IP]`）、`reconcile_failed`、`submit_run`、`token_created`，整份 JSON 无裸 IP；`UPDATE`/`DELETE audit_log` 被 `audit_log is append-only` 拒 |
 | §8 | 卸载命令生效：单元删净、`daemon-reload` 干净；`/var/lib/pve-ci`、`/etc/pve-ci`、`/var/backups/pve-ci` 按文档保留。**一处 runbook 缺陷**：没按 §9 装 `pve-ci-route.service` 时，`systemctl disable --now … pve-ci-route.service` 整条命令 exit 5（`Unit pve-ci-route.service not loaded`），其余单元其实已停已禁用——本 PR 已修（route 拆成独立行并按存在性判断，见 `install.md` §8） |
 
 ### 8.2 §6.2 末尾「复评新增/改判的契约码」逐行补证
@@ -378,12 +378,397 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 快照 tar 结构超限 | 400 `archive_too_large` | **成立**：20001 条目（20 000 上限）的 tar → HTTP 400，CLI exit 30 |
 | 提交引用别的项目的 tarSHA | 403 `forbidden` | **成立**：项目 p2 的独立快照 tarSha 拿到 hello-win 提交 → `forbidden: snapshot belongs to another actor (HTTP 403)`，CLI exit 30 |
 | 同 IP 连续撞口令超登录速率窗口 | 429 + `Retry-After` | **成立**：并发 16 次 → 13 次 429 `rate_limited`（`Retry-After` 1–3s）；账号锁定 423 + `Retry-After` 300 也实测：同一 (用户名,IP) 连错 5 次后，对的口令同样 423 |
-| 认证/存储查询期间 DB 故障 | 500 | **未覆盖**：本轮没能在不改代码的前提下稳定制造查询期 DB 故障——用管道把 `BEGIN EXCLUSIVE` 持住 12s 期间发起登录，等了约 9s 仍回 200，没能确认锁真的覆盖了那次写事务（原因未查）。按代码应能复现：DSN 是 `busy_timeout(5000)` + `_txlock=immediate`（`internal/store/store.go:185`），登录写失败经 `internalErr` 回 500（`internal/server/server.go:651-655`）——下次在交互式 sqlite3 会话里把事务持有跨过整个登录请求 |
+| 认证/存储查询期间 DB 故障 | 500 | **本轮未覆盖；12-28 在生产上补了登录写路径（见 §9.4）**：本轮没能在不改代码的前提下稳定制造查询期 DB 故障——用管道把 `BEGIN EXCLUSIVE` 持住 12s 期间发起登录，等了约 9s 仍回 200，没能确认锁真的覆盖了那次写事务（原因未查）。按代码应能复现：DSN 是 `busy_timeout(5000)` + `_txlock=immediate`（`internal/store/store.go:185`），登录写失败经 `internalErr` 回 500（`internal/server/server.go:651-655`） |
 
 附带：cookie 无 `X-CSRF-Token` 的写请求 → 403 `csrf_required`（§6.2 已有行，复测通过）。
 
-### 8.3 仍未验（要生产宿主恢复）
+### 8.3 待验清单（生产宿主恢复前列下；12-28 补验见 §9）
 
-真 Windows VM 全程（clone / QGA / guest 断言 / 销毁）、`vmbr-ci` 与网关 CT 的网络行为、
-宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面、生产控制器升级到带 `degradedReason` 的服务端、
-生产上降级→自动恢复的一次真实观测。**这些没验完不发版。**
+1. 真 Windows VM 全程（clone / QGA / guest 断言 / 销毁）
+2. `vmbr-ci` 与网关 CT 的网络行为
+3. 宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面
+4. 生产控制器升级到带 `degradedReason` 的服务端
+5. 生产上降级→自动恢复的一次真实观测
+
+**这些没验完不发版。** **2026-12-28 逐项判定**（证据见 §9）：
+
+1. 已关闭：§9.2（12-28 nightly 真 VM 全程 `passed`，含 clone / QGA / guest 断言 / 销毁）。
+2. 已关闭：§9.2（同一次 run 覆盖 `vmbr-ci` 网关与 egress 拦截两族断言）。
+3. 已关闭：§9.3（selftest 39/39 + 一条放行、四条拒答的真实 ssh 实测）。
+4. 发版后动作：升级即验证，不构成发版前置（§9.5）。
+5. 已关闭：两条路径都有生产实测——「重启后补关」（12-28 宿主重启，§9.1）与「同进程不重启
+   自动清降级」（12-28 在 CT110 上用 blackhole 路由做的两轮演练，§9.1）。
+
+除第 4 项外各项均已关闭；是否发版由维护者判定。
+
+## 9. 2026-12-28 宿主恢复：生产补验与事件收口
+
+12-26 08:28（CST）起生产 PVE 宿主卡死、12-28 11:01（CST）人工重启恢复，整个过程与宿主侧根因
+见 `docs/process/2026-12-28-host-wedge-retro.md`。本节记恢复后的生产证据：§8.3 的第 1、2、3 项
+已补上（第 5 项的两条路径也在生产上实测过），第 4 项是发版后动作；§8.2 最后一行的 DB 500
+补了登录写路径。
+
+### 9.1 降级→恢复（§8.3 第 5 项：两条路径都在生产实测过）
+
+- 12-26 00:31:45Z `reconcile_failed`（`QmList: ssh qm-list failed: exit status 255 (stderr: Timeout, …)`）
+  → 12-28 03:02:52Z `reconcile_recovered`，降级 50 小时 31 分。
+- 降级的可见性：12-27 12:01:48Z 的一次 watch 运行以 exit 20 报 `degraded` finding（detail 是 0.1.3
+  的「server reports degraded=true（宿主对账或后端未收敛）」——没有原因，`degradedReason` 见 main 的
+  PR #5，未发版；其余时段没有逐次取样）。
+- **这次补关是随宿主重启冷启动的，不是同进程自愈**：宿主 11:01:52 CST 重启，控制器 CT（`onboot: 1`）
+  在 03:02:48Z 起，`pve-ci.service` 在 03:02:49Z 冷启动（`ExecMainStartTimestamp` 03:02:49Z、
+  `NRestarts=0`）；`mirror_probe` 只在 server 启动时写一次，它出现在 03:02:50Z；03:02:52Z 新进程
+  首轮收敛成功，按审计里未关的事故补 `reconcile_recovered`（`internal/worker/worker.go:851-855` 的
+  「重启后补关」分支）。
+- **同进程不重启的自动清降级也在生产上观测到了**（12-28 在 CT110 内两轮演练，进程未重启）。命令序列
+  如下——这是复评后加固的版本（探针命令里的 `2>/dev/null` 去掉、加失败提示与 `NOT seen` 分支；`trap` 行仍带
+  `2>/dev/null`）；12-28 实跑的早期
+  写法除这几点外相同，第 1 轮当时是分两次执行、中间等了约 3 分钟（≈3 个收敛 tick；审计 205/206 相隔
+  3 分 02 秒，撤除时刻当时没打秒级点），
+  四条打点在新旧两版里都对得上。占位符取值：`<pve-host-ip>` 是 `default.json` 里 `sshHost` 的
+  **IP 形式**（`ip route add blackhole` 不接受主机名）；`<controller>` 与本文件 §6 开头 `--server`
+  用的是同一个值，且必须与证书
+  CN/SAN 一致，否则 curl 会在 TLS 层就失败——`deploy/lxc/tls.sh:6,18` 默认只签
+  `DNS:$(hostname -f),IP:127.0.0.1`，本环境当初另把控制器 IP 写进了
+  SAN（`openssl x509 -in /etc/pve-ci/server.crt -noout -ext subjectAltName` 可查），所以这里能用
+  `addr` 的主机部分；探针打 `/readyz`、不需要凭据。两轮都在 **PVE 宿主上以 root 执行**——注意这**不是**
+  `install.md` §2.1 那条连通性命令的身份：那条走的是宿主上的受限 wrapper 账号（`pve-ci@…` 只能跑动词表，
+  登进去执行不了 `pct`）；宿主 root 会话由维护者自己的运维通道取得（控制台、或既有的 root ssh 配置），
+  `deploy/pve-host/README.md` 的宿主侧步骤同样以「以 root 在宿主上」为前提。`pct exec 110` 把命令投进
+  控制器 CT；先确认 CT 里有 `curl`（`install.md` §5 提醒最小化 Debian 模板常缺 curl）。渲染后直接复制
+  代码块即可执行；若你从 markdown 源里抄，记得去掉行首那两空格——heredoc 的结束标记必须顶在第 0 列：
+
+  ```sh
+  # 第 1 轮（只验审计顺序）：加路由，等约 3 分钟（≈3 个收敛 tick）再显式撤掉（这一轮没靠 trap）。
+  # 当时是手工分两次执行、间隔未逐秒记录；这里写成 sleep 180 只是为了整块可照抄、量级与当时一致，
+  # 不是当时的原始命令——撤掉路由后还要再过若干个收敛 tick 才落 reconcile_recovered（这是推断：当时的
+  # 撤除时刻没打点，只能看出 205→206 相隔 3 分 02 秒，具体几个 tick 无从拆分）。
+  pct exec 110 -- ip route add blackhole <pve-host-ip>/32
+  sleep 180
+  pct exec 110 -- ip route del blackhole <pve-host-ip>/32
+
+  # 第 2 轮（带秒级打点：注入 → 观察 → 撤除 → 观察，一条 bash 在 CT 内跑完）
+  bash -s <<'OUTER'
+  pct exec 110 -- bash -c 'probe(){ curl -s --max-time 3 --cacert /etc/pve-ci/server.crt https://<controller>:8165/readyz; }
+  trap "ip route del blackhole <pve-host-ip>/32 2>/dev/null" EXIT
+  t0=$(date -u +%s)
+  ip route add blackhole <pve-host-ip>/32
+  echo "add            $(date -u +%FT%TZ)"
+  seen=0
+  for i in $(seq 1 90); do
+    s=$(probe) || { echo "probe failed (TLS? curl missing?) $(date -u +%FT%TZ)"; break; }
+    case "$s" in *\"degraded\":true*) echo "degraded-seen  $(date -u +%FT%TZ) after $(( $(date -u +%s) - t0 ))s"; seen=1; break;; esac
+    sleep 1
+  done
+  [ "$seen" = 1 ] || echo "degraded NOT seen in 90 probes"
+  ip route del blackhole <pve-host-ip>/32
+  echo "del            $(date -u +%FT%TZ)"
+  t1=$(date -u +%s); seen=0
+  for i in $(seq 1 90); do
+    s=$(probe) || { echo "probe failed $(date -u +%FT%TZ)"; break; }
+    case "$s" in *\"degraded\":false*) echo "recovered-seen $(date -u +%FT%TZ) after $(( $(date -u +%s) - t1 ))s"; seen=1; break;; esac
+    sleep 1
+  done
+  [ "$seen" = 1 ] || echo "recovery NOT seen in 90 probes"
+  '
+  OUTER
+  ```
+
+  两个 `NOT seen` 分支都不是「没自愈」的判据，但要先分清是哪一条，查的东西不一样。**degraded 那条**先
+  确认注入有没有生效：`pct exec 110 -- ip route show type blackhole` 应列出 `blackhole <pve-host-ip>`
+  （`ip route add` 时写的 `/32` **不回显**，但那是 iproute2 的打印行为、不是内核把前缀缩了——12-28 在
+  CT110 用 `ip netns add` 建的一次性命名空间里实测：`blackhole 192.0.2.5/32` 打出来是 `blackhole
+  192.0.2.5`，IPv6 的 `blackhole 2001:db8::5/128` 同样不印 `/128`；而 `ip route get 192.0.2.5` 报
+  `Invalid argument`（命中黑洞）、`ip route get 192.0.2.6` 报 `Network is unreachable`（不命中），
+  说明前缀功能上仍是 32）。没有这一行就是没加上（注意这条命令即使没有任何 blackhole 路由，退出码也仍是
+  0，别拿退出码当「有条目」——同 `docs/operations.md` §1 里 journalctl 那条坑）。
+  **这条检查必须在块还跑着、`ip route del` 之前做**（另开一个会话执行，或把这条 `show` 插到块里那行
+  `ip route del` 之前）。块体本身在 degraded 循环一结束就自动撤路由（`echo "del …"` 紧接其后），等它整块
+  跑完再查必然是空表——那会被误读成「路由压根没加上」，而实际是正常撤除。想事后核对，只能看块自己打出的
+  `add`/`del` 两行时间戳，或查审计里那次 `reconcile_failed`→`reconcile_recovered` 配对。
+  路由确实生效而 `/readyz` 的 `degraded` 仍是 `false`，再查 `pve-ci audit --server <url>` 有没有
+  `reconcile_failed`（`internal/worker/worker.go:828`）。
+  **recovery 那条**才是「再等等」：观察循环是 90 次 × 1 秒（约 100 秒），而恢复可能要过若干个 tick
+  （见上面的推断说明，没逐秒拆过），真打出来就再等 1~2 分钟查 `pve-ci audit --server <url>` 有没有
+  `reconcile_recovered`。本次实跑没走到这两条分支（degraded 在 53 秒、recovered 在 63 秒被看到）。
+  读这两行还有个坑：两个循环在 `probe` 失败时会提前 `break`，随后照样打印 `… NOT seen in 90 probes`
+  ——那句只是「没看到目标状态」的兜底文案，真打出来时**别按 90 次去算时长**，先看它前面有没有以
+  `probe failed` 开头的行（degraded 那条带 `(TLS? curl missing?)` 后缀，recovery 那条只有时间戳，别按
+  带后缀的那句字面去找第二条）；有就说明探针本身已经不通（证书、curl 缺失或 `/readyz` 换了形状），
+  跟降级有没有发生是两件事。
+
+  第 2 轮的输出：`add 2026-12-28T09:38:11Z`、`degraded-seen 2026-12-28T09:39:04Z after 53s`、
+  `del 2026-12-28T09:39:04Z`、`recovered-seen 2026-12-28T09:40:07Z after 63s`。**53/63 秒是一个收敛
+  tick**（`pve-ci server --reconcile-interval` 默认 1 分钟，`internal/worker/worker.go:174-188` 按它
+  节流），不是「收敛周期 + ssh 超时」：黑洞路由让 `connect()` 在系统调用层立刻返回 EINVAL（审计原文
+  `ssh: connect to host … port 8164: Invalid argument`），压根走不到 ssh 自己的超时
+  （`internal/pvetransport/ssh.go:66-70`）。真实宿主卡死是另一种形状（TCP 能建连、banner 不发），
+  12-26 那次从宿主停止写日志（08:28:18 CST = 00:28:18Z）到 `reconcile_failed`（08:31:45 CST =
+  00:31:45Z）实测 **3 分 27 秒**。**别用 ssh 旗标去推算这个数**：`internal/pvetransport/ssh.go:66-70`
+  用 `-o` 传 `ConnectTimeout=10`，OpenSSH 的 `ssh_config(5)` 手册页写明它同时覆盖建连**与**初始握手/
+  密钥交换——仓库里没有 `ssh_config` 文件，本部署也不靠它生效（手动按 `install.md` §2.1 或 §9.3 那条
+  `ssh -i …` 复现时没带 `-F`，读的是运行者自己的 ssh_config，命令行 `-o` 优先）。这 3 分 27 秒里 ssh
+  到底占多久**没有测过**，`ServerAliveInterval=30`×`ServerAliveCountMax=3` 要连上并通过认证后才生效、
+  这种形状到不了那一步。所以别把旗标求和与它比大小，也别拿它当上限——08:28:18 是宿主最后一条正常日志、
+  不等于 ssh 开始失败
+  的时刻，中间还夹着 1 分钟一轮的节流；而且收敛这条链没有 per-call 截止（`internal/worker/reconcile.go:56-61`
+  直接用调用方 ctx、`internal/pvetransport/ssh.go:37-43` 的 `exec.CommandContext` 只跟 ctx）。
+  所以既别拿 53 秒当事故可见延迟的下限，也别把任何旗标和当成上限，按实测值留余量。
+  审计随之新增 `reconcile_failed` 09:30:54Z / 09:39:04Z 与 `reconcile_recovered` 09:33:56Z /
+  09:40:06Z（`audit_log.id` 205/206、207/208；`pve-ci audit --server <url>` 不回 id 字段，取 id 要在 CT 里
+  以库属主身份只读打开：`sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db "SELECT id,at,action,result
+  FROM audit_log WHERE action LIKE 'reconcile%' ORDER BY id DESC LIMIT 10;"`——降权是重点，
+  `-readonly` 只是把「只读」写明在命令里：实测 CT110 的 sqlite 3.40.1 下 `-readonly` 与
+  `file:…?mode=ro` 行为一致，都 rc=0 并会重建 `-shm`，所以别把换写法当成省风险的办法）；
+  全程 `MainPID=142`、`NRestarts=0`、
+  `ExecMainStartTimestamp` 仍是 03:02:49Z。同进程自愈另有单测
+  `internal/worker/resilience_test.go:40` `TestRunOnceSkipsRoundOnReconcileErrorAndRecovers`
+  （断言降级轮不认领、`reconcile_failed` 一条、恢复一条、恢复后认领排队的 run）。
+- 照搬这条演练前先满足下面四条，缺一件就别在生产上做：
+  1. **车道空闲**：黑洞是按宿主 IP 下的，正在跑的 run 对宿主的每次调用都会失败，一次好回归会被打成
+     `infra_failed`；排队中的 run 也会在演练窗口里被暂停认领。本次执行前查过
+     `select id,state,started_at from runs` —— 最后一个 run `20261228T023418-hellowin-7462b91d`
+     已于 03:06:11Z `done`，演练窗口 09:30:54Z–09:40:07Z 内没有任何 started/running 的 run。
+  2. **没有走宿主那个 IP 的远端挂载**：黑洞不止拦 ssh——CT 内自己挂的远端目录只要走这个地址也会挂住。
+     本部署是宿主侧 `mp0` bind 挂载（`install.md` §5），本地路径、不经网络，所以这次没踩到这条。换环境
+     照抄前先查，**要在控制器 CT 里查、不是在宿主上查**（远端挂载在 CT 自己的 mount namespace，宿主上跑
+     同样的命令查的是宿主那张表，会假绿）。三条判据叠着用，单独哪一条都会漏——
+     **① 按地址找**：`pct exec 110 -- grep -F "<pve-host-ip>" /proc/self/mountinfo`，非空就说明有挂载走
+     那个 IP，别在生产上做这条演练。两条口径要写清：它是**子串**匹配，宿主 IP 是 `192.0.2.5` 时
+     `192.0.2.55:/vol` 那行也算命中（CT110 上用合成行实测 `-F` 命中 2 行、`-Fw` 命中 1 行；方向保守，
+     宁可多停，要严格就换 `-Fw`）；而且它**只认挂载源里出现那个 IP 的情形**——源写成主机名的（`nfs`/`nfs4`
+     的 `host:/export`、glusterfs 的 `gluster1:/vol`、ceph 的 `node1:/rbd`）抓不到，得先把主机名反解成地址
+     再比。lustre 比较特殊：挂载设备串按 Lustre 手册是 `<MGS NID>:/<fsname>`，NID 语法是
+     `<ip|hostname>@<network>`（如 `192.0.2.5@tcp:/lustre`、也允许主机名形式），所以 **IP 形态的 NID 这条
+     能命中**、写成主机名的才逃；但 NID 在 mountinfo 的源字段里被 `mount.lustre` 改写成什么形态我没查到
+     成文依据（手册与常见文档都没写 mountinfo 表示），**别把这条当保证**，lustre 一律靠 ②③ 交叉。
+     **② 按文件系统类型扫**（别拿整行 grep 凑，挂载点里出现 `fuse` 不算）：
+     `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") print $(i+1), $5}' /proc/self/mountinfo`
+     ——`-` 后第一个字段是类型，第 5 列才是挂载点（第 4 列是挂载在源文件系统内的 root，lxcfs 那些行两者
+     恰好一样、看着没错，tmpfs 的 `/.lxc-boot-id` 对 `/proc/sys/kernel/random/boot_id` 就露馅了）。列出来
+     后看有没有走网的类型：`nfs`/`nfs4`/`cifs`/`smb3`/`virtiofs`/`9p`/`fuse.sshfs`，以及
+     `ceph`/`glusterfs`/`fuse.glusterfs`/`lustre`。`smb3` 是真存在的类型名（man8 `mount.cifs` 写明 `mount.smb3`
+     传的文件系统类型就是 `smb3`，kernel 4.18 起），`cifs` 仍是常见那个，两个都要看。glusterfs 也**要连着
+     `fuse.` 前缀一起看**：走 FUSE 客户端（`/sbin/mount.glusterfs`）时 mountinfo 里的类型是
+     `fuse.glusterfs`，形态就是本机那 10 行 `fuse.lxcfs` 那种「`fuse.<程序名>`」——**这条是按 FUSE 的命名
+     惯例推的，本部署没有 glusterfs 实例可核**。**这张表是按内核与手册页写的，本部署一个都核不了**：
+     CT110 的 `/proc/filesystems` 里这些网络类型全没有（12-28 实测，registered 的只有 ext2/ext3/ext4、
+     btrfs、xfs、zfs、squashfs、vfat、ecryptfs 这类本地/块设备文件系统，加 sysfs/proc/tmpfs/ramfs/
+     devtmpfs/cgroup/debugfs 等虚拟类与 `fuse`/`fuseblk`/`overlay`/`autofs`/`rpc_pipefs`），说明对应模块
+     在这台机器上根本没注册——换到你自己的 CT 上先拿 ③ 交叉一遍，别只信表里的名字。CT110 上这条会连打
+     10 行 `fuse.lxcfs`（LXCFS 挂在 `/proc/*`、`/sys/*` 下，与宿主网络无关，按上面的清单不算命中，
+     但别被它的条数吓到）。
+     **③ 按挂载源的形状扫**，这条不依赖你认不认识类型名：网络挂载的源普遍带 `:`（`host:/vol`、ceph 的
+     `fsid:/path`、lustre 的 NID）或 `//`（cifs 的 `//srv/share`）——
+     `pct exec 110 -- awk '{for(i=1;i<=NF;i++) if($i=="-") if (index($(i+2), ":") > 0 || index($(i+2), "//") > 0) print $(i+1), $(i+2)}' /proc/self/mountinfo`，
+     CT110 实测 0 命中（本地行的源是 `/dev/mapper/pve-vm--110--disk--0`、`lxcfs`、`none`、`udev` 这一类）。
+     两个坑：别把它简化成 `grep ":" /proc/self/mountinfo`——每行的 major:minor 字段本来就含冒号（如
+     `0:46`），那样每行都算命中；而 `9p`/`virtiofs` 的源写的是标签或路径（本机没有实例可核，按内核文档的
+     写法讲），不含上面两个形状时还得靠 ② 兜。
+     ②③ 的解析可以**先拿合成行自检**再上生产查——本机没有网络挂载时，这两条 awk 的空输出分不清「没有」
+     还是「我写错了」：
+     `f=$(mktemp); printf '%s\n' '433 423 0:46 /proc/cpuinfo /proc/cpuinfo rw,relatime - fuse.lxcfs lxcfs rw' '120 61 0:45 / /mnt/nfs rw,relatime - nfs4 192.0.2.9:/vol rw' '121 61 0:46 /vol /mnt/gl rw,relatime - fuse.glusterfs gluster1:/vol rw' '122 61 0:47 / /mnt/cifs rw,relatime - cifs //srv/share rw' > "$f"`
+     然后把上面两条 awk 的 `/proc/self/mountinfo` 换成 `"$f"`。**这三步要在同一层 shell 里连着执行**：先
+     `pct exec 110 -- bash` 进 CT，跑上面那条 setup，再跑**去掉 `pct exec 110 --` 前缀**的两条 awk，完事
+     `rm -f "$f"`。别在宿主建文件、再带 `pct exec` 跑 awk——`"$f"` 在宿主那层就展开了，CT 里没有这个文件：
+     CT110 的 mawk 报 ``awk: cannot open <路径> (No such file or directory)``、宿主 gawk 报
+     ``awk: fatal: cannot open file `<路径>' for reading: No such file or directory``（gawk 用**反引号 +
+     单引号**成对裹路径，mawk 完全不裹；逐字对照报错文本时会差在这一个字符上），**两边措辞不同但都 exit 2**。
+     12-29 两侧各量两次：字节用 `awk 1 <不存在路径> 2>&1 | cat -A`（注意这条取到的是 `cat` 的退出码，
+     别拿它当 rc），退出码另用不带管道的 `awk 1 <不存在路径> >/dev/null 2>&1; echo $?` → 宿主 gawk 5.2.1
+     与 CT110 mawk 1.3.4 都回 **2**，不是静默空输出；反方向（CT 里建、回宿主跑）同样对不上。
+     12-28 在 CT110 的 **mawk 1.3.4**
+     上实测（三步连着在 CT 内跑）：
+     ② 打四行 `fuse.lxcfs /proc/cpuinfo`、`nfs4 /mnt/nfs`、`fuse.glusterfs /mnt/gl`、`cifs /mnt/cifs`；
+     ③ 打三行 `nfs4 192.0.2.9:/vol`、`fuse.glusterfs gluster1:/vol`、`cifs //srv/share`（本地那行不命中）。
+     拿不到这两组形状就是解析没对，别急着把生产上的空输出当「没有远端挂载」。
+     最后两条边界：先确认 CT 里这个文件读得到——`pct exec 110 -- sh -c 'wc -l < /proc/self/mountinfo'`
+     要有行数（注意 `<` 必须放在 CT 内执行的那层，写在 `pct exec …` 后面会被宿主 shell 先接走）；文件读不到时
+     `grep` 以 exit 2 结束，空输出既可能是「没有远端挂载」也可能是「没读到内容」，分不清就别动手。
+  3. **痕迹删不掉**：`audit_log` 有 append-only 触发器（`internal/store/schema.sql:166` 的
+     `audit_log_no_delete`），演练必然在审计里留下与真事故同形的 `reconcile_failed` 行，只能靠
+     `detailJson.error` 区分（演练 `Invalid argument` / 宿主真坏 `Timeout`）——本条就是为此而写的登记。
+     若环境配了告警投递，演练不会造成长时间静音：`pve-ci watch` 每 5 分钟一跳
+     （`deploy/lxc/pve-ci-watch.timer`），只有某一跳正好落在降级窗口内才投一条，同一次持续故障按
+     `--repeat`（默认 6 小时，`cmd/pve-ci/watch_cmd.go:26,62`）去重（`:165-174`）；窗口结束后下一跳读到
+     `ok`，`LastStatus` 随之翻回去（`:201`），之后的新故障照常立刻再投。真实代价是审计里多两对同形行，
+     以及窗口内那段故障与演练共用同一条 finding。
+  4. **收尾不能只靠 trap**：实测两处 bash 在收到 SIGHUP / SIGTERM 时**会**执行 `trap … EXIT`——CT110 的
+     bash 5.2.15 与宿主的 bash 5.2.37，各跑「阻塞在 `sleep 30`」和「空转 `while :; do :; done`」两种形态，
+     判据是 trap 往标记文件里追加的那行 `EXIT-RAN`（退出码 129 / 143 本身只证明死于信号，不证明 trap
+     跑过），四种组合都写了标记。但被 `kill -9`、OOM 杀掉或容器重启时任何 trap 都不跑，POSIX 也只保证
+     `exit` 时跑——所以收尾要显式再跑一遍 `ip route del blackhole <pve-host-ip>/32`，并用
+     `ip route show | grep blackhole` 确认无残留（本次两轮都这样收尾，均无残留）。
+- 降级期间提交的 run 在 `queueDeadline`（30 分钟）内等到恢复就被认领（见 9.2）；没等到的两次按
+  `queue_refused` 结算：`20261226T023454-hellowin-164b29c1`（02:34:54Z 提交 → 03:05:30Z 结算）、
+  `20261227T023118-hellowin-a7edba2a`（02:31:18Z → 03:01:27Z）。
+
+### 9.2 真 Windows VM 全程 + `vmbr-ci`/网关（§8.3 第 1、2 项）
+
+- 12-28 的 nightly 提交 `20261228T023418-hellowin-7462b91d`（02:34:18Z，actor `u_admin`，幂等键
+  `nightly-20261228`——`PVE_CI_NIGHTLY_SRC` 不是 git 检出，走 `deploy/lxc/nightly.sh` 的按日回退键）
+  在降级期排队；恢复同一秒被认领（startedAt 03:02:52Z），03:06:11Z **passed**。被认领时
+  （03:02:52Z）距 deadline（03:04:18Z）只余 86 秒，这次赶上恢复是运气。
+- verdict：`evidence:this-run`、`cachedFromRunId:null`、`bootId 20261228030359`、
+  `hashReconcile/preChecks/teardown` 全 true、`cleanup.destroyed:true isoDeleted:true`；
+  步骤 `net-gateway` 5.8s（exit 0）、`egress-blocked` 8.6s（exit 1 是该步的通过条件：出站被拦住）、
+  `run-exe` 28.4s（asserts 2）；timings build 15 / boot 71 / steps 52 / teardown 13 s。
+  一次 run 同时覆盖了真 VM 的 clone/QGA/guest 断言/销毁与 `vmbr-ci` 网关、egress 拦截两族断言。
+
+### 9.3 宿主侧 `pve-ci-host` 强制命令 wrapper 的受限面（§8.3 第 3 项）
+
+- 宿主上以 root 跑 `deploy/pve-host/selftest.sh 950`：stdout 只有一行汇总
+  `selftest: 39 passed, 0 failed`（即 `39 passed, 0 failed`），rc=0（12-28 11:43:25Z 复跑）。其中 sudoers
+  `env_keep SSH_ORIGINAL_COMMAND` 这一条**确实跑了并通过**：该用例带一个守卫块——`runuser` 命令与
+  `pve-ci` 账户两个条件都满足才执行，否则走 SKIP 分支打印 `selftest: SKIP sudoers env_keep check …`；
+  成功走 `pass` 计数、失败打印 `FAIL: sudoers env_keep …`。这次输出里既没有 SKIP 行也没有 FAIL 行，
+  所以它走的是 pass 分支。各动词正负向、镜像/ISO 往返同样在这 39 条里。selftest 里的 `exposure-probe`
+  只有一条「8.8.8.8 网段外拒绝」；缺路由的失败关闭在 Go 契约测试里
+  （`internal/pvetransport/scripts_contract_test.go:325` 的 `no-route-fails-closed`，父用例
+  `TestWrapperExposureProbeFailsClosed`），不在 selftest 里
+  ——`deploy/pve-host/README.md` 原先的说法已同步改。
+- 从控制器容器以 `pve-ci` 账户走真实 ssh（authorized_keys 是
+  `command="sudo /usr/local/sbin/pve-ci-host",restrict,from="<控制器地址>"`，见
+  `deploy/pve-host/authorized_keys.example:4`），
+  一条放行 + 四条拒答：`qm-list` → rc 0 返回 `qm list` 表格（放行）；`id` → rc 65 `unknown verb: id`；
+  `qm-list; id` → rc 65 `bad verb`；`cat /etc/shadow` → rc 65 `bad verb`；空命令 → rc 65 `missing verb`。
+  可照抄的探针（在 CT 内以 root 执行，`<pve-host-ip>` 取宿主 IP；`rc` 是 ssh 透传 wrapper 的退出码）：
+
+  ```sh
+  S=(ssh -i /var/lib/pve-ci/id_ed25519 -o IdentitiesOnly=yes -p 8164 -o BatchMode=yes
+     -o UserKnownHostsFile=/etc/pve-ci/known_hosts -o StrictHostKeyChecking=yes pve-ci@<pve-host-ip>)
+  for v in qm-list id 'qm-list; id' 'cat /etc/shadow'; do
+    runuser -u pve-ci -- "${S[@]}" "$v" </dev/null; echo "rc=$?"
+  done
+  runuser -u pve-ci -- "${S[@]}" </dev/null; echo "rc=$?"   # 空命令
+  ```
+
+  每行都带 `</dev/null`：wrapper 会先读 stdin 当参数块（`deploy/pve-host/pve-ci-host:222-231`），
+  不关就会一直等输入。
+
+### 9.4 DB 故障 → 500（补 §8.2 最后一行：登录写路径）
+
+先说前置：这是**生产库**，做之前 `pve-ci run list --project <p>` 确认没有 queued/running 的 run——
+认领、状态迁移、快照落账写的是同一个 `ci.db`（`internal/store/store.go:185` 的 DSN 是
+`busy_timeout(5000)` + `_txlock=immediate`），持锁窗口里正在推进的 run 会拿到 `SQLITE_BUSY`。本次
+执行时最后一个 run 已在 03:06:11Z 结束，窗口内无 run。
+
+持锁用 **`sudo -u pve-ci`**——规则是「要打开**生产** `ci.db` 的诊断就降权到库属主」：状态目录
+`/var/lib/pve-ci` 是 `pve-ci:pve-ci 0700`，这个权限本来就是**为库属主设的**，降权后照样读得到，
+不需要也不该换成 root（`install.md` 建目录那步就是 `install -d -o pve-ci -g pve-ci -m 0700`）。
+理由是**最小权限**而不是某个具体的坏法：诊断只需要读，就不该动用能写整个状态目录的身份；而 sqlite
+打开 WAL 库时要能把 `-shm` 映射成可写（`deploy/lxc/pve-ci-backup.service:24-25` 为这件事专门写过——
+只给读权限会让备份静默失败）。顺带把两个我原先写错的说法改掉：一是「root 打开会把 `-shm`/`-wal`
+留成 root 属主」——不成立，而且是 sqlite 有意防的事（机制见下一段），所以这条不作为降权的理由；
+二是仓库并非「所有只读诊断都降权」——
+`deploy/lxc/restore-drill.sh:72,108` 的 root `sqlite3` 读的是**备份集副本**、不是生产库，
+仓库里以库属主身份跑库操作的例子是 `deploy/lxc/restore-drill.sh:88` 的 `sudo -u pve-ci … server migrate`。
+
+`-shm`/`-wal` 属主这件事的实测与出处（版本相关，别当通用结论）：CT110 上 `sqlite3 :memory:
+"SELECT sqlite_version();"` 回 **3.40.1**（`dpkg -l sqlite3` 是 `3.40.1-2+deb12u2`，CT110 为 Debian 12
+bookworm）。上游 `src/os_unix.c` 在这个
+版本里就有 `robustFchown()`（:558，函数体 `return osGeteuid() ? 0 : osFchown(fd,uid,gid);`——只在 euid
+为 0 时才动手），两个调用点：`:4678` 打开 `-shm` 后按主库的 `st_uid`/`st_gid` 回 chown，旁边的注释写着
+「If this process is running as root, make sure that the SHM file is owned by the same user that owns the
+original database. Otherwise, the original owner will not be able to connect」；`:6260` 对 WAL 与
+主库 journal 做同样的事。所以 root 打开既有的库不会把 `-shm`/`-wal` 留成 root 属主，这是实现意图而不是
+巧合。我在这台机器上按这个语义复现过（CT110 内以 root 跑，12-28 15:04Z 实跑，跑完目录自己删干净）：
+
+```bash
+# 关键一步：临时目录要由 pve-ci 建。root 的 `mktemp -d` 出来是 700 root:root，下一行降权建库会直接
+# 报 `unable to open database file`（同一台机器上实测），复现就会停在第一步。
+d=$(runuser -u pve-ci -- mktemp -d)
+runuser -u pve-ci -- sqlite3 "$d/t.db" \
+  "CREATE TABLE a(x); INSERT INTO a VALUES(1); PRAGMA journal_mode=WAL;" >/dev/null
+rm -f "$d/t.db-shm" "$d/t.db-wal"        # 上一步关连接后这两个本来就已消失，这里只是把起点钉死
+{ echo "SELECT count(*) FROM a;"; sleep 8; echo ".quit"; } | sqlite3 "$d/t.db" >/dev/null &
+bg=$!                                    # 慢 stdin 把 root 会话挂住；$! 是这条后台管道的 PID
+sleep 2
+kill -0 "$bg"                            # 存活判据：采样时必须还活着，否则那组读数不作数
+stat -c '%U:%G %n' "$d"/t.db*            # 实跑：t.db、t.db-shm、t.db-wal 全是 pve-ci:pve-ci
+touch "$d/rootfile"
+sqlite3 "$d/root.db" "CREATE TABLE z(x)"
+stat -c '%U:%G %n' "$d/rootfile" "$d/root.db"   # 实跑：两条都是 root:root
+wait
+rm -f "$d"/t.db* "$d"/root.db* "$d/rootfile"
+rmdir "$d"                               # 只删空目录；删不掉就说明还有别的东西，别顺手改成 rm -rf
+```
+
+`stat` 那两行的对比说明 chown 只发生在 sqlite 走上面那两个调用点的地方，不是目录继承来的。两点边界：
+早先我改用 `.shell sleep` 想把会话挂住，那是错的，但**错因我上一稿写宽了**——既不是「3.40.1 不执行单参数串
+里的 dot 命令」，也**不是版本差异**，变的只有写法形态。12-28 在 CT110（sqlite 3.40.1）按三种形态重测
+（三组都指向同一个临时库 `$db`，建库与收尾就是这两行，别把它当已存在的路径：
+`d=$(mktemp -d); db="$d/t.db"; sqlite3 "$db" "CREATE TABLE a(x); INSERT INTO a VALUES(1),(2);"` →
+跑完 `rm -f "$db"` 再 `rmdir "$d"`；macOS 那次同构，只是先 `cd "$(mktemp -d)"` 再建 `./t.db`，收尾是
+`rm -f ./t.db` + `rmdir` 那个目录）：
+`sqlite3 "$db" ".shell echo A" ".shell echo B"`（每个 dot 各占一个参数）回显 `A`、`B`，rc=0；
+`sqlite3 "$db" ".shell echo S"`（整串就一条 dot）同样执行，rc=0；只有把 dot 跟在 SQL 后面写成
+`sqlite3 "$db" "SELECT 1; .shell sleep 3"` 才报 `Error: in prepare, near ".": syntax error`、rc=1。
+本机 macOS 的 sqlite **3.51.0** 上把同样三种形态各测一遍（12-29 复测，建库口径同上）：两个 dot
+各占一个参数 → 回显 `A`、`B`，rc=0；整串一条 dot → 执行，rc=0；跟在 SQL 后面混写 → 报同一条
+`Error: in prepare, near ".":
+syntax error`、rc=1（那一次混写用的是 `SELECT count(*) FROM a`，结果行 `2` 先打出来，dot 那步才失败）。
+两个版本 × 三种形态六格表现一致，**别把它记成版本行为**。我当初踩的就是最后这种混写形态（机制上像是 dot 只在
+整行以 `.` 开头、前面没有 SQL 时才被 shell 分发——**这句是从上面三组结果推的，没去核 sqlite 源码**）。
+所以那几组读数没有存活判据，得换成上面这种慢 stdin；另外
+「root 只读打开会重建 `-wal`」这句我删掉了，
+当时只删了 `-shm`、读到的 `-wal` 是上一步读写会话留下的，不能作为只读路径的结论（要给只读路径下结论，
+得先同时删掉 `-shm` 与 `-wal` 再开一次只读会话——本轮没做，就不写）。
+可执行的结论不变：**读生产库用 `sudo -u pve-ci sqlite3 -readonly`**。`-shm` 属主不再是降权的理由
+（上面那段有实现依据），但 `-readonly` 仍然要带——它挡的是写路径，不是属主；而 root 打开生产库这件事本身
+没有必要做（§9.1 取审计 id 的只读查询也是这个口径）。
+
+```sh
+sudo -u pve-ci sqlite3 /var/lib/pve-ci/ci.db   # 交互里执行 BEGIN IMMEDIATE，再 .shell sleep 30
+```
+
+`BEGIN IMMEDIATE` 后用 `.shell sleep 30` 持有写事务：持锁的约 30 秒里，把 store 写错误上抛的写请求
+（如登录）会等满 `busy_timeout(5000)` 后失败、由 `internalErr` 回 500；sqlite3 退出时未提交事务自动
+回滚，不留脏数据。持锁 1 秒后发（`--cacert` 指向 `/etc/pve-ci/server.crt`，与 `install.md` §2 客户端
+首次连接的写法一致，别用 `-k`——`-k` 会把「证书没验证」和「服务回 500」混成一件事；主机名要用与证书
+CN/SAN 一致的那个：`deploy/lxc/tls.sh:6,18` 默认签 `CN=$(hostname -f)`、`subjectAltName=DNS:$CN,IP:127.0.0.1`，
+所以照抄时优先用 `hostname -f` 或 `127.0.0.1`，填一个不在 SAN 里的地址会先撞 x509、拿不到要验的 500。
+本环境当初把控制器 IP 也写进了 SAN（`openssl x509 -in /etc/pve-ci/server.crt -noout -ext subjectAltName`
+回 `DNS:…, IP:<controller-ip>, IP:127.0.0.1`），所以下面这条用 IP 也通——动手前先查自己那份的 SAN。
+请求体走 0600 临时文件，口令不进 `ps` 可见的 argv）：
+
+```sh
+umask 077
+body=$(mktemp) && trap 'rm -f -- "$body"' EXIT
+read -rs -p 'admin password: ' pw && printf '{"name":"admin","password":"%s"}' "$pw" >"$body"
+curl --cacert /etc/pve-ci/server.crt -X POST https://<hostname -f>:8165/v1/login \
+     -H 'Content-Type: application/json' -d @"$body"
+```
+
+→ **HTTP 500** `{"code":"internal","message":"internal error"}`，用时 5.26s；`server.log`（在
+`/var/lib/pve-ci/logs/`）记 `login /v1/login: database is locked (5) (SQLITE_BUSY)`；锁释放后再登录
+200（0.26s）。这段要**在有 tty 的容器 shell 里直接执行**（交互路径：`ssh -tt <pve-host>` 上去后
+`pct exec 110 -- bash`，或 `pct enter 110`；**`pct exec` 没有 `-i` 选项**，写成 `pct exec -i 110 -- …`
+会被 pct 自己拒掉——宿主实测 `400 unable to parse option`、exit 255）。要点是 **tty 由最外层那条 ssh
+决定**，pct 两个子命令都只继承 stdin：非交互 `ssh host '…'` 进去 `tty` 回 `not a tty`；单 `-t` 在本地
+stdin 不是终端时**压根不分配 pty**（先回 `Pseudo-terminal will not be allocated because stdin is not a
+terminal.`，进去照样 `not a tty`）；要脚本化强制分配得写 `-tt`，那样才拿到 `/dev/pts/N`（12-29 三种投法
+都实测过）。`pct enter 110` 与 `pct exec 110 -- bash` 在这点上没区别：**pct 这两个子命令都不自建 pty**，
+只把外层 stdin 接进去——外层没 tty 时，进去 `tty` 就是 `not a tty`。脚本从管道喂进去两边都能执行
+（`pct enter` 也吃管道，退出码按最后一条命令走：喂 `exit 0` 回 0、喂 `exit 7` 回 7，12-29 实测；别用裸
+`exit` 判成败，它继承的是上一条命令的码），要脚本化一律写 `pct exec 110 -- bash`，语义更直白。
+下面两条真实坏法要避开：一是从宿主 `pct exec 110 -- bash -c '…'` 或非交互 ssh 投进来，**没有 tty** → `read -rs`
+立刻读到 EOF、返回非零 → 后面的 `printf` 不执行 → 请求体是 0 字节 → 服务端在解码那步就失败，回
+**400 `bad_request`**（`internal/server/server.go:534-541` 的 `rejectJSON`）而不是要验的 500——
+401 `bad_credentials` 只在 JSON 结构合法、口令不对时才出（同文件 `login` 的 `ErrBadCredentials` 分支），
+所以认错的码是 400，别照着 401 去怀疑 tty 那条判断；二是为了让它能远程执行而把口令**内插进脚本串**，
+那才会进 `bash` 的 argv（`ps` 可见）和 shell history。上面这段的
+请求体走 0600 临时文件 + `trap` 删除，`curl -d @file`，所以脚本里出现的只有 `"$pw"` 变量名；实在需要
+非交互执行，就先把口令写进一个 0600 文件、由脚本 `read` 它，别放进命令行参数。
+§6.2 那条（§8.2 所引）期望里还列了 authenticate / token revoke / 快照落盘 / run 查询——同走
+`internalErr` 出口（按代码应一致），本次只实测了登录写路径。
+
+### 9.5 未收口
+
+- 生产控制器升级到带 `degradedReason` 的服务端（§8.3 第 4 项）——属发版后动作（升级即验证），
+  不构成发版前置；待下一版（`[Unreleased]`，若定为 v0.1.4）发版后随升级完成。
+- 0.1.3 上「为什么降级」只能翻审计：上面两轮演练在 `/readyz` 也只有 `degraded:true`，原因要靠
+  `pve-ci audit --server <url>` 的 `reconcile_failed`（需 org 管理员、只回最近 200 行）。带
+  `degradedReason` 的服务端上线后此条自动收口（见 `docs/operations.md` §1）。
+- 12-27 那次本地 `ssh` 替身演练没有留档（未入库、无输出记录），因此**不作为验收证据**；同进程
+  自愈的证据改用上面的 blackhole 演练与 `internal/worker/resilience_test.go` 单测。

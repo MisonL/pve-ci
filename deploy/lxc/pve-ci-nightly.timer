@@ -2,11 +2,27 @@
 Description=Daily pve-ci nightly regression trigger
 
 [Timer]
-# 02:30 本地时区（与宿主 vzdump 窗口错开；低峰期跑，失败现场按默认时段保留）。
+# 02:30 按**容器本地时区**解释（Debian 容器默认 UTC，即北京 10:30，不是凌晨）。排程本身这轮没动——
+# 挪窗口属部署变更，待维护者定。真要挪到本地凌晨，下面两种改法**任选一种、别叠**（叠了会把时间推到
+# 北京 18:30）：按表达式换算成对应的 UTC 值（在容器仍是 UTC 的前提下，`18:30:00` = 北京 02:30），或在
+# 表达式尾部直接写时区（`*-*-* 02:30:00 Asia/Shanghai`：systemd 的 NEWS 记 235 起支持带时区的日历
+# 表达式，能不能用要以 `systemd-analyze calendar '<那个表达式>'` 解析得出来准——CT110 的 systemd 252 上
+# 实测它的 Next elapse 落在 18:30 UTC，即北京 02:30）。**[Timer] 段没有 `Timezone=` 这个键**——写上去只会在
+# systemd-analyze verify 里报 `Unknown key 'Timezone' … ignoring`，排程照旧不动。与宿主 vzdump 窗口怎么
+# 错开见 install.md §4 的 `backupWindow` 那段：那一行只是给 v1 preflight 用来「说清窗口」，服务端不会
+# 替你避让，真要错开得改这里的 `OnCalendar`。改的时候要连印着这个时间的文字一起改——`install.md` §4
+# 的 `systemctl enable --now` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释都写着
+# 02:30，别只改 unit 让文档各说一套；`internal/config/deploy_test.go` 里的 `pve-ci-nightly.timer` 断言
+# 也钉着 `OnCalendar=*-*-* 02:30:00` 这个字面值，漏改它 `go test` 会红（不是静默不一致，但会挡住提交）；
+# `backupWindow` 记的是**宿主 vzdump** 的窗口，不要把 nightly 的
+# 时间写进那里（install.md §4 就是提醒别把两者混成一段）。
 OnCalendar=*-*-* 02:30:00
 RandomizedDelaySec=5min
-# 机器休眠/停机错过的夜间回归，开机后补投一次。重复触发不会重复排队：
-# nightly.sh 的幂等键按 git 提交生成，同一提交的重放命中服务端重放。
+# 机器休眠/停机错过的那一轮回归，开机后补投一次。重复触发不会重复排队：nightly.sh 的幂等键按 git
+# 提交生成，同键且请求体逐字节相同才命中服务端重放（键 24 小时过期）。--src 不是 git 检出时退回
+# 按日的 nightly-<YYYYMMDD> 键——当天源码没变才算重放；变过再触发会得到 409 idempotency_conflict
+# （internal/store 的 CreateRun 返回 ErrIdempotencyConflict，internal/server 的 runs handler 把它写成
+# 409），nightly.sh 以「run submit 失败」退出。
 Persistent=true
 
 [Install]

@@ -28,7 +28,30 @@
   套 `umask 077`（默认 umask 022 落成 0644，而包里有 TLS 私钥与 `reap-hmac.key`）。
   `deploy/lxc/acceptance-phase1.md` 新增 §8：无宿主验证的逐节结果，以及 §6.2「真机验收待补」
   五行里四行的真实 HTTP 证据（415 `unsupported_media_type`、400 `archive_too_large`、
-  403 跨项目 tarSHA、429 + `Retry-After` 与 423 + `Retry-After`）；DB 故障 500 仍未覆盖。
+  403 跨项目 tarSHA、429 + `Retry-After` 与 423 + `Retry-After`）；DB 故障 500 当时未覆盖，12-28 补了
+  登录写路径（§9.4）。
+- **`deploy/pve-host/selftest.sh` 的 sudoers `env_keep` 检查不再继承 stdin**：wrapper 在执行**任何**
+  行式动词前都会先把 stdin 读进参数块（1 MiB 上限）直到 EOF，所以不重定向时交互终端上那句会一直读到
+  Ctrl-D（期间敲的每一行都会让它变成 `extra input line` 失败）；把脚本喂给 `bash -s` 更糟——wrapper
+  会把还没执行的脚本当 stdin 读走，检查误报 FAIL、后面的用例整段不跑（12-28 在宿主上实跑时撞上）。
+  修法是给该调用加 `</dev/null`，并在 `TestPveHostSelftestUsesWrapperConstants` 里按行钉住。同一处守卫
+  还加了通则：selftest 里凡把 wrapper 放在**执行位**上的行都必须自带 stdin（管道喂进去或显式
+  `</dev/null`）。判据是按引号外的 `;`、`|`、`||`、`&&`、单独的 `&`、`(`、`)`、`{`、`}` 切成简单命令，
+  去掉前导控制字与 `sudo`/`runuser`/`env`/`timeout`/`nice`/`ionice`/`stdbuf`/`command` 等前缀命令及其
+  选项与数字或带时间单位的位置操作数（`timeout 5`、`timeout 30s`、`timeout 0.5`、`timeout 1m30s` 都算）、`NAME=value` 赋值后，
+  首个命令词是 wrapper（`"$HOST"`、`$HOST`、带引号或不带引号的 `${HOST}`、`!"$HOST"`、`$WRAPPER`/
+  `$WRAPPER_PATH`，或安装路径
+  `…/pve-ci-host`）才算执行——所以
+  `sed -n '…' "$HOST"`、`grep -q … "$HOST"`（把 wrapper 当文件读）与 `echo "… (sudo -n $HOST …)"` 这类
+  提示文本都不判。已知边界写进函数注释并用表测钉住：引号内的间接执行（`bash -c '… "$HOST" …'`、`sh -c`、
+  `eval`）**不判**，运行时生成脚本再执行（`printf … > t.sh; bash t.sh`）同样**不判**，
+  前缀命令表没列名的命令也不剥，带修饰的参数展开（`${HOST#x}`）不认，位置操作数只认数字形状（`5`、`0.5`、`30s`、`1m30s`）；
+  函数级/循环级重定向、跨行管道会**保守误红**（把重定向写在同一行的同一命令上即可），
+  `xargs -I{} "$HOST" {}` 也误红且**避不开**（`{`/`}` 本来就是分隔符，同行加 `</dev/null` 仍判红，
+  12-28 实测并已作为用例钉住）；
+  表内前缀命令跟选项时不分语义，`command -v "$HOST"` 这类「查路径」也会被读成执行（改用
+  `test -x <字面路径>`）。
+  只钉那一行挡不住下一个同类调用（注入带引号、不带引号、字面路径三种无 stdin 调用都会红，还原后复验为绿）。
 
 ### Added
 
@@ -49,13 +72,140 @@
 
 - **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
   `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
-  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 挂掉、队列
-  停摆一整天）唯一的线索是管理员去翻 `audit --server` 的 `reconcile_failed`，而 `/readyz` 恰恰是没配
-  告警通道时唯一能从机器外面看到的状态面。worker 侧的原因每轮失败刷新、恢复即清空，健康机器上不会
-  挂着过期原因。
+  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主用户态被另一套
+  负载的 memcg-OOM 循环加 printk 风暴饿死、sshd 与 pveproxy 不应答、队列停摆两天多），唯一的线索是管理员
+  去翻 `audit --server <url>` 的
+  `reconcile_failed`——而 `/healthz` 与 `/readyz` 这对无凭据探针（`pve-ci info` 走的就是后者）恰恰是能从
+  机器外面直接看到状态的地方。worker 侧的
+  原因每轮失败刷新、恢复即清空，健康机器上不会挂着过期原因。
+
+- **事件复盘与验收补录**：`docs/process/2026-12-28-host-wedge-retro.md` 复盘 12-26 的宿主卡死（宿主
+  上另一套负载的 `hostsrv.slice` 里一个 `memory.max=0` 的 transient 单元让内核陷入 memcg-OOM 循环、
+  printk 风暴饿死宿主用户态；控制器降级 50 小时 31 分），并按实测口径写清 12-28 那次恢复是**宿主重启
+  把 CT 带起来后的冷启动补关**（`pve-ci.service` 的 `ExecMainStartTimestamp` 03:02:49Z、`NRestarts=0`，
+  而 `mirror_probe` 只在 server 启动时写一次：03:02:50.486Z 的探针与 03:02:52.142Z 的恢复审计相差
+  1.656 秒——这段是「探针落库→补关」，「服务启动→补关」约 3.1 秒且起点只有秒级）。同一份复盘也纠正了
+  一处易犯的归因：那 26 小时**不是**因为状态面看不见——`/healthz`、`/readyz` 在鉴权门之前返回，
+  `pve-ci info` 不需要凭据就能看到 `degraded:true`，是没人在跑；
+  `docs/operations.md` §1 据此把「第一步就是无凭据探针」写成明文。`deploy/lxc/acceptance-phase1.md`
+  新增 §9：宿主恢复后的生产补验——真 Windows VM 全程 `passed`（`evidence:this-run`、VM 已销毁）、
+  `vmbr-ci` 网关与 egress 拦截、`pve-ci-host` wrapper 受限面（selftest 39/39，真实 ssh 一条放行 +
+  四条拒答，附可照抄的探针）、DB 写锁 → 登录 500，以及同进程不重启的「降级→自动清降级」两轮实测：
+  §9.1 记下注入/撤除的命令形状与打点输出（53 秒 / 63 秒，`MainPID=142` 全程不变；那一块是复评后加固的
+  版本，不是 12-28 的逐字原文），并写明「查注入是否生效必须在块内 `ip route del` 之前做」——块体自己会
+  撤路由，整块跑完再查必然是空表，会被误读成没注入；并写明四条
+  前提——演练窗口内车道必须空闲（本次核对 `runs` 表，最后一个 run 03:06:11Z 已结束）、CT 内不能有走宿主
+  那个 IP 的远端挂载（照抄前**在控制器 CT 里**查三条：按地址 `grep -F <pve-host-ip>`——子串匹配、且只认
+  源里出现那个 IP 的情形（写成主机名的源要靠类型/形状两条兜，lustre 的 NID 形态未确证不单独依赖）；
+  按文件系统类型扫 `mountinfo` 的类型列（含 `smb3`、`fuse.glusterfs`）；按源的形状扫（含 `:` 或 `//`），
+  ②③ 给了用合成行自检的命令（CT110 的 mawk 1.3.4 实测输出，并写明三步要在同一层 shell 里连着跑——在宿主
+  `mktemp` 出来的文件喂不进 CT 里的 awk；① 只给了 `-F`/`-Fw` 的命中数口径，没配自检命令），
+  类型清单在本部署无实例可核、
+  `/proc/filesystems` 里那些网络文件系统全没注册，已在文中标注，在宿主上查会假绿）、`audit_log`
+  是 append-only 所以演练痕迹删不掉只能登记、收尾不能只靠 `trap`；同时说明注入形态与真事故不同：
+  黑洞让 `connect()` 在系统调用层立刻 EINVAL、压根走不到 ssh 的超时，而 12-26 真实卡死从停止写日志到落
+  审计实测 **3 分 27 秒**——这个数不能用旗标推算：OpenSSH 的 `ssh_config(5)` 手册页写明 `ConnectTimeout`
+  同时覆盖建连与初始
+  握手/密钥交换（旗标由 `internal/pvetransport/ssh.go` 用 `-o` 传入，部署里没有 ssh_config 文件参与），`ServerAlive*` 要认证后才生效，
+  但这 3 分 27 秒里 ssh 占多久没测过、别拿旗标求和跟它比大小；差额由哪些等待构成未逐段核（08:28:18 是
+  最后一条正常日志、不等于 ssh 开始失败的时刻，中间还有 1 分钟一轮的节流）。别拿 53 秒当下限、也别把
+  任何旗标和当上限。补齐 8 处缺 `<url>` 的 `audit --server`（`acceptance-phase1.md` 5 处含 §7 表格一行、
+  复盘 2 处、本条上方叙述 1 处）——不带值会被 flag 解析直接
+  拒掉（CT110 实测打印 usage、exit 2），`docs/operations.md` §1 与 `skill/SKILL.md` 一直是带值形态，那几处
+  是旧口径残留，照抄必报错。§8.3 的五项据此改为逐项判定。
 
 ### Changed
 
+- **wrapper 里关于 `trap` 的注释按实测改写**：`deploy/pve-host/pve-ci-host` 的 `mirror-put` 段原先写
+  「bash 在未处理的 TERM/HUP/INT 下不会跑 EXIT trap，所以显式捕获」，但同一版本的 bash 实测会跑——
+  CT110 的 5.2.15（阻塞在 `sleep` 与空转循环两种形态）与宿主的 5.2.37 都在收到 TERM/HUP 时执行了
+  EXIT trap（判据是 trap 往标记文件追加的行，不是 129/143 退出码）。显式 `trap 'exit 143' TERM` 仍然
+  保留，但理由换成它真正买到的东西：不依赖「致命信号是否触发 EXIT trap」这一版本相关行为、退出码固定、
+  且 POSIX 只保证 `exit` 时跑。`internal/pvetransport/scripts_contract_test.go` 的同款说法一并改。
+  行为没变，装在宿主上的那份 wrapper 仍是旧注释，下次随升级替换。
+- **生产库诊断的降权理由改成最小权限，并撤掉三条写错的机制说法**：规则仍是「打开**生产** `ci.db` 的诊断
+  先降权到库属主」（`sudo -u pve-ci sqlite3 -readonly …`，SQL 给全），依据换成「诊断只要读，就不该动用能写
+  整个状态目录的身份」。三处被实测推翻：① 「`mode=ro` 在需要恢复 `-shm` 时会直接失败、`-readonly` 不需要」
+  ——CT110 的 sqlite 3.40.1 下两种写法都 rc=0 且都会重建 `-shm`，换写法不省风险（只在这台这套 sqlite 上
+  测过，未跨版本验证）；② 「root 打开会把 `-shm`/`-wal` 留成 root 属主」——不成立，而且是 sqlite 有意防的
+  事：3.40.1 的 `src/os_unix.c` 里有 `robustFchown()`（:558，`return osGeteuid() ? 0 : osFchown(...)`，
+  只在 euid 为 0 时动手），`:4678` 把 `-shm`、`:6260` 把 WAL/主库 journal 按主库属主 chown 回去，两处注释
+  写的就是这个目的。在 CT110（`sqlite_version()` 回 3.40.1、`dpkg -l sqlite3` 是 `3.40.1-2+deb12u2`）用慢
+  stdin 挂住 root 会话（`kill -0` 确认存活）后 `stat`，重建出的 `-shm`/`-wal` 确为 `pve-ci:pve-ci`，与
+  实现一致；同目录 root `touch` 与 root 新建的库仍是 `root:root`。那一节现在给的是可整块照抄的命令序列，
+  并按 12-28 15:04Z 的重跑逐步核过——原先写成散文时第一步就跑不起来：`d=$(mktemp -d)` 由 root 建出的目录
+  是 `700 root:root`，紧接着 `runuser -u pve-ci -- sqlite3` 报 `unable to open database file`，改为
+  `d=$(runuser -u pve-ci -- mktemp -d)`。两条更正：先前那句「慢 stdin 一定能把
+  会话挂住」我当时并没有验证存活（改成 `kill -0` 才算），而「root 只读打开会重建 `-wal`」也超出实验范围
+  （那次只删了 `-shm`，读到的 `-wal` 是上一步留下的），都已删掉；把 dot 命令写错的原因也收窄了——原文
+  「3.40.1 对单参数串里的 dot 命令直接报 `near "."`」把面铺大了，CT110 按三种形态重测（`$db` 就是
+  `mktemp -d` 下新建的临时库，与 §9.4 现文同口径）：
+  `sqlite3 "$db" ".shell echo A" ".shell echo B"` 与 `sqlite3 "$db" ".shell echo S"` 都正常执行（rc=0），
+  只有跟在 SQL 后面写成 `sqlite3 "$db" "SELECT 1; .shell sleep 3"` 才报那条错（rc=1），我当初踩的是混写
+  那种；本机 macOS 的 sqlite **3.51.0** 上把三种形态也各测一遍
+  （12-29），六格表现一致——两个 dot 各占一个参数、整串一条 dot 都执行（rc=0），混写报同一条
+  `Error: in prepare` rc=1，所以这是**形态相关、不是版本相关**，别记成版本行为；
+  机制层面的解释标为推断、没去核 sqlite 源码。降权规则不变，但依据只剩最小权限：
+  `-readonly` 要带是因为它挡写路径，与 `-shm` 属主无关；③ 「仓库其他只读诊断也一律走 `sudo -u pve-ci`」——过头，`restore-drill.sh` 里以 root
+  打开的是备份集副本，改为按对象限定。状态目录权限也写正：0700 的属主就是 pve-ci，降权后本来就读得到，
+  不是「只有 root 读得到」。
+  复盘里宿主 journal 的三组计数改为带 `-k -q` 重测，并说明不加 `-q` 时空结果会打印
+  `-- No entries --`、被 `wc -l` 数成 1 行：整个 boot 除最后 102 秒外是 **0 行**，890 万行全落在
+  10:59:44 → 11:01:26 这 102 秒里；首次实测（8,050,221）的时刻未记、与后一次相差 856,758 行，原因
+  仍未核；所有读数改用 boot id 而非 `-b -1` 定位。告警去重那段按 `cmd/pve-ci/watch_cmd.go` 重写：
+  演练不会造成「静音 6 小时」，`--repeat` 只压制同一次持续故障，窗口结束读到 `ok` 后新故障立刻再投。
+- **撤掉三处「命令形态」写错的地方**：① §9.1 合成行自检段引的报错原文 `awk: fatal: cannot open file …`
+  其实是**宿主 gawk** 的措辞——我那条探针漏了 `pct exec` 前缀，跑在宿主上（12-29 才看出来）；CT110 的 mawk
+  实报 `awk: cannot open <路径> (No such file or directory)`。现在两侧原文都给：字节用
+  `awk 1 <不存在路径> 2>&1 | cat -A` 看（gawk 裹路径的是**反引号 + 单引号**，即 ``file `<路径>'``，
+  mawk 一个都不裹），退出码另用不带管道的 `awk 1 <不存在路径> >/dev/null 2>&1; echo $?` 量——先前那条
+  `… 2>&1 | cat -A` 取到的是 `cat` 的码、不是 awk 的，属于「用管道看结果」的老坑；不带管道后宿主 gawk
+  5.2.1 与 CT110 mawk 1.3.4 都回 **2**。
+  ② §9.4 登录演练写的「在有 tty 的容器 shell 里执行（`pct exec -i 110 -- bash`）」里 **`pct exec` 没有
+  `-i` 选项**：宿主实测 `pct exec -i 110 -- true` 报 `400 unable to parse option`、exit 255。真正决定有没有
+  tty 的是外层 ssh——**pct 这两个子命令都不自建 pty**、只把外层 stdin 接进去（写法上要把「都」限定在
+  `pct enter`/`pct exec`，别顺手把底层 `lxc-attach` 一起断言进去）：非交互 ssh 进去 `tty` 回 `not a tty`；
+  单 `-t` 在本地 stdin 不是终端时**根本不分配 pty**（先回 `Pseudo-terminal will not be allocated because
+  stdin is not a terminal.`，进去照样 `not a tty`），要脚本化强制分配得写 `-tt`（12-29 三种投法都实测）。
+  已改成 `pct exec 110 -- bash` / `pct enter 110` 并写清 tty 来自哪一层。
+  ③ §9.4 dot 段的实验记录不可复现：CT110 那三组写成 `sqlite3 db …`（`db` 没定义），macOS 那组只说
+  「结果是 2」却没交代库和表。现把建库与收尾写成可照抄的两行
+  （`d=$(mktemp -d); db="$d/t.db"; sqlite3 "$db" "CREATE TABLE a(x); INSERT INTO a VALUES(1),(2);"` →
+  `rm -f "$db"` + `rmdir "$d"`），macOS 侧改为引用同一口径，`count(*)` 打出的 `2` 因此有出处。本段上面
+  那条摘要 bullet 里同样的三组旧写法也一并同步成 `"$db"`（只留这里对旧形态的自指引用），否则发布说明
+  自己前后不一致。
+- **`nightly` 的时间口径按容器时区写实，并撤掉一个不存在的 systemd 键**：`OnCalendar=*-*-* 02:30:00`
+  由容器本地时区解释，生产 CT 是 UTC → 北京 10:30，不是凌晨。原先讲成「低峰期/夜间」的地方
+  （`pve-ci-nightly.timer` 注释、`install.md` §4.2、`docs/operations.md`、`nightly.sh` 与 service 的
+  头注释）全部改成真实说法；**排程本身没动**（属部署变更，待维护者定）。原注释给的改法里
+  「较新的 systemd 支持 `[Timer] Timezone=`」是错的：CT110 是 systemd 252，`systemd-analyze verify` 对带
+  该键的 unit 报 `Unknown key 'Timezone' in section [Timer], ignoring.`，照抄后排程静默不变。换成实测可用
+  的两种：换算成 UTC 值（`18:30:00` = 北京 02:30），或在表达式尾部写时区（`*-*-* 02:30:00 Asia/Shanghai`——
+  systemd 的 NEWS 记 235 起支持带时区的日历表达式，能不能用要以 `systemd-analyze calendar` 在这台机器上
+  解析得出来准；CT110 的 252 实测 Next elapse 落在 18:30 UTC）。两种改法都只是**给出的改法**，挪窗口本身
+  没在 CT110 上演练过。同三处 unit 指向一并修掉：宿主 vzdump 窗口的落点是
+  `install.md` §4 的 `backupWindow` 段而不是 §4.2，并写明那一行只给 v1 preflight 用来「说清窗口」、
+  服务端不会替你避让，真要错开得改 `OnCalendar`，并连印着这个时间的文字一起改（`install.md` §4 的
+  `systemctl enable` 那行与 §4.2、`docs/operations.md` §1 与 §3、`nightly.sh` 头注释）——`backupWindow`
+  记的是宿主 vzdump 窗口，不要把 nightly 的时间写进它；`systemctl enable --now pve-ci-nightly.timer`
+  那行在 `install.md` §4「启动与客户端」而不是 §1（原注释写 §1，照 §1 找不到那行）；清单补上
+  `internal/config/deploy_test.go` 钉着的 `OnCalendar=*-*-* 02:30:00` 字面断言（漏改会让 `go test` 红）；
+  幂等实现改为引用
+  `internal/store` 的 `CreateRun`/`ErrIdempotencyConflict` 与 server 侧 runs handler，不再留裸行号、
+  也不指向 CHANGELOG。
+- **`deploy/pve-host/README.md` 的 selftest 覆盖范围说法修正**：原文写它「断言 `exposure-probe` 在缺
+  路由时失败关闭」，但 selftest 里只有一条「网段外 IP 被拒」（`8.8.8.8` 在 `check_ci_ip` 就返回，走不到
+  路由判定）；缺路由的失败关闭实际由 `internal/pvetransport/scripts_contract_test.go` 的
+  `no-route-fails-closed` 用例（父用例 `TestWrapperExposureProbeFailsClosed`）覆盖。
+- **`docs/operations.md` 里夜间回归的投递说法修正**：原文说 nightly 失败「能不能出这台机器取决于
+  `PVE_CI_ALERT_CMD`」，但 `OnFailure` → `pve-ci-alert@.service` 只跑 `logger` 写本机 journal，
+  `PVE_CI_ALERT_CMD` 是 `pve-ci watch` 自己的投递路径，而 watch 的 findings 里没有 nightly 这一项。
+  也就是说夜间回归失败本来就没有出机器的通道——现在按实现写明，可见面是 journal 与 `run list`。
+- `deploy/lxc/pve-ci-nightly.timer` 的幂等键注释补上边界：只有「同键 + 请求体逐字节相同」才命中服务端
+  重放（键 24 小时过期），非 git 检出退回按日键时，当天源码变过再触发拿到的是 409
+  `idempotency_conflict`、`nightly.sh` 直接失败——原注释「重放不会重复排队」会被读成「补投总是无害」。
+- `deploy/lxc/install.md` §2.1 的连通性验证命令写明执行身份：那串按控制器上的 root 写（root 读得到
+  0600 的 `/var/lib/pve-ci/id_ed25519`），换别的账号要加 `sudo -u pve-ci` 前缀。
 - `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
   `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
   （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，

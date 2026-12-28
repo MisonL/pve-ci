@@ -501,8 +501,8 @@ func TestWrapperMirrorPutAppendFailureRollsBack(t *testing.T) {
 	}
 }
 
-// mirror-put 追加途中收到 SIGTERM：bash 未处理的信号不会跑 EXIT trap，所以必须显式
-// 捕获；处理后目标要回滚到追加前、临时文件要清掉、退出码要能看出是被信号打断。
+// mirror-put 追加途中收到 SIGTERM：显式捕获信号后 exit（不依赖「致命信号是否触发 EXIT trap」这一
+// 版本相关行为），所以目标要回滚到追加前、临时文件要清掉、退出码要能看出是被信号打断。
 func TestWrapperMirrorPutSignalRollsBack(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("wrapper targets Debian GNU coreutils (dd iflag/stat -c)")

@@ -113,7 +113,8 @@ sudo -u pve-ci chmod 0600 /etc/pve-ci/known_hosts
 ```
 
 用 `ssh -i /var/lib/pve-ci/id_ed25519 -o UserKnownHostsFile=/etc/pve-ci/known_hosts -p 8164 pve-ci@<pve-host> qm-list </dev/null`
-做一次连通性验证（应返回 `qm list` 输出）。
+做一次连通性验证（应返回 `qm list` 输出）。上面这串按**控制器上的 root** 写（root 能读 0600 的
+`/var/lib/pve-ci/id_ed25519`）；换成别的账号要加 `sudo -u pve-ci` 前缀。
 
 `build.windowsCI` 也可以各用一份专用文件、与宿主分开轮换：`identityFile` 指 `/var/lib/pve-ci/id_ed25519_build`
 （单独 `ssh-keygen -f` 生成，公钥装构建机 `svc-ci` 的 `authorized_keys`）、`knownHosts` 指
@@ -142,7 +143,7 @@ systemctl daemon-reload
 systemctl enable --now pve-ci.service
 systemctl enable --now pve-ci-backup.timer   # 每天 03:30 备份，Persistent=true 补跑错过的
 systemctl enable --now pve-ci-watch.timer    # 每 5 分钟巡检 readyz 与备份集新鲜度（见 §4.1）
-systemctl enable --now pve-ci-nightly.timer  # 每天 02:30 跑一次真实回归（见 §4.2）；不想让它占车道就别 enable
+systemctl enable --now pve-ci-nightly.timer  # 每天 02:30（容器时区，见 §4.2）跑一次真实回归；不想占车道就别 enable
 # 03:30 按容器本地时区（Debian 容器默认 UTC，即北京时间 11:30）；需要别的时区先设容器时区。
 
 # 装完手跑一次巡检，确认目标地址/证书路径对得上（异常时退出码 20，输出是一份 JSON）：
@@ -243,9 +244,17 @@ v3 server 模式不会自动跑 preflight，所以它不会拦你的 run。
   所以夜间 run 的 `actor` 会是管理员。想让夜间回归单独归因，就得给夜间任务单独建账号并改走会话凭据。
 - 幂等键是 `nightly-<git sha>`（源码目录不是 git 仓库时退回 `nightly-<日期>`）：同一提交被重复触发会
   收敛到同一个 run，不会再建一台 VM。服务端的结果缓存（按 tar + config 内容）也在这层兜一道。
-- 车道是串行的（`maxParallel=1`），这一趟会独占整条队列到它跑完，白天的 agent run 排在后面等
-  `queueDeadline`（默认 30 分钟）。时间选在 02:30 就是这个原因；白天有人依赖这台控制器时，
-  `systemctl stop pve-ci-nightly.timer` 比给它加 `--force` 更合适。
+- 车道是串行的（`maxParallel=1`），这一趟会独占整条队列到它跑完，别的 agent run 排在后面等
+  `queueDeadline`（默认 30 分钟）。**`OnCalendar=02:30` 按容器本地时区解释**：Debian 容器默认 UTC，
+  所以这一趟实际落在北京 10:30——对以北京作息为主的团队，这是上午高峰而不是低峰。要挪到本地凌晨，
+  改 `OnCalendar`（例如 `18:30:00` = 北京 02:30，或直接在表达式尾部写时区 `*-*-* 02:30:00 Asia/Shanghai`——
+  systemd 的 NEWS 记 235 起支持带时区的日历表达式，能不能用要以 `systemd-analyze calendar '<表达式>'`
+  解析得出来准；两种改法都再跑一次 `systemd-analyze verify pve-ci-nightly.timer` 确认 unit 没写错）或给容器设
+  时区，别照抄这里的默认值。**这几种改法是「任选一种」，不能叠**：把容器时区设成 `Asia/Shanghai` 之后，
+  `OnCalendar=18:30:00` 表示的是北京 18:30（=10:30Z）而不是 02:30；改完一律用
+  `systemctl daemon-reload && systemctl list-timers pve-ci-nightly.timer` 看 NEXT 落在你要的那一刻再收工。
+  当天有人依赖
+  这条 lane 时，`systemctl stop pve-ci-nightly.timer` 比给提交加 `--force` 更合适。
 - 脚本里没有 `--force`，也没有 `--ci-file`：夜间回归要的就是"和 agent 提交完全同一条路"，
   任何绕过结果缓存或自定义断言的旗标都会让它测不到真实链路。
 

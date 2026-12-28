@@ -532,9 +532,10 @@ mirror-put)
 	# 字节留在目标里，重试会把同一段日志再追加一遍）。
 	tmp=$(mktemp "$MIRROR_ROOT/.ci-mirror-put.XXXXXX") || die "temp file failed" 66
 	if [ -e "$p" ]; then before=$(stat -c %s -- "$p") || { rm -f -- "$tmp"; die "stat failed" 66; }; existed=1; else before=0; existed=0; fi
-	# EXIT trap + 信号 trap：bash 在未处理的 TERM/HUP/INT 下不会跑 EXIT trap，所以显式
-	# 捕获后 exit（exit 会触发 EXIT trap），由 cleanup 统一删临时文件并把目标回滚到
-	# 追加前大小。SIGKILL 时才可能残留一个不匹配 RE_MIRROR_NAME 的隐藏临时文件。
+	# EXIT trap + 信号 trap：bash 5.2.15/5.2.37 实测在收到 TERM/HUP 时会跑 EXIT trap，但 POSIX 只
+	# 保证 `exit` 时跑、`kill -9`/OOM 下任何 trap 都不跑，所以这里显式捕获后 exit（exit 会触发 EXIT
+	# trap），既固定退出码（130/143/129），也不依赖具体版本的致命信号处理。SIGKILL 时才可能残留一个
+	# 不匹配 RE_MIRROR_NAME 的隐藏临时文件。
 	# 追加途中的信号不会与 cleanup 抢写目标：bash 要等前台命令（这里是 cat）结束才执行
 	# trap，cleanup 的 truncate 因此发生在 cat 之后（Debian bash 5.2 实测：cat 先写
 	# PARTIAL、再 kill -TERM 父进程、睡 2 秒后写 LATE，最终目标仍是追加前的内容）。

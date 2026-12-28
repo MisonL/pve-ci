@@ -32,7 +32,13 @@
 | --- | --- |
 | `superpowers/specs/2026-12-15-pve-ci-v3-architecture-design.md` | implemented（一期范围已落地；二期项在文档里标注为后续） |
 | `superpowers/plans/2026-12-16-pve-ci-v3-phase1.md` | implemented（一期实施计划，含任务台账） |
-| `../deploy/lxc/acceptance-phase1.md` | 一期真机验收记录（正向、负向矩阵、崩溃接管、备份恢复、升级回滚）+ §7 残余风险表 |
+| `../deploy/lxc/acceptance-phase1.md` | 一期真机验收记录（正向、负向矩阵、崩溃接管、备份恢复、升级回滚）+ §7 残余风险表 + §8/§9 两轮补验 |
+
+## 过程记录（含未收口项，不是历史归档）
+
+| 文档 | 内容 |
+| --- | --- |
+| `process/2026-12-28-host-wedge-retro.md` | 2026-12-26 宿主卡死事件复盘：时间线、根因、pve-ci 侧表现与行动项（宿主 `hostsrv.slice` 残留风险、`queueDeadline` 余量、是否发版三项待决策） |
 
 设计与计划文档保留原样是为了看"当初为什么这么定"，不代表当前行为；当前行为以代码、
 `CHANGELOG.md` 与上面几份手册为准。一期**服务端内没有**调度器、多集群、配额、OIDC、webhook/SSE

@@ -43,8 +43,12 @@ out() { local verb=$1 input=$2; printf '%s' "$input" | SSH_ORIGINAL_COMMAND=$ver
 ok "$(run qm-list '')" "qm-list"
 # sudoers 的 env_keep SSH_ORIGINAL_COMMAND 是强制命令链的一环：sudo 默认 env_reset 会把它
 # 丢掉，wrapper 只会报 missing verb。直接调 $HOST 测不到这一环（评审 P3-4）。
+# stdin 必须给 /dev/null：wrapper 在执行任何行式动词前都会先把 stdin 读进参数块（1 MiB 上限）
+# 直到 EOF。不给的话，交互终端上这一句会一直读到 EOF（Ctrl-D；期间敲进去的每一行都会让它变成
+# 「extra input line」失败）；把 selftest.sh 喂给 `bash -s` 更糟——wrapper 会把还没执行的脚本
+# 当 stdin 读掉，本检查报 FAIL 且后面的用例整段不跑。
 if command -v runuser >/dev/null 2>&1 && id pve-ci >/dev/null 2>&1; then
-  if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1; then
+  if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1 </dev/null; then
     pass=$((pass + 1))
   else
     echo "FAIL: sudoers env_keep SSH_ORIGINAL_COMMAND (sudo -n $HOST as pve-ci)"; fail=$((fail + 1))

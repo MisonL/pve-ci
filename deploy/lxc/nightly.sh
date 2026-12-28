@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# v3 server 模式的夜间回归驱动器。一期没有内置调度器（设计文档把调度放在二期），
+# v3 server 模式的定时回归驱动器（单元名叫 nightly；`OnCalendar=02:30` 按容器时区解释，生产 CT 是
+# UTC 时落在北京上午，见 pve-ci-nightly.timer 头注释）。一期没有内置调度器（设计文档把调度放在二期），
 # 所以这里把「外部 cron/systemd 该怎么触发一轮真机回归」写成可抄的执行件，而不是只留一句说明。
 #
 # 只用公开动词，不碰 SSH/qm/pvesh，也不写账本：

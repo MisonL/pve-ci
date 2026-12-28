@@ -1021,6 +1021,320 @@ func parseNFTChains(active string) map[string][]string {
 // VMID 参数读了没用；直接调 $HOST 也绕开了 sudoers 的 env_keep SSH_ORIGINAL_COMMAND——
 // 而那是强制命令链的一环（sudo 默认 env_reset 会把它丢掉，wrapper 只报 missing verb）。
 // 固定：常量从已安装 wrapper 现读、参数真的被使用、sudoers 路径有一条用例。
+// wrapperRunsBlind 报告这一行是否存在「把 wrapper（"$HOST"）放在执行位上、却没给它供给
+// stdin」的简单命令。wrapper 对非成帧动词会读满一段 stdin（pve-ci-host 里的
+// `head -c 1048577`），调用方不给 `</dev/null` 也不接管道时，它会在无人写入的 stdin 上挂着。
+// 判法：整行注释不算；先把行按引号**外**的简单命令分隔符（`;`、`|`、`||`、`&&`、单独的 `&`、
+// `(`、`)`、`{`、`}`）切段——引号内的括号不算分隔，所以 `echo "… (sudo -n $HOST …)"` 这类提示文本
+// 不会被切开（整段带引号的串是一个词，首词是 `echo`）；再逐段丢掉头部的控制字（if/then/…）、
+// 前缀命令（sudo/runuser/env/timeout/command/…）及其选项、`NAME=value` 赋值——剩下的第一个词是
+// wrapper（`"$HOST"`、`$HOST`、`${HOST}`，或安装路径 `…/pve-ci-host`）才算执行；该段若来自管道
+// （前一段以单个 `|` 结尾）或段内有 `<` 重定向，就算 stdin 已供给。
+// 这样 `sed -n '…' "$HOST"`（把 wrapper 当文件读来取常量）不会被误判成执行。
+//
+// 已知边界（都是有意接受的方向，动这里要同步改 TestWrapperStdinDetection 的表测）：
+//   - 漏判：引号内的间接执行不解析，`bash -c '… "$HOST" …'`、`sh -c`、`eval` 都不判；脚本内容
+//     在运行时生成再执行（`printf … > t.sh; bash t.sh`）同样不判。selftest 现在没有这类写法；
+//     要加新用例就把命令直接写在脚本里，别写进 `-c` 串或先生成再跑。
+//   - 漏判：`wrapperPrefixWords` 没列名的前缀命令（自定义函数名、`perl -e` 之类）不剥；带修饰的参数
+//     展开（`${HOST#x}`、`${HOST%%/*}`）不认成 wrapper。
+//   - 误红（保守方向，宁可多报）：函数级/循环级重定向（`check() { … "$HOST" …; } </dev/null`、
+//     `for …; do … "$HOST"; done </dev/null`）里 `</dev/null` 落在别的段上，会被判成没供给；
+//     跨行管道（上一行以 `|` 结尾）看不见，同样误红；`xargs -I{} "$HOST" {}` 因 `{`/`}` 是分隔符也会
+//     被判红；表里列过的前缀命令后面跟**选项**时不区分语义，`command -v "$HOST"`（查路径，没执行）
+//     会被读成执行——所以别用 `command -v` 探 wrapper，改用 `test -x <字面路径>`。
+//     前两种（函数级/循环级重定向、跨行管道）靠把重定向写在同一行的同一命令上避开；`xargs -I{}`
+//     这条避不开——`xargs -I{} "$HOST" {} </dev/null` 仍判红（12-28 实测），因为 `</dev/null` 会落到
+//     切出来的另一段上，大括号本身也已被当成分隔符。
+//   - 位置操作数只认数字形状（`5`、`0.5`、`30s`）：`timeout` 之后跟非数字参数（自定义变量名等）
+//     仍会当命令词处理而漏判。
+func wrapperRunsBlind(line string) bool {
+	if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+		return false
+	}
+	for _, seg := range shellSegments(line) {
+		if !commandIsWrapper(seg.toks) || seg.stdinFromPipe || hasStdinRedirect(seg.toks) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+var wrapperPrefixWords = map[string]bool{
+	"if": true, "then": true, "else": true, "elif": true, "while": true, "until": true,
+	"do": true, "for": true, "time": true, "!": true, "sudo": true, "runuser": true,
+	"env": true, "timeout": true, "nohup": true, "command": true, "builtin": true,
+	"exec": true, "setsid": true, "nice": true, "ionice": true, "stdbuf": true,
+}
+
+// shellSeg 是一行里的一段简单命令。
+type shellSeg struct {
+	toks          []string
+	stdinFromPipe bool // 前一段以单个 `|` 结束，本段的 stdin 来自管道
+}
+
+// shellSegments 按引号外的命令分隔符切段，并把每段拆成词（词里保留原有引号）。
+func shellSegments(line string) []shellSeg {
+	var segs []shellSeg
+	var cur []string
+	var word strings.Builder
+	pendingPipe := false
+	flushWord := func() {
+		if word.Len() > 0 {
+			cur = append(cur, word.String())
+			word.Reset()
+		}
+	}
+	flushSeg := func() {
+		flushWord()
+		if len(cur) > 0 {
+			segs = append(segs, shellSeg{toks: cur, stdinFromPipe: pendingPipe})
+			cur = nil
+		}
+		pendingPipe = false
+	}
+	inDQ, inSQ := false, false
+	braceDepth := 0 // >0 表示正在读 `${…}`，里面的 `{`/`}`/空格都属于同一个词
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if braceDepth > 0 {
+			word.WriteByte(c)
+			switch c {
+			case '{':
+				braceDepth++
+			case '}':
+				braceDepth--
+			}
+			continue
+		}
+		switch {
+		case inSQ:
+			if c == '\'' {
+				inSQ = false
+			}
+			word.WriteByte(c)
+		case inDQ:
+			if c == '"' {
+				inDQ = false
+			}
+			word.WriteByte(c)
+		case c == '\'':
+			inSQ = true
+			word.WriteByte(c)
+		case c == '"':
+			inDQ = true
+			word.WriteByte(c)
+		case c == '\\' && i+1 < len(line):
+			word.WriteByte(c)
+			i++
+			word.WriteByte(line[i])
+		case c == '$' && i+1 < len(line) && line[i+1] == '{':
+			// `${HOST}` 不带引号时也是一个词：`{`/`}` 是分隔符，但紧跟 `$` 的这层是变量名的一部分。
+			word.WriteByte(c)
+			i++
+			word.WriteByte(line[i])
+			braceDepth = 1
+		case c == ' ' || c == '\t':
+			flushWord()
+		case c == ';' || c == '(' || c == '{' || c == ')' || c == '}':
+			flushSeg()
+		case c == '|':
+			if i+1 < len(line) && line[i+1] == '|' { // `||` 是逻辑或，不是管道
+				i++
+				flushSeg()
+			} else {
+				flushSeg()
+				pendingPipe = true
+			}
+		case c == '&':
+			switch {
+			case i+1 < len(line) && line[i+1] == '&': // `&&` 是逻辑与，算分隔符
+				i++
+				flushSeg()
+			case word.Len() > 0 && (line[i-1] == '<' || line[i-1] == '>'):
+				word.WriteByte(c) // `2>&1` / `<&3` 里的 dup 记号，不是分隔符
+			default:
+				flushSeg() // 单独的 `&`：后台执行，算分隔
+			}
+		default:
+			word.WriteByte(c)
+		}
+	}
+	flushSeg()
+	return segs
+}
+
+// isWrapperToken 报告一个词是否指向 wrapper 本身，按实现认这几种：去引号后等于 `$HOST`、`${HOST}`、
+// `$WRAPPER`、`$WRAPPER_PATH`、裸 `pve-ci-host`，或以 `/pve-ci-host` 结尾的安装路径。引号在切词时
+// 保留原样，所以带引号的形态要各自去引号再比；不带引号的 `${HOST}` 靠 shellSegments 整词切出来。
+// 带修饰的参数展开（`${HOST#x}`、`${HOST%%/*}`）不在表里，那是已记录的漏判。
+func isWrapperToken(tk string) bool {
+	t := strings.Trim(tk, `"'`)
+	switch t {
+	case "$HOST", "${HOST}", "$WRAPPER", "pve-ci-host", "$WRAPPER_PATH":
+		return true
+	}
+	return strings.HasSuffix(t, "/pve-ci-host")
+}
+
+// commandIsWrapper 在一条简单命令的词序列里找首个真正的命令词，判断它是不是 wrapper。
+func commandIsWrapper(toks []string) bool {
+	skipOptArg := false
+	for _, raw := range toks {
+		tk := raw
+		if strings.HasPrefix(tk, "!") { // `!` 是取反前缀，`!"$HOST" …` 同样在执行 wrapper
+			tk = strings.TrimLeft(tk, "!")
+			if tk == "" {
+				continue
+			}
+		}
+		switch {
+		case skipOptArg: // 上一个词是需要取值的选项（-u pve-ci）
+			skipOptArg = false
+			continue
+		case strings.Contains(tk, "=") && !strings.HasPrefix(strings.Trim(tk, `"'`), "$"):
+			continue // NAME=value 赋值前缀——必须先于 wrapper 判定，否则 `HOST=…/pve-ci-host` 会被当成执行
+		case isWrapperToken(tk):
+			return true
+		case isNumericOperand(tk):
+			continue // `timeout 5`/`timeout 30s`/`timeout 0.5`、`nice -n 5` 这类前缀命令的位置操作数
+		case strings.HasPrefix(tk, "-"):
+			if tk == "--" {
+				continue
+			}
+			skipOptArg = tk == "-u" || tk == "--user" || tk == "-g" || tk == "--group"
+			continue
+		case wrapperPrefixWords[tk]:
+			continue
+		}
+		return false // 撞上别的命令词（sed/grep/echo/…）→ 不是执行 wrapper
+	}
+	return false
+}
+
+// isNumericOperand 报告一个词是不是前缀命令的位置操作数：整数、小数、以及带时间单位的时长，含复合
+// 写法（`5`、`0.5`、`30s`、`1m30s`、`4.5`）。只认这些形状，`7z`、`2to3`、`0x1F` 这类以数字开头的
+// 命令名不算操作数。
+func isNumericOperand(tk string) bool {
+	units := []string{"ns", "us", "ms", "s", "m", "h", "d"} // 长的在前，避免 `5ms` 被 `m` 截断
+	i, seen := 0, false
+	for i < len(tk) {
+		j := i
+		for j < len(tk) && tk[j] >= '0' && tk[j] <= '9' {
+			j++
+		}
+		if j == i {
+			return false // 这一段不以数字开头（单位后的杂字符、或整词无数字）
+		}
+		if j < len(tk) && (tk[j] == '.' || tk[j] == ',') { // 小数部分
+			k := j + 1
+			for k < len(tk) && tk[k] >= '0' && tk[k] <= '9' {
+				k++
+			}
+			if k == j+1 {
+				return false // `5.` 这种不算
+			}
+			j = k
+		}
+		seen = true
+		i = j
+		for _, u := range units {
+			if strings.HasPrefix(tk[i:], u) {
+				i += len(u)
+				break
+			}
+		}
+	}
+	return seen
+}
+
+// hasStdinRedirect 报告段内是否有 `<` 重定向（含 `2<`、`<<EOF`），即 stdin 已被供给。
+func hasStdinRedirect(toks []string) bool {
+	for _, tk := range toks {
+		s := strings.TrimLeft(tk, "0123456789")
+		if strings.HasPrefix(s, "<") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWrapperStdinDetection(t *testing.T) {
+	// 执行 wrapper 且没供给 stdin → 必须被点名。
+	blind := []string{
+		`probe() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; }`,
+		`if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1; then`,
+		`out=$(SSH_ORIGINAL_COMMAND=$verb "$HOST" 2>/dev/null)`,
+		`sudo -u pve-ci SSH_ORIGINAL_COMMAND=qm-list $HOST >/dev/null 2>&1`,           // 不带引号也算执行
+		`SSH_ORIGINAL_COMMAND=qm-list /usr/local/sbin/pve-ci-host >/dev/null 2>&1`,    // 字面安装路径
+		`command SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`,                // 前缀命令也要剥掉
+		`SSH_ORIGINAL_COMMAND=qm-list ${HOST} >/dev/null 2>&1`,                        // 不带引号的 ${HOST} 也是一个词
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 5 "$HOST" >/dev/null 2>&1`,              // 前缀命令的位置操作数（秒数）要跳过
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 30s "$HOST" >/dev/null 2>&1`,            // 带单位后缀的时长同样是操作数
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 0.5 "$HOST" >/dev/null 2>&1`,            // 小数秒
+		`SSH_ORIGINAL_COMMAND=qm-list timeout 1m30s "$HOST" >/dev/null 2>&1`,          // 复合时长同样是操作数
+		`SSH_ORIGINAL_COMMAND=qm-list timeout --foreground 5 "$HOST" >/dev/null 2>&1`, // 前缀命令的长选项也要剥
+		`SSH_ORIGINAL_COMMAND=qm-list nice -n 5 "$HOST" >/dev/null 2>&1`,
+		`SSH_ORIGINAL_COMMAND=qm-list stdbuf -oL "$HOST" >/dev/null 2>&1`,
+		`!"$HOST" >/dev/null 2>&1`, // `!` 取反前缀也是执行
+		`echo "probe failed: ssh exited $?, empty body"; SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1`, // 前一段是 echo，不影响后一段判定
+		`"$HOST" >/dev/null 2>&1 | wc -l`, // wrapper 是生产者时确实没供给 stdin，判红是对的
+		// 保守方向的误红，写在这里当边界钉住：重定向落在函数/循环上而不是同一行的同一命令。
+		`command -v "$HOST" >/dev/null`, // command 在表里、`-v` 被当选项剥掉 → 把「查路径」读成「执行」
+		`check() { SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1; } </dev/null`,
+		`for v in qm-list; do SSH_ORIGINAL_COMMAND=$v "$HOST" >/dev/null 2>&1; done </dev/null`,
+		// xargs 这条即使把重定向写在同一行也避不开：`{`/`}` 是分隔符，`</dev/null` 落在切出来的另一段。
+		`xargs -I{} SSH_ORIGINAL_COMMAND=qm-list "$HOST" {} </dev/null`,
+	}
+	// stdin 已供给：管道、`</dev/null`。
+	supplied := []string{
+		`if runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list sudo -n "$HOST" >/dev/null 2>&1 </dev/null; then`,
+		`run() { local verb=$1 input=$2; printf '%s' "$input" | SSH_ORIGINAL_COMMAND=$verb "$HOST" >/dev/null 2>&1; echo $?; }`,
+		`python3 - <<'PY' | SSH_ORIGINAL_COMMAND=mirror-put "$HOST" >/dev/null 2>&1`,
+	}
+	// 这些都不算执行：注释、把 wrapper 当文件读、以及只提到变量名的提示文本。
+	notExec := []string{
+		`# 说明：SSH_ORIGINAL_COMMAND 与 "$HOST" 的组合`,
+		`HOST=/usr/local/sbin/pve-ci-host`, // 赋值不是执行（字面路径规则必须先让位给赋值判定）
+		`grep -c SSH_ORIGINAL_COMMAND "$HOST" >/dev/null`,
+		`grep -q SSH_ORIGINAL_COMMAND "$HOST" && echo "verb 表已注入"`,
+		`TEMPLATE_VMID=$(sed -n 's/^TEMPLATE_VMID=\([0-9][0-9]*\).*/\1/p' "$HOST" 2>/dev/null)`,
+		`WRAPPER_MIRROR_ROOT=$(sed -n 's/^MIRROR_ROOT=\([^ #][^ ]*\).*/\1/p' "$HOST" 2>/dev/null)`,
+		`echo "FAIL: sudoers env_keep SSH_ORIGINAL_COMMAND (sudo -n $HOST as pve-ci)"; fail=$((fail + 1))`,
+		`  echo "selftest: cannot read TEMPLATE_VMID/ISO_STORAGE from $HOST (wrapper not installed?)" >&2`,
+	}
+	for _, l := range blind {
+		if !wrapperRunsBlind(l) {
+			t.Errorf("should be flagged as wrapper execution without stdin: %q", l)
+		}
+	}
+	for _, l := range supplied {
+		if wrapperRunsBlind(l) {
+			t.Errorf("stdin is supplied, should not be flagged: %q", l)
+		}
+	}
+	for _, l := range notExec {
+		if wrapperRunsBlind(l) {
+			t.Errorf("should NOT be flagged: %q", l)
+		}
+	}
+	// 明确记录的漏判边界：引号内的间接执行不解析，所以这三条「把命令塞进 `-c`/eval 串」的写法
+	// 现在不判——判据只覆盖脚本里直接写的调用。别把它读成安全：selftest 里要新增调用就直接写在
+	// 脚本里（blind 组里那些形态都会红），这也是函数注释里列的第一条边界。
+	for _, l := range []string{
+		`bash -c 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+		`sh -c 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+		`eval 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1'`,
+		`printf '%s\n' 'SSH_ORIGINAL_COMMAND=qm-list "$HOST" >/dev/null 2>&1' > /tmp/t.sh; bash /tmp/t.sh`,
+		`SSH_ORIGINAL_COMMAND=qm-list ${HOST#x} >/dev/null 2>&1`, // 带修饰的参数展开不认
+	} {
+		if wrapperRunsBlind(l) {
+			t.Errorf("documented limit: indirect exec inside quotes should not be flagged: %q", l)
+		}
+	}
+}
+
 func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 	path := filepath.Join("..", "..", "deploy", "pve-host", "selftest.sh")
 	b, err := os.ReadFile(path)
@@ -1046,6 +1360,30 @@ func TestPveHostSelftestUsesWrapperConstants(t *testing.T) {
 	} {
 		if !strings.Contains(selftest, want) {
 			t.Errorf("selftest.sh missing %q", want)
+		}
+	}
+	// sudoers 那条检查必须关掉 stdin：wrapper 在执行任何行式动词前都会把 stdin 读进参数块直到
+	// EOF，不关就会读走还没执行的脚本（`bash -s` 喂 selftest）或在交互终端上等 Ctrl-D。
+	// 这里只钉「该行含 </dev/null」，不钉整串重定向顺序，等价写法（`</dev/null >…`）不会误红。
+	sudoersChecks := 0
+	for _, line := range strings.Split(selftest, "\n") {
+		if !strings.Contains(line, "runuser -u pve-ci -- env SSH_ORIGINAL_COMMAND=qm-list") {
+			continue
+		}
+		sudoersChecks++
+		if !strings.Contains(line, "</dev/null") {
+			t.Errorf("selftest.sh sudoers check must close stdin: %q", line)
+		}
+	}
+	if sudoersChecks == 0 {
+		t.Error("selftest.sh sudoers env_keep check disappeared")
+	}
+	// 同一类坑的通则：selftest 里凡是「把 wrapper 当命令执行」的行都必须自带 stdin（管道喂进去，
+	// 或显式 `</dev/null`），否则 wrapper 会把还没执行的脚本读走（`bash -s` 喂 selftest），
+	// 或在无人写入的终端上一直等下去。判据见 wrapperRunsBlind。
+	for i, line := range strings.Split(selftest, "\n") {
+		if wrapperRunsBlind(line) {
+			t.Errorf("selftest.sh:%d executes the wrapper without supplying stdin: %q", i+1, line)
 		}
 	}
 	for _, bad := range []string{"$'899", "$'950", `"hdd:iso/`} {
