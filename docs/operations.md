@@ -50,6 +50,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 - 加密备份的 age 收件人配在 `/etc/pve-ci/backup.env`；私钥**必须**放在容器之外，否则备份等于明文。
 - 定期做恢复演练：`deploy/lxc/restore-drill.sh <备份集>`（它会做完整性校验、迁移校验、就绪探测，
   失败自动回滚并留 `pve-ci.failed-restore-*` 现场）。没演练过的备份按没有备份处理。
+  当前状态（2026-12-31 核对）：生产集的**产出**是健康的——结构、权限、以及集内 `hmacFingerprint`
+  与线上 `reap-hmac.key` 的指纹一致都已对过（`deploy/lxc/acceptance-phase1.md` §10）；但
+  **加固后的脚本还没跑在真实生产集上**（12-27 那次是隔离容器自产的集，12-17 那次是加固前的流程），
+  私钥按 `install.md` §5 只在恢复侧，所以这一步得由持有私钥的人做一次才算关闭。在那之前按"未演练"对待。
 - 保留期由 `PVE_CI_BACKUP_RETAIN_DAYS`（默认 30）决定；调小之前先确认没有人需要更早的现场。
 
 ## 3 容量：串行 lane 的实测口径
@@ -149,4 +153,11 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
     403 `manage_tokens required`）。结果是"多 agent 各自归因"目前只能靠**每 agent 一个账号 + 会话**，
     或者接受管理员代铸 PAT 的 `actor` 全记在管理员名下。二期补 `token create --user <id>`
     （仅 org 管理员，令牌角色上限按**目标账号**的项目角色算，审计同时记 issuer 与 subject）。
+11. **破坏性管理动作的确认门只在 CLI 层**：`reap` / `vm destroy` 要 `--execute --yes` 且过
+    交互终端 + 调度器角色双门，`project delete` 要 `--yes --confirm <逐字重复的项目号>`
+    （`cmd/pve-ci/reap_role.go`、`cmd/pve-ci/project_delete_gate.go`）。这些门挡的是**人敲错和
+    agent 顺手执行**，不是攻击者：拿着 org 管理员 PAT 直接 `DELETE /v1/projects/{id}` 不经过它们。
+    服务端的确认字段/审批流是二期（spec §19「权限与审计」行：破坏性操作审批），代价是服务端一改就要抬
+    契约号、老客户端会直接被拒，所以一期没有做。运维口径：给谁的 PAT 就决定了他能不能删项目，
+    org 管理员凭据按最高密级管；删项目前一律先 `pve-ci run list --project <id>` 核对目标。
 
