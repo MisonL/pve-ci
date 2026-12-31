@@ -228,6 +228,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/projects", s.listProjects)
 	s.mux.HandleFunc("POST /v1/projects", s.createProject)
 	s.mux.HandleFunc("DELETE /v1/projects/{id}", s.deleteProject)
+	// 删除预览：与 delete 同一道门（org 管理员），数字对普通成员无意义。
+	s.mux.HandleFunc("GET /v1/projects/{id}/impact", s.projectImpact)
 	s.mux.HandleFunc("GET /v1/projects/{id}/members", s.listMembers)
 	s.mux.HandleFunc("POST /v1/projects/{id}/members", s.addMember)
 	s.mux.HandleFunc("DELETE /v1/projects/{id}/members/{uid}", s.removeMember)

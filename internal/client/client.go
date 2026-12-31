@@ -298,10 +298,15 @@ type RunRef struct {
 }
 
 // SubmitRun 提交 run；Idempotency-Key 必填，202=首次、200=幂等重放。
-func (c *Client) SubmitRun(ctx context.Context, project, tarSHA, configSHA string, flags any, idem string) (*RunRef, error) {
+func (c *Client) SubmitRun(ctx context.Context, project, tarSHA, configSHA string, flags any, idem string, priority int) (*RunRef, error) {
 	body := map[string]any{"project": project, "tarSha": tarSHA, "configSha": configSHA}
 	if flags != nil {
 		body["flags"] = flags
+	}
+	// 只在显式给了优先级时带这个字段：服务端对未知字段一律 400，静默带上会让默认
+	// 提交路径打在还没升级的旧服务端上。
+	if priority > 0 {
+		body["priority"] = priority
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -467,6 +472,11 @@ func (c *Client) RemoveMember(ctx context.Context, project, userID string) error
 func (c *Client) DeleteProject(ctx context.Context, id string) error {
 	_, _, err := c.do(ctx, http.MethodDelete, projectPath(id), nil, "", nil)
 	return err
+}
+
+// ProjectImpact 读删除会带走的行数（预览用，纯读）。
+func (c *Client) ProjectImpact(ctx context.Context, id string) ([]byte, error) {
+	return c.json(ctx, http.MethodGet, projectPath(id)+"/impact", nil, nil)
 }
 
 func (c *Client) AddCluster(ctx context.Context, id, node string) ([]byte, error) {

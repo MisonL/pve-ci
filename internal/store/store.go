@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -585,29 +586,125 @@ func (s *Store) CancelRequested(ctx context.Context, id string) (bool, error) {
 	return v != 0, err
 }
 
-// NextQueued returns the highest effective-priority queued leader.
-func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
-	// 排除仍有未过期租约的 queued run：崩溃可能在 ClaimLease 与 queued→running 之间，
-	// 其长 TTL 租约若仍参与选取会堵住整个队列（ErrLeaseBusy → 本轮空转，反复到租约过期）。
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runCols+` FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to=''
-		 AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?)`,
-		cluster, now.UnixNano())
+// effectivePriority 是排队选取的唯一公式：eff = priority + 已排队小时数，封顶 10。
+// NextQueued / QueueStats / QueuePosition 必须共用它，否则「统计说有 3 条、调度只认 2 条」
+// 这类不一致会在两个读法各自演化后出现。
+func effectivePriority(priority int, created, now time.Time) int {
+	eff := priority + int(now.Sub(created)/time.Hour)
+	if eff > 10 {
+		return 10
+	}
+	return eff
+}
+
+// queuedCandidates 取出某集群当前参与排队选取的 leader（与 NextQueued 同一套过滤条件），
+// 按 created_at、id 升序返回——eff 打平时「更旧的先走」由这个顺序保证。
+// projects 为 nil 表示不限项目；空切片表示一个都不取（非组织管理员看不到任何项目时）。
+func (s *Store) queuedCandidates(ctx context.Context, cluster string, projects []string, now time.Time) ([]*Run, error) {
+	const base = `SELECT ` + runCols + ` FROM runs r
+		 WHERE r.cluster=? AND r.state='queued' AND r.attached_to=''
+		 AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?)`
+	var args []any
+	args = append(args, cluster, now.UnixNano())
+	sqlText := base
+	if projects != nil {
+		if len(projects) == 0 {
+			return nil, nil
+		}
+		ph := strings.Repeat("?,", len(projects))
+		sqlText = base + " AND r.project IN (" + strings.TrimSuffix(ph, ",") + ")"
+		for _, p := range projects {
+			args = append(args, p)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, sqlText+" ORDER BY r.created_at, r.id", args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, serr := scanRun(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// QueueOverview 是队列的只读概览（容量视图用）。HeadRunID 为空表示队列是空的。
+type QueueOverview struct {
+	Depth         int            `json:"depth"`
+	HeadRunID     string         `json:"headRunId,omitempty"`
+	HeadProject   string         `json:"headProject,omitempty"`
+	HeadQueuedFor time.Duration  `json:"headQueuedForNanos"`
+	ByProject     map[string]int `json:"byProject"`
+}
+
+// QueueStats 返回某集群（可限定项目集合）的排队概览：长度、队首、队首已排多久、按项目分布。
+func (s *Store) QueueStats(ctx context.Context, cluster string, projects []string, now time.Time) (QueueOverview, error) {
+	cands, err := s.queuedCandidates(ctx, cluster, projects, now)
+	if err != nil {
+		return QueueOverview{}, err
+	}
+	ov := QueueOverview{Depth: len(cands), ByProject: map[string]int{}}
+	best, bestEff := -1, -1<<31
+	for i, r := range cands {
+		ov.ByProject[r.Project]++
+		if eff := effectivePriority(r.Priority, r.CreatedAt, now); eff > bestEff {
+			best, bestEff = i, eff
+		}
+	}
+	if best >= 0 {
+		h := cands[best]
+		ov.HeadRunID, ov.HeadProject = h.ID, h.Project
+		ov.HeadQueuedFor = now.Sub(h.CreatedAt).Truncate(time.Second)
+	}
+	return ov, nil
+}
+
+// QueuePosition 返回某 run 在本集群队列里的排位（1 起）与它是否真的在排队。
+// 排名口径与 NextQueued 完全一致（eff 高者在前，打平时 created_at/id 靠前者优先）。
+func (s *Store) QueuePosition(ctx context.Context, cluster, runID string, now time.Time) (int, bool, error) {
+	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
+	if err != nil {
+		return 0, false, err
+	}
+	// 先按选取顺序排一遍：稳定排序保留 created_at 升序这个既有次序。
+	type ranked struct {
+		run *Run
+		eff int
+	}
+	list := make([]ranked, 0, len(cands))
+	for _, r := range cands {
+		list = append(list, ranked{run: r, eff: effectivePriority(r.Priority, r.CreatedAt, now)})
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].eff > list[j].eff })
+	for i, it := range list {
+		if it.run.ID == runID {
+			return i + 1, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// NextQueued returns the highest effective-priority queued leader.
+// 有效优先级打平时按「排队更久的先走」决胜（ORDER BY created_at，再按 id 收尾保证
+// 同一纳秒也确定）：SQL 无序时选取循环取的是第一个最大值，等于让入库顺序决定谁先跑，
+// 而服务端提交路径上 priority 恒为 0、同一小时内的 run 有效优先级完全相同。
+// 排序只在 eff 相同时生效——按 created_at 直接取队首会让优先级失效。
+func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
+	// 排除仍有未过期租约的 queued run：崩溃可能在 ClaimLease 与 queued→running 之间，
+	// 其长 TTL 租约若仍参与选取会堵住整个队列（ErrLeaseBusy → 本轮空转，反复到租约过期）。
+	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
+	if err != nil {
+		return nil, err
+	}
 	var best *Run
 	bestEff := -1 << 31
-	for rows.Next() {
-		r, err := scanRun(rows)
-		if err != nil {
-			return nil, err
-		}
-		eff := r.Priority + int(now.Sub(r.CreatedAt)/time.Hour)
-		if eff > 10 {
-			eff = 10
-		}
+	for _, r := range cands {
+		eff := effectivePriority(r.Priority, r.CreatedAt, now)
 		r.EffectivePriority = eff
 		if eff > bestEff {
 			best, bestEff = r, eff
@@ -1249,6 +1346,85 @@ var ErrProjectHeld = errors.New("store: project still holds active VM allocation
 // DeleteProject 在同一事务里清掉所有 project 级数据：成员、令牌、配置、快照、幂等键、
 // run 及其事件/attempt/租约/已释放分配。同名重建的项目不会继承旧证据或旧凭据。
 // 审计表 audit_log 是全局追加-only 记录（trigger 禁止删除），不在清理范围。
+// ProjectImpact 是删除项目前的只读预览：逐张表数出「这次会带走多少行」，
+// 表清单与下面 DeleteProject 的级联完全对应（多一张少一张都会让预览骗人）。
+type ProjectImpact struct {
+	Project         string `json:"project"`
+	Runs            int    `json:"runs"`
+	NonTerminalRuns int    `json:"nonTerminalRuns"`
+	Events          int    `json:"events"`
+	RunAttempts     int    `json:"runAttempts"`
+	Leases          int    `json:"leases"`
+	Allocations     int    `json:"allocations"`
+	Tokens          int    `json:"tokens"`
+	TokenIssue      int    `json:"tokenIssue"`
+	CIConfigs       int    `json:"ciConfigs"`
+	SourceSnapshots int    `json:"sourceSnapshots"`
+	IdempotencyKeys int    `json:"idempotencyKeys"`
+	Members         int    `json:"members"`
+}
+
+// 一次往返拿全部计数：这些 count 都是走 runs(project)/event(run_id) 一类既有索引的子查询。
+const projectImpactSQL = `
+SELECT 'runs', COUNT(*) FROM runs WHERE project=?
+UNION ALL SELECT 'non_terminal', COUNT(*) FROM runs WHERE project=? AND state<>'done'
+UNION ALL SELECT 'events', COUNT(*) FROM event WHERE run_id IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'attempts', COUNT(*) FROM run_attempt WHERE run_id IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'leases', COUNT(*) FROM lease WHERE kind='run' AND resource IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'allocations', COUNT(*) FROM vm_allocation WHERE run_id IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'tokens', COUNT(*) FROM tokens WHERE project_id=?
+UNION ALL SELECT 'token_issue', COUNT(*) FROM token_issue WHERE project_id=?
+UNION ALL SELECT 'configs', COUNT(*) FROM ci_configs WHERE project=?
+UNION ALL SELECT 'snapshots', COUNT(*) FROM source_snapshots WHERE project=?
+UNION ALL SELECT 'idempotency', COUNT(*) FROM idempotency_key WHERE project_id=?
+UNION ALL SELECT 'members', COUNT(*) FROM project_members WHERE project_id=?`
+
+func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, error) {
+	if _, err := s.GetProject(ctx, id); err != nil {
+		return ProjectImpact{}, err
+	}
+	imp := ProjectImpact{Project: id}
+	rows, err := s.db.QueryContext(ctx, projectImpactSQL, id, id, id, id, id, id, id, id, id, id, id, id)
+	if err != nil {
+		return ProjectImpact{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var n int
+		if err := rows.Scan(&key, &n); err != nil {
+			return ProjectImpact{}, err
+		}
+		switch key {
+		case "runs":
+			imp.Runs = n
+		case "non_terminal":
+			imp.NonTerminalRuns = n
+		case "events":
+			imp.Events = n
+		case "attempts":
+			imp.RunAttempts = n
+		case "leases":
+			imp.Leases = n
+		case "allocations":
+			imp.Allocations = n
+		case "tokens":
+			imp.Tokens = n
+		case "token_issue":
+			imp.TokenIssue = n
+		case "configs":
+			imp.CIConfigs = n
+		case "snapshots":
+			imp.SourceSnapshots = n
+		case "idempotency":
+			imp.IdempotencyKeys = n
+		case "members":
+			imp.Members = n
+		}
+	}
+	return imp, rows.Err()
+}
+
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

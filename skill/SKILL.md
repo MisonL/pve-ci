@@ -94,7 +94,7 @@ skill_contract_version: 3
 | 跑一轮回归（server/v3） | 配置已由人发布时先 `pve-ci config list --project <p>` 取当前 sha；否则 `pve-ci config publish --project <p> --file <ci.json>` → `pve-ci snapshot upload --project <p> --file <src.tar>` → `run submit --project <p> --tar-sha <tarSha> --config-sha <configSha>` → `run wait --run-id <id> --timeout 15m`（快照 tar 的根目录就是项目目录，完整顺序与取值见 `examples/README.md`） |
 | 跑一轮回归（v1 本地） | `caffeinate -dimsu pve-ci run --local --json --ci-file <ci.json>`（不带 `--local` 在 server 部署下 exit 30，见 §0 第 5 条） |
 | 夜间回归 | v1：scheduler 触发 `precheck-wrapper` →（0 才）`run`；v3 一期没有内置调度器，由外部 cron/CI 走上面那条 server 流程 |
-| 看状态 | server：`pve-ci info` / `project list` / `capacity` / `run list --project <p>` / `run get --run-id <id>`（`clusters` 需 org 管理员）；v1：`pve-ci status --json`（server 部署下 exit 30，见 §0 第 5 条） |
+| 看状态 | server：`pve-ci info` / `project list` / `capacity` / `run list --project <p>` / `run get --run-id <id>`（`clusters` 需 org 管理员）；排队情况看 `capacity` 的 `queue` 段（深度、队首已排时长），单条 run 的排位看 `run get` 的 `queuePosition`/`queueDepth`（仅排队中的 run 有）；v1：`pve-ci status --json`（server 部署下 exit 30，见 §0 第 5 条） |
 | 读日志 | server：`pve-ci run logs --run-id <id> --step <id>`（step id 取自 `run get` 的 verdict.steps 或 `run events`）；v1：`pve-ci logs --run-id <id> [--step <id>]` |
 | 失败排障 | verdict → `run logs` / `run events`（只读脱敏视图）→ 用户同意后才 `--keep-on-failure` 重跑 |
 | 取归档 | `pve-ci run artifacts --run-id <id> --out <file|->`（一期每份 run 只有一份归档 tar，服务端只服务 index 1；取不到第二份不是丢件） |

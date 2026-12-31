@@ -70,6 +70,27 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusCreated, store.Project{ID: body.ID, Name: body.Name})
 }
 
+// projectImpact 是删除的预览出口。它不写审计：纯读，且数字本身不含跨项目细节之外的信息，
+// 与 clusters/capacity 一类只读管理视图同口径。
+func (s *Server) projectImpact(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	if !s.isOrgAdmin(sub) {
+		s.deny(w, r, sub.ID, "project_impact", r.PathValue("id"), "org admin required")
+		return
+	}
+	id := r.PathValue("id")
+	imp, err := s.cfg.Store.ProjectImpact(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	}
+	if err != nil {
+		s.internalErr(w, r, "project_impact", err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, imp)
+}
+
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
@@ -619,6 +640,25 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string][]store.Allocation{}
+	// 队列概览与分配同一道门：org 管理员看全量，其他人只算自己能读 run 的项目
+	// （spec §12.1 跨项目默认不可见）。串行 lane 下「排了几条、队首是谁」就是容量本身。
+	queue := map[string]any{}
+	visible := make([]string, 0, 8)
+	if orgAdmin {
+		visible = nil // nil = 不限项目
+	}
+	if !orgAdmin {
+		projects, perr := s.cfg.Store.ListProjects(r.Context())
+		if perr != nil {
+			s.internalErr(w, r, "capacity", perr)
+			return
+		}
+		for _, p := range projects {
+			if s.can(r.Context(), sub, p.ID, auth.ActionReadRun) {
+				visible = append(visible, p.ID)
+			}
+		}
+	}
 	for _, c := range clusters {
 		allocs, aerr := s.cfg.Store.Allocations(r.Context(), c.ID)
 		if aerr != nil {
@@ -627,25 +667,37 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		}
 		if orgAdmin {
 			out[c.ID] = allocs
-			continue
+		} else {
+			vis := make([]store.Allocation, 0, len(allocs))
+			for _, a := range allocs {
+				run, rerr := s.cfg.Store.GetRun(r.Context(), a.RunID)
+				if errors.Is(rerr, store.ErrNotFound) {
+					continue // 分配指向已清理的 run：没有可归属的项目，不展示
+				}
+				if rerr != nil {
+					s.internalErr(w, r, "capacity", rerr)
+					return
+				}
+				if s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {
+					vis = append(vis, a)
+				}
+			}
+			out[c.ID] = vis
 		}
-		vis := make([]store.Allocation, 0, len(allocs))
-		for _, a := range allocs {
-			run, rerr := s.cfg.Store.GetRun(r.Context(), a.RunID)
-			if errors.Is(rerr, store.ErrNotFound) {
-				continue // 分配指向已清理的 run：没有可归属的项目，不展示
-			}
-			if rerr != nil {
-				s.internalErr(w, r, "capacity", rerr)
-				return
-			}
-			if s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {
-				vis = append(vis, a)
-			}
+		stats, qerr := s.cfg.Store.QueueStats(r.Context(), c.ID, visible, s.now())
+		if qerr != nil {
+			s.internalErr(w, r, "capacity", qerr)
+			return
 		}
-		out[c.ID] = vis
+		queue[c.ID] = map[string]any{
+			"depth":                stats.Depth,
+			"headRunId":            stats.HeadRunID,
+			"headProject":          stats.HeadProject,
+			"headQueuedForSeconds": int64(stats.HeadQueuedFor.Seconds()),
+			"byProject":            stats.ByProject,
+		}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out})
+	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out, "queue": queue})
 }
 
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {

@@ -36,10 +36,18 @@ var placeholderMarkers = []string{
 // 用途：上传扫描器对「赋值型」规则做二次判定。散文（"bearer tokens for
 // authentication"）与普通标识符（"access_token = get_token()"）不算凭据，
 // 否则合法源码会被整包拒收。
+//
+// 例外（优先级最高的下限）：**带已知 token 前缀的值一律算凭据**，不看占位符词。
+// 占位符黑名单里有 sample/todo/dummy/example 这类常见词，而真实凭据被粘进
+// 「带示例字样的文件」正是最常见的泄漏形态——按词判会让 `ghp_sampleValue…`
+// 直接放行，那是漏判而不是误报。
 func LooksLikeCredential(v string) bool {
 	v = strings.Trim(v, "\"'`")
 	if len(v) < 16 {
 		return false
+	}
+	if TokenPrefixRe.MatchString(v) {
+		return true
 	}
 	mixed := false
 	for _, r := range v {

@@ -62,6 +62,7 @@ func runWatch(args []string) int {
 	repeat := fs.Duration("repeat", watchDefaultRepeat, "同一故障的重复投递间隔；0 表示每次都投")
 	statePath := fs.String("state", defaultWatchStatePath(), "去重状态文件（0600）")
 	requireChannel := fs.Bool("require-channel", false, "没配 PVE_CI_ALERT_CMD 时判故障（部署验收用）")
+	queueMaxWait := fs.Duration("queue-max-wait", 0, "队首排队超过此时长判故障（0 表示不检查队列；需要凭据读 /v1/capacity）")
 	fs.Parse(args)
 	if rejectPositional(fs) {
 		return 30
@@ -72,6 +73,10 @@ func runWatch(args []string) int {
 	}
 	if *repeat < 0 {
 		eprintln("watch: --repeat 不能为负（0 表示每次都投递）")
+		return 30
+	}
+	if *queueMaxWait < 0 {
+		eprintln("watch: --queue-max-wait 不能为负（0 表示不检查队列）")
 		return 30
 	}
 
@@ -124,6 +129,26 @@ func runWatch(args []string) int {
 		}
 	}
 
+	// 队列检查：一期是串行 lane，排队超时会静默结算成 queue_refused——服务 ready、
+	// 备份也新，但没有 run 真的跑起来（2026-12-26/27 就是这个形态）。/v1/capacity 要鉴权，
+	// 没给凭据时**跳过并显式写进输出**：不把「没检查」冒充成「队列健康」。
+	queueChecked := false
+	if *queueMaxWait > 0 {
+		if *pat == "" && os.Getenv("PVE_CI_TOKEN") == "" {
+			eprintln("watch: --queue-max-wait 已设但没给凭据（--token / PVE_CI_TOKEN），队列检查跳过：/v1/capacity 需要鉴权")
+		} else {
+			queueChecked = true
+			cc, _, ccErr := newClient(server, cacert, pat)
+			if ccErr != nil {
+				findings = append(findings, watchFinding{"queue_check_failed", "fail", ccErr.Error()})
+			} else if raw, qErr := cc.Capacity(context.Background()); qErr != nil {
+				findings = append(findings, watchFinding{"queue_check_failed", "fail", qErr.Error()})
+			} else if f, hit := queueBacklogFinding(raw, *queueMaxWait); hit {
+				findings = append(findings, f)
+			}
+		}
+	}
+
 	// 缺投递通道默认**不**算 findings：那会破坏「findings 为空即健康」这个读法，也会让
 	// 去重逻辑把「没通道」当成一次故障反复投递。但部署时必须能把它变成硬失败——否则
 	// 巡检装好了、通道没配，真出事那天什么都出不了这台机器，而日志里一路是 ok:true。
@@ -149,6 +174,9 @@ func runWatch(args []string) int {
 	}
 	if srv.Status != "" {
 		out["server"] = srv
+	}
+	if *queueMaxWait > 0 {
+		out["queueChecked"] = queueChecked
 	}
 	if backupAge >= 0 {
 		out["backupAgeSeconds"] = backupAge
@@ -349,4 +377,38 @@ func truncateForLog(s string, max int) string {
 		return s
 	}
 	return s[:max] + "…"
+}
+
+// queueBacklogFinding 从 /v1/capacity 的响应里找出等得最久的队首，超过阈值就报故障。
+// 只看数字，不回显他人 run 的标识；detail 给出集群、队列长度与队首已排时长。
+func queueBacklogFinding(capacity []byte, maxWait time.Duration) (watchFinding, bool) {
+	var doc struct {
+		Queue map[string]struct {
+			Depth                int    `json:"depth"`
+			HeadProject          string `json:"headProject"`
+			HeadQueuedForSeconds int64  `json:"headQueuedForSeconds"`
+		} `json:"queue"`
+	}
+	if err := json.Unmarshal(capacity, &doc); err != nil {
+		return watchFinding{"queue_check_failed", "fail", "解析 capacity 响应失败: " + err.Error()}, true
+	}
+	worstCluster, worstWait := "", time.Duration(-1)
+	for cluster, q := range doc.Queue {
+		if w := time.Duration(q.HeadQueuedForSeconds) * time.Second; w > worstWait {
+			worstCluster, worstWait = cluster, w
+		}
+	}
+	if worstWait < 0 || worstWait <= maxWait {
+		return watchFinding{}, false
+	}
+	q := doc.Queue[worstCluster]
+	return watchFinding{"queue_backlog", "fail", fmt.Sprintf(
+		"集群 %s 队首已排队 %s（阈值 %s），队列长度 %d%s",
+		worstCluster, worstWait.Truncate(time.Second), maxWait, q.Depth,
+		func() string {
+			if q.HeadProject != "" {
+				return "，队首属于项目 " + q.HeadProject
+			}
+			return ""
+		}())}, true
 }

@@ -44,7 +44,7 @@ func TestLoginSubmitAndHeaders(t *testing.T) {
 	if _, _, err := c.Login(context.Background(), "u", "p"); err != nil {
 		t.Fatal(err)
 	}
-	ref, err := c.SubmitRun(context.Background(), "p1", "tar1", "cfg1", nil, "idem-1")
+	ref, err := c.SubmitRun(context.Background(), "p1", "tar1", "cfg1", nil, "idem-1", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestErrorDecoding(t *testing.T) {
 	}))
 	defer srv.Close()
 	c, _ := client.New(client.Config{BaseURL: srv.URL, Bearer: "pat"})
-	_, err := c.SubmitRun(context.Background(), "p1", "t", "c", nil, "")
+	_, err := c.SubmitRun(context.Background(), "p1", "t", "c", nil, "", 0)
 	if err == nil {
 		t.Fatal("expect error")
 	}

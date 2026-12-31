@@ -47,10 +47,18 @@ maintainer/admin 有）。
 vm_allocation / run_attempt / tokens / ci_configs / source_snapshots 等，完整清单见
 `internal/store` 的 `DeleteProject`），handler 之后还会触发快照 GC：保留期按快照文件**自身的
 mtime** 计、不按删除时刻起算——删除时已超窗且无 DB 引用的文件当次即回收，没超窗的才留到超窗后被收，
-所以删项目不等于有一段以删除时刻起算的恢复宽限期。没有预览路径。所以 CLI 要求两样东西齐了才发这个请求：`--yes`，以及用 `--confirm` **逐字重复**同一个
-项目号（`--yes --confirm <id>` 里的 `<id>` 必须与 `--id` 完全相同，大小写与空白都算）。删除前先
-`pve-ci run list --project <id>` 核对目标。这道门在 CLI 层：直接调 `DELETE /v1/projects/{id}` 不受它
-约束（服务端侧的确认/审批属二期，见 `docs/operations.md` §6）。
+所以删项目不等于有一段以删除时刻起算的恢复宽限期。
+
+按「预览 → 确认 → 执行」三步走：
+
+1. `pve-ci project delete --id <id> --dry-run` 打印这次会带走多少行（逐张表计数，与
+   `DeleteProject` 的级联清单一一对应），**一个 DELETE 都不发**，也不需要 `--yes`/`--confirm`。
+2. `pve-ci run list --project <id>` 核对确实是该项目（预览只给数字，不给内容）。
+3. `pve-ci project delete --id <id> --yes --confirm <同一个项目号>` 才真的执行——`--confirm`
+   里的 `<id>` 必须与 `--id` 逐字相同（大小写与空白都算）。
+
+这道确认门在 CLI 层：直接调 `DELETE /v1/projects/{id}` 不受它约束（服务端侧的确认字段/审批流属
+二期，见 `docs/operations.md` §6）。
 
 ## 2 接入一个新项目
 
@@ -167,7 +175,21 @@ pve-ci run events --run-id <id>                          # 事件流（含状态
 pve-ci run logs --run-id <id> --step <step-id>           # 服务端已脱敏的步骤日志
 pve-ci run artifacts --run-id <id> --out /tmp/a.tar      # 归档 tar（每份 run 一份）
 pve-ci run cancel --run-id <id>                          # 发取消请求，结论由 run wait/get 反映
-pve-ci capacity                                          # 水位与在跑的分配
+pve-ci capacity                                          # 水位与在跑的分配 + 队列概览（深度/队首已排时长）
+```
+
+排队相关的三点口径：
+
+- **`run submit --priority <0-10>`**（可选，默认 0）：服务端取队首的公式是
+  `eff = priority + 已排队小时数`，封顶 10；所以 10 并不会"插到最前"，只是不再被 aging 追平。
+  越界在客户端就退 30（消息写明 0-10）。**兼容性**：这是本版本新增的请求字段，打在还没升级的
+  服务端上会被未知字段规则拒成 400 `bad_request`——不带该旗标时请求体与旧版完全一致。
+- **eff 打平时先来先服务**：`NextQueued` 按 `created_at`（再按 id）决胜，不再取决于入库顺序；
+  同项目同一小时提交的多条 run 因此有确定的先后。
+- **看自己排第几**：`run get --run-id <id>` 对**排队中**的 run 多返回 `queuePosition` 与
+  `queueDepth`（终态 run 不带这两个字段）。排位按整个集群的队列算——串行 lane 下你的等待
+  确实取决于所有人的 run，只算自己项目会低估；响应里只给数字，不给他人 run 的标识。
+  `capacity` 的 `queue` 段则按可见项目过滤（非 org 管理员看不到别人项目的名字）。
 ```
 
 step id 从 `run get` 的 `verdict.steps` 或 `run events` 里取。`capacity` 的 `allocations` 有两种空值：

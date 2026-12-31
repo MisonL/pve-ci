@@ -4,6 +4,46 @@
 
 ### Fixed
 
+- **队列打平时不再取决于入库顺序**：`NextQueued` 的 SQL 原本没有 `ORDER BY`，选取循环取的是
+  第一个最大值——而提交路径上 `priority` 恒为 0，同一小时内提交的多条 run 有效优先级完全相同，
+  于是「谁先跑」实际由 SQLite 的扫描顺序（= 入库顺序）决定，与先来后到并不等价，也无法复现。
+  现在按 `created_at`（再按 `id`）决胜：`eff` 相同就先来先服务，`eff` 不同仍由优先级/aging 决定
+  （两条测试分别钉住这两点，把「该先跑的」后入库能变红）。同时 `index_test.go` 的代表性查询
+  跟上真实 SQL，索引守卫不再钉一份旧文本。
+
+- **上传扫描不再把带已知前缀的凭据当占位符放行**：`credential.LooksLikeCredential` 的占位符
+  黑名单里有 `sample`/`todo`/`dummy`/`example` 这类常见词，而判定结果直接决定「算不算凭据、
+  要不要拒收这次上传」——`ghp_sampleValue1234567890AbCdEf` 此前被判成占位符**直接放行**
+  （新测试的红色就是这条）。现在带已知 token 前缀（GitHub/Slack/Stripe/GitLab/npm/Google/
+  Anthropic/JWT 形态）的值一律算凭据，不看占位符词；散文与普通标识符仍按原口径不算，
+  避免把合法源码整包拒收。该函数此前没有任何测试，现在有了表驱动用例。
+
+### Added
+
+- **提交时可以指定排队优先级**：`run submit --priority <0-10>`（默认 0）。此前调度公式里的
+  `priority` 是死输入——服务端提交体没有这个字段，CLI 也没有旗标，所以生产上每条 run 都是 0，
+  想「让事故排查排在 nightly 前面」只能等 aging 一小时一小时磨。越界在客户端与服务端都拒
+  （客户端退 30 并写明范围，服务端 422 `bad_priority`），不静默截断——截断会让人以为填 100
+  能插到队首。**兼容性**：这是新增的可选请求字段，不带它时请求体与旧版逐字节一致；打在还没
+  升级的服务端上会被未知字段规则拒成 400 `bad_request`。
+- **队列状态终于能看见了**：一期是串行 lane，但「排了几条、队首是谁、我排第几」此前只能翻库
+  （12-26/12-27 事件里两条 `queue_refused` 是靠审计翻出来的，不是看出来的）。现在
+  `capacity` 多一段 `queue`（每集群深度、队首 run/项目、队首已排时长、按项目分布；非组织管理员
+  只算自己能读 run 的项目），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
+  （终态 run 不带，避免 0 被读成「排在第 0 位」），并回显 `priority`。排位按整个集群算——
+  串行 lane 下你的等待确实取决于所有人的 run，只算自己项目会低估；响应只给数字不给他人标识。
+- **`project delete` 有预览了**：`--dry-run` 打印这次会带走多少行（runs / 非终态 run / events /
+  attempts / leases / allocations / tokens / token_issue / ci_configs / source_snapshots /
+  idempotency / members，逐张表与 `DeleteProject` 的级联清单一一对应），**一个 DELETE 都不发**。
+  不可逆动作的口径本来就是「预览 → 确认 → 执行」（`reap`、`vm destroy` 都是这个形状），
+  此前这个项目只有后两步。
+- **巡检可以报队列积压**：`pve-ci watch --queue-max-wait <dur>`（默认 0 = 不检查）在队首已排时长
+  超阈值时报 `queue_backlog`。watch 此前只看服务活着没、备份新不新——一次「服务 ready、备份是新的、
+  但没有任何 run 真跑起来」的排队卡死是完全静默的。`/v1/capacity` 要鉴权，所以没给凭据时**跳过并
+  在输出里写 `queueChecked:false`**：不把「没检查」冒充成「队列健康」。
+
+### Fixed
+
 - **已退休的 v1 动词不再在工作站上返回陈旧账本**。`refuseV1VerbInServerMode` 的判据此前只有
   「本机 state 目录里同时有 `ci.db` 与 `logs/server.log`」，也就是只有**站在控制器上**才会拒；
   工作站上这些动词照旧读本机那份 v1 残留，还退 0。实测（本机 `~/.local/state/pve-ci/ledger.jsonl`

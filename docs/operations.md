@@ -75,7 +75,18 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
   不是机器核数——加 CPU 不会让 lane 变宽，要么加控制器实例，要么等二期的调度器。
 - **排队是真排队，不是并行**：2026-12-25 连提两份内容不同的源码（间隔 1 秒），前一条 queue 4.2 s /
   exec 182.2 s，后一条 **queue 192.6 s** / exec 180.7 s——第二条的等待时间约等于第一条的整轮时长，
-  两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"，没有优先级与公平调度（见 §6.2）。
+  两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"。
+- **队首怎么选（2026-12-31 起可见、可控）**：`eff = priority + 已排队小时数`，封顶 10，
+  `eff` 打平时按 `created_at`（再按 id）先来先服务——此前 SQL 无 `ORDER BY`，打平谁先跑取决于
+  入库顺序，而提交路径上 `priority` 恒为 0，所以"同一小时提的几条谁先跑"是不确定的。
+  现在 `run submit --priority <0-10>` 可以显式抬升，`run get` 对排队中的 run 回
+  `queuePosition`/`queueDepth`，`capacity` 的 `queue` 段回深度与队首已排时长。
+  仍然没有的是并发 >1、按项目的公平份额与跨集群放置（二期）。
+- **队列长尾的实测口径**（生产 `hello-win` 49 条完成的 run，2026-12-31 复核）：p50 2.7 分钟、
+  p90 3.5 分钟，最长一条 125.9 分钟（12-17 演练中 aborted）。按 `queueDeadline=30m` 与每天 02:30
+  一轮的节奏，一条长尾 run 足以让下一次提交直接结算成 `queue_refused`——生产已有三例
+  （12-17 演练、12-26、12-27 事件窗口）。巡检可用 `pve-ci watch --queue-max-wait <dur>` 把这件事
+  变成可见项（需要给 watch 配读凭据；没配时它会显式报告"队列检查跳过"，不冒充健康）。
 - **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30，见 install.md §4.2）本身就占一轮真构建，
   约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
 - **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
@@ -126,7 +137,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 
 1. **单控制器、单 SQLite**：控制器进程或 LXC 挂了就没有 CI，没有热备。缓解是备份 + 恢复演练，
    不是复制。
-2. **串行 lane**：一个长 run 会拖住所有人的队列（见 §3），且一期没有优先级/公平调度。
+2. **串行 lane**：一个长 run 会拖住所有人的队列（见 §3）。排队顺序本身是确定的
+   （`eff = priority + 已排队小时数`，打平先来先服务，`run submit --priority` 可显式抬升），
+   缺的是**并发 >1、按项目的公平份额与抢占**——一期没有"给某个项目留一条车道"这类机制，
+   别人连着提多条，你的排队时间就是它们的整轮时长之和。
 3. **构建机网络**：示例拓扑里构建机走 `lan` 模式且自身防火墙关闭，靠宿主网桥隔离与网关 nftables
    做边界——网关或宿主配置被改动时，构建机是可达内网的。共享网络上的暴露面见 `SECURITY.md`
    与 `deploy/lxc/acceptance-phase1.md` §7。
