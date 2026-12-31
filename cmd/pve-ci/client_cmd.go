@@ -542,6 +542,8 @@ func runProject(args []string) int {
 	case "delete":
 		fs := flag.NewFlagSet("project delete", flag.ExitOnError)
 		id := fs.String("id", "", "project id")
+		yes := fs.Bool("yes", false, "确认执行不可逆删除")
+		confirm := fs.String("confirm", "", "逐字重复要删除的项目号")
 		server := fs.String("server", "", "")
 		pat := patFlag(fs)
 		cacert := fs.String("cacert", "", "")
@@ -551,6 +553,12 @@ func runProject(args []string) int {
 		}
 		if *id == "" {
 			eprintln("project delete: --id required")
+			return 30
+		}
+		// 确认门在任何客户端构造与请求之前：删错项目的代价是整段历史，
+		// 不能把「忘了带旗标」变成一次已经发出去的 DELETE。
+		if gerr := (projectDeleteGate{ID: *id, Confirm: *confirm, Yes: *yes}).check(); gerr != nil {
+			eprintln(gerr)
 			return 30
 		}
 		c, _, err := newClient(server, cacert, pat)

@@ -20,6 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # gitleaks 要扫历史提交（SECURITY.md「发布前跑 gitleaks」这条由本文件兑现，
+          # 不能只靠该提交先前过一次 ci.yml）；浅克隆会让历史扫描看不到东西。
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -29,6 +32,13 @@ jobs:
         run: go test ./...
       - name: genericness audit
         run: scripts/audit-generic.sh
+      # 凭据扫描：SECURITY.md 写的是「发布前跑 gitleaks」，此前只有 ci.yml 跑，
+      # 发布链靠人先行——声明的门与实际的门不一致。这里补成流水线自己兑现，
+      # 版本与 ci.yml 同钉（.gitleaks.toml 的 AND 型 allowlists 需要 8.25+）。
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: 8.30.1
       - name: tag must match VERSION
         run: |
           set -eu
