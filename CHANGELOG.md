@@ -32,12 +32,18 @@
 - **runbook 的备份只读体检块在生产上是坏的，已按实跑修正**：`deploy/lxc/acceptance-phase1.md` §4
   那段断言 `$SET/ci.db`，而配了 age 收件人的控制器（生产即如此）集里只有 `backup.tar.gz.age` +
   `hmacFingerprint`，照抄必然走 `incomplete set` 分支 exit 1——正好是在事故现场最容易被误读成
-  「备份没了」的地方。改成按两种布局分支，并把「解密 + integrity_check + migrate」明确留给
-  `install.md` §5 的 `restore-drill.sh`（脚本是唯一出处，不在文档里重抄一份）。新块与旧块都在
-  CT110 上对最新真实集跑过：旧块复现失败，新块输出 `fingerprint matches live key`、rc=0。
+  「备份没了」的地方。重写成按明文/加密两种布局分支，并把「解密 + integrity_check + migrate」
+  明确留给 `install.md` §5 的 `restore-drill.sh`（脚本是唯一出处，不在文档里重抄一份）；
+  第一版重写漏了「集本体存在性」（只有 `hmacFingerprint` 的残集反而报健康），评审抓回后补上
+  if/elif/else 与指纹比对的 fail-loud 分支。四条路径都在 CT110 上逐例实测：真加密集 →
+  `fingerprint matches live key`、rc=0；残集 → `incomplete set`、rc=1；有归档但指纹错 →
+  `fingerprint MISMATCH`、rc=1；改前旧块对真加密集复现失败。
 - **发布链的两处声明与实际不符**：`SECURITY.md` 写「发布前跑 `gitleaks`」，但 `release.yml` 里
   没有这一步（只有 `ci.yml` 跑），发布是否扫过凭据取决于人有没有先跑过一次 PR CI——现在由
-  `release.yml` 自己兑现（与 `ci.yml` 同钉 8.30.1，checkout 加 `fetch-depth: 0`，否则历史扫不到）。
+  `release.yml` 自己兑现：单独一个 `permissions: contents: read` 的 `secrets` job（对齐 `ci.yml`
+  的最小权限形态；workflow 级 permissions 会把写权限发给所有 job，所以改成按 job 声明），
+  与 `ci.yml` 同钉 8.30.1、checkout 加 `fetch-depth: 0`（扫历史提交需要全量克隆），
+  `release` job `needs: secrets`——扫出泄漏整个发布停掉，不带密钥出包。
   `README.md` 的 `go install ...@v0.1.2` 落后最新发布版一版（v0.1.3），新用户照抄装到旧版且
   `--version` 不带 commit 号很难自查；已升到 `@v0.1.3`，并由新增测试防止再次腐烂。
 - **备份的恢复能力核对（只读，未停服务）**：`deploy/lxc/acceptance-phase1.md` 新增 §10，记录
@@ -50,18 +56,6 @@
 
 ### Added
 
-- **`pve-ci project delete` 现在要确认两样才动手**：`--yes`，加上用 `--confirm` **逐字重复**同一个
-  项目号（`--yes --confirm <id>`，`<id>` 必须与 `--id` 完全相同）。此前只要手里有 org 管理员 PAT，
-  `--id` 打错一个字符就会真的发出 `DELETE /v1/projects/{id}`，而 `store.DeleteProject` 会级联删掉该项目
-  在 `ci.db` 里的 runs / event / lease / vm_allocation / run_attempt / tokens / token_issue /
-  ci_configs / source_snapshots / project_members 等十二张表的行，handler 接着清快照文件——一次敲错
-  带走的是另一个项目的整段历史，且没有预览路径。同仓另两个不可逆入口早有门禁
-  （`reap`、`vm destroy` 的 `--execute --yes` + 交互终端/调度器角色双门，`cmd/pve-ci/reap_role.go`），
-  这个动词只剩 org-admin 一道门，属同类操作防线层级不一致。新门在 `cmd/pve-ci/project_delete_gate.go`，
-  拒绝发生在构造客户端之前（测试断言零请求发出）；`--confirm` 与 `--id` 的比对不做大小写折叠、不去空白。
-  **边界要说清**：这道门在 CLI 层，拿 PAT 直接打 API 不受它约束——服务端的确认字段/审批流是二期
-  （spec §19「权限与审计」），代价是一改就要抬契约号。口径写进 `docs/usage.md`、
-  `docs/operations.md` §6 新增第 11 条、`deploy/lxc/acceptance-phase1.md` §7。
 - **补上队列公平性与文档一致性的回归测试**：`internal/store/aging_test.go` 钉住 `NextQueued` 的
   `eff = Priority + 已排队小时数（上限 10）`——一期是串行 lane（`maxParallel=1`），选错队首就是把
   别人的回归推后一整轮，而这条公式此前没有任何测试（故障注入验证：去掉 aging 项、去掉上限，
@@ -92,6 +86,20 @@
 
 ### Changed
 
+- **`pve-ci project delete` 现在要确认两样才动手（旧的无确认调用会退 30）**：`--yes`，加上用
+  `--confirm` **逐字重复**同一个项目号（`--yes --confirm <id>`，`<id>` 必须与 `--id` 完全相同）。
+  此前只要手里有 org 管理员 PAT，`--id` 打错一个字符就会真的发出 `DELETE /v1/projects/{id}`，而
+  `store.DeleteProject` 会级联删掉该项目在 `ci.db` 里的 runs / event / lease / vm_allocation /
+  run_attempt / tokens / token_issue / ci_configs / source_snapshots / project_members 等十二张表的行，
+  handler 之后触发快照 GC（无 DB 引用且超过保留期的文件才被删）——一次敲错带走的是另一个项目的
+  整段历史，且没有预览路径。同仓另两个不可逆入口早有门禁（`reap`、`vm destroy` 的
+  `--execute --yes` + 交互终端/调度器角色双门，`cmd/pve-ci/reap_role.go`），这个动词只剩 org-admin
+  一道门，属同类操作防线层级不一致。新门在 `cmd/pve-ci/project_delete_gate.go`，拒绝发生在构造
+  客户端之前（测试断言零请求发出）；`--confirm` 与 `--id` 的比对不做大小写折叠、不去空白。
+  全仓检索（含 `scripts/`、`deploy/`、skill）没有任何 `project delete` 调用点，既有自动化不受影响。
+  **边界要说清**：这道门在 CLI 层，拿 PAT 直接打 API 不受它约束——服务端的确认字段/审批流是二期
+  （spec §19「权限与审计」），代价是一改就要抬契约号。口径写进 `docs/usage.md`、
+  `docs/operations.md` §6 新增第 11 条、`deploy/lxc/acceptance-phase1.md` §7。
 - `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
   `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
   （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，

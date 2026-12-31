@@ -75,15 +75,27 @@ ls /var/lib/pve-ci/logs/            # 期望 server-*.log.gz，且留存份数 �
 # 下面只做只读体检，服务保持运行；停服务/切换/回滚由 install.md §5 的 restore-drill.sh 负责，
 # 解密+integrity_check+migrate 那串校验也归它，别在这里重抄一份（两处各一份时跑掉的总是旧的那份）：
 SET=/var/backups/pve-ci/sets/<stamp>
-[ -s "$SET/hmacFingerprint" ] || { echo "incomplete set" >&2; exit 1; }
-if [ -s "$SET/ci.db" ]; then                    # 只有明文模式能就地跑 sqlite 完整性校验
-  [ -s "$SET/state/reap-hmac.key" ] || { echo "incomplete set" >&2; exit 1; }
-  sqlite3 "$SET/ci.db" 'PRAGMA integrity_check;'   # ok
+# 集本体必须存在：明文集看 ci.db + state/，加密集看 backup.tar.gz.age。
+# 只有 hmacFingerprint 的残集（比如人工清大文件腾空间）在这里就要拦下，别等到恢复时才发现。
+[ -s "$SET/hmacFingerprint" ] || { echo "incomplete set: missing hmacFingerprint" >&2; exit 1; }
+if [ -s "$SET/ci.db" ]; then                    # 明文模式：就地跑完整性校验
+  [ -s "$SET/state/reap-hmac.key" ] || { echo "incomplete set: missing state/reap-hmac.key" >&2; exit 1; }
+  sqlite3 "$SET/ci.db" 'PRAGMA integrity_check;' | grep -qx ok \
+    || { echo "integrity_check failed" >&2; exit 1; }
+elif [ -s "$SET/backup.tar.gz.age" ]; then      # 加密模式（生产控制器）：解密+迁移校验归 restore-drill.sh
+  :
+else
+  echo "incomplete set: neither ci.db (plaintext) nor backup.tar.gz.age (encrypted)" >&2
+  exit 1
 fi
-# 加密集不解密也能验的下限：集里记录的 HMAC key 指纹是否等于线上那把
-# （不等就说明这份集不是当前状态目录的配套备份，恢复出来 reap 标记会全废）。
-[ "$(cat "$SET/hmacFingerprint")" = "$(sha256sum /var/lib/pve-ci/reap-hmac.key | cut -d' ' -f1)" ] &&
+# 两种模式共用的下限：集里记录的 HMAC key 指纹是否等于线上那把
+# （不等 = 这份集不是当前状态目录的配套备份，恢复出来 reap 标记会全废）。
+if [ "$(cat "$SET/hmacFingerprint")" = "$(sha256sum /var/lib/pve-ci/reap-hmac.key | cut -d' ' -f1)" ]; then
   echo "fingerprint matches live key"
+else
+  echo "fingerprint MISMATCH: set record vs live /var/lib/pve-ci/reap-hmac.key" >&2
+  exit 1
+fi
 
 # 升级/回滚：替换二进制 → server migrate → 启动；回滚换回上一版二进制
 ```
@@ -416,7 +428,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 容器格式 | 头 16 字节为 `age-encryption.org`，是合法的 age 容器 |
 | key 指纹对账 | 集内 `hmacFingerprint` == `sha256sum /var/lib/pve-ci/reap-hmac.key` 的哈希段 → **相等**。即这份集记录的 HMAC key 就是线上当前那把，恢复后 reap 标记不会全废 |
 | 保留与调度 | `sets/` 共 8 份（每日一份，保留窗口生效）；`pve-ci-backup.timer` `LastTriggerUSec=2026-12-30 03:30:30Z`、`NextElapseUSecRealtime=2026-12-31 03:30:00Z`，`pve-ci-backup.service` 的 `ExecStart` 指向 `/usr/local/lib/pve-ci/backup.sh` |
-| §4 体检块 | 按本节改后的块整段跑通，输出 `fingerprint matches live key`、rc=0。**改前的块在生产上是坏的**：它断言 `$SET/ci.db`，而加密集里没有该文件，照抄必然走 `incomplete set` 分支退出 1（本轮实测复现） |
+| §4 体检块 | 改后块的四条分支在 CT110 上逐例实测：真加密集 → `fingerprint matches live key`、rc=0；只有 `hmacFingerprint` 的残集 → `incomplete set`、rc=1；有归档但指纹错 → `fingerprint MISMATCH`、rc=1。**改前的块在生产上是坏的**：它断言 `$SET/ci.db`，而加密集里没有该文件，照抄必然走 `incomplete set` 分支退出 1（本轮实测复现）；第一版重写又漏了「集本体存在性」（残集反而报健康），评审抓回后补上分支并全部重测 |
 
 ### 10.1 仍未验（这一项关闭前，备份按「未演练」对待）
 
@@ -426,7 +438,8 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 - 2026-12-27 那次（§8 的 §5 行）跑的是加固后的脚本与加密集，但集合是**那个隔离容器自己产出的**，不是生产集。
 
 私钥按 `install.md` §5 只放在恢复侧——本轮核对确认 CT110 上 `/root/keys` 不存在（控制器只持有收件人）。
-所以这一步要维护者带私钥做，命令是给定的（隔离 LXC、root、脚本是唯一出处，别照抄文档正文）：
+所以这一步要维护者带私钥做，命令如下（脚本正文以 `restore-drill.sh` 为唯一出处，勿把脚本内容粘进
+交互式 root shell——脚本头部的告诫；判据见 §8 的 §5 行）：
 
 ```sh
 # 在隔离 LXC 里，把生产的一份集取过去（rsync 整目录，保持 0700/0600），然后：

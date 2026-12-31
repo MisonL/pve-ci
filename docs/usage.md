@@ -45,7 +45,8 @@ maintainer/admin 有）。
 
 `project delete` 是**不可逆**的：它会连带删掉该项目在 `ci.db` 里的全部历史（runs / event / lease /
 vm_allocation / run_attempt / tokens / ci_configs / source_snapshots 等，完整清单见
-`internal/store` 的 `DeleteProject`），handler 之后还会清快照文件，没有预览路径。所以 CLI 要求两样东西齐了才发这个请求：`--yes`，以及用 `--confirm` **逐字重复**同一个
+`internal/store` 的 `DeleteProject`），handler 之后还会触发快照 GC——无 DB 引用且超过保留期的
+快照文件才会被删，刚删项目的文件会留到保留窗过后。没有预览路径。所以 CLI 要求两样东西齐了才发这个请求：`--yes`，以及用 `--confirm` **逐字重复**同一个
 项目号（`--yes --confirm <id>` 里的 `<id>` 必须与 `--id` 完全相同，大小写与空白都算）。删除前先
 `pve-ci run list --project <id>` 核对目标。这道门在 CLI 层：直接调 `DELETE /v1/projects/{id}` 不受它
 约束（服务端侧的确认/审批属二期，见 `docs/operations.md` §6）。
