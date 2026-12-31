@@ -430,7 +430,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 容器格式 | 头 16 字节为 `age-encryption.org`，是合法的 age 容器 |
 | key 指纹对账 | 集内 `hmacFingerprint` == `sha256sum /var/lib/pve-ci/reap-hmac.key` 的哈希段 → **相等**。即这份集记录的 HMAC key 就是线上当前那把，恢复后 reap 标记不会全废 |
 | 保留与调度 | `sets/` 共 8 份（每日一份，保留窗口生效）；`pve-ci-backup.timer` `LastTriggerUSec=2026-12-30 03:30:30Z`、`NextElapseUSecRealtime=2026-12-31 03:30:00Z`，`pve-ci-backup.service` 的 `ExecStart` 指向 `/usr/local/lib/pve-ci/backup.sh` |
-| §4 体检块 | 新块在 CT110 上实测了加密集侧的四种形态：真加密集 → `fingerprint matches live key`、rc=0；只有 `hmacFingerprint` 的残集 → `incomplete set: neither ci.db … nor backup.tar.gz.age`、rc=1；有归档且指纹匹配 → rc=0；有归档但指纹错 → `fingerprint MISMATCH`、rc=1。改前旧块对真加密集复现失败（`incomplete set`、rc=1）。**明文 if 分支没有生产实跑**——生产的 8 份集全为加密集——它的正确性由逐行推演、`bash -n`、以及与 `restore-drill.sh:88` 同形的 `integrity_check | grep -qx ok` 门共同覆盖；改前旧块的缺陷（断言 `$SET/ci.db`，加密集必走 `incomplete set`）是本轮实测复现的 |
+| §4 体检块 | 新块在 CT110 上实测了加密集侧四个互异分支端：真加密集（有归档+指纹匹配）→ `fingerprint matches live key`、rc=0；只有 `hmacFingerprint`（无 ci.db 无归档）→ `incomplete set: neither ci.db … nor backup.tar.gz.age`、rc=1；有归档但缺 `hmacFingerprint` → `incomplete set: missing hmacFingerprint`、rc=1；有归档但指纹错 → `fingerprint MISMATCH`、rc=1。改前旧块对真加密集复现失败（rc=1）。**明文 if 分支没有生产实跑**——生产的 8 份集全为加密集——它的正确性由逐行推演、`bash -n`、以及与 `restore-drill.sh:72` 同形的 `integrity_check | grep -qx ok` 门（`:108` 是迁移后的同形门）共同覆盖；改前旧块的缺陷（断言 `$SET/ci.db`，加密集必走 `incomplete set`）是本轮实测复现的 |
 
 ### 10.1 仍未验（这一项关闭前，备份按「未演练」对待）
 

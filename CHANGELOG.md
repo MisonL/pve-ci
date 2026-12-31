@@ -35,10 +35,12 @@
   「备份没了」的地方。重写成按明文/加密两种布局分支，并把「解密 + integrity_check + migrate」
   明确留给 `install.md` §5 的 `restore-drill.sh`（脚本是唯一出处，不在文档里重抄一份）；
   第一版重写漏了「集本体存在性」（只有 `hmacFingerprint` 的残集反而报健康），评审抓回后补上
-  if/elif/else 与指纹比对的 fail-loud 分支。加密集侧四种形态都在 CT110 上逐例实测：真加密集 →
-  `fingerprint matches live key`、rc=0；残集 → `incomplete set`、rc=1；有归档且指纹匹配 → rc=0；
-  有归档但指纹错 → `fingerprint MISMATCH`、rc=1；改前旧块对真加密集复现失败。明文 if 分支没有
-  生产实跑（生产集全为加密集），由逐行推演、`bash -n` 与 `restore-drill.sh:88` 同形的校验门覆盖。
+  if/elif/else 与指纹比对的 fail-loud 分支。加密集侧四个互异分支端都在 CT110 上逐例实测：
+  真加密集 → `fingerprint matches live key`、rc=0；只有 `hmacFingerprint` 的残集 →
+  `incomplete set`、rc=1；有归档但缺 `hmacFingerprint` → `incomplete set: missing hmacFingerprint`、
+  rc=1；有归档但指纹错 → `fingerprint MISMATCH`、rc=1；改前旧块对真加密集复现失败。
+  明文 if 分支没有生产实跑（生产集全为加密集），由逐行推演、`bash -n` 与
+  `restore-drill.sh:72`（迁移后复查 `:108`）同形的 `integrity_check | grep -qx ok` 门覆盖。
 - **发布链的两处声明与实际不符**：`SECURITY.md` 写「发布前跑 `gitleaks`」，但 `release.yml` 里
   没有这一步（只有 `ci.yml` 跑），发布是否扫过凭据取决于人有没有先跑过一次 PR CI——现在由
   `release.yml` 自己兑现：单独一个 `permissions: contents: read` 的 `secrets` job（对齐 `ci.yml`
