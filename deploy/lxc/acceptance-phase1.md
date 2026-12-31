@@ -74,6 +74,8 @@ ls /var/lib/pve-ci/logs/            # 期望 server-*.log.gz，且留存份数 �
 # 旧的顶层 /var/backups/pve-ci/ci-<stamp>.db 布局已移除，别再按它恢复。
 # 下面只做只读体检，服务保持运行；停服务/切换/回滚由 install.md §5 的 restore-drill.sh 负责，
 # 解密+integrity_check+migrate 那串校验也归它，别在这里重抄一份（两处各一份时跑掉的总是旧的那份）：
+# 注意本块含 exit 1：整段粘进交互式 shell 时，失败分支会把 shell 一起退出（旧块同样如此）；
+# 要避免就整段交给 bash -c '…' 跑。
 SET=/var/backups/pve-ci/sets/<stamp>
 # 集本体必须存在：明文集看 ci.db + state/，加密集看 backup.tar.gz.age。
 # 只有 hmacFingerprint 的残集（比如人工清大文件腾空间）在这里就要拦下，别等到恢复时才发现。
