@@ -19,9 +19,11 @@ import (
 //	sk_live_      [a-z0-9]{16,}      (:204)               直规则不命中
 //	dop_v1_       [a-z0-9]{20,}      (:213)               直规则不命中
 //
-// 另有两点让「直规则一定兜得住」这个二分不成立：体部普遍是小写类（大写混排靠
-// `prefixShaped` 的 hasUpperOrDigit 侧），而 `AIza` 要满 35 字符、`eyJ` 要三段带点，
-// 短体/无点形态同样只剩 verify 这一层。
+// **大小写不是缺口**（我上一版把这句写反了，探针证伪）：直规则匹配的是 `canon` 视图
+// （ASCII 小写 + Unicode 折叠，见 `normalizeWindow`），所以 `ghp_` + 24 位大写混排体
+// 在**非敏感键名**下照样命中。让「直规则一定兜得住」这个二分不成立的是另外三件事：
+// 体部字符类不允许下划线（上表）、长度门槛（`sk_live_` 要 16、`AIza` 要满 35）、
+// 以及 `eyJ` 要求三段带点的形态。
 //
 // 结论按前缀分开：`github_pat_`/`glpat-` 这类形态直规则本来就能拦，credential 那次收口
 // 对它们是**纵深防御**；`ghp_`/`npm_`/`sk_live_`/`dop_v1_` 一个下划线就把连续段截断、
@@ -62,9 +64,12 @@ func TestDirectPrefixRuleCoversPlaceholderMarkedToken(t *testing.T) {
 func TestDocumentedPlaceholderStillAllowed(t *testing.T) {
 	// 全小写带下划线的示例值：既不匹配直规则体（要求 [a-z0-9]{20,}），也不该被
 	// verify 判成凭据——否则示例文档会被整包拒收。
-	doc := "token = \"" + "ghp_" + "placeholder_value_goes_here_in_docs" + "\"\n"
+	// 键名必须落在赋值规则的 needles 上（`access_token`/`github_token`）。早先用裸 `token`，
+	// 那条规则根本不会被触发，本用例等于空过：无论 verify 判什么它都绿。反向护栏要钉的是
+	// 「走到了 verify、而 verify 判它不是凭据」。
+	doc := "access_token = \"" + "ghp_" + "placeholder_value_goes_here_in_docs" + "\"\n"
 	if scanFile(t, doc) {
-		t.Errorf("documented placeholder must stay uploadable: %q", strings.TrimSpace(doc))
+		t.Errorf("documented placeholder must stay uploadable (verify must not over-reach): %q", strings.TrimSpace(doc))
 	}
 }
 
@@ -93,7 +98,7 @@ func TestUnderscoreBodyReliesOnVerifyLayer(t *testing.T) {
 	// 2) 同样的值出现在**没有赋值键名**的散文里 → 上传扫描不拦。真实 GitHub PAT
 	//    的体部不含下划线，要覆盖散文形态就得对「任意前缀 + 任意上下文」判凭据，
 	//    代价是大量正常文档被误杀。这条是有意取舍，写在这里防止被当成漏网。
-	doc := "token = \"" + "ghp_" + "sample_value_goes_here_in_docs" + "\"\n"
+	doc := "access_token = \"" + "ghp_" + "sample_value_goes_here_in_docs" + "\"\n"
 	if scanFile(t, doc) {
 		t.Errorf("all-lowercase documentation placeholder must stay uploadable: %q", strings.TrimSpace(doc))
 	}

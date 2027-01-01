@@ -102,7 +102,9 @@ func TestKnownPrefixWithTrailingUnderscoreCounts(t *testing.T) {
 
 // `prefixShaped` 唯一不可替代的那部分：**体部含下划线，而该前缀的直规则体部不允许下划线**。
 // `github_pat_` 不行（它的直规则体部是 `[a-z0-9_]{20,}`，本来就能命中，测不出这一层），
-// `ghp_`/`npm_`/`sk_live_` 才是——它们的直规则要求 `[a-z0-9]{20,}` 连续段，一个下划线就断。
+// `ghp_`/`npm_`/`sk_live_` 才是——它们的直规则体部不允许下划线（`ghp_`/`npm_` 要 20 个
+// 连续字符、`sk_live_` 要 16 个；具体字符类与行号见 `internal/source/secret_prefix_e2e_test.go`
+// 文件头那张表，本文件只指向它），一个下划线就把连续段截断。
 // 摘掉 `prefixShaped` 后本用例必须变红（2027-01-01 注入验证过），端到端侧同形态由
 // `internal/source/secret_prefix_e2e_test.go` 钉住。
 func TestPrefixShapeIsTheOnlyLayerForUnderscoredBodies(t *testing.T) {
