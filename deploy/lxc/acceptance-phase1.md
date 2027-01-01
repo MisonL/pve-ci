@@ -460,7 +460,9 @@ sudo AGE_KEY=/root/keys/pve-ci-backup.age bash /usr/local/lib/pve-ci/restore-dri
 以 `pve-ci` 身份跑，不改状态目录、不停服务）：
 
 ```sh
-# 在 CT110 上（宿主侧 `pct exec 110 -- …` 进入）
+# 在 CT110 上（宿主侧 `pct exec 110 -- …` 进入；注意它不读 profile，PATH 里没有
+# /usr/local/bin——跑 sqlite3 无妨，跑 pve-ci 要写全路径或改用 `pct exec 110 -- sh -lc '…'`，
+# 否则报 lxc_attach_run_command: No such file or directory）
 # 0) 前置：必须没有正在跑的 run，否则下面的样本会漏掉它（本节上一版就是这么差了一条）
 sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
   "select count(*) from runs where state not in ('done');"      # 期望 0
@@ -494,9 +496,10 @@ build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 5
   `started_at=0`（3 条 `queue_refused` 加一条 12-17 的重放行 `20261217T065208-hellowin-e78a`，
   其 verdict `force=true`、`action` 为空、`runId` 指向另一条 run），所以时长样本是 50 而不是 54；
   要「真正的 pass」得另按 verdict 结论字段核，不能拿 24 当量。
-- **百分位要写口径**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批数据换成线性插值
-  会得到 p90≈3.8，差一个下标又会得到另一个数——上一版记录的 p90 就是这么错位的，
-  现已按现测更正。引用时把 n 和算法一起带上。
+- **百分位必须把 n 和算法一起写**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批数据
+  换成线性插值会得到 p90≈3.8，样本少一条则 p90 变成 4.8。本节上一版的毛病正是只给了数没给口径：
+  它记的 p50/p90（2.7/3.5）与「50 条 + 最近秩」完全吻合，说明当时读到的就是 50 条样本，
+  而样本数被抄成 49、run 总数被抄成 53——两个计数各少一条，读者无从判断哪个数不可信。
 - 分母是**这台控制器上跑过的全部 run**，含验收演练与负向矩阵，不是纯夜间回归；
   p50/p90 因此偏「真实回归」，长尾那条来自演练而不是常规负载。
 - `created_at`/`started_at`/`finished_at` 存的是纳秒，换算 Unix 秒要除以 1e9、
