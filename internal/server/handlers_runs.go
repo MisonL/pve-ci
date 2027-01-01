@@ -291,8 +291,10 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 				s.logf("queue leader %s of run %s: %v", run.AttachedTo, run.ID, lerr)
 				// leader 读不到时**不能**静默退化成「合法缺席」：那与 follower/被领走
 				// 两种正常语义混在一起，正是本节要消除的误读。
-				// （该分支在受支持的写路径下不可达——级联删除会连着 follower 一起走——
-				// 因此没有对应用例，只是不把未知当已知。）
+				// 用例只覆盖了「行缺失」之外的可能：级联删除会连着 follower 一起走，
+				// 悬挂的 attached_to 在受支持的写路径下造不出来；但**瞬态读错误**（busy/IO）
+				// 是可达的，这条分支同样兜住它——两条都没有注入接缝，所以没有对应用例，
+				// 不是伪造了一条。
 				out["queueStatus"] = "unavailable"
 			} else {
 				target = leader.ID

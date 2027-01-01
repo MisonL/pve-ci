@@ -201,12 +201,12 @@ pve-ci capacity                                          # 水位与在跑的分
 - **看排队：两个入口同一个口径**。`capacity` 的 `queue` 段里 `depth`、`headQueuedForSeconds`
   与 `run get` 的 `queueDepth`/`queuePosition` 都按**整个集群的队列**算（串行 lane 下你的等待
   确实取决于所有人的 run，按项目算会低估）；`scope:"cluster"` 把这个口径写在响应里。
-  自己项目内的条数看 `yourDepth` 与 `byProject`；`headRunId`/`headProject` 只在你有权读该项目时出现。
+  自己项目内的条数看 `yourDepth` 与 `byProject`（两个视图同出一次读，`yourDepth` 不可能大于 `depth`）；`headRunId`/`headProject` 只在你有权读该项目时出现。
 - **被挂靠的 run 也报排位，报的是它等的 leader 的排位**：follower 自己不在候选集里
   （`attached_to` 非空被排除），但它要等的时间就是 leader 的时间，所以 `queuePosition`/`queueDepth`
   取 leader 的值——合并键含项目，leader 与它同项目，可见性与这条 run 本身一致。
-- **`run get` 没有排位字段只剩一种正常情况**：该 run 已被 worker 领走但还没落 state
-  （租约未过期不参与选取）。**读不到队列是另一回事**：那种情况响应会带 `queueStatus:"unavailable"`
+- **对还在排队的 run，`run get` 没有排位字段只剩一种正常情况**：它已被 worker 领走但还没落
+  state（租约未过期不参与选取）。终态 run 本来就不带这两个字段（给个 0 会被读成「排在第 0 位」）。**读不到队列是另一回事**：那种情况响应会带 `queueStatus:"unavailable"`
   （服务端同时留日志），不会被读成「没在排队」——排位与队列长度取自同一次读，
   所以也不会出现「排第 4 / 共 2 条」这种两次读夹着状态变化拼出来的自相矛盾数。
 - **优先级没有配额护栏**：任何有 `submit_run` 的角色都能提交 `--priority 10`，反复提交会把别人

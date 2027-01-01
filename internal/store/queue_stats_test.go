@@ -200,3 +200,55 @@ func TestQueuePositionReturnsDepthFromSameRead(t *testing.T) {
 		t.Errorf("depth = %d, want QueueStats depth %d", depth, st.Depth)
 	}
 }
+
+// capacity 一次响应里同时给「集群 depth」和「你项目内的 yourDepth/byProject」。
+// 分两次读时，两次之间有新提交入队就会在同一份响应里出现 yourDepth > depth——
+// 这与 getRun 刚修掉的「排第 4 / 共 2 条」是同一种病（两路评审独立指到同一处）。
+// 所以两个视图必须来自同一次候选集读取。
+func TestQueueSnapshotBothViewsFromOneRead(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	seed(t, s, ctx, runA, "demo", 0, 30*time.Minute, now)
+	seed(t, s, ctx, runB, "demo", 0, 10*time.Minute, now)
+	other := "20261216T010203-p2-abcd"
+	seed(t, s, ctx, other, "p2", 9, 1*time.Minute, now)
+
+	clusterWide, own, err := s.QueueSnapshot(ctx, "c1", []string{"demo"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clusterWide.Depth != 3 || own.Depth != 2 {
+		t.Fatalf("depths = %d/%d, want 3/2", clusterWide.Depth, own.Depth)
+	}
+	if own.Depth > clusterWide.Depth {
+		t.Errorf("own %d must never exceed cluster %d", own.Depth, clusterWide.Depth)
+	}
+	// 集群视图的队首是 eff 最高的那条，与可见集无关
+	if clusterWide.HeadRunID != other {
+		t.Errorf("cluster head = %s, want %s", clusterWide.HeadRunID, other)
+	}
+	// own 的 byProject 只含可见项目
+	if len(own.ByProject) != 1 || own.ByProject["demo"] != 2 {
+		t.Errorf("own byProject = %v, want {demo:2}", own.ByProject)
+	}
+	if len(clusterWide.ByProject) != 2 {
+		t.Errorf("cluster byProject = %v, want two projects", clusterWide.ByProject)
+	}
+	// 可见集为空 → own 空，但集群视图照旧（不能把「看不到」读成「队列是空的」）
+	cw2, own2, err := s.QueueSnapshot(ctx, "c1", []string{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cw2.Depth != 3 || own2.Depth != 0 || len(own2.ByProject) != 0 {
+		t.Fatalf("empty visible set: cluster=%d own=%d/%v, want 3/0/empty", cw2.Depth, own2.Depth, own2.ByProject)
+	}
+	// visible 为 nil 时两个视图必须完全相同（org 管理员路径）
+	cw3, own3, err := s.QueueSnapshot(ctx, "c1", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if own3.Depth != cw3.Depth || own3.HeadRunID != cw3.HeadRunID {
+		t.Errorf("nil visible: own %+v, want same as cluster %+v", own3, cw3)
+	}
+}

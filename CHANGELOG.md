@@ -15,7 +15,7 @@
   （12-26/12-27 事件里两条 `queue_refused` 是靠审计翻出来的，不是看出来的）。现在
   `capacity` 多一段 `queue`（每集群深度、队首 run/项目、队首已排时长、按项目分布：
   `depth`/`headQueuedForSeconds` 是**整个集群**口径并带 `scope:"cluster"`，`yourDepth`/`byProject`
-  才是按你能读的项目裁），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
+  才是按你能读的项目裁；两个视图同出一次读，`yourDepth` 不会大于 `depth`），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
   （被挂靠的 follower 报的是它等的 leader 的排位；终态 run 不带这两个字段，避免 0 被读成「排在第 0 位」），
   并回显 `priority`。排位与长度取自**同一次读**，不会出现「排第 4 / 共 2 条」这种两次查询
   夹着状态变化拼出的矛盾数；队列读数失败时响应带 `queueStatus:"unavailable"`，

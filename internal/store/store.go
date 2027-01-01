@@ -645,12 +645,10 @@ type QueueOverview struct {
 	ByProject     map[string]int `json:"byProject"`
 }
 
-// QueueStats 返回某集群（可限定项目集合）的排队概览：长度、队首、队首已排多久、按项目分布。
-func (s *Store) QueueStats(ctx context.Context, cluster string, projects []string, now time.Time) (QueueOverview, error) {
-	cands, err := s.queuedCandidates(ctx, cluster, projects, now)
-	if err != nil {
-		return QueueOverview{}, err
-	}
+// queueOverview 从一组候选算出概览（长度、队首、队首已排多久、按项目分布）。
+// 队首口径与 NextQueued 一致：eff 高者在前，打平时取更旧的（候选集已按 created_at,id 升序，
+// 严格 `>` 保证先出现的胜出）。QueueStats 与 QueueSnapshot 共用它，避免两个读法各自演化。
+func queueOverview(cands []*Run, now time.Time) QueueOverview {
 	ov := QueueOverview{Depth: len(cands), ByProject: map[string]int{}}
 	best, bestEff := -1, -1<<31
 	for i, r := range cands {
@@ -664,7 +662,43 @@ func (s *Store) QueueStats(ctx context.Context, cluster string, projects []strin
 		ov.HeadRunID, ov.HeadProject = h.ID, h.Project
 		ov.HeadQueuedFor = now.Sub(h.CreatedAt).Truncate(time.Second)
 	}
-	return ov, nil
+	return ov
+}
+
+// QueueStats 返回某集群（可限定项目集合）的排队概览：长度、队首、队首已排多久、按项目分布。
+func (s *Store) QueueStats(ctx context.Context, cluster string, projects []string, now time.Time) (QueueOverview, error) {
+	cands, err := s.queuedCandidates(ctx, cluster, projects, now)
+	if err != nil {
+		return QueueOverview{}, err
+	}
+	return queueOverview(cands, now), nil
+}
+
+// QueueSnapshot 用**一次**候选集读取同时给出集群视图与「可见项目」视图。
+// capacity 需要这两个视图；分两次读时，两次之间有新提交入队就会在同一份响应里出现
+// yourDepth > depth，读者据此做的推演（集群减去自己项目）会算出负数——这与 getRun
+// 的「排第 4 / 共 2 条」是同一种病。可见集过滤在内存里做，不改队首口径：
+// 集群视图的队首始终是全队列的队首（串行 lane 下你等的就是它）。
+func (s *Store) QueueSnapshot(ctx context.Context, cluster string, visible []string, now time.Time) (QueueOverview, QueueOverview, error) {
+	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
+	if err != nil {
+		return QueueOverview{}, QueueOverview{}, err
+	}
+	clusterWide := queueOverview(cands, now)
+	if visible == nil {
+		return clusterWide, clusterWide, nil
+	}
+	allowed := make(map[string]bool, len(visible))
+	for _, p := range visible {
+		allowed[p] = true
+	}
+	own := make([]*Run, 0, len(cands))
+	for _, r := range cands {
+		if allowed[r.Project] {
+			own = append(own, r)
+		}
+	}
+	return clusterWide, queueOverview(own, now), nil
 }
 
 // QueuePosition 返回某 run 在本集群队列里的排位（1 起）、它所在队列的长度、以及它是否真的在排队。
@@ -1394,6 +1428,9 @@ func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, er
 	// 存在性检查与全部计数必须在**同一个事务**里：分两次读时，并发删除可以在
 	// 「项目还在」与「数完了 0 行」之间提交，接口就会对一个已不存在的项目返回
 	// 全零预览——看起来像「这个项目没有历史」，而不是「项目已经没了」。
+	// 本库 DSN（见 open()）带 `_txlock=immediate`，所以 BeginTx 发出的是 BEGIN IMMEDIATE：
+	// 事务一开始就拿写锁，并发的 DeleteProject 被挡到本事务结束（争用不过 busy_timeout
+	// 就显式报错），一致快照与写互斥同时成立，不靠「deferred 首读定快照」这种弱性质。
 	// 注意：这里刻意不用 TxOptions{ReadOnly:true}——modernc.org/sqlite 接受该选项
 	// 但**并不阻止**事务内写入（实测写语句照样成功），拿它当保证是假的；
 	// 本事务只跑 SELECT 是由代码本身约束的。

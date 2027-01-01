@@ -499,7 +499,7 @@ build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 5
   其 verdict `force=true`、`action` 为空、`runId` 指向另一条 run），所以时长样本是 50 而不是 54；
   要「真正的 pass」得另按 verdict 结论字段核，不能拿 24 当量。
 - **百分位必须把 n 和算法一起写**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批 50 条
-  换成线性插值是 p90 3.67；把 12-31 那条夜间 run 摘掉（n=49）则是最近秩 4.84 / 线性 3.80——
+  换成线性插值是 p90 3.67；把 12-31 那条夜间 run 摘掉（该样本时长 3.54 分钟，n=49）则是最近秩 4.84 / 线性 3.80——
   四个数都来自同一份时长列，只是 n 与取法不同。本节上一版的毛病正是只给了数没给口径：
   它记的 p50/p90（2.7/3.5）与「50 条 + 最近秩」完全吻合，说明当时读到的就是 50 条样本，
   而样本数被抄成 49、run 总数被抄成 53——两个计数各少一条，读者无从判断哪个数不可信。
@@ -548,7 +548,7 @@ build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 5
 改用一个记录请求方法的本地一次性 HTTP 端点抓实际报文：`--dry-run` 一轮只收到
 `GET /v1/projects/p1/impact`；补上 `--yes --confirm p1` 才收到 `DELETE /v1/projects/p1`。
 顺带记一条会话隔离行为：saved session 属于另一 origin 时，CLI 先警告
-`not sending its credential` 再匿名发请求，不会把凭据带到别的地址去。
+`not sending its credentials.`（原文如此：复数、带句号）再匿名发请求，不会把凭据带到别的地址去。
 
 边界：本节验的是「旧服务端 + 新客户端」的失败形态。生产 0.1.3 上**没有**跑这些命令——
 `run submit`/`project delete` 会写状态，属生产变更，需另行授权。

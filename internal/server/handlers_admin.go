@@ -684,9 +684,12 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 			}
 			out[c.ID] = vis
 		}
-		clusterWide, werr := s.cfg.Store.QueueStats(r.Context(), c.ID, nil, s.now())
-		if werr != nil {
-			s.internalErr(w, r, "capacity", werr)
+		// 两个视图必须来自同一次读（QueueSnapshot）：分两次读时，两次之间有新提交入队
+		// 就会在同一份响应里出现 yourDepth > depth，读者拿 depth−yourDepth 推「别人排了几条」
+		// 会算出负数。
+		clusterWide, own, oerr := s.cfg.Store.QueueSnapshot(r.Context(), c.ID, visible, s.now())
+		if oerr != nil {
+			s.internalErr(w, r, "capacity", oerr)
 			return
 		}
 		// 口径：depth / headQueuedForSeconds / scope 一律是**整个集群队列**的事实——串行 lane 下
@@ -705,11 +708,6 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		} else if clusterWide.HeadRunID != "" && s.can(r.Context(), sub, clusterWide.HeadProject, auth.ActionReadRun) {
 			q["headRunId"] = clusterWide.HeadRunID
 			q["headProject"] = clusterWide.HeadProject
-		}
-		own, oerr := s.cfg.Store.QueueStats(r.Context(), c.ID, visible, s.now())
-		if oerr != nil {
-			s.internalErr(w, r, "capacity", oerr)
-			return
 		}
 		q["yourDepth"] = own.Depth
 		byProject := map[string]int{}
