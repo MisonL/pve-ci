@@ -19,7 +19,7 @@ limit of 2,500 lines」——即本 PR diff 超过其开源行数上限后就不
 
 ## 处置索引（与正文同批，逐条对应下方原文）
 
-- `internal/credential/credential.go:50` —— 已修：新增 prefixShaped（前缀 + 高熵体）不看占位符词；并按规则表更正口径（终审推翻了我原来的笼统说法）：`glpat-` 的直规则体部允许下划线，收紧前后都拦得住，这部分确是纵深防御；但 `ghp_`/`npm_`/`sk_live_` 的直规则体部是 `[a-z0-9]{20,}`，**体部含下划线时直规则不命中**，端到端只剩本函数这一层——那一形态属真正的端到端修复。两层现都有测试钉住（摘掉 `prefixShaped` 同时变红）。
+- `internal/credential/credential.go:50` —— 已修：新增 prefixShaped（前缀 + 高熵体）不看占位符词；并按规则表更正口径（终审推翻了我原来的笼统说法）：`github_pat_`（`[a-z0-9_]{20,}`）与 `glpat-`（`[a-z0-9_-]{20,}`）的直规则体部允许下划线，而 `ghp_`/`npm_`/`dop_v1_`（`[a-z0-9]{20,}`）与 `sk_live_`（`[a-z0-9]{16,}`）不允许；完整对照表唯一出处在 `internal/source/secret_prefix_e2e_test.go` 文件头，收紧前后都拦得住，这部分确是纵深防御；但 `ghp_`/`npm_`/`sk_live_` 的直规则体部是 `[a-z0-9]{20,}`，**体部含下划线时直规则不命中**，端到端只剩本函数这一层——那一形态属真正的端到端修复。两层现都有测试钉住（摘掉 `prefixShaped` 同时变红）。
 - `internal/server/handlers_runs.go:281（跨项目泄露）` —— 已收紧：depth/headQueuedForSeconds 统一为集群口径并带 scope，标识类字段按可见项目裁剪；裁决写进 spec §12.2。
 - `internal/worker/queue.go:70` —— 已修：AttachRun 增加 follower 侧 `AND state='queued'`，关掉「被领走后仍挂成 follower → 重复执行」窗口；配 TestAttachRunRefusesStartedFollower。
 - `internal/server/handlers_runs.go:150` —— 不修，登记为已知边界：一期无按项目的公平份额与配额（spec 排二期），本 PR 不塞自制配额；写进 usage.md 优先级口径与 operations §6.2。

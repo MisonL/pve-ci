@@ -180,3 +180,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
     契约号、老客户端会直接被拒，所以一期没有做。运维口径：给谁的 PAT 就决定了他能不能删项目，
     org 管理员凭据按最高密级管；删项目前一律先 `pve-ci run list --project <id>` 核对目标。
 
+12. **`internal/store/index_test.go` 用手抄的 SQL 文本钉查询形态**：它把 `store.go` 里的
+    WHERE/ORDER BY 抄进测试断言，两者靠人肉同步。这是既有弱点（不是本版本引入），但本版本
+    改 `NextQueued`/`queuedCandidates` 时两处必须同时改，正是该模式最容易漂移的时刻——
+    抄漏一处不会报错，只会让守卫钉住一条已经不存在的 SQL。治理方式是把测试改成消费
+    `store.go` 导出的 SQL 常量、或对生成的查询做结构断言，属独立一条改动（一次只改一件事），
+    所以登记在此、不塞进排队那批。**在此之前的人工约束**：任何人改 `internal/store` 的
+    排队/统计 SQL，必须同时改 `index_test.go` 的抄本，并在 PR 描述里点名这两处已对齐。

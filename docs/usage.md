@@ -209,8 +209,10 @@ pve-ci capacity                                          # 水位与在跑的分
   取 leader 的值——合并键含项目，leader 与它同项目，可见性与这条 run 本身一致。
 - **`run get` 没带排位字段的几种正常情况**（都不是故障）：该 run 已是终态（给个 0 会被读成
   「排在第 0 位」）；排队中的 run 已被 worker 领走但还没落 state（租约未过期不参与选取）；
-  被挂靠的 run 其 **leader 已经在跑或已终态但结论还没复制回来**（leader 不在候选集里，
-  排位自然没有）。除此之外就是读不到——那种情况会显式带标记，见下一条。**读不到队列是另一回事**：那种情况响应会带 `queueStatus:"unavailable"`
+  被挂靠的 run 其 **leader 已经在跑、已终态但结论还没复制回来、或正处于 `unreachable`**
+  （这几种 leader 都不在候选集里，排位自然没有；`settleQueuedFollowers` 会明确让
+  unreachable 的 follower 继续等）。是否属于「读不到」不要靠排除法猜：**看响应里有没有
+  `queueStatus:"unavailable"`**，那才是显式标记。**读不到队列是另一回事**：那种情况响应会带 `queueStatus:"unavailable"`
   （服务端同时留日志），不会被读成「没在排队」——排位与队列长度取自同一次读，
   所以也不会出现「排第 4 / 共 2 条」这种两次读夹着状态变化拼出来的自相矛盾数。
 - **优先级没有配额护栏**：任何有 `submit_run` 的角色都能提交 `--priority 10`，反复提交会把别人

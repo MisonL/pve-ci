@@ -74,18 +74,20 @@ func hasUpperOrDigit(s string) bool {
 // 例外（优先级最高的下限）：**带已知 token 前缀 + 高熵体的值一律算凭据**，不看占位符词。
 // 占位符黑名单里有 sample/todo/dummy/example 这类常见词，「真凭据被粘进带示例字样的文件」
 // 正是最常见的泄漏形态，按词判会让本函数放行。
-// 边界要说清，而且要按前缀分开说（上一版这里写成「一律是纵深防御」，终审拿规则表推翻了一半）：
-// 上传扫描器对已知前缀另有无条件命中的直规则（internal/source/secretscan.go），但**直规则的
-// 体部字符类各不相同**——`glpat-` 是 `[a-z0-9_-]{20,}`（允许下划线），而 `ghp_`/`github_pat_`/
-// `npm_`/`sk_live_`/`dop_v1_` 是 `[a-z0-9]{20,}`（不允许）。于是：
+// 边界要说清，而且**必须按前缀分开说**：上传扫描对已知前缀另有无条件命中的直规则
+// （internal/source/secretscan.go），但直规则的体部字符类**逐前缀不同**——有的允许下划线、
+// 有的要求更长的连续段。于是同一句「收紧前也已被直规则拒收」对不同前缀结论相反：
+// 体部能被直规则完整命中的，本次收口属纵深防御；体部含下划线（或大写、短体、`AIza` 不足
+// 35 字符、`eyJ` 缺三段）而直规则命不中的，端到端只剩本函数这一层，本次属真正的端到端修复。
 //
-//	体部不含下划线 → 直规则本来就能拦，本函数的收口属纵深防御（不改变端到端结果）；
-//	体部含下划线（如 `ghp_sample_1234567890AbCdEf`）→ 连续段被截断，**直规则不命中**，
-//	  端到端只剩本函数这一层；收紧前这类值会被放行，收紧后才拒收——这一部分是端到端修复，
-//	  不是纵深防御。
+// 前缀与体部的对照表**只有一份**，写在 `internal/source/secret_prefix_e2e_test.go` 文件头，
+// 并按类钉了用例（摘掉 `prefixShaped` 后两类都会变红）。这里不重抄一遍：上一版在
+// 注释/CHANGELOG/测试三处各自重述，其中两处就把 `github_pat_` 与 `sk_live_` 写错了。
 //
-// 两层都有测试钉住：`internal/source/secret_prefix_e2e_test.go`（真防线，摘掉 prefixShaped
-// 即红）与本包 `TestPrefixShapeIsTheOnlyLayerForUnderscoredBodies`。
+// 还有一条有意的不覆盖：**非敏感键名**的散文形态（`note = "ghp_sample_1234…"`)拦不住，
+// 收紧前后都不拦——赋值型规则只在 `github_token`/`access_token`/`pveapitoken`/`pve_ci_token`/
+// `bearer` 这些键名上触发。要覆盖它就得对「任意前缀 + 任意上下文」判凭据，
+// 与本函数「别把合法源码整包拒收」的存在理由冲突。
 func LooksLikeCredential(v string) bool {
 	v = strings.Trim(v, "\"'`")
 	if len(v) < 16 {
