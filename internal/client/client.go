@@ -297,8 +297,16 @@ type RunRef struct {
 	Created    bool   `json:"created"`
 }
 
+// maxSubmitPriority 与服务端 internal/server.maxRunPriority 同值：调度公式 eff 的封顶就是 10。
+const maxSubmitPriority = 10
+
 // SubmitRun 提交 run；Idempotency-Key 必填，202=首次、200=幂等重放。
 func (c *Client) SubmitRun(ctx context.Context, project, tarSHA, configSHA string, flags any, idem string, priority int) (*RunRef, error) {
+	// 负数直接报错、不发请求：服务端对显式负值回 422 bad_priority，客户端悄悄丢掉字段
+	// 等于把调用者的意图改成「默认优先级」，那是伪造成功。
+	if priority < 0 {
+		return nil, fmt.Errorf("client: negative priority %d (want 0-%d)", priority, maxSubmitPriority)
+	}
 	body := map[string]any{"project": project, "tarSha": tarSHA, "configSha": configSHA}
 	if flags != nil {
 		body["flags"] = flags

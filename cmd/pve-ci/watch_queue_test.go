@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -98,5 +100,68 @@ func TestWatchSkipsQueueWithoutCredentials(t *testing.T) {
 		if strings.Contains(r, "capacity") {
 			t.Fatalf("requests = %v, want no capacity call without credentials", rs.requests())
 		}
+	}
+}
+
+// 旧服务端（没有 queue 段的 capacity）不能被读成「队列健康」：必须报检查失败并说明版本嫌疑。
+func TestWatchQueueCheckFailsWhenServerHasNoQueue(t *testing.T) {
+	isolateClientEnv(t)
+	rs := watchQueueServer(t, `{"allocations":{"c1":[]}}`)
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--token", "ptk-test",
+			"--backups", freshBackups(t, time.Minute), "--queue-max-wait", "10m"})
+	})
+	if code == 0 {
+		t.Fatalf("exit = 0, want non-zero when the queue could not be read:\n%s", out)
+	}
+	if !strings.Contains(out, "queue_check_failed") {
+		t.Fatalf("stdout = %s, want queue_check_failed", out)
+	}
+	if strings.Contains(out, `"queueChecked":true`) {
+		t.Fatalf("stdout = %s, must not claim the queue was checked", out)
+	}
+}
+
+// 阈值恰好等于队首等待时长时不该报（> 而不是 >=），钉住这条边界。
+func TestWatchQueueThresholdIsStrictlyGreater(t *testing.T) {
+	isolateClientEnv(t)
+	rs := watchQueueServer(t, `{"allocations":{"c1":[]},"queue":{"c1":{"depth":1,"headRunId":"r1",
+		"headProject":"p1","headQueuedForSeconds":600,"byProject":{"p1":1}}}}`)
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--token", "ptk-test",
+			"--backups", freshBackups(t, time.Minute), "--queue-max-wait", "10m"})
+	})
+	if code != 0 || strings.Contains(out, "queue_backlog") {
+		t.Fatalf("wait == threshold must not alert: exit=%d out=%s", code, out)
+	}
+}
+
+// 已登录会话也是凭据：只看 --token / PVE_CI_TOKEN 会把「先 login 再跑 watch」这种
+// 常规用法误判成没凭据，队列检查静默跳过。
+func TestWatchQueueCheckAcceptsSavedSession(t *testing.T) {
+	isolateClientEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	cfg := filepath.Join(home, ".config", "pve-ci")
+	if err := os.MkdirAll(cfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sess := `{"server":"PLACEHOLDER","token":"tok-1","csrf":"c-1","name":"admin","createdAt":"2026-12-31T00:00:00Z","lastUsedAt":"2026-12-31T00:00:00Z"}`
+	rs := watchQueueServer(t, `{"allocations":{"c1":[]},"queue":{"c1":{"depth":2,"headRunId":"r1",
+		"headProject":"p1","headQueuedForSeconds":3600,"byProject":{"p1":2}}}}`)
+	sess = strings.Replace(sess, "PLACEHOLDER", rs.url(), 1)
+	if err := os.WriteFile(filepath.Join(cfg, "client.json"), []byte(sess), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStdout(t, func() {
+		code = runWatch([]string{"--server", rs.url(), "--backups", freshBackups(t, time.Minute),
+			"--queue-max-wait", "10m"})
+	})
+	if code == 0 || !strings.Contains(out, "queue_backlog") {
+		t.Fatalf("session-only credentials must still run the queue check: exit=%d out=%s", code, out)
 	}
 }

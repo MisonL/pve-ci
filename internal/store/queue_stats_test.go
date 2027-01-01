@@ -135,3 +135,36 @@ func TestQueuePositionRanksLikeScheduler(t *testing.T) {
 		t.Fatalf("finished run: pos=%d queued=%v err=%v, want 0/false/nil", pos, queued, err)
 	}
 }
+
+// 三视图必须给出同一个队首（本提交的主题就是「别两个读法各自演化」）。
+// 用封顶打平的组合来钉：prio 10 的新 run 与 prio 0 但已排 12 小时的老 run，eff 都是 10，
+// 此时两边都要按「更旧的先走」选同一条。把 QueueStats 的 `>` 改成 `>=` 会让这条变红
+// （评审的故障注入证实过：既有测试当时全绿，缺的就是这一条）。
+func TestQueueStatsHeadMatchesNextQueued(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+
+	freshHigh := "20261216T010203-p2-abcd"
+	seed(t, s, ctx, runA, "demo", 0, 12*time.Hour, now) // eff 封顶 10，更旧
+	seed(t, s, ctx, freshHigh, "p2", 10, 10*time.Minute, now)
+
+	head, err := s.NextQueued(ctx, "c1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.QueueStats(ctx, "c1", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.HeadRunID != head.ID {
+		t.Fatalf("QueueStats head = %s but NextQueued picks %s（两个读法分叉了）", st.HeadRunID, head.ID)
+	}
+	if st.HeadRunID != runA {
+		t.Fatalf("head = %s, want %s（打平时更旧的先走）", st.HeadRunID, runA)
+	}
+	pos, queued, err := s.QueuePosition(ctx, "c1", runA, now)
+	if err != nil || !queued || pos != 1 {
+		t.Fatalf("QueuePosition(runA) = %d/%v/%v, want 1/true/nil", pos, queued, err)
+	}
+}

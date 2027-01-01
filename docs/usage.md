@@ -178,21 +178,25 @@ pve-ci run cancel --run-id <id>                          # 发取消请求，结
 pve-ci capacity                                          # 水位与在跑的分配 + 队列概览（深度/队首已排时长）
 ```
 
-排队相关的三点口径：
+排队相关的几点口径：
 
 - **`run submit --priority <0-10>`**（可选，默认 0）：服务端取队首的公式是
   `eff = priority + 已排队小时数`，封顶 10；所以 10 并不会"插到最前"，只是不再被 aging 追平。
-  越界在客户端就退 30（消息写明 0-10）。**合并路径也有效**：提交因输入相同被挂靠成 follower 时
-  （`attachedTo` 非空），你的优先级会抬到队首那条 leader 上（只升不降，普通提交不会压低它）——
-  否则 `--priority` 在合并场景里会静默失效。**兼容性**：这是本版本新增的请求字段，打在还没升级的
-  服务端上会被未知字段规则拒成 400 `bad_request`——不带该旗标时请求体与旧版完全一致。
+  越界在客户端退 30、服务端 422 `bad_priority`（都不静默截断）。**合并路径也有效**：提交因输入
+  相同被挂靠成 follower 时（`attachedTo` 非空），你的优先级会抬到队首那条 leader 上（只升不降）——
+  否则 `--priority` 在合并场景里静默失效。**兼容性**：这是本版本新增的请求字段，不带它时请求体
+  与旧版逐字节一致；打在还没升级的服务端上会被未知字段规则拒成 400 `bad_request`。
 - **eff 打平时先来先服务**：`NextQueued` 按 `created_at`（再按 id）决胜，不再取决于入库顺序；
   同项目同一小时提交的多条 run 因此有确定的先后。
-- **看自己排第几**：`run get --run-id <id>` 对**排队中**的 run 多返回 `queuePosition` 与
-  `queueDepth`（终态 run 不带这两个字段）。排位按整个集群的队列算——串行 lane 下你的等待
-  确实取决于所有人的 run，只算自己项目会低估；响应里只给数字，不给他人 run 的标识。
-  `capacity` 的 `queue` 段则按可见项目过滤（非 org 管理员看不到别人项目的名字）。
-```
+- **看排队：两个入口同一个口径**。`capacity` 的 `queue` 段里 `depth`、`headQueuedForSeconds`
+  与 `run get` 的 `queueDepth`/`queuePosition` 都按**整个集群的队列**算（串行 lane 下你的等待
+  确实取决于所有人的 run，按项目算会低估）；`scope:"cluster"` 把这个口径写在响应里。
+  自己项目内的条数看 `yourDepth` 与 `byProject`；`headRunId`/`headProject` 只在你有权读该项目时出现。
+- **两种情况 `run get` 没有排位字段**（正常语义，不是故障）：该 run 被挂靠成 follower
+  （排队由 leader 决定）、或它已被 worker 领走但还没落 state（租约未过期不参与选取）。
+- **优先级没有配额护栏**：任何有 `submit_run` 的角色都能提交 `--priority 10`，反复提交会把别人
+  的排队时间推后（对方靠 aging 追平最多要 10 小时）。一期没有按项目的公平份额，属已知边界，
+  与配额/多集群一起在二期处理（见 `docs/operations.md` §6.2）。
 
 step id 从 `run get` 的 `verdict.steps` 或 `run events` 里取。`capacity` 的 `allocations` 有两种空值：
 org 管理员在没有分配时看到 `null`，其余角色看到 `[]`——按长度判断时别把两者当不同状态。

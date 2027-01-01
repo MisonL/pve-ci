@@ -277,15 +277,21 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	// 「还要等几条」。排位按**整个集群的队列**算——你的等待确实取决于所有人的 run，
 	// 只算自己项目会低估；但这里只给数字，不暴露他人 run 的标识或项目。
 	// 终态 run 不带这两个字段——给个 0 会被读成「排在第 0 位」。
+	// 另有两种合法缺席：被挂靠成 follower（排队由 leader 决定）、以及被 worker 领走但还没
+	// 落 state 的短暂窗口（租约未过期不参与选取）。这两种是正常语义，不报错；
+	// 查询本身失败必须留日志，否则「没有字段」就分不清是缺席还是读不到。
 	if run.State == "queued" {
-		if pos, queued, err := s.cfg.Store.QueuePosition(r.Context(), run.Cluster, run.ID, s.now()); err == nil && queued {
-			stats, derr := s.cfg.Store.QueueStats(r.Context(), run.Cluster, nil, s.now())
-			if derr != nil {
-				s.writeJSON(w, http.StatusOK, out)
-				return
+		pos, queued, qerr := s.cfg.Store.QueuePosition(r.Context(), run.Cluster, run.ID, s.now())
+		if qerr != nil {
+			s.logf("queue position for %s: %v", run.ID, qerr)
+		} else if queued {
+			stats, serr := s.cfg.Store.QueueStats(r.Context(), run.Cluster, nil, s.now())
+			if serr != nil {
+				s.logf("queue stats for %s: %v", run.ID, serr)
+			} else {
+				out["queuePosition"] = pos
+				out["queueDepth"] = stats.Depth
 			}
-			out["queuePosition"] = pos
-			out["queueDepth"] = stats.Depth
 		}
 	}
 	s.writeJSON(w, http.StatusOK, out)

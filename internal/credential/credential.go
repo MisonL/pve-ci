@@ -30,6 +30,40 @@ var placeholderMarkers = []string{
 	"redacted", "dummy", "sample", "insert_", "todo", "notreal", "notareal",
 }
 
+// prefixShapeRe 抓「已知前缀 + 至少 16 个 token 字符」这一形态，且**不要求词尾边界**：
+// `TokenPrefixRe` 末尾的 `\b` 挡不住 `ghp_AbC…_rotating`、尾部下划线、变体后缀这类形态
+// （评审与机器评审都独立指出这点），而这类值恰恰是真的凭据被粘进了带占位符字样的文件。
+// 命中的值还要再过一次 hasUpperOrDigit：`ghp_placeholder_token_value_goes_here` 这种
+// 全小写的文档占位符不算凭据，避免把说明文字判成泄漏。
+var prefixShapeRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(ghp_|github_pat_|glpat-|npm_|dop_v1_|xox[abpr]-|sk_live_|rk_live_|sk-ant-|sk-proj-|AIza|eyJ)[A-Za-z0-9_-]{16,}`)
+
+func prefixShaped(v string) bool {
+	for _, m := range prefixShapeRe.FindAllString(v, -1) {
+		// 剥掉前缀本身再判体部：前缀里可能带大小写（AIza/eyJ），不能作为「高熵」证据。
+		body := m
+		for _, p := range []string{"ghp_", "github_pat_", "glpat-", "npm_", "dop_v1_",
+			"xoxa-", "xoxb-", "xoxp-", "sk_live_", "rk_live_", "sk-ant-", "sk-proj-", "AIza", "eyJ"} {
+			if i := strings.Index(body, p); i >= 0 {
+				body = body[i+len(p):]
+				break
+			}
+		}
+		if hasUpperOrDigit(body) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUpperOrDigit(s string) bool {
+	for _, r := range s {
+		if (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
 // LooksLikeCredential 判断一段值是否像真凭据：
 // 长度够（≥16）、含大写字母或数字（真凭据几乎都这样）、且不是明显的占位符。
 //
@@ -37,25 +71,22 @@ var placeholderMarkers = []string{
 // authentication"）与普通标识符（"access_token = get_token()"）不算凭据，
 // 否则合法源码会被整包拒收。
 //
-// 例外（优先级最高的下限）：**带已知 token 前缀的值一律算凭据**，不看占位符词。
-// 占位符黑名单里有 sample/todo/dummy/example 这类常见词，而真实凭据被粘进
-// 「带示例字样的文件」正是最常见的泄漏形态——按词判会让 `ghp_sampleValue…`
-// 直接放行，那是漏判而不是误报。
+// 例外（优先级最高的下限）：**带已知 token 前缀 + 高熵体的值一律算凭据**，不看占位符词。
+// 占位符黑名单里有 sample/todo/dummy/example 这类常见词，「真凭据被粘进带示例字样的文件」
+// 正是最常见的泄漏形态，按词判会让本函数放行。
+// 说清边界（评审指出，别把它写成端到端安全修复）：上传扫描器对 `ghp_`/`glpat-`/`npm_` 这类
+// 已知前缀**另有无条件命中的直规则**（internal/source/secretscan.go），所以这些形态在收紧前
+// 也已经被拒收；本函数只被三条「赋值型」规则当作二次判定调用，这次收口的是那三条规则的
+// 放行口径——属纵深防御，不是补一个端到端的漏判。
 func LooksLikeCredential(v string) bool {
 	v = strings.Trim(v, "\"'`")
 	if len(v) < 16 {
 		return false
 	}
-	if TokenPrefixRe.MatchString(v) {
+	if TokenPrefixRe.MatchString(v) || prefixShaped(v) {
 		return true
 	}
-	mixed := false
-	for _, r := range v {
-		if (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') {
-			mixed = true
-			break
-		}
-	}
+	mixed := hasUpperOrDigit(v)
 	if !mixed {
 		return false
 	}

@@ -103,8 +103,10 @@ func TestCapacityQueueRestrictedForNonAdmin(t *testing.T) {
 		t.Fatalf("runner capacity = %d %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, `"depth":1`) {
-		t.Errorf("runner must see only its own project queue: %s", body)
+	// depth 是全集群口径（与 run get 的 queueDepth 同式），自己的条数看 yourDepth；
+	// 别人的项目名不得出现在响应里（byProject 与 head* 都按可见性裁剪）。
+	if !strings.Contains(body, `"depth":2`) || !strings.Contains(body, `"yourDepth":1`) {
+		t.Errorf("runner must see cluster depth 2 and own depth 1: %s", body)
 	}
 	if strings.Contains(body, "p2") {
 		t.Errorf("runner response must not name other projects: %s", body)

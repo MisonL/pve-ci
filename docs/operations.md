@@ -76,13 +76,14 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 - **排队是真排队，不是并行**：2026-12-25 连提两份内容不同的源码（间隔 1 秒），前一条 queue 4.2 s /
   exec 182.2 s，后一条 **queue 192.6 s** / exec 180.7 s——第二条的等待时间约等于第一条的整轮时长，
   两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"。
-- **队首怎么选（2026-12-31 起可见、可控）**：`eff = priority + 已排队小时数`，封顶 10，
+- **队首怎么选（随本版本发布生效，尚未部署到生产）**：`eff = priority + 已排队小时数`，封顶 10，
   `eff` 打平时按 `created_at`（再按 id）先来先服务——此前 SQL 无 `ORDER BY`，打平谁先跑取决于
-  入库顺序，而提交路径上 `priority` 恒为 0，所以"同一小时提的几条谁先跑"是不确定的。
-  现在 `run submit --priority <0-10>` 可以显式抬升，`run get` 对排队中的 run 回
+  入库顺序，而在此之前提交路径上 `priority` 恒为 0，所以"同一小时提的几条谁先跑"是不确定的。
+  现在 `run submit --priority <0-10>` 可以显式抬升，`run get` 对排队中的 run 回 `queuePosition`/`queueDepth`，`capacity` 的 `queue` 段回深度与队首已排时长；
+  两个入口的 depth 同为**整个集群**口径（`scope:"cluster"`），自己项目内的条数看 `yourDepth`。
   `queuePosition`/`queueDepth`，`capacity` 的 `queue` 段回深度与队首已排时长。
   仍然没有的是并发 >1、按项目的公平份额与跨集群放置（二期）。
-- **队列长尾的实测口径**（生产 `hello-win` 49 条完成的 run，2026-12-31 复核）：p50 2.7 分钟、
+- **队列长尾的实测口径**（生产 `hello-win` 49 条完成的 run，2026-12-31 复核；取数命令见 `deploy/lxc/acceptance-phase1.md` §11）：p50 2.7 分钟、
   p90 3.5 分钟，最长一条 125.9 分钟（12-17 演练中 aborted）。按 `queueDeadline=30m` 与每天 02:30
   一轮的节奏，一条长尾 run 足以让下一次提交直接结算成 `queue_refused`——生产已有三例
   （12-17 演练、12-26、12-27 事件窗口）。巡检可用 `pve-ci watch --queue-max-wait <dur>` 把这件事

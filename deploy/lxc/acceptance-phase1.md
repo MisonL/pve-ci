@@ -354,7 +354,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 风险 | 现状 | 补偿措施 | 什么时候必须重新评审 |
 | --- | --- | --- | --- |
 | 单控制器、单 SQLite，无热备 | 控制器进程或 LXC 挂了 CI 就停 | 每日备份集 + 定期恢复演练（§5、`restore-drill.sh`） | 需要多集群或跨机房时（二期） |
-| 串行 lane（一期 `maxParallel=1`） | 一个长 run 拖住整条队列；无优先级与公平调度 | 外部 cron/CI 控制提交节奏；`--queue-deadline` 给排队上限 | 出现"排队时间影响交付"的实际投诉 |
+| 串行 lane（一期 `maxParallel=1`） | 一个长 run 拖住整条队列；有优先级与先来先服务（见 §11 与 `docs/usage.md`），但**没有按项目的公平份额与配额**，任何 `submit_run` 角色都能提交 `--priority 10` 把别人推后 | 外部 cron/CI 控制提交节奏；`--queue-deadline` 给排队上限；`capacity`/`run get` 的队列读数与 `watch --queue-max-wait` 让积压可见 | 出现"排队时间影响交付"的实际投诉（生产已有 3 例 `queue_refused`，见 §11；公平份额与配额本身排二期） |
 | 一期没有内置调度器 | 夜间回归靠外部触发，触发链不在本仓库保证范围内 | `deploy/scheduler/` 的 v1 链路可复用；文档明确写"由外部调度" | 需要内置调度/优先级时（二期） |
 | 构建机走 `lan` 模式且自身防火墙关闭 | 共享开发机在局域网内可被 SSH/RDP；构建 key 与每轮独立目录只降低互相污染 | 测试 VM 单独隔离网段（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；每轮 `net-gateway` + `egress-blocked` 断言实测 | 构建机换到非受控网络，或需要多租户构建 |
 | 网关/宿主规则被改动即失去隔离 | 隔离依赖宿主 nftables 与网关转发配置，不是构建机能自证的 | 每轮 run 的 `egress-blocked` 断言；网络资产入仓库（`deploy/network/`）由 `TestNetworkAssetsContract` 固定 | 有人绕过仓库改宿主配置 |
@@ -451,3 +451,42 @@ sudo AGE_KEY=/root/keys/pve-ci-backup.age bash /usr/local/lib/pve-ci/restore-dri
 判据见 §8 的 §5 行：退 0、打印 `hmacFingerprint matches backup set record`、服务自动复位、
 `/readyz` 正常、旧现场留在 `/var/lib/pve-ci.pre-restore-*`。按 `docs/operations.md` §2 的口径
 「没演练过的备份按没有备份处理」，在这条补齐之前，本节只证明备份**产出**健康，不证明**恢复**可用。
+
+---
+
+## 11. 2026-12-31 生产排队与长尾取数（`hello-win`）
+
+`docs/operations.md` §3 的容量数字出自这里，命令与口径留痕（全部只读，`sqlite3 -readonly`
+以 `pve-ci` 身份跑，不改状态目录、不停服务）：
+
+```sh
+# 在 CT110 上（宿主侧 `pct exec 110 -- …` 进入）
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select state, coalesce(json_extract(verdict_json,'$.failureClass'),'pass'), count(*)
+     from runs group by 1 order by 3 desc;"
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select (finished_at-started_at)/60000000000.0 from runs
+     where state='done' and started_at>0 and finished_at>started_at order by 1;"
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select datetime(created_at/1000000000,'unixepoch'), substr(id,1,22),
+          coalesce(json_extract(verdict_json,'$.failureClass'),'pass')
+     from runs where (finished_at>started_at and started_at>0
+            and (finished_at-started_at)/60000000000.0>1800)
+        or json_extract(verdict_json,'$.failureClass')='queue_refused' order by created_at;"
+```
+
+读到的事实：53 条 run 全部到达终态；49 条完成执行时长，p50 2.7 分钟、p90 3.5 分钟；
+**只有一条超过 30 分钟**（125.9 分钟，12-17 演练中被 abort 的那条）；`queue_refused` 共 3 条
+（12-17 演练 1 条，12-26 与 12-27 事件窗口各 1 条）。failureClass 分布：pass 23、
+infra_failed 8、build_failed 5、aborted 4、test_timeout 3、queue_refused 3、
+build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1。
+
+口径说明（别把这些数字当结论用错）：
+
+- 分母是**这台控制器上跑过的全部 run**，含验收演练与负向矩阵，不是纯夜间回归；
+  p50/p90 因此偏「真实回归」，长尾那条来自演练而不是常规负载。
+- `created_at`/`started_at`/`finished_at` 存的是纳秒，换算 Unix 秒要除以 1e9；
+  容器时区是 UTC，`datetime(...)` 出来就是 UTC。
+- 排队时长与 `queue_refused` 的判据来自 `verdict_json`，不是 `flags_json`。
+- 这一节只证明「长尾存在且能被发现」；把队列读数变成运维可见的动作在
+  `docs/operations.md` §3 与 §5，公平份额与配额本身仍是二期。

@@ -684,18 +684,40 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 			}
 			out[c.ID] = vis
 		}
-		stats, qerr := s.cfg.Store.QueueStats(r.Context(), c.ID, visible, s.now())
-		if qerr != nil {
-			s.internalErr(w, r, "capacity", qerr)
+		clusterWide, werr := s.cfg.Store.QueueStats(r.Context(), c.ID, nil, s.now())
+		if werr != nil {
+			s.internalErr(w, r, "capacity", werr)
 			return
 		}
-		queue[c.ID] = map[string]any{
-			"depth":                stats.Depth,
-			"headRunId":            stats.HeadRunID,
-			"headProject":          stats.HeadProject,
-			"headQueuedForSeconds": int64(stats.HeadQueuedFor.Seconds()),
-			"byProject":            stats.ByProject,
+		// 口径：depth / headQueuedForSeconds / scope 一律是**整个集群队列**的事实——串行 lane 下
+		// 你的等待确实取决于所有人的 run，给一个「自己项目内的队首」会让人误判「马上轮到我了」。
+		// run get 的 queuePosition/queueDepth 用同一口径，两处数字因此永远对得上（评审指出的
+		// 分叉会让两者相减就能推出别人项目的排队条数）。
+		// 标识类字段（headRunId/headProject/byProject）只给有权看该项目的人。
+		q := map[string]any{
+			"depth":                clusterWide.Depth,
+			"headQueuedForSeconds": int64(clusterWide.HeadQueuedFor.Seconds()),
+			"scope":                "cluster",
 		}
+		if orgAdmin {
+			q["headRunId"] = clusterWide.HeadRunID
+			q["headProject"] = clusterWide.HeadProject
+		} else if s.can(r.Context(), sub, clusterWide.HeadProject, auth.ActionReadRun) && clusterWide.HeadRunID != "" {
+			q["headRunId"] = clusterWide.HeadRunID
+			q["headProject"] = clusterWide.HeadProject
+		}
+		own, oerr := s.cfg.Store.QueueStats(r.Context(), c.ID, visible, s.now())
+		if oerr != nil {
+			s.internalErr(w, r, "capacity", oerr)
+			return
+		}
+		q["yourDepth"] = own.Depth
+		byProject := map[string]int{}
+		for project, n := range own.ByProject {
+			byProject[project] = n
+		}
+		q["byProject"] = byProject
+		queue[c.ID] = q
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out, "queue": queue})
 }

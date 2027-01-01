@@ -455,7 +455,10 @@ func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) erro
 	if seen[followerID] {
 		return ErrStateConflict
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to=''
+	// follower 必须还在排队：Submit 建 run 与挂靠之间，worker 可能已经把这条 run 领走开跑，
+	// 那时再挂成 follower 会让它既自己跑完、又被当作 leader 的复制对象（重复执行）。
+	// 挂不上就按独立 run 继续，交给调用方收敛。
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to='' AND state='queued'
 		AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state IN ('queued','running') AND attached_to='')`, root, followerID, root)
 	if err != nil {
 		return err
@@ -692,7 +695,7 @@ func (s *Store) QueuePosition(ctx context.Context, cluster, runID string, now ti
 // NextQueued returns the highest effective-priority queued leader.
 // 有效优先级打平时按「排队更久的先走」决胜（ORDER BY created_at，再按 id 收尾保证
 // 同一纳秒也确定）：SQL 无序时选取循环取的是第一个最大值，等于让入库顺序决定谁先跑，
-// 而服务端提交路径上 priority 恒为 0、同一小时内的 run 有效优先级完全相同。
+// 而在此之前服务端提交路径上 priority 恒为 0、同一小时内的 run 有效优先级完全相同。
 // 排序只在 eff 相同时生效——按 created_at 直接取队首会让优先级失效。
 func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
 	// 排除仍有未过期租约的 queued run：崩溃可能在 ClaimLease 与 queued→running 之间，
@@ -1366,7 +1369,8 @@ type ProjectImpact struct {
 
 // 一次往返拿全部计数：这些 count 都是走 runs(project)/event(run_id) 一类既有索引的子查询。
 const projectImpactSQL = `
-SELECT 'runs', COUNT(*) FROM runs WHERE project=?
+SELECT 'project', 1
+UNION ALL SELECT 'runs', COUNT(*) FROM runs WHERE project=?
 UNION ALL SELECT 'non_terminal', COUNT(*) FROM runs WHERE project=? AND state<>'done'
 UNION ALL SELECT 'events', COUNT(*) FROM event WHERE run_id IN (SELECT id FROM runs WHERE project=?)
 UNION ALL SELECT 'attempts', COUNT(*) FROM run_attempt WHERE run_id IN (SELECT id FROM runs WHERE project=?)
@@ -1396,6 +1400,8 @@ func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, er
 			return ProjectImpact{}, err
 		}
 		switch key {
+		case "project":
+			// 就是被删的那一行 projects 本身；Project 字段已点名，这里不另设计数
 		case "runs":
 			imp.Runs = n
 		case "non_terminal":

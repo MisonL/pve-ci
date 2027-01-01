@@ -57,3 +57,31 @@ func TestSubmitRunSendsPositivePriority(t *testing.T) {
 		t.Fatalf("body = %s, want priority 9", body)
 	}
 }
+
+// 负数优先级在客户端就报错，不静默降级成 0（服务端对显式负值回 422，两边口径要一致）。
+func TestSubmitRunRejectsNegativePriority(t *testing.T) {
+	var hit bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/login":
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "tok", "csrf": "csrf"})
+		default:
+			hit = true
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c, err := client.New(client.Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Login(context.Background(), "u", "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitRun(context.Background(), "p1", "t", "c", nil, "k", -1); err == nil {
+		t.Fatal("negative priority must error")
+	}
+	if hit {
+		t.Fatal("must not reach the server at all")
+	}
+}

@@ -131,22 +131,12 @@ func runWatch(args []string) int {
 
 	// 队列检查：一期是串行 lane，排队超时会静默结算成 queue_refused——服务 ready、
 	// 备份也新，但没有 run 真的跑起来（2026-12-26/27 就是这个形态）。/v1/capacity 要鉴权，
-	// 没给凭据时**跳过并显式写进输出**：不把「没检查」冒充成「队列健康」。
+	// 没凭据时**跳过并显式写进输出**：不把「没检查」冒充成「队列健康」。
 	queueChecked := false
 	if *queueMaxWait > 0 {
-		if *pat == "" && os.Getenv("PVE_CI_TOKEN") == "" {
-			eprintln("watch: --queue-max-wait 已设但没给凭据（--token / PVE_CI_TOKEN），队列检查跳过：/v1/capacity 需要鉴权")
-		} else {
-			queueChecked = true
-			cc, _, ccErr := newClient(server, cacert, pat)
-			if ccErr != nil {
-				findings = append(findings, watchFinding{"queue_check_failed", "fail", ccErr.Error()})
-			} else if raw, qErr := cc.Capacity(context.Background()); qErr != nil {
-				findings = append(findings, watchFinding{"queue_check_failed", "fail", qErr.Error()})
-			} else if f, hit := queueBacklogFinding(raw, *queueMaxWait); hit {
-				findings = append(findings, f)
-			}
-		}
+		qFindings, qChecked := checkQueueBacklog(server, cacert, pat, *queueMaxWait)
+		findings = append(findings, qFindings...)
+		queueChecked = qChecked
 	}
 
 	// 缺投递通道默认**不**算 findings：那会破坏「findings 为空即健康」这个读法，也会让
@@ -383,17 +373,28 @@ func truncateForLog(s string, max int) string {
 // 只看数字，不回显他人 run 的标识；detail 给出集群、队列长度与队首已排时长。
 func queueBacklogFinding(capacity []byte, maxWait time.Duration) (watchFinding, bool) {
 	var doc struct {
-		Queue map[string]struct {
-			Depth                int    `json:"depth"`
-			HeadProject          string `json:"headProject"`
-			HeadQueuedForSeconds int64  `json:"headQueuedForSeconds"`
-		} `json:"queue"`
+		Queue json.RawMessage `json:"queue"`
 	}
 	if err := json.Unmarshal(capacity, &doc); err != nil {
 		return watchFinding{"queue_check_failed", "fail", "解析 capacity 响应失败: " + err.Error()}, true
 	}
+	// 没有 queue 键 ≠ 队列是空的：那是服务端还不认识这个字段（旧构建）。把它读成健康
+	// 正好违背本节立的「不把没检查冒充成健康」。
+	if len(doc.Queue) == 0 || string(doc.Queue) == "null" {
+		return watchFinding{"queue_check_failed", "fail",
+			"capacity 响应里没有 queue 段——服务端版本可能过旧（队列可见性随本版本发布）"}, true
+	}
+	var queues map[string]struct {
+		Depth                int    `json:"depth"`
+		HeadRunID            string `json:"headRunId"`
+		HeadProject          string `json:"headProject"`
+		HeadQueuedForSeconds int64  `json:"headQueuedForSeconds"`
+	}
+	if err := json.Unmarshal(doc.Queue, &queues); err != nil {
+		return watchFinding{"queue_check_failed", "fail", "解析 capacity.queue 失败: " + err.Error()}, true
+	}
 	worstCluster, worstWait := "", time.Duration(-1)
-	for cluster, q := range doc.Queue {
+	for cluster, q := range queues {
 		if w := time.Duration(q.HeadQueuedForSeconds) * time.Second; w > worstWait {
 			worstCluster, worstWait = cluster, w
 		}
@@ -401,7 +402,7 @@ func queueBacklogFinding(capacity []byte, maxWait time.Duration) (watchFinding, 
 	if worstWait < 0 || worstWait <= maxWait {
 		return watchFinding{}, false
 	}
-	q := doc.Queue[worstCluster]
+	q := queues[worstCluster]
 	return watchFinding{"queue_backlog", "fail", fmt.Sprintf(
 		"集群 %s 队首已排队 %s（阈值 %s），队列长度 %d%s",
 		worstCluster, worstWait.Truncate(time.Second), maxWait, q.Depth,
@@ -411,4 +412,34 @@ func queueBacklogFinding(capacity []byte, maxWait time.Duration) (watchFinding, 
 			}
 			return ""
 		}())}, true
+}
+
+// checkQueueBacklog 读 /v1/capacity 的队列段并给出 finding。
+// 凭据来源与其余远程动词一致：--token / PVE_CI_TOKEN / 已登录会话文件任一即可
+// （只看前两者会把「先 login 再跑 watch」这种常规部署误判成没凭据）。
+// 返回 (findings, checked)：checked=false 表示根本没做成这次检查（无凭据、连不上、
+// 或响应里没有可用的队列数据），调用方必须把它如实写进输出，不能读成健康。
+func checkQueueBacklog(server, cacert, pat *string, maxWait time.Duration) ([]watchFinding, bool) {
+	if *pat == "" && os.Getenv("PVE_CI_TOKEN") == "" {
+		if _, err := os.Stat(sessionPath()); err != nil {
+			eprintln("watch: --queue-max-wait 已设但没有任何凭据（--token / PVE_CI_TOKEN / 登录会话），队列检查跳过：/v1/capacity 需要鉴权")
+			return nil, false
+		}
+	}
+	c, _, err := newClient(server, cacert, pat)
+	if err != nil {
+		return []watchFinding{{"queue_check_failed", "fail", err.Error()}}, false
+	}
+	raw, err := c.Capacity(context.Background())
+	if err != nil {
+		return []watchFinding{{"queue_check_failed", "fail", err.Error()}}, false
+	}
+	f, hit := queueBacklogFinding(raw, maxWait)
+	if !hit {
+		return nil, true
+	}
+	if f.Code == "queue_check_failed" {
+		return []watchFinding{f}, false // 有响应但没有可用队列数据（服务端版本过旧）
+	}
+	return []watchFinding{f}, true
 }

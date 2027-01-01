@@ -68,7 +68,8 @@ func TestKnownTokenPrefixAlwaysCountsAsCredential(t *testing.T) {
 		tok("xoxb-", "1234567890123-abcdefghijklmnopqrst"),
 		tok("glpat-", "AbCdEfGhIjKlMnOpQrSt"),
 		tok("npm_", "AbCdEfGhIjKlMnOpQrStUvWx"),
-		tok("sk-live-", "AbCdEfGhIjKlMnOpQrSt"),
+		tok("sk_live_", "AbCdEfGhIjKlMnOpQrSt"),
+		tok("sk-ant-", "AbCdEfGhIjKlMnOpQrStUvWx"),
 		tok("AIzaSyA-", "AbCdEfGhIjKlMnOpQrStUvWxYz12345"),
 		tok("eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJBMTIzIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r"),
 	}
@@ -77,6 +78,42 @@ func TestKnownTokenPrefixAlwaysCountsAsCredential(t *testing.T) {
 			t.Errorf("known token prefix must count as a credential even with placeholder-looking text: %q", v)
 		}
 	}
+}
+
+// 边界（评审+Sourcery 独立指出）：`\b` 与固定体长挡不住尾部下划线、变体后缀这类形态，
+// 例如 `ghp_` 后接高熵体再跟一个下划线（尾随 `_` 让 `\b` 不成立），或 `ghp_` 后接更长的
+// 下划线混合体。这类值不能退回占位符词判定——所以除了正则，还按「含已知前缀字面量」兜底。
+func TestKnownPrefixWithTrailingUnderscoreCounts(t *testing.T) {
+	edge := []string{
+		tok("ghp_", "Ab3Cd4Ef5Gh6Ij7Kl8Mn9O") + "_",
+		tok("github_pat_", "11AbCdEfGhIjKlMnOp_1QrStUvWxYz"),
+		tok("npm_", "AbCdEfGhIjKlMnOpQrStUvWx") + "_rotating",
+		tok("AIzaSyA-", "AbCdEfGhIjKlMnOpQrStUvWxYz12345_extension"),
+	}
+	for _, v := range edge {
+		if !LooksLikeCredential(v) {
+			t.Errorf("token-shaped value with a known prefix must not fall back to placeholder rules: %q", v)
+		}
+	}
+}
+
+// 反向护栏：前缀兜底只认「前缀 + 高熵体」。全小写的文档占位符哪怕带真前缀也不算凭据，
+// 否则示例文档与配置模板会被整包拒收（这条下限在收紧前后都必须成立）。
+func TestPlainProseStillNotCredential(t *testing.T) {
+	for _, v := range []string{
+		"ghp_placeholder_token_value_goes_here",
+		"npm_package_registry_example_doc_text",
+	} {
+		if LooksLikeCredential(v) {
+			t.Errorf("documented placeholder must stay non-credential: %q", v)
+		}
+	}
+	// 记一笔既有行为：`AIza…{35,}`、`glpat-[A-Za-z0-9_-]{20,}` 这类直前缀模式不要求大小写
+	// 混排，所以带下划线的小写长串在收紧前后都算凭据。本次不放宽它们——把已知前缀的长串
+	// 当凭据是安全侧，真要给「带下划线的小写体」开豁免会削弱既有直规则。
+	// 记一笔既有行为：`glpat-` 那条直规则体是 [A-Za-z0-9_-]{20,}，不要求大小写混排，
+	// 所以 `glpat-` + 32 个小写字符在收紧前后都算凭据。本次不动它——把已知前缀的
+	// 长串当凭据是安全侧，真要给"带下划线的小写体"开豁免会削弱直规则。
 }
 
 // 带引号包裹的已知前缀同样要认（配置文件里几乎都是引号形态）。

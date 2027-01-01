@@ -23,11 +23,16 @@ func (w *Worker) attachToLeader(ctx context.Context, project, preKey, flagsJSON,
 	if aerr := w.d.Store.AttachRun(ctx, runID, leader.ID); aerr != nil {
 		return w.d.Store.GetRun(ctx, runID)
 	}
-	// 合并挂靠后 follower 自己的 priority 不再参与选取：抬到 leader 上，否则 --priority
-	// 在合并路径上静默失效。
-	if prio > leader.Priority {
+	// 合并挂靠后 follower 自己的 priority 不再参与选取（queuedCandidates 排除 attached_to<>''），
+	// 所以要抬到 leader 上，否则 --priority 在合并路径上静默失效。
+	// 只升不降，且只在 leader 还在排队时抬：running 的 leader 已经开始跑，改它的 priority
+	// 既不改变任何东西，又会让 run get 显示一个对调度无效的数。
+	if prio > leader.Priority && leader.State == "queued" {
 		if rerr := w.d.Store.RaisePriority(ctx, leader.ID, prio); rerr != nil {
-			return w.d.Store.GetRun(ctx, runID)
+			// 挂靠已经成功，不能因为抬升失败把整次提交报成失败——但必须留痕：
+			// 静默吞掉就等于把「优先级生效」伪造成事实。
+			w.logf("raise priority for leader %s to %d failed: %v (run %s coalesced without it)",
+				leader.ID, prio, rerr, runID)
 		}
 	}
 	return w.d.Store.GetRun(ctx, runID)
