@@ -205,6 +205,12 @@ func TestQueuePositionReturnsDepthFromSameRead(t *testing.T) {
 // 分两次读时，两次之间有新提交入队就会在同一份响应里出现 yourDepth > depth——
 // 这与 getRun 刚修掉的「排第 4 / 共 2 条」是同一种病（两路评审独立指到同一处）。
 // 所以两个视图必须来自同一次候选集读取。
+//
+// **本用例钉住的与钉不住的**（与 impact_test 同一条口径，写在这里而不是只留在提交信息里）：
+// 它钉住输出面——可见集过滤短路掉会让 own 含全量副本而立刻变红；
+// 它**不**钉住「只读了一次」：把实现换成两次 `queuedCandidates` 在同一次测试里不会变红，
+// 要钉只能往生产代码塞测试专用计数器，为一个已被结构排除的形态引入分支不值得。
+// 单次读这件事由 `QueueSnapshot` 的函数结构保证。
 func TestQueueSnapshotBothViewsFromOneRead(t *testing.T) {
 	now := time.Unix(1781000000, 0)
 	s := openTempAt(t, now)

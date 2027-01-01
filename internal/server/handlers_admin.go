@@ -694,8 +694,10 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		}
 		// 口径：depth / headQueuedForSeconds / scope 一律是**整个集群队列**的事实——串行 lane 下
 		// 你的等待确实取决于所有人的 run，给一个「自己项目内的队首」会让人误判「马上轮到我了」。
-		// run get 的 queuePosition/queueDepth 用同一口径，两处数字因此永远对得上（评审指出的
-		// 分叉会让两者相减就能推出别人项目的排队条数）。
+		// run get 的 queuePosition/queueDepth 用**同一定义**（同一集群队列、同一 eff 口径），
+		// 所以两边不会各说一套；但它们是两次独立读，跨调用之间队列一变，数值就可能不同
+		// ——别写成「永远对得上」（这是把「同一定义」说成「恒等」的同一类过断）。
+		// 同一次响应内部才是结构保证：depth 与 yourDepth/byProject 出自同一次候选集读取。
 		// 标识类字段（headRunId/headProject/byProject）只给有权看该项目的人。
 		q := map[string]any{
 			"depth":                clusterWide.Depth,

@@ -24,7 +24,8 @@
   `headProject`、他人项目名）只在有权读该项目时出现。
 - **`project delete` 有预览了**：`--dry-run` 打印这次会带走多少行（runs / 非终态 run / events /
   attempts / leases / allocations / tokens / token_issue / ci_configs / source_snapshots /
-  idempotency / members，逐张表与 `DeleteProject` 的级联清单一一对应），**一个 DELETE 都不发**。
+  idempotency / members，与 `DeleteProject` 的级联清单逐项对应；被删的项目行本身由 `project`
+  字段点名、不另计数，所以这些字段相加不等于总行数），**一个 DELETE 都不发**。
   不可逆动作的口径本来就是「预览 → 确认 → 执行」（`reap`、`vm destroy` 都是这个形状），
   此前这个项目只有后两步。
 - **巡检可以报队列积压**：`pve-ci watch --queue-max-wait <dur>`（默认 0 = 不检查）在队首已排时长

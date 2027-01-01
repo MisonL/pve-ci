@@ -51,8 +51,10 @@ mtime** 计、不按删除时刻起算——删除时已超窗且无 DB 引用�
 
 按「预览 → 确认 → 执行」三步走：
 
-1. `pve-ci project delete --id <id> --dry-run` 打印这次会带走多少行（逐张表计数，与
-   `DeleteProject` 的级联清单一一对应），**一个 DELETE 都不发**，也不需要 `--yes`/`--confirm`。
+1. `pve-ci project delete --id <id> --dry-run` 打印这次会带走多少行（按 `DeleteProject`
+   级联的每张子表分别计数，与代码里的级联清单逐项对应；被删的项目行本身由输出里的
+   `project` 字段点名，不另计一个 1，所以**别把这些字段相加当总行数**），
+   **一个 DELETE 都不发**，也不需要 `--yes`/`--confirm`。
 2. `pve-ci run list --project <id>` 核对确实是该项目（预览只给数字，不给内容）。
 3. `pve-ci project delete --id <id> --yes --confirm <同一个项目号>` 才真的执行——`--confirm`
    里的 `<id>` 必须与 `--id` 逐字相同（大小写与空白都算）。
