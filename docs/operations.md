@@ -67,7 +67,7 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 | --- | --- | --- |
 | 完整回归（真建 VM、真跑断言） | 183–215 s，中位约 194 s | 13/20 次落在这个带；这就是"一轮"的成本 |
 | 命中结果缓存（同 tar + 同 config） | 8–30 s | 不建 VM、`destroyed:false`、verdict 带 `cachedFromRunId`；6/20 次 |
-| 失败或 infra 重试路径 | 最长观测 765 s（另有 714 s、329 s） | 约 12–13 分钟；一次坏 run 占车道的时长是好 run 的 4 倍 |
+| 失败或 infra 重试路径 | 最长观测 765 s（另有 714 s、329 s） | 约 12–13 分钟；一次坏 run 占车道的时长是好 run 的 4 倍。分母是本表抽样那 20 次，与验收 §11 的全量实测不是同一批（那边次长一条算得 761.7 s，两个数别当一个用） |
 
 由此得到的承诺与推论：
 
@@ -75,12 +75,28 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
   不是机器核数——加 CPU 不会让 lane 变宽，要么加控制器实例，要么等二期的调度器。
 - **排队是真排队，不是并行**：2026-12-25 连提两份内容不同的源码（间隔 1 秒），前一条 queue 4.2 s /
   exec 182.2 s，后一条 **queue 192.6 s** / exec 180.7 s——第二条的等待时间约等于第一条的整轮时长，
-  两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"，没有优先级与公平调度（见 §6.2）。
+  两条都 `passed`。也就是说 lane 上跑的是"串行 + 先来后到"。
+- **队首怎么选（随本版本发布生效，尚未部署到生产）**：`eff = priority + 已排队小时数`，封顶 10，
+  `eff` 打平时按 `created_at`（再按 id）先来先服务——此前 SQL 无 `ORDER BY`，打平谁先跑取决于
+  入库顺序，而在此之前提交路径上 `priority` 恒为 0，所以"同一小时提的几条谁先跑"是不确定的。
+  现在 `run submit --priority <0-10>` 可以显式抬升，`run get` 对排队中的 run 回 `queuePosition`/`queueDepth`，`capacity` 的 `queue` 段回深度与队首已排时长；
+  两个入口的 depth 同为**整个集群**口径（`scope:"cluster"`），自己项目内的条数看 `yourDepth`。
+  仍然没有的是并发 >1、按项目的公平份额与跨集群放置（二期）。
+- **队列长尾的实测口径**（生产 `hello-win` 54 条 run 全终态、其中 50 条有执行时长，2027-01-01 复核；
+  取数命令与百分位算法见 `deploy/lxc/acceptance-phase1.md` §11）：p50 2.7 分钟、p90 3.5 分钟、
+  p95 11.8 分钟，最长一条 125.9 分钟（12-17 演练中 aborted，非常规负载）。按 `queueDeadline=30m` 与每天 02:30
+  一轮的节奏，一条长尾 run 足以让下一次提交直接结算成 `queue_refused`——生产已有三例
+  （12-17 演练、12-26、12-27 事件窗口）。巡检可用 `pve-ci watch --queue-max-wait <dur>` 把这件事
+  变成可见项（需要给 watch 配读凭据；没配时它会显式报告"队列检查跳过"，不冒充健康）。
+- **优先级没有配额护栏，所以留一个可查口径**：任何有 `submit_run` 的角色都能提交 `--priority 10`
+  （见 §6.2 残余风险）。审计表 `audit_log` 的 `submit_run` 明细里**不含** priority，要查谁在刷高优先级
+  就读 runs 表：`select project, priority, count(*) from runs where created_at >= <窗口起点纳秒>
+  and priority > 0 group by 1,2 order by 3 desc;`（只读，命令形态见验收 §11）。
 - **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30，见 install.md §4.2）本身就占一轮真构建，
   约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
 - **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
   （示例配置默认 30m），`0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。
-  按实测最差 13 分钟算，30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
+  按排除演练长尾后的最差一轮 12.7 分钟算（实测次长值，见验收 §11；p95 是另一个统计量 11.8 分钟，别互换），30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
   先把 `queueDeadline` 调到能覆盖"nightly + 一轮坏 run"。
 - 单个 run 的总预算是 `--run-deadline`（默认 2h）；`stop pve-ci.service` 会等当前 run 收尾
   （`--stop-grace`，默认 5 分钟），超时就以退出码 20 结束并触发告警——这是故意的，现场可能没收干净。
@@ -126,7 +142,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 
 1. **单控制器、单 SQLite**：控制器进程或 LXC 挂了就没有 CI，没有热备。缓解是备份 + 恢复演练，
    不是复制。
-2. **串行 lane**：一个长 run 会拖住所有人的队列（见 §3），且一期没有优先级/公平调度。
+2. **串行 lane**：一个长 run 会拖住所有人的队列（见 §3）。排队顺序本身是确定的
+   （`eff = priority + 已排队小时数`，打平先来先服务，`run submit --priority` 可显式抬升），
+   缺的是**并发 >1、按项目的公平份额与抢占**——一期没有"给某个项目留一条车道"这类机制，
+   别人连着提多条，你的排队时间就是它们的整轮时长之和。
 3. **构建机网络**：示例拓扑里构建机走 `lan` 模式且自身防火墙关闭，靠宿主网桥隔离与网关 nftables
    做边界——网关或宿主配置被改动时，构建机是可达内网的。共享网络上的暴露面见 `SECURITY.md`
    与 `deploy/lxc/acceptance-phase1.md` §7。
@@ -161,3 +180,10 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
     契约号、老客户端会直接被拒，所以一期没有做。运维口径：给谁的 PAT 就决定了他能不能删项目，
     org 管理员凭据按最高密级管；删项目前一律先 `pve-ci run list --project <id>` 核对目标。
 
+12. **`internal/store/index_test.go` 用手抄的 SQL 文本钉查询形态**：它把 `store.go` 里的
+    WHERE/ORDER BY 抄进测试断言，两者靠人肉同步。这是既有弱点（不是本版本引入），但本版本
+    改 `NextQueued`/`queuedCandidates` 时两处必须同时改，正是该模式最容易漂移的时刻——
+    抄漏一处不会报错，只会让守卫钉住一条已经不存在的 SQL。治理方式是把测试改成消费
+    `store.go` 导出的 SQL 常量、或对生成的查询做结构断言，属独立一条改动（一次只改一件事），
+    所以登记在此、不塞进排队那批。**在此之前的人工约束**：任何人改 `internal/store` 的
+    排队/统计 SQL，必须同时改 `index_test.go` 的抄本，并在 PR 描述里点名这两处已对齐。

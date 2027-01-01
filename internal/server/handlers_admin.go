@@ -70,6 +70,27 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusCreated, store.Project{ID: body.ID, Name: body.Name})
 }
 
+// projectImpact 是删除的预览出口。它不写审计：纯读，且数字本身不含跨项目细节之外的信息，
+// 与 clusters/capacity 一类只读管理视图同口径。
+func (s *Server) projectImpact(w http.ResponseWriter, r *http.Request) {
+	sub := subject(r.Context())
+	if !s.isOrgAdmin(sub) {
+		s.deny(w, r, sub.ID, "project_impact", r.PathValue("id"), "org admin required")
+		return
+	}
+	id := r.PathValue("id")
+	imp, err := s.cfg.Store.ProjectImpact(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeErr(w, http.StatusNotFound, "not_found", "project not found")
+		return
+	}
+	if err != nil {
+		s.internalErr(w, r, "project_impact", err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, imp)
+}
+
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	sub := subject(r.Context())
 	if !s.isOrgAdmin(sub) {
@@ -619,6 +640,25 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string][]store.Allocation{}
+	// 队列概览与分配同一道门：org 管理员看全量，其他人只算自己能读 run 的项目
+	// （spec §12.1 跨项目默认不可见）。串行 lane 下「排了几条、队首是谁」就是容量本身。
+	queue := map[string]any{}
+	visible := make([]string, 0, 8)
+	if orgAdmin {
+		visible = nil // nil = 不限项目
+	}
+	if !orgAdmin {
+		projects, perr := s.cfg.Store.ListProjects(r.Context())
+		if perr != nil {
+			s.internalErr(w, r, "capacity", perr)
+			return
+		}
+		for _, p := range projects {
+			if s.can(r.Context(), sub, p.ID, auth.ActionReadRun) {
+				visible = append(visible, p.ID)
+			}
+		}
+	}
 	for _, c := range clusters {
 		allocs, aerr := s.cfg.Store.Allocations(r.Context(), c.ID)
 		if aerr != nil {
@@ -627,25 +667,59 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		}
 		if orgAdmin {
 			out[c.ID] = allocs
-			continue
+		} else {
+			vis := make([]store.Allocation, 0, len(allocs))
+			for _, a := range allocs {
+				run, rerr := s.cfg.Store.GetRun(r.Context(), a.RunID)
+				if errors.Is(rerr, store.ErrNotFound) {
+					continue // 分配指向已清理的 run：没有可归属的项目，不展示
+				}
+				if rerr != nil {
+					s.internalErr(w, r, "capacity", rerr)
+					return
+				}
+				if s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {
+					vis = append(vis, a)
+				}
+			}
+			out[c.ID] = vis
 		}
-		vis := make([]store.Allocation, 0, len(allocs))
-		for _, a := range allocs {
-			run, rerr := s.cfg.Store.GetRun(r.Context(), a.RunID)
-			if errors.Is(rerr, store.ErrNotFound) {
-				continue // 分配指向已清理的 run：没有可归属的项目，不展示
-			}
-			if rerr != nil {
-				s.internalErr(w, r, "capacity", rerr)
-				return
-			}
-			if s.can(r.Context(), sub, run.Project, auth.ActionReadRun) {
-				vis = append(vis, a)
-			}
+		// 两个视图必须来自同一次读（QueueSnapshot）：分两次读时，两次之间有新提交入队
+		// 就会在同一份响应里出现 yourDepth > depth，读者拿 depth−yourDepth 推「别人排了几条」
+		// 会算出负数。
+		clusterWide, own, oerr := s.cfg.Store.QueueSnapshot(r.Context(), c.ID, visible, s.now())
+		if oerr != nil {
+			s.internalErr(w, r, "capacity", oerr)
+			return
 		}
-		out[c.ID] = vis
+		// 口径：depth / headQueuedForSeconds / scope 一律是**整个集群队列**的事实——串行 lane 下
+		// 你的等待确实取决于所有人的 run，给一个「自己项目内的队首」会让人误判「马上轮到我了」。
+		// run get 的 queuePosition/queueDepth 用**同一定义**（同一集群队列、同一 eff 口径），
+		// 所以两边不会各说一套；但它们是两次独立读，跨调用之间队列一变，数值就可能不同
+		// ——别写成「永远对得上」（这是把「同一定义」说成「恒等」的同一类过断）。
+		// 同一次响应内部才是结构保证：depth 与 yourDepth/byProject 出自同一次候选集读取。
+		// 标识类字段（headRunId/headProject/byProject）只给有权看该项目的人。
+		q := map[string]any{
+			"depth":                clusterWide.Depth,
+			"headQueuedForSeconds": int64(clusterWide.HeadQueuedFor.Seconds()),
+			"scope":                "cluster",
+		}
+		if orgAdmin {
+			q["headRunId"] = clusterWide.HeadRunID
+			q["headProject"] = clusterWide.HeadProject
+		} else if clusterWide.HeadRunID != "" && s.can(r.Context(), sub, clusterWide.HeadProject, auth.ActionReadRun) {
+			q["headRunId"] = clusterWide.HeadRunID
+			q["headProject"] = clusterWide.HeadProject
+		}
+		q["yourDepth"] = own.Depth
+		byProject := map[string]int{}
+		for project, n := range own.ByProject {
+			byProject[project] = n
+		}
+		q["byProject"] = byProject
+		queue[c.ID] = q
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out})
+	s.writeJSON(w, http.StatusOK, map[string]any{"allocations": out, "queue": queue})
 }
 
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {

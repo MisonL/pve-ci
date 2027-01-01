@@ -17,7 +17,7 @@ func TestHotPathQueriesUseIndexes(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{"NextQueued", `SELECT id FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to='' AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?)`, []any{"c1", int64(1)}},
+		{"NextQueued", `SELECT id FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to='' AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?) ORDER BY r.created_at, r.id`, []any{"c1", int64(1)}},
 		{"OverdueQueued", `SELECT id FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to='' AND r.deadline>0 AND r.deadline<=? ORDER BY r.deadline`, []any{"c1", int64(1)}},
 		{"ActiveRunByKey", `SELECT id FROM runs WHERE project=? AND pre_key=? AND flags_json=? AND attached_to='' AND state IN ('queued','running') ORDER BY created_at LIMIT 1`, []any{"p", "k", "{}"}},
 		{"QueuedFollowers", `SELECT id FROM runs WHERE state='queued' AND attached_to<>'' ORDER BY created_at`, nil},

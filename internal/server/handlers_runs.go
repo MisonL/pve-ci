@@ -32,6 +32,39 @@ type submitBody struct {
 	TarSHA    string          `json:"tarSha"`
 	ConfigSHA string          `json:"configSha"`
 	Flags     json.RawMessage `json:"flags,omitempty"`
+	// Priority 是可选的排队优先级（0-maxRunPriority）。用 RawMessage 而不是 int：
+	// int 会把 `"high"`、`1.5` 这类值连同真正的坏 JSON 一起吞进 400 invalid JSON body，
+	// 而语义错误应该是 422 + 明确 code（与本文件其余校验同口径）。
+	Priority json.RawMessage `json:"priority,omitempty"`
+}
+
+// maxRunPriority 与 store 里 eff = priority + 已排队小时数 的封顶一致：超过 10 没有意义，
+// 收下只会让提交者以为自己能插到队首。
+const maxRunPriority = 10
+
+// parsePriority 解析并校验可选的 priority 字段。
+func parsePriority(raw json.RawMessage) (int, string) {
+	if len(raw) == 0 {
+		return 0, ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return 0, "priority must be an integer"
+	}
+	num, ok := v.(json.Number)
+	if !ok {
+		return 0, "priority must be an integer"
+	}
+	i, err := num.Int64()
+	if err != nil {
+		return 0, "priority must be an integer"
+	}
+	if i < 0 || i > maxRunPriority {
+		return 0, fmt.Sprintf("priority must be 0-%d", maxRunPriority)
+	}
+	return int(i), ""
 }
 
 func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +114,11 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 			"tarSha and configSha must be 64-character lowercase hex sha256")
 		return
 	}
+	priority, perr := parsePriority(body.Priority)
+	if perr != "" {
+		s.writeErr(w, http.StatusUnprocessableEntity, "bad_priority", perr)
+		return
+	}
 	if !s.can(r.Context(), sub, body.Project, auth.ActionSubmitRun) {
 		s.auditDenied(r, sub.ID, "submit_run", body.Project)
 		s.writeErr(w, http.StatusForbidden, "forbidden", "submit_run role required")
@@ -109,7 +147,7 @@ func (s *Server) submitRun(w http.ResponseWriter, r *http.Request) {
 	}
 	run, created, err := s.cfg.Worker.Submit(r.Context(), worker.SubmitParams{
 		Project: body.Project, Actor: sub.ID, TarSHA: body.TarSHA, ConfigSHA: body.ConfigSHA,
-		FlagsJSON: flags, IdempotencyKey: key, RequestHash: sha256Hex(raw),
+		FlagsJSON: flags, IdempotencyKey: key, RequestHash: sha256Hex(raw), Priority: priority,
 		Auth: &store.ProjectActor{ProjectID: body.Project, ActorID: sub.ID, OrgAdmin: actorGrantsOrgAdmin(sub)},
 	})
 	switch {
@@ -223,6 +261,8 @@ func runSummary(run *store.Run) map[string]any {
 		// 没有它们就分不清是源码变了还是配置被换过。sha 对 read_run 角色不是秘密
 		// （`config list` 已列出 sha），而原文仍然只在 publish_config 下可见。
 		"tarSha": run.TarSHA, "configSha": run.ConfigSHA,
+		// 提交的优先级要能读回来，否则「我设的到底生效没」只能翻库。
+		"priority": run.Priority,
 	}
 }
 
@@ -232,7 +272,48 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.writeJSON(w, http.StatusOK, runSummary(run))
+	out := runSummary(run)
+	// 排队中的 run 额外给排位与队列长度：一期是串行 lane，提交者最想知道的就是
+	// 「还要等几条」。排位按**整个集群的队列**算——你的等待确实取决于所有人的 run，
+	// 只算自己项目会低估；但这里只给数字，不暴露他人 run 的标识或项目。
+	// 被挂靠成 follower 的 run 不在候选集里（queuedCandidates 排除 attached_to<>''），
+	// 但它等的正是 leader 的那一轮，所以报 leader 的排位与长度；leader 与被删的
+	// 历史链不同，它一定同项目（合并键含 project），可见性已由 runOrErr 覆盖。
+	// 终态 run 不带这两个字段——给个 0 会被读成「排在第 0 位」。
+	// 还有几种同样正常的缺席：该 run 已被 worker 领走但还没落 state（租约未过期不参与
+	// 选取）；以及被挂靠的 run 其 leader **已在跑、已终态但结论还没复制回来、或正处 unreachable**（`settleQueuedFollowers` 对 unreachable 是继续等）——这几种 leader
+	// 都不在候选集里，排位自然无从给出，别把它读成「队列坏了」。
+	// 查询本身失败不能与上述缺席混在一起：那种情况下写 queueStatus=unavailable，
+	// 让调用方看得见「读不到」，而不是把缺席读成正常。
+	if run.State == "queued" {
+		target := run.ID
+		if run.AttachedTo != "" {
+			leader, lerr := s.cfg.Store.GetRun(r.Context(), run.AttachedTo)
+			if lerr != nil {
+				s.logf("queue leader %s of run %s: %v", run.AttachedTo, run.ID, lerr)
+				// leader 读不到时**不能**静默退化成「合法缺席」：那与 follower/被领走
+				// 两种正常语义混在一起，正是本节要消除的误读。
+				// 这条分支没有用例：悬挂的 attached_to 在受支持的写路径下造不出来
+				// （级联删除会连着 follower 一起走），而它兜住的另一件事——瞬态读错误
+				// （busy/IO）——虽可达却没有注入接缝。两者都不编测试，也不把「读不到」
+				// 当「没有」。
+				out["queueStatus"] = "unavailable"
+			} else {
+				target = leader.ID
+			}
+		}
+		// 一次读同时拿到排位与长度：分两次查会让 worker 在两次之间领走一条，
+		// 于是同一份响应可能出现「排第 4 / 共 2 条」。
+		pos, depth, queued, qerr := s.cfg.Store.QueuePosition(r.Context(), run.Cluster, target, s.now())
+		if qerr != nil {
+			s.logf("queue position for %s: %v", run.ID, qerr)
+			out["queueStatus"] = "unavailable"
+		} else if queued {
+			out["queuePosition"] = pos
+			out["queueDepth"] = depth
+		}
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {

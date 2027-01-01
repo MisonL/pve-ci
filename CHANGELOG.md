@@ -1,9 +1,111 @@
 ## [Unreleased]
 
 （此处放已完成、尚未发布的改动。发布时改写成 "## [<version>] - YYYY-MM-DD" 并补一句导语。）
+### Added
+
+- **提交时可以指定排队优先级**：`run submit --priority <0-10>`（默认 0）。此前调度公式里的
+  `priority` 是死输入——服务端提交体没有这个字段，CLI 也没有旗标，所以生产上每条 run 都是 0，
+  想「让事故排查排在 nightly 前面」只能等 aging 一小时一小时磨。越界在客户端与服务端都拒
+  （客户端退 30 并写明范围，服务端 422 `bad_priority`），不静默截断——截断会让人以为填 100
+  能插到队首。**合并路径也一起修了**：提交因输入相同被挂靠成 follower 时，它自己的 `priority`
+  根本不参与选取，`--priority` 于是静默失效；现在把优先级抬到 leader 上（`store.RaisePriority`，
+  只升不降，普通提交不会压低已抬起来的队首；leader 已在执行时不抬，状态条件写在 UPDATE 里）。**兼容性**：这是新增的可选请求字段，不带它时请求体与旧版逐字节一致；打在还没
+  升级的服务端上会被未知字段规则拒成 400 `bad_request`。
+- **队列状态终于能看见了**：一期是串行 lane，但「排了几条、队首是谁、我排第几」此前只能翻库
+  （12-26/12-27 事件里两条 `queue_refused` 是靠审计翻出来的，不是看出来的）。现在
+  `capacity` 多一段 `queue`（每集群深度、队首 run/项目、队首已排时长、按项目分布：
+  `depth`/`headQueuedForSeconds` 是**整个集群**口径并带 `scope:"cluster"`，`yourDepth`/`byProject`
+  才是按你能读的项目裁；两个视图同出一次读，`yourDepth` 不会大于 `depth`），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
+  （被挂靠的 follower 报的是它等的 leader 的排位；终态 run 不带这两个字段，避免 0 被读成「排在第 0 位」），
+  并回显 `priority`。排位与长度取自**同一次读**，不会出现「排第 4 / 共 2 条」这种两次查询
+  夹着状态变化拼出的矛盾数；队列读数失败时响应带 `queueStatus:"unavailable"`，
+  不与「合法缺席」混为一谈。排位与 depth 同按整个集群算——
+  串行 lane 下你的等待确实取决于所有人的 run，只算自己项目会低估；标识类字段（`headRunId`/
+  `headProject`、他人项目名）只在有权读该项目时出现。
+- **`project delete` 有预览了**：`--dry-run` 打印这次会带走多少行（runs / 非终态 run / events /
+  attempts / leases / allocations / tokens / token_issue / ci_configs / source_snapshots /
+  idempotency / members，与 `DeleteProject` 的级联清单逐项对应；被删的项目行本身由 `project`
+  字段点名、不另计数，所以这些字段相加不等于总行数），**一个 DELETE 都不发**。
+  不可逆动作的口径本来就是「预览 → 确认 → 执行」（`reap`、`vm destroy` 都是这个形状），
+  此前这个项目只有后两步。
+- **巡检可以报队列积压**：`pve-ci watch --queue-max-wait <dur>`（默认 0 = 不检查）在队首已排时长
+  超阈值时报 `queue_backlog`。watch 此前只看服务活着没、备份新不新——一次「服务 ready、备份是新的、
+  但没有任何 run 真跑起来」的排队卡死是完全静默的。`/v1/capacity` 要鉴权，所以没给凭据时**跳过并
+  在输出里写 `queueChecked:false`**：不把「没检查」冒充成「队列健康」。
+
+- **补上队列公平性与文档一致性的回归测试**：`internal/store/aging_test.go` 钉住 `NextQueued` 的
+  `eff = Priority + 已排队小时数（上限 10）`——一期是串行 lane（`maxParallel=1`），选错队首就是把
+  别人的回归推后一整轮，而这条公式此前没有任何测试（故障注入验证：去掉 aging 项、去掉上限，
+  两条测试分别变红）。`internal/config/docs_pins_test.go` 钉住 README 的 `go install` 钉版本必须等于
+  `VERSION`、以及 `docs/usage.md` 里必须有一段同时写出 `project delete` 的 `--yes` 与 `--confirm`。
+
+- **`pve-ci logout --offline`：不联网的登出**。在线 `logout` 先要打到服务端才删本地会话，
+  所以控制器失联那天，退休动词拒绝消息给的退路（「先 `pve-ci logout` 清掉保存的会话」）自己就
+  走不通——实测在 server 不可达时它 exit 20、`client.json` 原样留着，机器被永久钉在「server
+  部署」判定上；会话文件损坏时同样卡死（损坏按 server 部署处理是故意的，但在线 logout 在解析
+  那一步就报错）。`--offline` 不做任何网络请求：能解析的会话文件按「本次目标 = 会话所属 server」
+  这一条判据处置，目标不同源时保留（跟在线路径同一个理由：删掉别人那次登录的凭据，只会留下一份
+  活着却拿不到的会话）；文件损坏或读不出时归属无从确认，仍一并清掉并在消息里写明「无法确认属于
+  哪台 server」——那份凭据本来已经不可用（每个读会话的命令都会在同一步失败）。所有分支都明确写
+  「未吊销服务端会话」：它仍会活到自己的 TTL。要立刻作废得等 server 恢复可达——本人先 `pve-ci login`（或持 PAT）
+  再 `pve-ci passwd`（需当前口令；passwd 在鉴权门之后，会话文件刚删、手里没 PAT 时直接跑会 401），
+  或管理员 `user password` / `user disable`（不能停用自己）；改口令与停用都会清掉该账号全部
+  会话并吊销其 PAT。`--offline` 不触碰 PAT（吊销 PAT 用 `token revoke`）。消息不回显两个地址做比较——stderr 过全局脱敏，IP 形式的控制器地址会被统一成
+  `[REDACTED-IP]:端口`，并排打出来只会读成两台一样的机器。**0.1.3 及之前的 CLI 没有 `--offline`**：
+  会是 `flag provided but not defined: -offline` exit 2（发布时若本版定为 0.1.4 可改写成「自 v0.1.4 起」）。
+
+- **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
+  `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
+  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 挂掉、队列
+  停摆一整天）唯一的线索是管理员去翻 `audit --server` 的 `reconcile_failed`，而 `/readyz` 恰恰是没配
+  告警通道时唯一能从机器外面看到的状态面。worker 侧的原因每轮失败刷新、恢复即清空，健康机器上不会
+  挂着过期原因。
+
+### Changed
+
+- **`pve-ci project delete` 现在要确认两样才动手（旧的无确认调用会退 30）**：`--yes`，加上用
+  `--confirm` **逐字重复**同一个项目号（`--yes --confirm <id>`，`<id>` 必须与 `--id` 完全相同）。
+  此前只要手里有 org 管理员 PAT，`--id` 打错一个字符就会真的发出 `DELETE /v1/projects/{id}`，而
+  `store.DeleteProject` 会级联删掉该项目在 `ci.db` 里的 runs / event / lease / vm_allocation /
+  run_attempt / tokens / token_issue / ci_configs / source_snapshots / project_members 等十二张表的行，
+  handler 之后触发快照 GC（无 DB 引用且超过保留期的文件才被删）——一次敲错带走的是另一个项目的
+  整段历史，且没有预览路径。同仓另两个不可逆入口早有门禁（`reap`、`vm destroy` 的
+  `--execute --yes` + 交互终端/调度器角色双门，`cmd/pve-ci/reap_role.go`），这个动词只剩 org-admin
+  一道门，属同类操作防线层级不一致。新门在 `cmd/pve-ci/project_delete_gate.go`，拒绝发生在构造
+  客户端之前（测试断言零请求发出）；`--confirm` 与 `--id` 的比对不做大小写折叠、不去空白。
+  全仓检索（含 `scripts/`、`deploy/`、skill）没有任何 `project delete` 调用点，既有自动化不受影响。
+  **边界要说清**：这道门在 CLI 层，拿 PAT 直接打 API 不受它约束——服务端的确认字段/审批流是二期
+  （spec §19「权限与审计」），代价是一改就要抬契约号。口径写进 `docs/usage.md`、
+  `docs/operations.md` §6 新增第 11 条、`deploy/lxc/acceptance-phase1.md` §7。
+- `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
+  `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
+  （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，
+  或更糟——静默读到陈旧 ledger 却判成通过。用例仍可自己 `t.Setenv("HOME", …)` 覆盖。
 
 ### Fixed
 
+- **队列打平时不再取决于入库顺序**：`NextQueued` 的 SQL 原本没有 `ORDER BY`，选取循环取的是
+  第一个最大值——而提交路径上 `priority` 恒为 0，同一小时内提交的多条 run 有效优先级完全相同，
+  于是「谁先跑」实际由 SQLite 的扫描顺序（= 入库顺序）决定，与先来后到并不等价，也无法复现。
+  现在按 `created_at`（再按 `id`）决胜：`eff` 相同就先来先服务，`eff` 不同仍由优先级/aging 决定
+  （两条测试分别钉住这两点，把「该先跑的」后入库能变红）。同时 `index_test.go` 的代表性查询
+  跟上真实 SQL，索引守卫不再钉一份旧文本。
+
+- **收紧上传扫描的放行判定（对一部分前缀是纵深防御，对另一部分是端到端修复）**：`credential.LooksLikeCredential`
+  是三条「赋值型」规则的二次判定，它的占位符黑名单含 `sample`/`todo`/`dummy` 等常见词——
+  带真前缀但串里有这些词的值会被这个函数判成占位符。现在**已知 token 前缀 + 高熵体一律算
+  凭据**，不看占位符词，并补了词尾下划线/变体后缀这类词边界 `\b` 挡不住的形态（机器评审指出）。
+  口径必须**按前缀分开说**（这里连错过三次：先写成「一律端到端修复」，改口时写成
+  「一律已被直规则拒收」，第三版又把允许下划线的前缀列错、还把「大小写」当成缺口——
+  终审逐条拿 `secretscan.go` 与探针推翻）。按前缀的体部字符类对照表**只有一份**，在
+  `internal/source/secret_prefix_e2e_test.go` 文件头，本条不重抄（重抄正是前面几次出错的形状）。
+  结论：直规则体部允许下划线的前缀，收紧前后都拦得住，本次收口属纵深防御；体部不允许下划线的前缀，
+  连续段被一个下划线截断后直规则不命中，端到端只剩本函数这一层，属真正的端到端修复。
+  大小写不构成缺口（直规则跑在小写化 + Unicode 折叠的视图上）。
+  两层现都有测试钉住：`internal/source/secret_prefix_e2e_test.go` 与
+  `internal/credential/credential_test.go`（摘掉 `prefixShaped` 两处同时变红，已注入验证）。
+  全小写的文档占位符（`ghp_placeholder_token_value…`）
+  仍不算凭据，避免把示例文档整包拒收。该函数此前没有任何测试，现在有表驱动 + 反例。
 - **已退休的 v1 动词不再在工作站上返回陈旧账本**。`refuseV1VerbInServerMode` 的判据此前只有
   「本机 state 目录里同时有 `ci.db` 与 `logs/server.log`」，也就是只有**站在控制器上**才会拒；
   工作站上这些动词照旧读本机那份 v1 残留，还退 0。实测（本机 `~/.local/state/pve-ci/ledger.jsonl`
@@ -57,61 +159,15 @@
   （已核对 CT110 上 `/root/keys` 不存在），所以这一步要持私钥的人做一次。在那之前按
   `docs/operations.md` §2 的口径，备份仍是「未演练」。
 
-### Added
-
-- **补上队列公平性与文档一致性的回归测试**：`internal/store/aging_test.go` 钉住 `NextQueued` 的
-  `eff = Priority + 已排队小时数（上限 10）`——一期是串行 lane（`maxParallel=1`），选错队首就是把
-  别人的回归推后一整轮，而这条公式此前没有任何测试（故障注入验证：去掉 aging 项、去掉上限，
-  两条测试分别变红）。`internal/config/docs_pins_test.go` 钉住 README 的 `go install` 钉版本必须等于
-  `VERSION`、以及 `docs/usage.md` 里必须有一段同时写出 `project delete` 的 `--yes` 与 `--confirm`。
-
-- **`pve-ci logout --offline`：不联网的登出**。在线 `logout` 先要打到服务端才删本地会话，
-  所以控制器失联那天，退休动词拒绝消息给的退路（「先 `pve-ci logout` 清掉保存的会话」）自己就
-  走不通——实测在 server 不可达时它 exit 20、`client.json` 原样留着，机器被永久钉在「server
-  部署」判定上；会话文件损坏时同样卡死（损坏按 server 部署处理是故意的，但在线 logout 在解析
-  那一步就报错）。`--offline` 不做任何网络请求：能解析的会话文件按「本次目标 = 会话所属 server」
-  这一条判据处置，目标不同源时保留（跟在线路径同一个理由：删掉别人那次登录的凭据，只会留下一份
-  活着却拿不到的会话）；文件损坏或读不出时归属无从确认，仍一并清掉并在消息里写明「无法确认属于
-  哪台 server」——那份凭据本来已经不可用（每个读会话的命令都会在同一步失败）。所有分支都明确写
-  「未吊销服务端会话」：它仍会活到自己的 TTL。要立刻作废得等 server 恢复可达——本人先 `pve-ci login`（或持 PAT）
-  再 `pve-ci passwd`（需当前口令；passwd 在鉴权门之后，会话文件刚删、手里没 PAT 时直接跑会 401），
-  或管理员 `user password` / `user disable`（不能停用自己）；改口令与停用都会清掉该账号全部
-  会话并吊销其 PAT。`--offline` 不触碰 PAT（吊销 PAT 用 `token revoke`）。消息不回显两个地址做比较——stderr 过全局脱敏，IP 形式的控制器地址会被统一成
-  `[REDACTED-IP]:端口`，并排打出来只会读成两台一样的机器。**0.1.3 及之前的 CLI 没有 `--offline`**：
-  会是 `flag provided but not defined: -offline` exit 2（发布时若本版定为 0.1.4 可改写成「自 v0.1.4 起」）。
-
-- **降级要能说清坏在哪**：`/healthz`、`/readyz`（以及 `pve-ci info`）在 `degraded:true` 时多带一个
-  `degradedReason`——那次让收敛失败的错误（按仓库统一出口口径脱敏、限长 400 rune），`pve-ci watch` 的
-  `degraded` finding 也把它写进 detail。此前这个布尔值只说「坏了」：真实事故里（宿主 sshd 挂掉、队列
-  停摆一整天）唯一的线索是管理员去翻 `audit --server` 的 `reconcile_failed`，而 `/readyz` 恰恰是没配
-  告警通道时唯一能从机器外面看到的状态面。worker 侧的原因每轮失败刷新、恢复即清空，健康机器上不会
-  挂着过期原因。
-
-### Changed
-
-- **`pve-ci project delete` 现在要确认两样才动手（旧的无确认调用会退 30）**：`--yes`，加上用
-  `--confirm` **逐字重复**同一个项目号（`--yes --confirm <id>`，`<id>` 必须与 `--id` 完全相同）。
-  此前只要手里有 org 管理员 PAT，`--id` 打错一个字符就会真的发出 `DELETE /v1/projects/{id}`，而
-  `store.DeleteProject` 会级联删掉该项目在 `ci.db` 里的 runs / event / lease / vm_allocation /
-  run_attempt / tokens / token_issue / ci_configs / source_snapshots / project_members 等十二张表的行，
-  handler 之后触发快照 GC（无 DB 引用且超过保留期的文件才被删）——一次敲错带走的是另一个项目的
-  整段历史，且没有预览路径。同仓另两个不可逆入口早有门禁（`reap`、`vm destroy` 的
-  `--execute --yes` + 交互终端/调度器角色双门，`cmd/pve-ci/reap_role.go`），这个动词只剩 org-admin
-  一道门，属同类操作防线层级不一致。新门在 `cmd/pve-ci/project_delete_gate.go`，拒绝发生在构造
-  客户端之前（测试断言零请求发出）；`--confirm` 与 `--id` 的比对不做大小写折叠、不去空白。
-  全仓检索（含 `scripts/`、`deploy/`、skill）没有任何 `project delete` 调用点，既有自动化不受影响。
-  **边界要说清**：这道门在 CLI 层，拿 PAT 直接打 API 不受它约束——服务端的确认字段/审批流是二期
-  （spec §19「权限与审计」），代价是一改就要抬契约号。口径写进 `docs/usage.md`、
-  `docs/operations.md` §6 新增第 11 条、`deploy/lxc/acceptance-phase1.md` §7。
-- `cmd/pve-ci` 包补了 `TestMain`：把 `HOME` 指到临时目录并清掉 `PVE_CI_SERVER`/`PVE_CI_TOKEN`/
-  `PVE_CI_CACERT`/`PVE_CI_STATE_DIR`。上面那条收口顺带暴露出本包多处用例继承了开发机的真实会话
-  （日志里能看到 `warning: saved session belongs to …`），同一份测试在 CI 上绿、在有登录态的开发机上红，
-  或更糟——静默读到陈旧 ledger 却判成通过。用例仍可自己 `t.Setenv("HOME", …)` 覆盖。
-
-**契约号仍是 3**：`degradedReason` 是探针响应里**新增**的字段，旧客户端读不到也只是没有这条信息，
-不影响任何既有调用；退休动词的收口与 `logout --offline` 全在客户端侧（skill 新文案提到
-`--offline`，配旧 CLI 时该旗标不存在，会在旗标层 exit 2）。控制器要提供 `degradedReason` 需把服务端升到本版
-（纯二进制替换，schema 不变），但工作站侧的收口不必等控制器。
+**契约号仍是 3**（覆盖本轮收口与排队补齐两批改动）：新增的都是只增不减的响应字段
+（`degradedReason`、`capacity` 的 `queue` 段、`run get` 的 `queuePosition`/`queueDepth`/`queueStatus`、
+`projects/{id}/impact`）与可选请求字段/新旗标（`priority`、`--priority`、
+`project delete --dry-run`、`watch --queue-max-wait`），既有的 `reap`/`vm destroy`/`login`
+形状没动，老客户端读不到新字段只是少一条信息；控制器要提供这些读数需把服务端升到本版
+（纯二进制替换，schema 仍 6），工作站侧不必等控制器。不抬号的代价写在 `docs/usage.md`：
+新 CLI 带 `--priority` 打旧服务端会被未知字段规则拒成 400、`--dry-run` 会 404——都是显式
+失败，不会静默给错数据。skill 侧本次只加了「怎么读队列」的说明，没有新增旧构建不存在的
+旗标，所以 `skill_contract_version` 仍与 `ContractVersion` 成对为 3。
 
 ## [0.1.3] - 2026-12-25
 

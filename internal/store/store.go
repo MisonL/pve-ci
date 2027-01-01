@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -454,7 +455,10 @@ func (s *Store) AttachRun(ctx context.Context, followerID, leaderID string) erro
 	if seen[followerID] {
 		return ErrStateConflict
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to=''
+	// follower 必须还在排队：Submit 建 run 与挂靠之间，worker 可能已经把这条 run 领走开跑，
+	// 那时再挂成 follower 会让它既自己跑完、又被当作 leader 的复制对象（重复执行）。
+	// 挂不上就按独立 run 继续，交给调用方收敛。
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET attached_to=? WHERE id=? AND attached_to='' AND state='queued'
 		AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state IN ('queued','running') AND attached_to='')`, root, followerID, root)
 	if err != nil {
 		return err
@@ -585,29 +589,166 @@ func (s *Store) CancelRequested(ctx context.Context, id string) (bool, error) {
 	return v != 0, err
 }
 
-// NextQueued returns the highest effective-priority queued leader.
-func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
-	// 排除仍有未过期租约的 queued run：崩溃可能在 ClaimLease 与 queued→running 之间，
-	// 其长 TTL 租约若仍参与选取会堵住整个队列（ErrLeaseBusy → 本轮空转，反复到租约过期）。
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runCols+` FROM runs r WHERE r.cluster=? AND r.state='queued' AND r.attached_to=''
-		 AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?)`,
-		cluster, now.UnixNano())
+// effectivePriority 是排队选取的唯一公式：eff = priority + 已排队小时数，封顶 10。
+// NextQueued / QueueStats / QueuePosition 必须共用它，否则「统计说有 3 条、调度只认 2 条」
+// 这类不一致会在两个读法各自演化后出现。
+func effectivePriority(priority int, created, now time.Time) int {
+	eff := priority + int(now.Sub(created)/time.Hour)
+	if eff > 10 {
+		return 10
+	}
+	return eff
+}
+
+// queuedCandidates 取出某集群当前参与排队选取的 leader（与 NextQueued 同一套过滤条件），
+// 按 created_at、id 升序返回——eff 打平时「更旧的先走」由这个顺序保证。
+// projects 为 nil 表示不限项目；空切片表示一个都不取（非组织管理员看不到任何项目时）。
+func (s *Store) queuedCandidates(ctx context.Context, cluster string, projects []string, now time.Time) ([]*Run, error) {
+	const base = `SELECT ` + runCols + ` FROM runs r
+		 WHERE r.cluster=? AND r.state='queued' AND r.attached_to=''
+		 AND NOT EXISTS (SELECT 1 FROM lease l WHERE l.kind='run' AND l.resource=r.id AND l.active=1 AND l.expires_at>?)`
+	var args []any
+	args = append(args, cluster, now.UnixNano())
+	sqlText := base
+	if projects != nil {
+		if len(projects) == 0 {
+			return nil, nil
+		}
+		ph := strings.Repeat("?,", len(projects))
+		sqlText = base + " AND r.project IN (" + strings.TrimSuffix(ph, ",") + ")"
+		for _, p := range projects {
+			args = append(args, p)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, sqlText+" ORDER BY r.created_at, r.id", args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		r, serr := scanRun(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// QueueOverview 是队列的只读概览（容量视图用）。HeadRunID 为空表示队列是空的。
+type QueueOverview struct {
+	Depth         int            `json:"depth"`
+	HeadRunID     string         `json:"headRunId,omitempty"`
+	HeadProject   string         `json:"headProject,omitempty"`
+	HeadQueuedFor time.Duration  `json:"headQueuedForNanos"`
+	ByProject     map[string]int `json:"byProject"`
+}
+
+// queueOverview 从一组候选算出概览（长度、队首、队首已排多久、按项目分布）。
+// 队首口径与 NextQueued 一致：eff 高者在前，打平时取更旧的（候选集已按 created_at,id 升序，
+// 严格 `>` 保证先出现的胜出）。QueueStats 与 QueueSnapshot 共用它，避免两个读法各自演化。
+func queueOverview(cands []*Run, now time.Time) QueueOverview {
+	ov := QueueOverview{Depth: len(cands), ByProject: map[string]int{}}
+	best, bestEff := -1, -1<<31
+	for i, r := range cands {
+		ov.ByProject[r.Project]++
+		if eff := effectivePriority(r.Priority, r.CreatedAt, now); eff > bestEff {
+			best, bestEff = i, eff
+		}
+	}
+	if best >= 0 {
+		h := cands[best]
+		ov.HeadRunID, ov.HeadProject = h.ID, h.Project
+		ov.HeadQueuedFor = now.Sub(h.CreatedAt).Truncate(time.Second)
+	}
+	return ov
+}
+
+// QueueStats 返回某集群（可限定项目集合）的排队概览：长度、队首、队首已排多久、按项目分布。
+func (s *Store) QueueStats(ctx context.Context, cluster string, projects []string, now time.Time) (QueueOverview, error) {
+	cands, err := s.queuedCandidates(ctx, cluster, projects, now)
+	if err != nil {
+		return QueueOverview{}, err
+	}
+	return queueOverview(cands, now), nil
+}
+
+// QueueSnapshot 用**一次**候选集读取同时给出集群视图与「可见项目」视图。
+// capacity 需要这两个视图；分两次读时，两次之间有新提交入队就会在同一份响应里出现
+// yourDepth > depth，读者据此做的推演（集群减去自己项目）会算出负数——这与 getRun
+// 的「排第 4 / 共 2 条」是同一种病。可见集过滤在内存里做，不改队首口径：
+// 集群视图的队首始终是全队列的队首（串行 lane 下你等的就是它）。
+func (s *Store) QueueSnapshot(ctx context.Context, cluster string, visible []string, now time.Time) (QueueOverview, QueueOverview, error) {
+	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
+	if err != nil {
+		return QueueOverview{}, QueueOverview{}, err
+	}
+	clusterWide := queueOverview(cands, now)
+	if visible == nil {
+		return clusterWide, clusterWide, nil
+	}
+	allowed := make(map[string]bool, len(visible))
+	for _, p := range visible {
+		allowed[p] = true
+	}
+	own := make([]*Run, 0, len(cands))
+	for _, r := range cands {
+		if allowed[r.Project] {
+			own = append(own, r)
+		}
+	}
+	return clusterWide, queueOverview(own, now), nil
+}
+
+// QueuePosition 返回某 run 在本集群队列里的排位（1 起）、它所在队列的长度、以及它是否真的在排队。
+// 排名口径与 NextQueued 完全一致（eff 高者在前，打平时 created_at/id 靠前者优先）。
+//
+// 排位与长度**必须来自同一次候选集读取**：分成两次查时，worker 可以在两次之间领走一条，
+// 同一份响应就会出现「排第 4 / 共 2 条」这种自相矛盾的数。长度按不受项目限制的集群队列算
+// （与 getRun 的对外口径一致），调用方要按可见项目另算深度请改用 QueueStats。
+func (s *Store) QueuePosition(ctx context.Context, cluster, runID string, now time.Time) (int, int, bool, error) {
+	if faults.Enabled("queue_read_fail") {
+		return 0, 0, false, errors.New("store: injected queue read failure")
+	}
+	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	// 先按选取顺序排一遍：稳定排序保留 created_at 升序这个既有次序。
+	type ranked struct {
+		run *Run
+		eff int
+	}
+	list := make([]ranked, 0, len(cands))
+	for _, r := range cands {
+		list = append(list, ranked{run: r, eff: effectivePriority(r.Priority, r.CreatedAt, now)})
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].eff > list[j].eff })
+	for i, it := range list {
+		if it.run.ID == runID {
+			return i + 1, len(list), true, nil
+		}
+	}
+	return 0, len(list), false, nil
+}
+
+// NextQueued returns the highest effective-priority queued leader.
+// 有效优先级打平时按「排队更久的先走」决胜（ORDER BY created_at，再按 id 收尾保证
+// 同一纳秒也确定）：SQL 无序时选取循环取的是第一个最大值，等于让入库顺序决定谁先跑，
+// 而在此之前服务端提交路径上 priority 恒为 0、同一小时内的 run 有效优先级完全相同。
+// 排序只在 eff 相同时生效——按 created_at 直接取队首会让优先级失效。
+func (s *Store) NextQueued(ctx context.Context, cluster string, now time.Time) (*Run, error) {
+	// 排除仍有未过期租约的 queued run：崩溃可能在 ClaimLease 与 queued→running 之间，
+	// 其长 TTL 租约若仍参与选取会堵住整个队列（ErrLeaseBusy → 本轮空转，反复到租约过期）。
+	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
+	if err != nil {
+		return nil, err
+	}
 	var best *Run
 	bestEff := -1 << 31
-	for rows.Next() {
-		r, err := scanRun(rows)
-		if err != nil {
-			return nil, err
-		}
-		eff := r.Priority + int(now.Sub(r.CreatedAt)/time.Hour)
-		if eff > 10 {
-			eff = 10
-		}
+	for _, r := range cands {
+		eff := effectivePriority(r.Priority, r.CreatedAt, now)
 		r.EffectivePriority = eff
 		if eff > bestEff {
 			best, bestEff = r, eff
@@ -1249,6 +1390,132 @@ var ErrProjectHeld = errors.New("store: project still holds active VM allocation
 // DeleteProject 在同一事务里清掉所有 project 级数据：成员、令牌、配置、快照、幂等键、
 // run 及其事件/attempt/租约/已释放分配。同名重建的项目不会继承旧证据或旧凭据。
 // 审计表 audit_log 是全局追加-only 记录（trigger 禁止删除），不在清理范围。
+// ProjectImpact 是删除项目前的只读预览：逐张表数出「这次会带走多少行」，
+// 表清单与下面 DeleteProject 的级联完全对应（多一张少一张都会让预览骗人）。
+type ProjectImpact struct {
+	Project         string `json:"project"`
+	Runs            int    `json:"runs"`
+	NonTerminalRuns int    `json:"nonTerminalRuns"`
+	Events          int    `json:"events"`
+	RunAttempts     int    `json:"runAttempts"`
+	Leases          int    `json:"leases"`
+	Allocations     int    `json:"allocations"`
+	Tokens          int    `json:"tokens"`
+	TokenIssue      int    `json:"tokenIssue"`
+	CIConfigs       int    `json:"ciConfigs"`
+	SourceSnapshots int    `json:"sourceSnapshots"`
+	IdempotencyKeys int    `json:"idempotencyKeys"`
+	Members         int    `json:"members"`
+}
+
+// 一次往返拿全部计数：这些 count 都是走 runs(project)/event(run_id) 一类既有索引的子查询。
+const projectImpactSQL = `
+SELECT 'project', 1
+UNION ALL SELECT 'runs', COUNT(*) FROM runs WHERE project=?
+UNION ALL SELECT 'non_terminal', COUNT(*) FROM runs WHERE project=? AND state<>'done'
+UNION ALL SELECT 'events', COUNT(*) FROM event WHERE run_id IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'attempts', COUNT(*) FROM run_attempt WHERE run_id IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'leases', COUNT(*) FROM lease WHERE kind='run' AND resource IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'allocations', COUNT(*) FROM vm_allocation WHERE run_id IN (SELECT id FROM runs WHERE project=?)
+UNION ALL SELECT 'tokens', COUNT(*) FROM tokens WHERE project_id=?
+UNION ALL SELECT 'token_issue', COUNT(*) FROM token_issue WHERE project_id=?
+UNION ALL SELECT 'configs', COUNT(*) FROM ci_configs WHERE project=?
+UNION ALL SELECT 'snapshots', COUNT(*) FROM source_snapshots WHERE project=?
+UNION ALL SELECT 'idempotency', COUNT(*) FROM idempotency_key WHERE project_id=?
+UNION ALL SELECT 'members', COUNT(*) FROM project_members WHERE project_id=?`
+
+func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, error) {
+	// 存在性检查与全部计数必须在**同一个事务**里：分两次读时，并发删除可以在
+	// 「项目还在」与「数完了 0 行」之间提交，接口就会对一个已不存在的项目返回
+	// 全零预览——看起来像「这个项目没有历史」，而不是「项目已经没了」。
+	// 本库 DSN（见 open()）带 `_txlock=immediate`，所以 BeginTx 发出的是 BEGIN IMMEDIATE：
+	// 事务一开始就拿写锁，并发的 DeleteProject 被挡到本事务结束（争用不过 busy_timeout
+	// 就显式报错），一致快照与写互斥同时成立，不靠「deferred 首读定快照」这种弱性质。
+	// 注意：这里刻意不用 TxOptions{ReadOnly:true}——modernc.org/sqlite 接受该选项
+	// 但**并不阻止**事务内写入（实测写语句照样成功），拿它当保证是假的；
+	// 本事务只跑 SELECT 是由代码本身约束的。
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ProjectImpact{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var one int
+	if gerr := tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE id=?`, id).Scan(&one); gerr != nil {
+		if errors.Is(gerr, sql.ErrNoRows) {
+			return ProjectImpact{}, ErrNotFound
+		}
+		return ProjectImpact{}, gerr
+	}
+	imp := ProjectImpact{Project: id}
+	rows, err := tx.QueryContext(ctx, projectImpactSQL, id, id, id, id, id, id, id, id, id, id, id, id)
+	if err != nil {
+		return ProjectImpact{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var n int
+		if err := rows.Scan(&key, &n); err != nil {
+			return ProjectImpact{}, err
+		}
+		switch key {
+		case "project":
+			// 就是被删的那一行 projects 本身；Project 字段已点名，这里不另设计数
+		case "runs":
+			imp.Runs = n
+		case "non_terminal":
+			imp.NonTerminalRuns = n
+		case "events":
+			imp.Events = n
+		case "attempts":
+			imp.RunAttempts = n
+		case "leases":
+			imp.Leases = n
+		case "allocations":
+			imp.Allocations = n
+		case "tokens":
+			imp.Tokens = n
+		case "token_issue":
+			imp.TokenIssue = n
+		case "configs":
+			imp.CIConfigs = n
+		case "snapshots":
+			imp.SourceSnapshots = n
+		case "idempotency":
+			imp.IdempotencyKeys = n
+		case "members":
+			imp.Members = n
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return ProjectImpact{}, rerr
+	}
+	return imp, tx.Commit()
+}
+
+// RaisePriority 只把优先级往上抬（取 max），不会压低已有值，且只对还在排队的 run 生效。
+// 用于请求合并：后到的更高优先级提交会挂靠成 follower，它自己的 priority 不参与选取，
+// 所以必须抬到 leader 上，否则「抬优先级」在合并路径上是静默失效的。
+// 状态条件写在 UPDATE 里而不是交给调用方判断：调用方读到的 leader 快照与这条 UPDATE
+// 之间，worker 可以把它领走开跑——那时改 priority 既不影响选取，又会让 run get 回显一个
+// 对调度无效的数。抢输了就什么也不改，并且不报错：那一轮已经开始，优先级无从生效，
+// 把一次成功的提交报成失败才是更糟的结果。
+func (s *Store) RaisePriority(ctx context.Context, runID string, prio int) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET priority=? WHERE id=? AND priority<? AND state='queued'`, prio, runID, prio)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	if _, gerr := s.GetRun(ctx, runID); gerr != nil {
+		return gerr
+	}
+	return nil // 已有值不低于它：只升不降
+}
+
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

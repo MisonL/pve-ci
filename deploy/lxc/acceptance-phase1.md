@@ -354,7 +354,7 @@ tar，并写明 server 模式不应用 `repoDir`。v1 本地流程（`dist/pve-c
 | 风险 | 现状 | 补偿措施 | 什么时候必须重新评审 |
 | --- | --- | --- | --- |
 | 单控制器、单 SQLite，无热备 | 控制器进程或 LXC 挂了 CI 就停 | 每日备份集 + 定期恢复演练（§5、`restore-drill.sh`） | 需要多集群或跨机房时（二期） |
-| 串行 lane（一期 `maxParallel=1`） | 一个长 run 拖住整条队列；无优先级与公平调度 | 外部 cron/CI 控制提交节奏；`--queue-deadline` 给排队上限 | 出现"排队时间影响交付"的实际投诉 |
+| 串行 lane（一期 `maxParallel=1`） | 一个长 run 拖住整条队列；有优先级与先来先服务（见 §11 与 `docs/usage.md`），但**没有按项目的公平份额与配额**，任何 `submit_run` 角色都能提交 `--priority 10` 把别人推后 | 外部 cron/CI 控制提交节奏；`--queue-deadline` 给排队上限；`capacity`/`run get` 的队列读数与 `watch --queue-max-wait` 让积压可见 | 出现"排队时间影响交付"的实际投诉（生产已有 3 例 `queue_refused`，见 §11；公平份额与配额本身排二期） |
 | 一期没有内置调度器 | 夜间回归靠外部触发，触发链不在本仓库保证范围内 | `deploy/scheduler/` 的 v1 链路可复用；文档明确写"由外部调度" | 需要内置调度/优先级时（二期） |
 | 构建机走 `lan` 模式且自身防火墙关闭 | 共享开发机在局域网内可被 SSH/RDP；构建 key 与每轮独立目录只降低互相污染 | 测试 VM 单独隔离网段（`vmbr-ci`/`198.51.100.0/24`，默认无出站）；每轮 `net-gateway` + `egress-blocked` 断言实测 | 构建机换到非受控网络，或需要多租户构建 |
 | 网关/宿主规则被改动即失去隔离 | 隔离依赖宿主 nftables 与网关转发配置，不是构建机能自证的 | 每轮 run 的 `egress-blocked` 断言；网络资产入仓库（`deploy/network/`）由 `TestNetworkAssetsContract` 固定 | 有人绕过仓库改宿主配置 |
@@ -451,3 +451,104 @@ sudo AGE_KEY=/root/keys/pve-ci-backup.age bash /usr/local/lib/pve-ci/restore-dri
 判据见 §8 的 §5 行：退 0、打印 `hmacFingerprint matches backup set record`、服务自动复位、
 `/readyz` 正常、旧现场留在 `/var/lib/pve-ci.pre-restore-*`。按 `docs/operations.md` §2 的口径
 「没演练过的备份按没有备份处理」，在这条补齐之前，本节只证明备份**产出**健康，不证明**恢复**可用。
+
+---
+
+## 11. 生产排队与长尾取数（`hello-win`，2027-01-01 复核）
+
+`docs/operations.md` §3 的容量数字出自这里，命令与口径留痕（全部只读，`sqlite3 -readonly`
+以 `pve-ci` 身份跑，不改状态目录、不停服务）：
+
+```sh
+# 在 CT110 上（宿主侧 `pct exec 110 -- …` 进入；注意它不读 profile，PATH 里没有
+# /usr/local/bin——跑 sqlite3 无妨，跑 pve-ci 要写全路径或改用 `pct exec 110 -- sh -lc '…'`，
+# 否则报 lxc_attach_run_command: No such file or directory）
+# 0) 前置：必须没有正在跑的 run，否则下面的样本会漏掉它（本节上一版就是这么差了一条）
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select count(*) from runs where state not in ('done');"      # 期望 0
+# 1) 总量与分布（注意：这里没有 failureClass 的行不等于「验证通过」，见下方口径）
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select coalesce(json_extract(verdict_json,'$.failureClass'),'NONE'), count(*)
+     from runs group by 1 order by 2 desc;"
+# 2) 执行时长样本（分钟），排序后自己取秩
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select (finished_at-started_at)/60000000000.0 from runs
+     where state='done' and started_at>0 and finished_at>started_at order by 1;"
+# 3) 长尾与拒绝（阈值单位是分钟，与第 2 条同一列；>30 即超过 30 分钟）
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select datetime(created_at/1000000000,'unixepoch'), substr(id,1,22),
+          coalesce(json_extract(verdict_json,'$.failureClass'),'NONE')
+     from runs where (finished_at>started_at and started_at>0
+            and (finished_at-started_at)/60000000000.0>30)
+        or json_extract(verdict_json,'$.failureClass')='queue_refused' order by created_at;"
+```
+
+读到的事实（2027-01-01 全量复核，前置检查为 0 条非终态）：54 条 run 全部到达终态；
+50 条有执行时长，**最近秩**口径下 p50 2.7 分钟、p90 3.5 分钟、p95 11.8 分钟；
+最长的三条是 **125.9 / 12.7 / 11.8 分钟**——125.9 那条是 12-17 演练中被 abort 的（唯一超过 30 分钟者），
+**排除它之后的最差一轮是 12.7 分钟**（不是 p95 的 11.8，两者是不同统计量，引用时别互换）；
+`queue_refused` 共 3 条
+（12-17 演练 1 条，12-26 与 12-27 事件窗口各 1 条）。failureClass 分布：NONE 24、
+infra_failed 8、build_failed 5、aborted 4、test_timeout 3、queue_refused 3、
+build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 54）。
+
+口径说明（别把这些数字当结论用错）：
+
+- **NONE 不等于「验证通过」**：它是「verdict 里没写 failureClass」的行。54 条里有 4 条
+  `started_at=0`（3 条 `queue_refused` 加一条 12-17 的重放行 `20261217T065208-hellowin-e78a`，
+  其 verdict `force=true`、`action` 为空、`runId` 指向另一条 run），所以时长样本是 50 而不是 54；
+  要「真正的 pass」得另按 verdict 结论字段核，不能拿 24 当量。
+- **百分位必须把 n 和算法一起写**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批 50 条
+  换成线性插值是 p90 3.67；把 12-31 那条夜间 run 摘掉（该样本时长 3.54 分钟，n=49）则是最近秩 4.84 / 线性 3.80——
+  四个数都来自同一份时长列，只是 n 与取法不同。本节上一版的毛病正是只给了数没给口径：
+  它记的 p50/p90（2.7/3.5）与「50 条 + 最近秩」完全吻合，说明当时读到的就是 50 条样本，
+  而样本数被抄成 49、run 总数被抄成 53——两个计数各少一条，读者无从判断哪个数不可信。
+- 分母是**这台控制器上跑过的全部 run**，含验收演练与负向矩阵，不是纯夜间回归；
+  p50/p90 因此偏「真实回归」，长尾那条来自演练而不是常规负载。
+- `created_at`/`started_at`/`finished_at` 存的是纳秒，换算 Unix 秒要除以 1e9、
+  换算分钟要除以 6e10（本节第 2、3 条同一列，别把 30 分钟写成 1800）；
+  容器时区是 UTC，`datetime(...)` 出来就是 UTC。
+- 排队时长与 `queue_refused` 的判据来自 `verdict_json`，不是 `flags_json`。
+- 上面几条对 `verdict_json` 用 `json_extract`：若库里有一行是非 NULL 的非法 JSON，
+  整条查询会以 `malformed JSON` 失败（rc=1）而不是跳过那行。真撞到就按数据异常排查，
+  别把它读成「没有数据」。
+- 这一节只证明「长尾存在且能被发现」；把队列读数变成运维可见的动作在
+  `docs/operations.md` §3 与 §5，公平份额与配额本身仍是二期。
+
+## 12. 新 CLI 打旧服务端：兼容性实测（2027-01-01，本地真 0.1.3 二进制）
+
+`docs/usage.md` 与 CHANGELOG 里「新 CLI 打在没升级的服务端上会显式失败、不会静默给错数据」
+此前只有单测支撑。本轮用**真正的 v0.1.3 二进制**（commit `a638773`，本地构建）起一个服务端，
+把三条路径各跑一遍。环境是本机临时 HOME 沙箱，**不是生产控制器**：结论只说明「旧服务端会怎么答」，
+不涉及生产数据，也不构成对生产的一次验收。
+
+搭建（用完即删，全程不碰真机状态目录）：
+
+1. `git worktree add --detach <dir> v0.1.3`，`go build -o <tmp>/pve-ci-013 ./cmd/pve-ci`。
+2. 配置直接取 `deploy/lxc/config.example.json`，把 `mirrorRoot`/`identityFile`/`knownHosts`/
+   `build.windowsCI.*` 指向临时目录、`addr` 指 127.0.0.1、TLS 留空走明文 HTTP。
+   0.1.3 的 server 模式必需 `mirrorRoot` 与 `build.windowsCI`（`cmd/pve-ci/server_cmd.go:69-72`、`:123`）。
+   **别照内层 `Config` 结构判断「配置读不进来」**：`queueDeadline`/`build` 在 `Config` 上是
+   `json:"-"`，但 JSON 实际走的是 `jsonConfig` DTO（`internal/config/config.go:141-157` 显式声明
+   `queueDeadline` 与 `build.windowsCI`），照 example 补全就能起来。
+3. `pve-ci-013 server migrate` → `schema=6`。若先前有一次失败启动留下 `ci.db`，migrate 会**拒绝**
+   铸造新的 HMAC key（fail-closed，与 §10 的口径一致），清空 state 目录重来即可。
+4. `user add --offline` 必须在服务端**停着**时跑（运行中的 server 持写锁，会报
+   `lease held by pid …`）。起来后用本分支 CLI `login --server http://127.0.0.1:<port> --name <u>`。
+
+实测（客户端 = 待发布版本）：
+
+| 命令 | 旧服务端的答复 | 客户端退出码与行为 |
+| --- | --- | --- |
+| `watch --queue-max-wait 1m` | `capacity` 200，但响应里**没有 `queue` 段** | 20；发现项 `queue_check_failed`，detail 明写「服务端版本可能过旧」，`queueChecked:false`——不冒充健康 |
+| `run submit --priority 5` | 400 `bad_request: invalid JSON body`（未知字段规则触发） | 30；**旧报文不点名是哪个字段**，用户看不出是 `priority` |
+| `project delete --id p1 --dry-run` | 404 `page not found` | 30；只发出一次预览读，**没有发 DELETE** |
+
+「没有发 DELETE」不是从服务端日志推的——0.1.3 的 server 不打请求日志，空日志等于没有证据。
+改用一个记录请求方法的本地一次性 HTTP 端点抓实际报文：`--dry-run` 一轮只收到
+`GET /v1/projects/p1/impact`；补上 `--yes --confirm p1` 才收到 `DELETE /v1/projects/p1`。
+顺带记一条会话隔离行为：saved session 属于另一 origin 时，CLI 先警告
+`not sending its credentials.`（原文如此：复数、带句号）再匿名发请求，不会把凭据带到别的地址去。
+
+边界：本节验的是「旧服务端 + 新客户端」的失败形态。生产 0.1.3 上**没有**跑这些命令——
+`run submit`/`project delete` 会写状态，属生产变更，需另行授权。

@@ -544,6 +544,7 @@ func runProject(args []string) int {
 		id := fs.String("id", "", "project id")
 		yes := fs.Bool("yes", false, "确认执行不可逆删除")
 		confirm := fs.String("confirm", "", "逐字重复要删除的项目号")
+		dryRun := fs.Bool("dry-run", false, "只打印这次会带走多少行，不删除")
 		server := fs.String("server", "", "")
 		pat := patFlag(fs)
 		cacert := fs.String("cacert", "", "")
@@ -554,6 +555,22 @@ func runProject(args []string) int {
 		if *id == "" {
 			eprintln("project delete: --id required")
 			return 30
+		}
+		// 预览是纯读，走在确认门之前：它不破坏任何东西，而「先看清楚会带走多少行」正是
+		// 不可逆动作该有的第一步（reap / vm destroy 同样是预览 → 确认 → 执行）。
+		if *dryRun {
+			pc, _, perr2 := newClient(server, cacert, pat)
+			if perr2 != nil {
+				eprintln(perr2)
+				return 30
+			}
+			b, ierr := pc.ProjectImpact(context.Background(), *id)
+			if ierr != nil {
+				eprintln("project delete:", ierr)
+				return serverErrorExit(ierr)
+			}
+			eprintf("project delete: preview for %s (nothing deleted)\n", *id)
+			return printJSON(b)
 		}
 		// 确认门在任何客户端构造与请求之前：删错项目的代价是整段历史，
 		// 不能把「忘了带旗标」变成一次已经发出去的 DELETE。
@@ -1048,6 +1065,7 @@ func runRemoteRun(args []string) int {
 	outFile := fs.String("out", "-", "artifact output path")
 	limit := fs.Int("limit", 0, "run list: 只看最近 N 条（服务端上限 200）")
 	offset := fs.Int("offset", 0, "run list: 跳过前 N 条（配合 --limit 翻页；排序按创建时间倒序 + 入库序）")
+	priority := fs.Int("priority", 0, "run submit: 排队优先级 0-10（默认 0；服务端按 eff = priority + 已排队小时数 取队首，上限 10）")
 	timeout := fs.Duration("timeout", defaultWaitTimeout, "总超时：客户端在此时长内轮询 /wait，服务端单次最多等待 2 分钟")
 	fs.Bool("json", false, "输出 JSON（logs/artifacts 是流式字节，不适用）")
 	fs.Parse(rest)
@@ -1065,6 +1083,12 @@ func runRemoteRun(args []string) int {
 	}
 	if verb == "submit" && (*project == "" || *tarSHA == "" || *configSHA == "") {
 		eprintln("run submit: --project, --tar-sha and --config-sha required")
+		return 30
+	}
+	// 越界在本地就拒：服务端 eff 封顶 10，填 100 并不会更靠前，静默收下只会让人误以为
+	// 自己拿到了最高优先级（省一次往返，也把范围写在错误消息里）。
+	if verb == "submit" && flagWasSet(fs, "priority") && (*priority < 0 || *priority > 10) {
+		eprintf("run submit: --priority 必须在 0-10（服务端 eff = priority + 已排队小时数，上限 10），收到 %d\n", *priority)
 		return 30
 	}
 	if verb == "logs" && *step == "" {
@@ -1109,7 +1133,7 @@ func runRemoteRun(args []string) int {
 			key = randomIdem()
 		}
 		ref, err := c.SubmitRun(ctx, *project, *tarSHA, *configSHA,
-			remoteSubmitFlags(*force, *keepOnFailure, *noDestroy, *coalesce), key)
+			remoteSubmitFlags(*force, *keepOnFailure, *noDestroy, *coalesce), key, *priority)
 		if err != nil {
 			eprintln("run submit:", err)
 			return serverErrorExit(err)
@@ -1243,7 +1267,7 @@ func runRemoteRun(args []string) int {
 // （共用解析），但设置了本动词不认识的旗标必须报错退出：`run cancel --no-destroy`
 // 以前被静默接受，用户会以为失败现场被保留了。
 var remoteRunFlags = map[string][]string{
-	"submit":    {"server", "token", "cacert", "project", "tar-sha", "config-sha", "force", "keep-on-failure", "no-destroy", "coalesce", "idempotency-key", "json"},
+	"submit":    {"server", "token", "cacert", "project", "tar-sha", "config-sha", "force", "keep-on-failure", "no-destroy", "coalesce", "idempotency-key", "priority", "json"},
 	"list":      {"server", "token", "cacert", "project", "limit", "offset", "json"},
 	"get":       {"server", "token", "cacert", "run-id", "json"},
 	"wait":      {"server", "token", "cacert", "run-id", "timeout", "json"},

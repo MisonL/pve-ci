@@ -47,10 +47,23 @@ maintainer/admin 有）。
 vm_allocation / run_attempt / tokens / ci_configs / source_snapshots 等，完整清单见
 `internal/store` 的 `DeleteProject`），handler 之后还会触发快照 GC：保留期按快照文件**自身的
 mtime** 计、不按删除时刻起算——删除时已超窗且无 DB 引用的文件当次即回收，没超窗的才留到超窗后被收，
-所以删项目不等于有一段以删除时刻起算的恢复宽限期。没有预览路径。所以 CLI 要求两样东西齐了才发这个请求：`--yes`，以及用 `--confirm` **逐字重复**同一个
-项目号（`--yes --confirm <id>` 里的 `<id>` 必须与 `--id` 完全相同，大小写与空白都算）。删除前先
-`pve-ci run list --project <id>` 核对目标。这道门在 CLI 层：直接调 `DELETE /v1/projects/{id}` 不受它
-约束（服务端侧的确认/审批属二期，见 `docs/operations.md` §6）。
+所以删项目不等于有一段以删除时刻起算的恢复宽限期。
+
+按「预览 → 确认 → 执行」三步走：
+
+1. `pve-ci project delete --id <id> --dry-run` 打印这次会带走多少行（按 `DeleteProject`
+   级联的每张子表分别计数，与代码里的级联清单逐项对应；被删的项目行本身由输出里的
+   `project` 字段点名，不另计一个 1，所以**别把这些字段相加当总行数**），
+   **一个 DELETE 都不发**，也不需要 `--yes`/`--confirm`。
+2. `pve-ci run list --project <id>` 核对确实是该项目（预览只给数字，不给内容）。
+3. `pve-ci project delete --id <id> --yes --confirm <同一个项目号>` 才真的执行——`--confirm`
+   里的 `<id>` 必须与 `--id` 逐字相同（大小写与空白都算）。
+
+这道确认门在 CLI 层：直接调 `DELETE /v1/projects/{id}` 不受它约束（服务端侧的确认字段/审批流属
+二期，见 `docs/operations.md` §6）。
+
+预览读的是新的 `GET /v1/projects/{id}/impact`。打在还没升级的服务端上会 404，CLI 以 30 退出，
+**并且不会接着发 DELETE**——「读不到预览」不等于「没有东西要删」。
 
 ## 2 接入一个新项目
 
@@ -167,8 +180,44 @@ pve-ci run events --run-id <id>                          # 事件流（含状态
 pve-ci run logs --run-id <id> --step <step-id>           # 服务端已脱敏的步骤日志
 pve-ci run artifacts --run-id <id> --out /tmp/a.tar      # 归档 tar（每份 run 一份）
 pve-ci run cancel --run-id <id>                          # 发取消请求，结论由 run wait/get 反映
-pve-ci capacity                                          # 水位与在跑的分配
+pve-ci capacity                                          # 水位与在跑的分配 + 队列概览（深度/队首已排时长）
 ```
+
+排队相关的几点口径：
+
+- **`run submit --priority <0-10>`**（可选，默认 0）：服务端取队首的公式是
+  `eff = priority + 已排队小时数`，封顶 10；所以 10 并不会"插到最前"，只是不再被 aging 追平。
+  越界在客户端退 30、服务端 422 `bad_priority`（都不静默截断）。**合并路径也有效**：提交因输入
+  相同被挂靠成 follower 时（`attachedTo` 非空），你的优先级会抬到队首那条 leader 上（只升不降）——
+  否则 `--priority` 在合并场景里静默失效。**leader 已经在执行时不抬**：那一轮已经开始，
+  priority 不再参与选取，抬上去只会让 `run get` 显示一个对调度无效的数。
+  状态条件写在 `RaisePriority` 的 UPDATE 里，所以「读 leader 快照」与「落笔抬升」之间的
+  竞态已消除；只剩一条更窄的窗——leader 已被领走但还没从 queued 落成 running 时，
+  仍可能抬到一条即将开跑的 run 上，那条 priority 同样不参与本轮选取（无害，只是回显的数
+  对已开始的这轮不起作用）。**兼容性**：这是本版本新增的请求字段，不带它时请求体
+  与旧版逐字节一致；打在还没升级的服务端上会被未知字段规则拒成 400 `bad_request`
+  （实测旧服务端回的是通用报文 `invalid JSON body`，**不点名** `priority`，见
+  `deploy/lxc/acceptance-phase1.md` §12）。
+- **eff 打平时先来先服务**：`NextQueued` 按 `created_at`（再按 id）决胜，不再取决于入库顺序；
+  同项目同一小时提交的多条 run 因此有确定的先后。
+- **看排队：两个入口同一个口径**。`capacity` 的 `queue` 段里 `depth`、`headQueuedForSeconds`
+  与 `run get` 的 `queueDepth`/`queuePosition` 都按**整个集群的队列**算（串行 lane 下你的等待
+  确实取决于所有人的 run，按项目算会低估）；`scope:"cluster"` 把这个口径写在响应里。
+  自己项目内的条数看 `yourDepth` 与 `byProject`（两个视图同出一次读，`yourDepth` 不可能大于 `depth`）；`headRunId`/`headProject` 只在你有权读该项目时出现。
+- **被挂靠的 run 也报排位，报的是它等的 leader 的排位**：follower 自己不在候选集里
+  （`attached_to` 非空被排除），但它要等的时间就是 leader 的时间，所以 `queuePosition`/`queueDepth`
+  取 leader 的值——合并键含项目，leader 与它同项目，可见性与这条 run 本身一致。
+- **`run get` 没带排位字段的几种正常情况**（都不是故障）：该 run 已是终态（给个 0 会被读成
+  「排在第 0 位」）；排队中的 run 已被 worker 领走但还没落 state（租约未过期不参与选取）；
+  被挂靠的 run 其 **leader 已经在跑、已终态但结论还没复制回来、或正处于 `unreachable`**
+  （这几种 leader 都不在候选集里，排位自然没有；`settleQueuedFollowers` 会明确让
+  unreachable 的 follower 继续等）。是否属于「读不到」不要靠排除法猜：**看响应里有没有
+  `queueStatus:"unavailable"`**，那才是显式标记。**读不到队列是另一回事**：那种情况响应会带 `queueStatus:"unavailable"`
+  （服务端同时留日志），不会被读成「没在排队」——排位与队列长度取自同一次读，
+  所以也不会出现「排第 4 / 共 2 条」这种两次读夹着状态变化拼出来的自相矛盾数。
+- **优先级没有配额护栏**：任何有 `submit_run` 的角色都能提交 `--priority 10`，反复提交会把别人
+  的排队时间推后（对方靠 aging 追平最多要 10 小时）。一期没有按项目的公平份额，属已知边界，
+  与配额/多集群一起在二期处理（见 `docs/operations.md` §6.2）。
 
 step id 从 `run get` 的 `verdict.steps` 或 `run events` 里取。`capacity` 的 `allocations` 有两种空值：
 org 管理员在没有分配时看到 `null`，其余角色看到 `[]`——按长度判断时别把两者当不同状态。
