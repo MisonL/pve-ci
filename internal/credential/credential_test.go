@@ -100,6 +100,23 @@ func TestKnownPrefixWithTrailingUnderscoreCounts(t *testing.T) {
 	}
 }
 
+// `prefixShaped` 唯一不可替代的那部分：**体部含下划线，而该前缀的直规则体部不允许下划线**。
+// `github_pat_` 不行（它的直规则体部是 `[a-z0-9_]{20,}`，本来就能命中，测不出这一层），
+// `ghp_`/`npm_`/`sk_live_` 才是——它们的直规则要求 `[a-z0-9]{20,}` 连续段，一个下划线就断。
+// 摘掉 `prefixShaped` 后本用例必须变红（2027-01-01 注入验证过），端到端侧同形态由
+// `internal/source/secret_prefix_e2e_test.go` 钉住。
+func TestPrefixShapeIsTheOnlyLayerForUnderscoredBodies(t *testing.T) {
+	for _, v := range []string{
+		tok("ghp_", "sample_1234567890AbCdEfGH"),
+		tok("npm_", "sample_1234567890AbCdEfGh"),
+		tok("sk_live_", "sample_1234567890AbCdEf"),
+	} {
+		if !LooksLikeCredential(v) {
+			t.Errorf("prefix + underscored high-entropy body must count as credential: %q", v)
+		}
+	}
+}
+
 // 反向护栏：前缀兜底只认「前缀 + 高熵体」。全小写的文档占位符哪怕带真前缀也不算凭据，
 // 否则示例文档与配置模板会被整包拒收（这条下限在收紧前后都必须成立）。
 func TestPlainProseStillNotCredential(t *testing.T) {
@@ -111,12 +128,10 @@ func TestPlainProseStillNotCredential(t *testing.T) {
 			t.Errorf("documented placeholder must stay non-credential: %q", v)
 		}
 	}
-	// 记一笔既有行为：`AIza…{35,}`、`glpat-[A-Za-z0-9_-]{20,}` 这类直前缀模式不要求大小写
-	// 混排，所以带下划线的小写长串在收紧前后都算凭据。本次不放宽它们——把已知前缀的长串
-	// 当凭据是安全侧，真要给「带下划线的小写体」开豁免会削弱既有直规则。
-	// 记一笔既有行为：`glpat-` 那条直规则体是 [A-Za-z0-9_-]{20,}，不要求大小写混排，
-	// 所以 `glpat-` + 32 个小写字符在收紧前后都算凭据。本次不动它——把已知前缀的
-	// 长串当凭据是安全侧，真要给"带下划线的小写体"开豁免会削弱直规则。
+	// 记一笔既有行为（不是本次改动引入的）：`glpat-`、`AIza` 这类直规则体部本身就允许
+	// 下划线（`[A-Za-z0-9_-]{20,}` / `{35,}`），也不要求大小写混排，所以「`glpat-` + 一串
+	// 小写含下划线」在收紧前后都算凭据。本次不给「带下划线的小写体」开豁免——
+	// 把已知前缀的长串当凭据是安全侧，开豁免会同时削弱这些直规则。
 }
 
 // 带引号包裹的已知前缀同样要认（配置文件里几乎都是引号形态）。

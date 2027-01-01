@@ -280,7 +280,9 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	// 但它等的正是 leader 的那一轮，所以报 leader 的排位与长度；leader 与被删的
 	// 历史链不同，它一定同项目（合并键含 project），可见性已由 runOrErr 覆盖。
 	// 终态 run 不带这两个字段——给个 0 会被读成「排在第 0 位」。
-	// 还有一种合法缺席：已被 worker 领走但还没落 state（租约未过期不参与选取）。
+	// 还有几种同样正常的缺席：该 run 已被 worker 领走但还没落 state（租约未过期不参与
+	// 选取）；以及被挂靠的 run 其 leader **已在跑或已终态但结论还没复制回来**——那时 leader
+	// 也不在候选集里，排位自然无从给出，别把它读成「队列坏了」。
 	// 查询本身失败不能与上述缺席混在一起：那种情况下写 queueStatus=unavailable，
 	// 让调用方看得见「读不到」，而不是把缺席读成正常。
 	if run.State == "queued" {

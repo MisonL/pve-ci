@@ -370,7 +370,9 @@ func truncateForLog(s string, max int) string {
 }
 
 // queueBacklogFinding 从 /v1/capacity 的响应里找出等得最久的队首，超过阈值就报故障。
-// 只看数字，不回显他人 run 的标识；detail 给出集群、队列长度与队首已排时长。
+// detail 给出集群、队列长度与队首已排时长；**不打印他人 run 的 id**——服务端只在调用方
+// 有权读该项目时才回 headRunId/headProject，而这里连 headRunId 都不进 detail，
+// 只在队首项目可读时附上项目名（早先这句写成「只看数字」，与实际输出不符，评审指出）。
 func queueBacklogFinding(capacity []byte, maxWait time.Duration) (watchFinding, bool) {
 	var doc struct {
 		Queue json.RawMessage `json:"queue"`

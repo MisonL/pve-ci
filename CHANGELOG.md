@@ -95,10 +95,15 @@
   是三条「赋值型」规则的二次判定，它的占位符黑名单含 `sample`/`todo`/`dummy` 等常见词——
   带真前缀但串里有这些词的值会被这个函数判成占位符。现在**已知 token 前缀 + 高熵体一律算
   凭据**，不看占位符词，并补了词尾下划线/变体后缀这类词边界 `\b` 挡不住的形态（机器评审指出）。
-  口径要说清：**这些形态在收紧前也已经被拒收**——`internal/source/secretscan.go` 对
-  `ghp_`/`glpat-`/`npm_`/`AIza`/JWT 等有无条件命中的直规则，不经过本函数；新增的
-  `internal/source/secret_prefix_e2e_test.go` 把这条真防线钉在端到端层面，本函数的收口是
-  防止将来直规则被改动时失去第二道闸。全小写的文档占位符（`ghp_placeholder_token_value…`）
+  口径要说清，而且**要按前缀分开说**（上一版这里写成「这些形态收紧前也已被直规则拒收」，
+  终审拿 `secretscan.go` 的规则表推翻了一半）：直规则的体部字符类不一致——`glpat-` 是
+  `[a-z0-9_-]{20,}`（允许下划线），`ghp_`/`github_pat_`/`npm_`/`sk_live_`/`dop_v1_` 是
+  `[a-z0-9]{20,}`（不允许）。所以**体部不含下划线**的形态收紧前后都被拒收，本函数的收口
+  属纵深防御；而**体部含下划线**的形态（如 `ghp_sample_1234567890AbCdEf`）连续段被截断、
+  直规则不命中，端到端只有这一层拦得住——**这一部分是真正的端到端修复，不是纵深防御**。
+  两层现都有测试钉住：`internal/source/secret_prefix_e2e_test.go` 与
+  `internal/credential/credential_test.go`（摘掉 `prefixShaped` 两处同时变红，已注入验证）。
+  全小写的文档占位符（`ghp_placeholder_token_value…`）
   仍不算凭据，避免把示例文档整包拒收。该函数此前没有任何测试，现在有表驱动 + 反例。
 - **已退休的 v1 动词不再在工作站上返回陈旧账本**。`refuseV1VerbInServerMode` 的判据此前只有
   「本机 state 目录里同时有 `ci.db` 与 `logs/server.log`」，也就是只有**站在控制器上**才会拒；

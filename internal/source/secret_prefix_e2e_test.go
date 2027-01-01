@@ -52,3 +52,39 @@ func TestDocumentedPlaceholderStillAllowed(t *testing.T) {
 		t.Errorf("documented placeholder must stay uploadable: %q", strings.TrimSpace(doc))
 	}
 }
+
+// 前缀 + **体部含下划线**的形态，直规则覆盖得看具体前缀，别一概而论（规则表实测）：
+//
+//	`glpat-` 的直规则体部是 `[a-z0-9_-]{20,}`（允许下划线）→ 直规则本身就拦得住；
+//	`ghp_`/`github_pat_`/`npm_`/`sk_live_`/`dop_v1_` 的体部是 `[a-z0-9]{20,}`（不允许下划线）
+//	  → 一个下划线就把连续段截断，直规则**不命中**。
+//
+// 后一类形态端到端只靠赋值型规则的 verify（`credential.LooksLikeCredential` →
+// `prefixShaped`）拦住，而赋值型规则又只在键名是 `github_token`/`access_token`/
+// `pveapitoken`/`pve_ci_token`/`bearer` 时触发。所以本用例钉的是**真实防线**：
+// 2027-01-01 终审注入过「把 prefixShaped 整层摘掉」，全仓测试当时仍全绿——
+// 也就是这层此前没有任何测试钉住，后人「简化」credential.go 会静默复活端到端漏判。
+func TestUnderscoreBodyReliesOnVerifyLayer(t *testing.T) {
+	for _, line := range []string{
+		"access_token = \"" + "ghp_" + "sample_1234567890AbCdEfGH" + "\"",
+		"github_token: \"" + "ghp_" + "Sample_1234567890AbCdEf" + "\"",
+		"pve_ci_token = \"" + "npm_" + "sample_1234567890AbCdEfGh" + "\"",
+	} {
+		if !scanFile(t, line+"\n") {
+			t.Errorf("verify layer must reject this end to end: %q", line)
+		}
+	}
+	// 反向护栏（两条，都是有意不拦）：
+	// 1) 全小写无数字的示例体 → 文档占位符，拦了就等于拒收正常文档；
+	// 2) 同样的值出现在**没有赋值键名**的散文里 → 上传扫描不拦。真实 GitHub PAT
+	//    的体部不含下划线，要覆盖散文形态就得对「任意前缀 + 任意上下文」判凭据，
+	//    代价是大量正常文档被误杀。这条是有意取舍，写在这里防止被当成漏网。
+	doc := "token = \"" + "ghp_" + "sample_value_goes_here_in_docs" + "\"\n"
+	if scanFile(t, doc) {
+		t.Errorf("all-lowercase documentation placeholder must stay uploadable: %q", strings.TrimSpace(doc))
+	}
+	prose := "note = \"ghp_" + "sample_1234567890AbCdEfGH" + "\"\n"
+	if scanFile(t, prose) {
+		t.Logf("非敏感键名也被拦（比预期更严，不算缺陷）：%q", strings.TrimSpace(prose))
+	}
+}
