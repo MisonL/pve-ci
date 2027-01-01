@@ -96,7 +96,7 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
   约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
 - **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
   （示例配置默认 30m），`0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。
-  按排除演练长尾后的最差约 13 分钟（实测 p95 11.8 分钟）算，30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
+  按排除演练长尾后的最差一轮 12.7 分钟算（实测次长值，见验收 §11；p95 是另一个统计量 11.8 分钟，别互换），30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
   先把 `queueDeadline` 调到能覆盖"nightly + 一轮坏 run"。
 - 单个 run 的总预算是 `--run-deadline`（默认 2h）；`stop pve-ci.service` 会等当前 run 收尾
   （`--stop-grace`，默认 5 分钟），超时就以退出码 20 结束并触发告警——这是故意的，现场可能没收干净。

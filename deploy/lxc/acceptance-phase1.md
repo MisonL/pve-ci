@@ -485,7 +485,9 @@ sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
 
 读到的事实（2027-01-01 全量复核，前置检查为 0 条非终态）：54 条 run 全部到达终态；
 50 条有执行时长，**最近秩**口径下 p50 2.7 分钟、p90 3.5 分钟、p95 11.8 分钟；
-**只有一条超过 30 分钟**（125.9 分钟，12-17 演练中被 abort 的那条）；`queue_refused` 共 3 条
+最长的三条是 **125.9 / 12.7 / 11.8 分钟**——125.9 那条是 12-17 演练中被 abort 的（唯一超过 30 分钟者），
+**排除它之后的最差一轮是 12.7 分钟**（不是 p95 的 11.8，两者是不同统计量，引用时别互换）；
+`queue_refused` 共 3 条
 （12-17 演练 1 条，12-26 与 12-27 事件窗口各 1 条）。failureClass 分布：NONE 24、
 infra_failed 8、build_failed 5、aborted 4、test_timeout 3、queue_refused 3、
 build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 54）。
@@ -506,5 +508,8 @@ build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 5
   换算分钟要除以 6e10（本节第 2、3 条同一列，别把 30 分钟写成 1800）；
   容器时区是 UTC，`datetime(...)` 出来就是 UTC。
 - 排队时长与 `queue_refused` 的判据来自 `verdict_json`，不是 `flags_json`。
+- 上面几条对 `verdict_json` 用 `json_extract`：若库里有一行是非 NULL 的非法 JSON，
+  整条查询会以 `malformed JSON` 失败（rc=1）而不是跳过那行。真撞到就按数据异常排查，
+  别把它读成「没有数据」。
 - 这一节只证明「长尾存在且能被发现」；把队列读数变成运维可见的动作在
   `docs/operations.md` §3 与 §5，公平份额与配额本身仍是二期。
