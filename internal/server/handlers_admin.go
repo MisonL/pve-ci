@@ -702,7 +702,7 @@ func (s *Server) capacity(w http.ResponseWriter, r *http.Request) {
 		if orgAdmin {
 			q["headRunId"] = clusterWide.HeadRunID
 			q["headProject"] = clusterWide.HeadProject
-		} else if s.can(r.Context(), sub, clusterWide.HeadProject, auth.ActionReadRun) && clusterWide.HeadRunID != "" {
+		} else if clusterWide.HeadRunID != "" && s.can(r.Context(), sub, clusterWide.HeadProject, auth.ActionReadRun) {
 			q["headRunId"] = clusterWide.HeadRunID
 			q["headProject"] = clusterWide.HeadProject
 		}

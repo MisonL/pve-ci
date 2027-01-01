@@ -70,6 +70,31 @@ func TestCoalesceNeverLowersPriority(t *testing.T) {
 	}
 }
 
+// leader 已经在跑时不抬升：那一轮已经开始，priority 不参与选取，抬了只会让 run get
+// 回显一个对调度无效的数。这条既是 Go 层判断的行为证明，也顺带证明 RaisePriority 的
+// `state='queued'` 条件没把「合并进排队 leader」这条正常路径一起堵死（对照上一条用例）。
+func TestCoalesceDoesNotRaiseStartedLeader(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+
+	leader, _ := fx.submitPrio("tar1", "k-lead", 0)
+	if _, err := fx.st.TransitionRun(ctx, leader.ID, "queued", "running", leader.Epoch); err != nil {
+		t.Fatalf("start leader: %v", err)
+	}
+	follower, _ := fx.submitPrio("tar1", "k-hi", 9)
+	if follower.AttachedTo != leader.ID {
+		t.Fatalf("second submit must still coalesce onto the running leader: attachedTo=%q, want %s",
+			follower.AttachedTo, leader.ID)
+	}
+	got, err := fx.st.GetRun(ctx, leader.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Priority != 0 {
+		t.Fatalf("started leader priority = %d, want 0（该轮已开始，优先级无从生效）", got.Priority)
+	}
+}
+
 func TestRaisePriorityOnlyMovesUp(t *testing.T) {
 	fx := newWorkerFx(t)
 	ctx := context.Background()

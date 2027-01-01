@@ -454,38 +454,53 @@ sudo AGE_KEY=/root/keys/pve-ci-backup.age bash /usr/local/lib/pve-ci/restore-dri
 
 ---
 
-## 11. 2026-12-31 生产排队与长尾取数（`hello-win`）
+## 11. 生产排队与长尾取数（`hello-win`，2027-01-01 复核）
 
 `docs/operations.md` §3 的容量数字出自这里，命令与口径留痕（全部只读，`sqlite3 -readonly`
 以 `pve-ci` 身份跑，不改状态目录、不停服务）：
 
 ```sh
 # 在 CT110 上（宿主侧 `pct exec 110 -- …` 进入）
+# 0) 前置：必须没有正在跑的 run，否则下面的样本会漏掉它（本节上一版就是这么差了一条）
 sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
-  "select state, coalesce(json_extract(verdict_json,'$.failureClass'),'pass'), count(*)
-     from runs group by 1 order by 3 desc;"
+  "select count(*) from runs where state not in ('done');"      # 期望 0
+# 1) 总量与分布（注意：这里没有 failureClass 的行不等于「验证通过」，见下方口径）
+sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
+  "select coalesce(json_extract(verdict_json,'$.failureClass'),'NONE'), count(*)
+     from runs group by 1 order by 2 desc;"
+# 2) 执行时长样本（分钟），排序后自己取秩
 sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
   "select (finished_at-started_at)/60000000000.0 from runs
      where state='done' and started_at>0 and finished_at>started_at order by 1;"
+# 3) 长尾与拒绝（阈值单位是分钟，与第 2 条同一列；>30 即超过 30 分钟）
 sudo -u pve-ci sqlite3 -readonly /var/lib/pve-ci/ci.db \
   "select datetime(created_at/1000000000,'unixepoch'), substr(id,1,22),
-          coalesce(json_extract(verdict_json,'$.failureClass'),'pass')
+          coalesce(json_extract(verdict_json,'$.failureClass'),'NONE')
      from runs where (finished_at>started_at and started_at>0
-            and (finished_at-started_at)/60000000000.0>1800)
+            and (finished_at-started_at)/60000000000.0>30)
         or json_extract(verdict_json,'$.failureClass')='queue_refused' order by created_at;"
 ```
 
-读到的事实：53 条 run 全部到达终态；49 条完成执行时长，p50 2.7 分钟、p90 3.5 分钟；
+读到的事实（2027-01-01 全量复核，前置检查为 0 条非终态）：54 条 run 全部到达终态；
+50 条有执行时长，**最近秩**口径下 p50 2.7 分钟、p90 3.5 分钟、p95 11.8 分钟；
 **只有一条超过 30 分钟**（125.9 分钟，12-17 演练中被 abort 的那条）；`queue_refused` 共 3 条
-（12-17 演练 1 条，12-26 与 12-27 事件窗口各 1 条）。failureClass 分布：pass 23、
+（12-17 演练 1 条，12-26 与 12-27 事件窗口各 1 条）。failureClass 分布：NONE 24、
 infra_failed 8、build_failed 5、aborted 4、test_timeout 3、queue_refused 3、
-build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1。
+build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 54）。
 
 口径说明（别把这些数字当结论用错）：
 
+- **NONE 不等于「验证通过」**：它是「verdict 里没写 failureClass」的行。54 条里有 4 条
+  `started_at=0`（3 条 `queue_refused` 加一条 12-17 的重放行 `20261217T065208-hellowin-e78a`，
+  其 verdict `force=true`、`action` 为空、`runId` 指向另一条 run），所以时长样本是 50 而不是 54；
+  要「真正的 pass」得另按 verdict 结论字段核，不能拿 24 当量。
+- **百分位要写口径**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批数据换成线性插值
+  会得到 p90≈3.8，差一个下标又会得到另一个数——上一版记录的 p90 就是这么错位的，
+  现已按现测更正。引用时把 n 和算法一起带上。
 - 分母是**这台控制器上跑过的全部 run**，含验收演练与负向矩阵，不是纯夜间回归；
   p50/p90 因此偏「真实回归」，长尾那条来自演练而不是常规负载。
-- `created_at`/`started_at`/`finished_at` 存的是纳秒，换算 Unix 秒要除以 1e9；
+- `created_at`/`started_at`/`finished_at` 存的是纳秒，换算 Unix 秒要除以 1e9、
+  换算分钟要除以 6e10（本节第 2、3 条同一列，别把 30 分钟写成 1800）；
   容器时区是 UTC，`datetime(...)` 出来就是 UTC。
 - 排队时长与 `queue_refused` 的判据来自 `verdict_json`，不是 `flags_json`。
 - 这一节只证明「长尾存在且能被发现」；把队列读数变成运维可见的动作在

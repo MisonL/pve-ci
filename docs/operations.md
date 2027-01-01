@@ -81,18 +81,22 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
   入库顺序，而在此之前提交路径上 `priority` 恒为 0，所以"同一小时提的几条谁先跑"是不确定的。
   现在 `run submit --priority <0-10>` 可以显式抬升，`run get` 对排队中的 run 回 `queuePosition`/`queueDepth`，`capacity` 的 `queue` 段回深度与队首已排时长；
   两个入口的 depth 同为**整个集群**口径（`scope:"cluster"`），自己项目内的条数看 `yourDepth`。
-  `queuePosition`/`queueDepth`，`capacity` 的 `queue` 段回深度与队首已排时长。
   仍然没有的是并发 >1、按项目的公平份额与跨集群放置（二期）。
-- **队列长尾的实测口径**（生产 `hello-win` 49 条完成的 run，2026-12-31 复核；取数命令见 `deploy/lxc/acceptance-phase1.md` §11）：p50 2.7 分钟、
-  p90 3.5 分钟，最长一条 125.9 分钟（12-17 演练中 aborted）。按 `queueDeadline=30m` 与每天 02:30
+- **队列长尾的实测口径**（生产 `hello-win` 54 条 run 全终态、其中 50 条有执行时长，2027-01-01 复核；
+  取数命令与百分位算法见 `deploy/lxc/acceptance-phase1.md` §11）：p50 2.7 分钟、p90 3.5 分钟、
+  p95 11.8 分钟，最长一条 125.9 分钟（12-17 演练中 aborted，非常规负载）。按 `queueDeadline=30m` 与每天 02:30
   一轮的节奏，一条长尾 run 足以让下一次提交直接结算成 `queue_refused`——生产已有三例
   （12-17 演练、12-26、12-27 事件窗口）。巡检可用 `pve-ci watch --queue-max-wait <dur>` 把这件事
   变成可见项（需要给 watch 配读凭据；没配时它会显式报告"队列检查跳过"，不冒充健康）。
+- **优先级没有配额护栏，所以留一个可查口径**：任何有 `submit_run` 的角色都能提交 `--priority 10`
+  （见 §6.2 残余风险）。审计表 `audit_log` 的 `submit_run` 明细里**不含** priority，要查谁在刷高优先级
+  就读 runs 表：`select project, priority, count(*) from runs where created_at >= <窗口起点纳秒>
+  and priority > 0 group by 1,2 order by 3 desc;`（只读，命令形态见验收 §11）。
 - **夜间回归算进容量**：`pve-ci-nightly.timer`（02:30，见 install.md §4.2）本身就占一轮真构建，
   约 3 分钟、失败时 13 分钟。一期没有内置调度器，这个 timer 就是第一方那份外部驱动。
 - **排队超时判 `queue_refused`（退出码 22）**。`--queue-deadline` / 配置里的 `queueDeadline` 控制上限
   （示例配置默认 30m），`0` 表示不设限——不设限时一次长故障会让整条队列干等，建议给一个明确值。
-  按实测最差 13 分钟算，30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
+  按排除演练长尾后的最差约 13 分钟（实测 p95 11.8 分钟）算，30 分钟的排队窗口能吸收两轮坏 run；把 nightly 与白天的提交挤在同一小时里时，
   先把 `queueDeadline` 调到能覆盖"nightly + 一轮坏 run"。
 - 单个 run 的总预算是 `--run-deadline`（默认 2h）；`stop pve-ci.service` 会等当前 run 收尾
   （`--stop-grace`，默认 5 分钟），超时就以退出码 20 结束并触发告警——这是故意的，现场可能没收干净。

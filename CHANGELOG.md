@@ -9,14 +9,16 @@
   （客户端退 30 并写明范围，服务端 422 `bad_priority`），不静默截断——截断会让人以为填 100
   能插到队首。**合并路径也一起修了**：提交因输入相同被挂靠成 follower 时，它自己的 `priority`
   根本不参与选取，`--priority` 于是静默失效；现在把优先级抬到 leader 上（`store.RaisePriority`，
-  只升不降，普通提交不会压低已抬起来的队首）。**兼容性**：这是新增的可选请求字段，不带它时请求体与旧版逐字节一致；打在还没
+  只升不降，普通提交不会压低已抬起来的队首；leader 已在执行时不抬，状态条件写在 UPDATE 里）。**兼容性**：这是新增的可选请求字段，不带它时请求体与旧版逐字节一致；打在还没
   升级的服务端上会被未知字段规则拒成 400 `bad_request`。
 - **队列状态终于能看见了**：一期是串行 lane，但「排了几条、队首是谁、我排第几」此前只能翻库
   （12-26/12-27 事件里两条 `queue_refused` 是靠审计翻出来的，不是看出来的）。现在
-  `capacity` 多一段 `queue`（每集群深度、队首 run/项目、队首已排时长、按项目分布；非组织管理员
-  只算自己能读 run 的项目），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
-  （终态 run 不带，避免 0 被读成「排在第 0 位」），并回显 `priority`。排位按整个集群算——
-  串行 lane 下你的等待确实取决于所有人的 run，只算自己项目会低估；响应只给数字不给他人标识。
+  `capacity` 多一段 `queue`（每集群深度、队首 run/项目、队首已排时长、按项目分布：
+  `depth`/`headQueuedForSeconds` 是**整个集群**口径并带 `scope:"cluster"`，`yourDepth`/`byProject`
+  才是按你能读的项目裁），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
+  （终态 run 不带，避免 0 被读成「排在第 0 位」），并回显 `priority`。排位与 depth 同按整个集群算——
+  串行 lane 下你的等待确实取决于所有人的 run，只算自己项目会低估；标识类字段（`headRunId`/
+  `headProject`、他人项目名）只在有权读该项目时出现。
 - **`project delete` 有预览了**：`--dry-run` 打印这次会带走多少行（runs / 非终态 run / events /
   attempts / leases / allocations / tokens / token_issue / ci_configs / source_snapshots /
   idempotency / members，逐张表与 `DeleteProject` 的级联清单一一对应），**一个 DELETE 都不发**。
@@ -88,7 +90,7 @@
 - **收紧上传扫描的放行判定（纵深防御，不是端到端漏判修复）**：`credential.LooksLikeCredential`
   是三条「赋值型」规则的二次判定，它的占位符黑名单含 `sample`/`todo`/`dummy` 等常见词——
   带真前缀但串里有这些词的值会被这个函数判成占位符。现在**已知 token 前缀 + 高熵体一律算
-  凭据**，不看占位符词，并补了词尾下划线/变体后缀这类 `` 挡不住的形态（机器评审指出）。
+  凭据**，不看占位符词，并补了词尾下划线/变体后缀这类词边界 `\b` 挡不住的形态（机器评审指出）。
   口径要说清：**这些形态在收紧前也已经被拒收**——`internal/source/secretscan.go` 对
   `ghp_`/`glpat-`/`npm_`/`AIza`/JWT 等有无条件命中的直规则，不经过本函数；新增的
   `internal/source/secret_prefix_e2e_test.go` 把这条真防线钉在端到端层面，本函数的收口是

@@ -1431,11 +1431,16 @@ func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, er
 	return imp, rows.Err()
 }
 
-// RaisePriority 只把优先级往上抬（取 max），不会压低已有值。
+// RaisePriority 只把优先级往上抬（取 max），不会压低已有值，且只对还在排队的 run 生效。
 // 用于请求合并：后到的更高优先级提交会挂靠成 follower，它自己的 priority 不参与选取，
 // 所以必须抬到 leader 上，否则「抬优先级」在合并路径上是静默失效的。
+// 状态条件写在 UPDATE 里而不是交给调用方判断：调用方读到的 leader 快照与这条 UPDATE
+// 之间，worker 可以把它领走开跑——那时改 priority 既不影响选取，又会让 run get 回显一个
+// 对调度无效的数。抢输了就什么也不改，并且不报错：那一轮已经开始，优先级无从生效，
+// 把一次成功的提交报成失败才是更糟的结果。
 func (s *Store) RaisePriority(ctx context.Context, runID string, prio int) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET priority=? WHERE id=? AND priority<?`, prio, runID, prio)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET priority=? WHERE id=? AND priority<? AND state='queued'`, prio, runID, prio)
 	if err != nil {
 		return err
 	}
