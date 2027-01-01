@@ -9,7 +9,9 @@ import (
 )
 
 // `--priority` 与请求合并（coalesce）会打架：第二条提交如果被挂靠成 follower，
-// 它自己的 priority 永远不参与选取——队首是 leader，而 leader 的优先级还是 0。
+// 只要它仍挂在 leader 名下就不参与选取——队首是 leader，而 leader 的优先级还是 0。
+// （`queuedCandidates` 排除 `attached_to<>''`；全仓只有一处写 `attached_to`，即 `AttachRun`
+//  设成根 leader，没有把它清回空串的反挂靠路径。）
 // 用户以为「我把这轮抬上去了」，实际什么都没变，且没有任何提示。
 // 口径：合并时把 leader 的优先级抬到两者中的较大值（只升不降）——「这个输入更急」
 // 不会因为别人先提了同样的东西而失效；反过来，普通提交也不该压低已被抬起来的队首。

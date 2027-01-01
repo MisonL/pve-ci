@@ -6,7 +6,10 @@ import "testing"
 // 它此前没有任何测试，而它的占位符黑名单里有 todo/sample/dummy/example 这类常见词——
 // 真凭据只要串里带这些子串就会被判成占位符直接放行，等于给漏判开了口子。
 // 这里既钉住原有取舍（散文不能当真凭据），也钉住收紧后的下限：
-// 带已知 token 前缀的值永远算凭据，不看占位符词。
+// 带已知 token 前缀、且体部达到长度门槛的值一律算凭据，不看占位符词
+// （`TokenPrefixRe` 要求 20/10 个字符起、`prefixShapeRe` 要求 16 个）。
+// 不足长度的短体不算：真 token 不会那么短，而 `ghp_a` 这类散文里的引用要是也判凭据，
+// 正常上传就会被误杀。
 
 func TestShortValuesAreNotCredentials(t *testing.T) {
 	for _, v := range []string{"", "Ab3Cd4", "123456789012345"} { // 15 字符：不到 16 的下限
