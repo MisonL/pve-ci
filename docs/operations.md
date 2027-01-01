@@ -67,7 +67,7 @@ findings 语义：`degraded` / `not_ready` / `server_unreachable` / `backup_miss
 | --- | --- | --- |
 | 完整回归（真建 VM、真跑断言） | 183–215 s，中位约 194 s | 13/20 次落在这个带；这就是"一轮"的成本 |
 | 命中结果缓存（同 tar + 同 config） | 8–30 s | 不建 VM、`destroyed:false`、verdict 带 `cachedFromRunId`；6/20 次 |
-| 失败或 infra 重试路径 | 最长观测 765 s（另有 714 s、329 s） | 约 12–13 分钟；一次坏 run 占车道的时长是好 run 的 4 倍 |
+| 失败或 infra 重试路径 | 最长观测 765 s（另有 714 s、329 s） | 约 12–13 分钟；一次坏 run 占车道的时长是好 run 的 4 倍。分母是本表抽样那 20 次，与验收 §11 的全量实测不是同一批（那边次长一条算得 761.7 s，两个数别当一个用） |
 
 由此得到的承诺与推论：
 

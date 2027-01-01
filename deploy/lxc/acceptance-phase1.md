@@ -498,8 +498,9 @@ build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 5
   `started_at=0`（3 条 `queue_refused` 加一条 12-17 的重放行 `20261217T065208-hellowin-e78a`，
   其 verdict `force=true`、`action` 为空、`runId` 指向另一条 run），所以时长样本是 50 而不是 54；
   要「真正的 pass」得另按 verdict 结论字段核，不能拿 24 当量。
-- **百分位必须把 n 和算法一起写**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批数据
-  换成线性插值会得到 p90≈3.8，样本少一条则 p90 变成 4.8。本节上一版的毛病正是只给了数没给口径：
+- **百分位必须把 n 和算法一起写**：此处用最近秩（第 `ceil(p·n)` 个，1-based）。同一批 50 条
+  换成线性插值是 p90 3.67；把 12-31 那条夜间 run 摘掉（n=49）则是最近秩 4.84 / 线性 3.80——
+  四个数都来自同一份时长列，只是 n 与取法不同。本节上一版的毛病正是只给了数没给口径：
   它记的 p50/p90（2.7/3.5）与「50 条 + 最近秩」完全吻合，说明当时读到的就是 50 条样本，
   而样本数被抄成 49、run 总数被抄成 53——两个计数各少一条，读者无从判断哪个数不可信。
 - 分母是**这台控制器上跑过的全部 run**，含验收演练与负向矩阵，不是纯夜间回归；
@@ -513,3 +514,41 @@ build_infra_failed 3、config_invalid 2、cancelled 1、test_failed 1（合计 5
   别把它读成「没有数据」。
 - 这一节只证明「长尾存在且能被发现」；把队列读数变成运维可见的动作在
   `docs/operations.md` §3 与 §5，公平份额与配额本身仍是二期。
+
+## 12. 新 CLI 打旧服务端：兼容性实测（2027-01-01，本地真 0.1.3 二进制）
+
+`docs/usage.md` 与 CHANGELOG 里「新 CLI 打在没升级的服务端上会显式失败、不会静默给错数据」
+此前只有单测支撑。本轮用**真正的 v0.1.3 二进制**（commit `a638773`，本地构建）起一个服务端，
+把三条路径各跑一遍。环境是本机临时 HOME 沙箱，**不是生产控制器**：结论只说明「旧服务端会怎么答」，
+不涉及生产数据，也不构成对生产的一次验收。
+
+搭建（用完即删，全程不碰真机状态目录）：
+
+1. `git worktree add --detach <dir> v0.1.3`，`go build -o <tmp>/pve-ci-013 ./cmd/pve-ci`。
+2. 配置直接取 `deploy/lxc/config.example.json`，把 `mirrorRoot`/`identityFile`/`knownHosts`/
+   `build.windowsCI.*` 指向临时目录、`addr` 指 127.0.0.1、TLS 留空走明文 HTTP。
+   0.1.3 的 server 模式必需 `mirrorRoot` 与 `build.windowsCI`（`cmd/pve-ci/server_cmd.go:69-72`、`:123`）。
+   **别照内层 `Config` 结构判断「配置读不进来」**：`queueDeadline`/`build` 在 `Config` 上是
+   `json:"-"`，但 JSON 实际走的是 `jsonConfig` DTO（`internal/config/config.go:141-157` 显式声明
+   `queueDeadline` 与 `build.windowsCI`），照 example 补全就能起来。
+3. `pve-ci-013 server migrate` → `schema=6`。若先前有一次失败启动留下 `ci.db`，migrate 会**拒绝**
+   铸造新的 HMAC key（fail-closed，与 §10 的口径一致），清空 state 目录重来即可。
+4. `user add --offline` 必须在服务端**停着**时跑（运行中的 server 持写锁，会报
+   `lease held by pid …`）。起来后用本分支 CLI `login --server http://127.0.0.1:<port> --name <u>`。
+
+实测（客户端 = 待发布版本）：
+
+| 命令 | 旧服务端的答复 | 客户端退出码与行为 |
+| --- | --- | --- |
+| `watch --queue-max-wait 1m` | `capacity` 200，但响应里**没有 `queue` 段** | 20；发现项 `queue_check_failed`，detail 明写「服务端版本可能过旧」，`queueChecked:false`——不冒充健康 |
+| `run submit --priority 5` | 400 `bad_request: invalid JSON body`（未知字段规则触发） | 30；**旧报文不点名是哪个字段**，用户看不出是 `priority` |
+| `project delete --id p1 --dry-run` | 404 `page not found` | 30；只发出一次预览读，**没有发 DELETE** |
+
+「没有发 DELETE」不是从服务端日志推的——0.1.3 的 server 不打请求日志，空日志等于没有证据。
+改用一个记录请求方法的本地一次性 HTTP 端点抓实际报文：`--dry-run` 一轮只收到
+`GET /v1/projects/p1/impact`；补上 `--yes --confirm p1` 才收到 `DELETE /v1/projects/p1`。
+顺带记一条会话隔离行为：saved session 属于另一 origin 时，CLI 先警告
+`not sending its credential` 再匿名发请求，不会把凭据带到别的地址去。
+
+边界：本节验的是「旧服务端 + 新客户端」的失败形态。生产 0.1.3 上**没有**跑这些命令——
+`run submit`/`project delete` 会写状态，属生产变更，需另行授权。
