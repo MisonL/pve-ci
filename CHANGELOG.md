@@ -16,7 +16,10 @@
   `capacity` 多一段 `queue`（每集群深度、队首 run/项目、队首已排时长、按项目分布：
   `depth`/`headQueuedForSeconds` 是**整个集群**口径并带 `scope:"cluster"`，`yourDepth`/`byProject`
   才是按你能读的项目裁），`run get` 对**排队中**的 run 多返回 `queuePosition`/`queueDepth`
-  （终态 run 不带，避免 0 被读成「排在第 0 位」），并回显 `priority`。排位与 depth 同按整个集群算——
+  （被挂靠的 follower 报的是它等的 leader 的排位；终态 run 不带这两个字段，避免 0 被读成「排在第 0 位」），
+  并回显 `priority`。排位与长度取自**同一次读**，不会出现「排第 4 / 共 2 条」这种两次查询
+  夹着状态变化拼出的矛盾数；队列读数失败时响应带 `queueStatus:"unavailable"`，
+  不与「合法缺席」混为一谈。排位与 depth 同按整个集群算——
   串行 lane 下你的等待确实取决于所有人的 run，只算自己项目会低估；标识类字段（`headRunId`/
   `headProject`、他人项目名）只在有权读该项目时出现。
 - **`project delete` 有预览了**：`--dry-run` 打印这次会带走多少行（runs / 非终态 run / events /
@@ -150,7 +153,7 @@
   `docs/operations.md` §2 的口径，备份仍是「未演练」。
 
 **契约号仍是 3**（覆盖本轮收口与排队补齐两批改动）：新增的都是只增不减的响应字段
-（`degradedReason`、`capacity` 的 `queue` 段、`run get` 的 `queuePosition`/`queueDepth`、
+（`degradedReason`、`capacity` 的 `queue` 段、`run get` 的 `queuePosition`/`queueDepth`/`queueStatus`、
 `projects/{id}/impact`）与可选请求字段/新旗标（`priority`、`--priority`、
 `project delete --dry-run`、`watch --queue-max-wait`），既有的 `reap`/`vm destroy`/`login`
 形状没动，老客户端读不到新字段只是少一条信息；控制器要提供这些读数需把服务端升到本版

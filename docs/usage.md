@@ -193,15 +193,22 @@ pve-ci capacity                                          # 水位与在跑的分
   竞态已消除；只剩一条更窄的窗——leader 已被领走但还没从 queued 落成 running 时，
   仍可能抬到一条即将开跑的 run 上，那条 priority 同样不参与本轮选取（无害，只是回显的数
   对已开始的这轮不起作用）。**兼容性**：这是本版本新增的请求字段，不带它时请求体
-  与旧版逐字节一致；打在还没升级的服务端上会被未知字段规则拒成 400 `bad_request`。
+  与旧版逐字节一致；打在还没升级的服务端上会被未知字段规则拒成 400 `bad_request`
+  （实测旧服务端回的是通用报文 `invalid JSON body`，**不点名** `priority`，见
+  `deploy/lxc/acceptance-phase1.md` §12）。
 - **eff 打平时先来先服务**：`NextQueued` 按 `created_at`（再按 id）决胜，不再取决于入库顺序；
   同项目同一小时提交的多条 run 因此有确定的先后。
 - **看排队：两个入口同一个口径**。`capacity` 的 `queue` 段里 `depth`、`headQueuedForSeconds`
   与 `run get` 的 `queueDepth`/`queuePosition` 都按**整个集群的队列**算（串行 lane 下你的等待
   确实取决于所有人的 run，按项目算会低估）；`scope:"cluster"` 把这个口径写在响应里。
   自己项目内的条数看 `yourDepth` 与 `byProject`；`headRunId`/`headProject` 只在你有权读该项目时出现。
-- **两种情况 `run get` 没有排位字段**（正常语义，不是故障）：该 run 被挂靠成 follower
-  （排队由 leader 决定）、或它已被 worker 领走但还没落 state（租约未过期不参与选取）。
+- **被挂靠的 run 也报排位，报的是它等的 leader 的排位**：follower 自己不在候选集里
+  （`attached_to` 非空被排除），但它要等的时间就是 leader 的时间，所以 `queuePosition`/`queueDepth`
+  取 leader 的值——合并键含项目，leader 与它同项目，可见性与这条 run 本身一致。
+- **`run get` 没有排位字段只剩一种正常情况**：该 run 已被 worker 领走但还没落 state
+  （租约未过期不参与选取）。**读不到队列是另一回事**：那种情况响应会带 `queueStatus:"unavailable"`
+  （服务端同时留日志），不会被读成「没在排队」——排位与队列长度取自同一次读，
+  所以也不会出现「排第 4 / 共 2 条」这种两次读夹着状态变化拼出来的自相矛盾数。
 - **优先级没有配额护栏**：任何有 `submit_run` 的角色都能提交 `--priority 10`，反复提交会把别人
   的排队时间推后（对方靠 aging 追平最多要 10 小时）。一期没有按项目的公平份额，属已知边界，
   与配额/多集群一起在二期处理（见 `docs/operations.md` §6.2）。

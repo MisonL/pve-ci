@@ -60,7 +60,13 @@ func TestCoalesceNeverLowersPriority(t *testing.T) {
 	fx := newWorkerFx(t)
 	ctx := context.Background()
 	high, _ := fx.submitPrio("tar1", "k-high", 8)
-	fx.submitPrio("tar1", "k-plain", 0)
+	plain, _ := fx.submitPrio("tar1", "k-plain", 0)
+	// 必须确认真的发生了合并：否则这条用例在任何「不再挂靠」的回归里也会照样通过
+	// （leader 没被压低只是因为压根没调 RaisePriority，而不是因为只升不降）。
+	if plain.AttachedTo != high.ID {
+		t.Fatalf("second submit must coalesce onto the higher-priority leader: attachedTo=%q, want %s",
+			plain.AttachedTo, high.ID)
+	}
 	got, err := fx.st.GetRun(ctx, high.ID)
 	if err != nil {
 		t.Fatal(err)

@@ -117,7 +117,7 @@ func TestQueuePositionRanksLikeScheduler(t *testing.T) {
 	seed(t, s, ctx, other, "p2", 9, 1*time.Minute, now) // eff 9，队首
 
 	for id, want := range map[string]int{other: 1, runA: 2, runB: 3} {
-		pos, queued, err := s.QueuePosition(ctx, "c1", id, now)
+		pos, _, queued, err := s.QueuePosition(ctx, "c1", id, now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +131,7 @@ func TestQueuePositionRanksLikeScheduler(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE runs SET state='done' WHERE id=?`, done); err != nil {
 		t.Fatal(err)
 	}
-	if pos, queued, err := s.QueuePosition(ctx, "c1", done, now); err != nil || queued || pos != 0 {
+	if pos, _, queued, err := s.QueuePosition(ctx, "c1", done, now); err != nil || queued || pos != 0 {
 		t.Fatalf("finished run: pos=%d queued=%v err=%v, want 0/false/nil", pos, queued, err)
 	}
 }
@@ -163,8 +163,40 @@ func TestQueueStatsHeadMatchesNextQueued(t *testing.T) {
 	if st.HeadRunID != runA {
 		t.Fatalf("head = %s, want %s（打平时更旧的先走）", st.HeadRunID, runA)
 	}
-	pos, queued, err := s.QueuePosition(ctx, "c1", runA, now)
+	pos, _, queued, err := s.QueuePosition(ctx, "c1", runA, now)
 	if err != nil || !queued || pos != 1 {
 		t.Fatalf("QueuePosition(runA) = %d/%v/%v, want 1/true/nil", pos, queued, err)
+	}
+}
+
+// 排位与队列长度必须来自**同一次读**。分开两次查时，worker 可以在两次之间领走一条，
+// 于是同一份响应里可能出现「排第 4 / 共 2 条」这种自相矛盾的数（机器评审指出）。
+// 结构上的解法是 QueuePosition 一次返回排位与它所在队列的长度。
+func TestQueuePositionReturnsDepthFromSameRead(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	seed(t, s, ctx, runA, "demo", 0, 30*time.Minute, now)
+	seed(t, s, ctx, runB, "demo", 0, 10*time.Minute, now)
+	other := "20261216T010203-p2-abcd"
+	seed(t, s, ctx, other, "p2", 9, 1*time.Minute, now)
+
+	pos, depth, found, err := s.QueuePosition(ctx, "c1", runB, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found || pos != 3 || depth != 3 {
+		t.Fatalf("pos/depth/found = %d/%d/%v, want 3/3/true", pos, depth, found)
+	}
+	if pos > depth {
+		t.Errorf("pos %d must never exceed depth %d", pos, depth)
+	}
+	// 与 QueueStats 的口径一致（两个读法不能各说一套）。
+	st, err := s.QueueStats(ctx, "c1", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if depth != st.Depth {
+		t.Errorf("depth = %d, want QueueStats depth %d", depth, st.Depth)
 	}
 }

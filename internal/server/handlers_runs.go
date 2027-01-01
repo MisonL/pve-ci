@@ -273,25 +273,35 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := runSummary(run)
-	// 排队中的 run 额外给排位与队列长度：一期是串行 lane，提交者唯一想知道的就是
+	// 排队中的 run 额外给排位与队列长度：一期是串行 lane，提交者最想知道的就是
 	// 「还要等几条」。排位按**整个集群的队列**算——你的等待确实取决于所有人的 run，
 	// 只算自己项目会低估；但这里只给数字，不暴露他人 run 的标识或项目。
+	// 被挂靠成 follower 的 run 不在候选集里（queuedCandidates 排除 attached_to<>''），
+	// 但它等的正是 leader 的那一轮，所以报 leader 的排位与长度；leader 与被删的
+	// 历史链不同，它一定同项目（合并键含 project），可见性已由 runOrErr 覆盖。
 	// 终态 run 不带这两个字段——给个 0 会被读成「排在第 0 位」。
-	// 另有两种合法缺席：被挂靠成 follower（排队由 leader 决定）、以及被 worker 领走但还没
-	// 落 state 的短暂窗口（租约未过期不参与选取）。这两种是正常语义，不报错；
-	// 查询本身失败必须留日志，否则「没有字段」就分不清是缺席还是读不到。
+	// 还有一种合法缺席：已被 worker 领走但还没落 state（租约未过期不参与选取）。
+	// 查询本身失败不能与上述缺席混在一起：那种情况下写 queueStatus=unavailable，
+	// 让调用方看得见「读不到」，而不是把缺席读成正常。
 	if run.State == "queued" {
-		pos, queued, qerr := s.cfg.Store.QueuePosition(r.Context(), run.Cluster, run.ID, s.now())
+		target := run.ID
+		if run.AttachedTo != "" {
+			leader, lerr := s.cfg.Store.GetRun(r.Context(), run.AttachedTo)
+			if lerr != nil {
+				s.logf("queue leader %s of run %s: %v", run.AttachedTo, run.ID, lerr)
+			} else {
+				target = leader.ID
+			}
+		}
+		// 一次读同时拿到排位与长度：分两次查会让 worker 在两次之间领走一条，
+		// 于是同一份响应可能出现「排第 4 / 共 2 条」。
+		pos, depth, queued, qerr := s.cfg.Store.QueuePosition(r.Context(), run.Cluster, target, s.now())
 		if qerr != nil {
 			s.logf("queue position for %s: %v", run.ID, qerr)
+			out["queueStatus"] = "unavailable"
 		} else if queued {
-			stats, serr := s.cfg.Store.QueueStats(r.Context(), run.Cluster, nil, s.now())
-			if serr != nil {
-				s.logf("queue stats for %s: %v", run.ID, serr)
-			} else {
-				out["queuePosition"] = pos
-				out["queueDepth"] = stats.Depth
-			}
+			out["queuePosition"] = pos
+			out["queueDepth"] = depth
 		}
 	}
 	s.writeJSON(w, http.StatusOK, out)

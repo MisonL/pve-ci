@@ -667,12 +667,19 @@ func (s *Store) QueueStats(ctx context.Context, cluster string, projects []strin
 	return ov, nil
 }
 
-// QueuePosition 返回某 run 在本集群队列里的排位（1 起）与它是否真的在排队。
+// QueuePosition 返回某 run 在本集群队列里的排位（1 起）、它所在队列的长度、以及它是否真的在排队。
 // 排名口径与 NextQueued 完全一致（eff 高者在前，打平时 created_at/id 靠前者优先）。
-func (s *Store) QueuePosition(ctx context.Context, cluster, runID string, now time.Time) (int, bool, error) {
+//
+// 排位与长度**必须来自同一次候选集读取**：分成两次查时，worker 可以在两次之间领走一条，
+// 同一份响应就会出现「排第 4 / 共 2 条」这种自相矛盾的数。长度按不受项目限制的集群队列算
+// （与 getRun 的对外口径一致），调用方要按可见项目另算深度请改用 QueueStats。
+func (s *Store) QueuePosition(ctx context.Context, cluster, runID string, now time.Time) (int, int, bool, error) {
+	if faults.Enabled("queue_read_fail") {
+		return 0, 0, false, errors.New("store: injected queue read failure")
+	}
 	cands, err := s.queuedCandidates(ctx, cluster, nil, now)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	// 先按选取顺序排一遍：稳定排序保留 created_at 升序这个既有次序。
 	type ranked struct {
@@ -686,10 +693,10 @@ func (s *Store) QueuePosition(ctx context.Context, cluster, runID string, now ti
 	sort.SliceStable(list, func(i, j int) bool { return list[i].eff > list[j].eff })
 	for i, it := range list {
 		if it.run.ID == runID {
-			return i + 1, true, nil
+			return i + 1, len(list), true, nil
 		}
 	}
-	return 0, false, nil
+	return 0, len(list), false, nil
 }
 
 // NextQueued returns the highest effective-priority queued leader.
@@ -1384,11 +1391,27 @@ UNION ALL SELECT 'idempotency', COUNT(*) FROM idempotency_key WHERE project_id=?
 UNION ALL SELECT 'members', COUNT(*) FROM project_members WHERE project_id=?`
 
 func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, error) {
-	if _, err := s.GetProject(ctx, id); err != nil {
+	// 存在性检查与全部计数必须在**同一个事务**里：分两次读时，并发删除可以在
+	// 「项目还在」与「数完了 0 行」之间提交，接口就会对一个已不存在的项目返回
+	// 全零预览——看起来像「这个项目没有历史」，而不是「项目已经没了」。
+	// 注意：这里刻意不用 TxOptions{ReadOnly:true}——modernc.org/sqlite 接受该选项
+	// 但**并不阻止**事务内写入（实测写语句照样成功），拿它当保证是假的；
+	// 本事务只跑 SELECT 是由代码本身约束的。
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return ProjectImpact{}, err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	var one int
+	if gerr := tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE id=?`, id).Scan(&one); gerr != nil {
+		if errors.Is(gerr, sql.ErrNoRows) {
+			return ProjectImpact{}, ErrNotFound
+		}
+		return ProjectImpact{}, gerr
+	}
 	imp := ProjectImpact{Project: id}
-	rows, err := s.db.QueryContext(ctx, projectImpactSQL, id, id, id, id, id, id, id, id, id, id, id, id)
+	rows, err := tx.QueryContext(ctx, projectImpactSQL, id, id, id, id, id, id, id, id, id, id, id, id)
 	if err != nil {
 		return ProjectImpact{}, err
 	}
@@ -1428,7 +1451,10 @@ func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, er
 			imp.Members = n
 		}
 	}
-	return imp, rows.Err()
+	if rerr := rows.Err(); rerr != nil {
+		return ProjectImpact{}, rerr
+	}
+	return imp, tx.Commit()
 }
 
 // RaisePriority 只把优先级往上抬（取 max），不会压低已有值，且只对还在排队的 run 生效。

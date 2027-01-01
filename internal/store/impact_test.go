@@ -66,3 +66,27 @@ func TestProjectImpactCounts(t *testing.T) {
 		t.Fatalf("missing project err = %v, want ErrNotFound", err)
 	}
 }
+
+// 并发删除落在「检查项目存在」与「数级联行数」之间时，旧写法会返回一份**全零预览**
+// 而不是报错——读起来像「这项目没历史」，实际是它已经没了（机器评审指出）。
+// 存在性与计数同事务后，删除一旦提交就必须报 ErrNotFound。
+func TestProjectImpactAfterDeleteIsNotFound(t *testing.T) {
+	now := time.Unix(1781000000, 0)
+	s := openTempAt(t, now)
+	ctx := context.Background()
+	if err := s.CreateProject(ctx, "gone", "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CreateRun(ctx, mkRun(runA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ProjectImpact(ctx, "gone"); err != nil {
+		t.Fatalf("impact before delete: %v", err)
+	}
+	if err := s.DeleteProject(ctx, "gone"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := s.ProjectImpact(ctx, "gone"); err != ErrNotFound {
+		t.Fatalf("impact after delete err = %v, want ErrNotFound（不得回全零预览）", err)
+	}
+}
