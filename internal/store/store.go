@@ -1425,6 +1425,23 @@ func (s *Store) ProjectImpact(ctx context.Context, id string) (ProjectImpact, er
 	return imp, rows.Err()
 }
 
+// RaisePriority 只把优先级往上抬（取 max），不会压低已有值。
+// 用于请求合并：后到的更高优先级提交会挂靠成 follower，它自己的 priority 不参与选取，
+// 所以必须抬到 leader 上，否则「抬优先级」在合并路径上是静默失效的。
+func (s *Store) RaisePriority(ctx context.Context, runID string, prio int) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET priority=? WHERE id=? AND priority<?`, prio, runID, prio)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	if _, gerr := s.GetRun(ctx, runID); gerr != nil {
+		return gerr
+	}
+	return nil // 已有值不低于它：只升不降
+}
+
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -1,0 +1,93 @@
+package worker
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/MisonL/pve-ci/internal/store"
+)
+
+// `--priority` 与请求合并（coalesce）会打架：第二条提交如果被挂靠成 follower，
+// 它自己的 priority 永远不参与选取——队首是 leader，而 leader 的优先级还是 0。
+// 用户以为「我把这轮抬上去了」，实际什么都没变，且没有任何提示。
+// 口径：合并时把 leader 的优先级抬到两者中的较大值（只升不降）——「这个输入更急」
+// 不会因为别人先提了同样的东西而失效；反过来，普通提交也不该压低已被抬起来的队首。
+
+func (fx *workerFx) submitPrio(tarSHA, key string, prio int) (*store.Run, bool) {
+	fx.t.Helper()
+	run, created, err := fx.w.Submit(context.Background(), SubmitParams{
+		Project: "p1", Actor: "u1", TarSHA: tarSHA, ConfigSHA: "cfg1",
+		FlagsJSON: "{}", IdempotencyKey: key, RequestHash: "rh-" + key, Priority: prio,
+	})
+	if err != nil {
+		fx.t.Fatalf("submit %s: %v", key, err)
+	}
+	return run, created
+}
+
+func TestCoalesceRaisesLeaderPriority(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+
+	leader, created := fx.submitPrio("tar1", "k-lead", 0)
+	if !created || leader.Priority != 0 {
+		t.Fatalf("first submit: created=%v prio=%d, want true/0", created, leader.Priority)
+	}
+	follower, _ := fx.submitPrio("tar1", "k-hi", 9)
+	if follower.AttachedTo != leader.ID {
+		t.Fatalf("second submit must coalesce onto the leader: attachedTo=%q, want %s", follower.AttachedTo, leader.ID)
+	}
+	got, err := fx.st.GetRun(ctx, leader.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Priority != 9 {
+		t.Fatalf("leader priority = %d, want 9（合并进来的更高优先级必须抬到队首上）", got.Priority)
+	}
+	// 抬完之后队首仍是这条 leader。
+	head, err := fx.st.NextQueued(ctx, leader.Cluster, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ID != leader.ID {
+		t.Fatalf("head = %s, want leader %s", head.ID, leader.ID)
+	}
+}
+
+// 只升不降：后来的普通提交不能把已抬起来的队首压回去。
+func TestCoalesceNeverLowersPriority(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+	high, _ := fx.submitPrio("tar1", "k-high", 8)
+	fx.submitPrio("tar1", "k-plain", 0)
+	got, err := fx.st.GetRun(ctx, high.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Priority != 8 {
+		t.Fatalf("priority = %d, want 8（普通提交不得压低队首）", got.Priority)
+	}
+}
+
+func TestRaisePriorityOnlyMovesUp(t *testing.T) {
+	fx := newWorkerFx(t)
+	ctx := context.Background()
+	r, _ := fx.submitPrio("tar1", "k-raise", 1)
+	if err := fx.st.RaisePriority(ctx, r.ID, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.RaisePriority(ctx, r.ID, 2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.st.GetRun(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Priority != 5 {
+		t.Fatalf("priority = %d, want 5（只升不降）", got.Priority)
+	}
+	if err := fx.st.RaisePriority(ctx, "20261216T010203-p1-nope", 5); err != store.ErrNotFound {
+		t.Fatalf("missing run err = %v, want ErrNotFound", err)
+	}
+}

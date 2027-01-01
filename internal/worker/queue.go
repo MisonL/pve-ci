@@ -67,7 +67,7 @@ func (w *Worker) Submit(ctx context.Context, p SubmitParams) (*store.Run, bool, 
 		return nil, created, err
 	}
 	if created && coalesceWanted(flagsJSON) {
-		run, err = w.attachToLeader(ctx, p.Project, preKey, flagsJSON, run.ID)
+		run, err = w.attachToLeader(ctx, p.Project, preKey, flagsJSON, run.ID, p.Priority)
 		if err != nil {
 			return nil, true, err
 		}
